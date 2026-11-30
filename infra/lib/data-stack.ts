@@ -104,7 +104,7 @@ export class DataStack extends Stack {
           this.database.dbInstanceEndpointAddress,
           ':',
           this.database.dbInstanceEndpointPort,
-          '/aptura?sslmode=require',
+          '/aptura?sslmode=verify-full',
         ].join(''),
       ),
     });

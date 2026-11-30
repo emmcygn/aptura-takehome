@@ -48,6 +48,9 @@ export class ServicesStack extends Stack {
     // ---- Container environment, shared by api and worker (every variable in packages/config/src/env.ts)
     const environment: Record<string, string> = {
       NODE_ENV: 'production',
+      // Contract with the api/worker Dockerfiles: they bake the RDS global CA
+      // bundle at this path so `sslmode=verify-full` can verify the server.
+      NODE_EXTRA_CA_CERTS: '/etc/ssl/certs/rds-global-bundle.pem',
       S3_REGION: this.region,
       S3_BUCKET: data.uploadsBucket.bucketName,
       SQS_QUEUE_URL: data.queue.queueUrl,
@@ -210,7 +213,7 @@ export class ServicesStack extends Stack {
         messageBody: 'Forbidden',
       }),
     });
-    https.addTargets('Api', {
+    const apiTargets = https.addTargets('Api', {
       priority: 10,
       conditions: [
         elbv2.ListenerCondition.httpHeader(ORIGIN_VERIFY_HEADER, [
@@ -307,6 +310,67 @@ export class ServicesStack extends Stack {
       datapointsToAlarm: 2,
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    }).addAlarmAction(notify);
+
+    // Outage alarms: a DB outage fails /readyz on every target, so the ALB answers
+    // 503 itself and the target-5xx alarm above never sees it.
+    new cloudwatch.Alarm(this, 'AlbServerErrorAlarm', {
+      alarmName: `aptura-${config.stage}-alb-5xx`,
+      alarmDescription: 'The load balancer itself returned 5xx (no healthy targets, or overload)',
+      metric: this.loadBalancer.metrics.httpCodeElb(elbv2.HttpCodeElb.ELB_5XX_COUNT, {
+        period: Duration.minutes(1),
+        statistic: 'Sum',
+      }),
+      threshold: 0,
+      evaluationPeriods: 2,
+      datapointsToAlarm: 2,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    }).addAlarmAction(notify);
+    new cloudwatch.Alarm(this, 'ApiUnhealthyHostsAlarm', {
+      alarmName: `aptura-${config.stage}-api-unhealthy-hosts`,
+      alarmDescription: 'At least one api target is failing its /readyz health check',
+      metric: apiTargets.metrics.unhealthyHostCount({
+        period: Duration.minutes(1),
+        statistic: 'Maximum',
+      }),
+      threshold: 1,
+      evaluationPeriods: 3,
+      datapointsToAlarm: 3,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    }).addAlarmAction(notify);
+    new cloudwatch.Alarm(this, 'ApiNoHealthyHostsAlarm', {
+      alarmName: `aptura-${config.stage}-api-no-healthy-hosts`,
+      alarmDescription: 'No healthy api targets: the API is down',
+      metric: apiTargets.metrics.healthyHostCount({
+        period: Duration.minutes(1),
+        statistic: 'Minimum',
+      }),
+      threshold: 1,
+      evaluationPeriods: 2,
+      datapointsToAlarm: 2,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    }).addAlarmAction(notify);
+    new cloudwatch.Alarm(this, 'WorkerNotRunningAlarm', {
+      alarmName: `aptura-${config.stage}-worker-not-running`,
+      alarmDescription: 'No worker task is running, so jobs are not being processed',
+      metric: new cloudwatch.Metric({
+        namespace: 'ECS/ContainerInsights',
+        metricName: 'RunningTaskCount',
+        dimensionsMap: {
+          ClusterName: this.cluster.clusterName,
+          ServiceName: this.workerService.serviceName,
+        },
+        period: Duration.minutes(1),
+        statistic: 'Minimum',
+      }),
+      threshold: 1,
+      evaluationPeriods: 3,
+      datapointsToAlarm: 3,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
     }).addAlarmAction(notify);
 
     new cloudwatch.Alarm(this, 'DeadLetterQueueAlarm', {

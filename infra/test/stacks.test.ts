@@ -37,6 +37,7 @@ const prodContext = {
   expertDomain: 'experts.aptura.test',
   opsDomain: 'ops.aptura.test',
   apiDomain: 'api-origin.aptura.test',
+  emailDomain: 'aptura.test',
   albCertificateArn: REAL_CERT,
   cloudfrontCertificateArn: REAL_CERT,
   opsAllowedCidrs: ['198.51.100.0/24'],
@@ -405,7 +406,7 @@ describe('infrastructure (dev defaults)', () => {
       }
     });
 
-    it('puts only the ops distribution behind an IP allow-list WAF that blocks by default', () => {
+    it('puts the ops distribution behind an IP allow-list WAF that blocks by default', () => {
       dev.web.hasResourceProperties('AWS::WAFv2::WebACL', {
         Scope: 'CLOUDFRONT',
         DefaultAction: { Block: {} },
@@ -418,8 +419,13 @@ describe('infrastructure (dev defaults)', () => {
       const withAcl = Object.values(dev.web.findResources('AWS::CloudFront::Distribution')).filter(
         (d) => asJson(asJson(d['Properties'])['DistributionConfig'])['WebACLId'] !== undefined,
       );
-      expect(withAcl).toHaveLength(1);
-      expect(JSON.stringify(withAcl[0])).toContain('ops.example.com');
+      // Every distribution has an ACL; only ops uses the allow-list one.
+      expect(withAcl).toHaveLength(2);
+      const opsAcl = Object.entries(dev.web.findResources('AWS::WAFv2::WebACL')).find(
+        ([, acl]) => asJson(acl['Properties'])['Name'] === 'aptura-dev-ops',
+      );
+      const opsDistribution = withAcl.find((d) => JSON.stringify(d).includes('ops.example.com'));
+      expect(JSON.stringify(opsDistribution)).toContain(String(opsAcl?.[0]));
     });
 
     it('does not rewrite API errors into the SPA shell', () => {
@@ -448,6 +454,115 @@ describe('infrastructure (dev defaults)', () => {
       dev.data.hasResourceProperties('AWS::SES::ConfigurationSet', {
         DeliveryOptions: { TlsPolicy: 'REQUIRE' },
       });
+    });
+  });
+
+  describe('review fixes', () => {
+    it('tags each API origin with the distribution it came through', () => {
+      const edges: string[] = [];
+      for (const distribution of Object.values(
+        dev.web.findResources('AWS::CloudFront::Distribution'),
+      )) {
+        const config = asJson(asJson(distribution['Properties'])['DistributionConfig']);
+        const apiOrigin = (config['Origins'] as Json[]).find(
+          (o) => o['DomainName'] === 'api-origin.example.com',
+        );
+        const headers = apiOrigin?.['OriginCustomHeaders'] as Json[];
+        const edge = headers.find((h) => h['HeaderName'] === 'X-Aptura-Edge');
+        expect(edge, 'X-Aptura-Edge header').toBeDefined();
+        edges.push(String(edge?.['HeaderValue']));
+      }
+      expect(edges.sort()).toEqual(['expert', 'ops']);
+    });
+
+    it('puts the expert distribution behind a rate limit (block) and the common rule set (count)', () => {
+      const acls = Object.values(dev.web.findResources('AWS::WAFv2::WebACL'));
+      expect(acls).toHaveLength(2);
+      dev.web.hasResourceProperties('AWS::WAFv2::WebACL', {
+        Scope: 'CLOUDFRONT',
+        DefaultAction: { Allow: {} },
+        Rules: Match.arrayWith([
+          Match.objectLike({
+            Action: { Block: {} },
+            Statement: {
+              RateBasedStatement: Match.objectLike({ Limit: 2000, AggregateKeyType: 'IP' }),
+            },
+          }),
+          Match.objectLike({
+            OverrideAction: { Count: {} },
+            Statement: {
+              ManagedRuleGroupStatement: Match.objectLike({
+                VendorName: 'AWS',
+                Name: 'AWSManagedRulesCommonRuleSet',
+              }),
+            },
+          }),
+        ]),
+      });
+      const withAcl = Object.values(dev.web.findResources('AWS::CloudFront::Distribution')).filter(
+        (d) => asJson(asJson(d['Properties'])['DistributionConfig'])['WebACLId'] !== undefined,
+      );
+      expect(withAcl).toHaveLength(2);
+    });
+
+    it('alarms on ELB-generated 5xx, unhealthy and healthy host counts, and a stopped worker', () => {
+      dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        Namespace: 'AWS/ApplicationELB',
+        MetricName: 'HTTPCode_ELB_5XX_Count',
+        AlarmActions: Match.anyValue(),
+      });
+      dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        Namespace: 'AWS/ApplicationELB',
+        MetricName: 'UnHealthyHostCount',
+        ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+        Threshold: 1,
+        AlarmActions: Match.anyValue(),
+      });
+      dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        Namespace: 'AWS/ApplicationELB',
+        MetricName: 'HealthyHostCount',
+        ComparisonOperator: 'LessThanThreshold',
+        Threshold: 1,
+        AlarmActions: Match.anyValue(),
+      });
+      dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        Namespace: 'ECS/ContainerInsights',
+        MetricName: 'RunningTaskCount',
+        ComparisonOperator: 'LessThanThreshold',
+        Threshold: 1,
+        AlarmActions: Match.anyValue(),
+      });
+    });
+
+    it('verifies the RDS certificate chain and forces TLS server-side', () => {
+      dev.data.hasResourceProperties('AWS::SecretsManager::Secret', {
+        Name: 'aptura/dev/database-url',
+        SecretString: Match.anyValue(),
+      });
+      const urlSecret = Object.values(dev.data.findResources('AWS::SecretsManager::Secret')).find(
+        (secret) => asJson(secret['Properties'])['Name'] === 'aptura/dev/database-url',
+      );
+      expect(JSON.stringify(urlSecret)).toContain('sslmode=verify-full');
+      expect(JSON.stringify(urlSecret)).not.toContain('sslmode=require');
+      dev.data.hasResourceProperties('AWS::RDS::DBParameterGroup', {
+        Parameters: Match.objectLike({ 'rds.force_ssl': '1' }),
+      });
+      for (const family of ['api', 'worker']) {
+        const def = Object.values(dev.services.findResources('AWS::ECS::TaskDefinition')).find(
+          (d) => JSON.stringify(d).includes(`"Name":"${family}"`),
+        );
+        const container = (
+          asJson(def?.['Properties'])['ContainerDefinitions'] as Json[]
+        )[0] as Json;
+        expect(container['Environment']).toContainEqual({
+          Name: 'NODE_EXTRA_CA_CERTS',
+          Value: '/etc/ssl/certs/rds-global-bundle.pem',
+        });
+      }
+    });
+
+    it('refuses prod with an example.com email domain', () => {
+      expect(() => configFor({ ...prodContext, emailDomain: undefined })).toThrow(/emailDomain/);
     });
   });
 

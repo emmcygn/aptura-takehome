@@ -98,7 +98,7 @@ function assertDeployable(config: InfraConfig): void {
   if (config.cloudfrontCertificateArn === PLACEHOLDER_CERT_ARN) {
     problems.push('cloudfrontCertificateArn');
   }
-  for (const key of ['expertDomain', 'opsDomain', 'apiDomain'] as const) {
+  for (const key of ['expertDomain', 'opsDomain', 'apiDomain', 'emailDomain'] as const) {
     if (config[key].endsWith('example.com')) problems.push(key);
   }
   if (problems.length > 0) {
