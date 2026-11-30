@@ -8,3 +8,4 @@ test-results
 .turbo
 *.tsbuildinfo
 .DS_Store
+.claude/worktrees/
