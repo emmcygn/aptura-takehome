@@ -1,0 +1,84 @@
+export interface BlobStore {
+  /**
+   * Returns a presigned PUT. The URL signs `Content-Type` and `Content-Length`,
+   * so the client MUST send the returned `headers` and a body of exactly
+   * `maxBytes` bytes: S3 rejects anything else (a PUT signature binds an exact
+   * length, not a range). Callers pass the size the client declared.
+   */
+  presignUpload(a: {
+    key: string;
+    contentType: string;
+    maxBytes: number;
+  }): Promise<{ url: string; headers: Record<string, string> }>;
+  presignDownload(key: string, ttlSeconds?: number): Promise<string>;
+  get(key: string): Promise<Uint8Array>;
+  put(key: string, body: Uint8Array, contentType: string): Promise<void>;
+}
+
+const MB = 1024 * 1024;
+
+export interface UploadLimit {
+  readonly maxBytes: number;
+  readonly contentTypes: readonly string[];
+}
+
+/** Per-purpose upload limits, chosen by the key prefix. Shown by the API. */
+export const UPLOAD_LIMITS = {
+  'cv/': {
+    maxBytes: 10 * MB,
+    contentTypes: [
+      'application/pdf',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'text/plain',
+    ],
+  },
+  'document/': { maxBytes: 10 * MB, contentTypes: ['application/pdf'] },
+  'video/': { maxBytes: 500 * MB, contentTypes: ['video/webm', 'video/mp4'] },
+} as const satisfies Record<string, UploadLimit>;
+
+export type UploadPrefix = keyof typeof UPLOAD_LIMITS;
+
+export class UploadRejectedError extends Error {
+  constructor(
+    readonly reason: 'bad_key' | 'unknown_prefix' | 'content_type' | 'size',
+    message: string,
+  ) {
+    super(message);
+    this.name = 'UploadRejectedError';
+  }
+}
+
+/** Throws `UploadRejectedError` unless the key, type and size are allowed. */
+export function assertUploadAllowed(a: {
+  key: string;
+  contentType: string;
+  maxBytes: number;
+}): UploadLimit {
+  if (a.key.startsWith('/') || a.key.split('/').some((part) => part === '..' || part === '')) {
+    throw new UploadRejectedError('bad_key', `invalid blob key "${a.key}"`);
+  }
+  const prefix = (Object.keys(UPLOAD_LIMITS) as UploadPrefix[]).find((p) => a.key.startsWith(p));
+  if (prefix === undefined) {
+    throw new UploadRejectedError(
+      'unknown_prefix',
+      `key "${a.key}" must start with one of: ${Object.keys(UPLOAD_LIMITS).join(', ')}`,
+    );
+  }
+  const limit: UploadLimit = UPLOAD_LIMITS[prefix];
+  if (!limit.contentTypes.includes(a.contentType)) {
+    throw new UploadRejectedError(
+      'content_type',
+      `content type "${a.contentType}" is not allowed for ${prefix} (allowed: ${limit.contentTypes.join(', ')})`,
+    );
+  }
+  if (!Number.isInteger(a.maxBytes) || a.maxBytes <= 0 || a.maxBytes > limit.maxBytes) {
+    throw new UploadRejectedError(
+      'size',
+      `size ${a.maxBytes} is not allowed for ${prefix} (max ${limit.maxBytes} bytes)`,
+    );
+  }
+  return limit;
+}
+
+export const DEFAULT_DOWNLOAD_TTL_SECONDS = 300;
+export const UPLOAD_TTL_SECONDS = 900;
