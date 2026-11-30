@@ -21,6 +21,15 @@ describe('stuckReason', () => {
     expect(r?.ageHours).toBe(26);
   });
 
+  it('submitted with an open expert step waits on the expert', () => {
+    const r = stuckReason(
+      app('submitted'),
+      [done('cv'), { kind: 'details', state: 'available' }],
+      now,
+    );
+    expect(r).toEqual({ stepKind: 'details', waitingOn: 'expert', ageHours: 26 });
+  });
+
   it('never returns a negative age', () => {
     const r = stuckReason({ status: 'draft', since: new Date('2026-06-03T00:00:00Z') }, [], now);
     expect(r?.ageHours).toBe(0);

@@ -19,6 +19,7 @@ export const TRANSITIONS: Readonly<Record<ApplicationStatus, readonly Applicatio
   offered: ['onboarding', 'declined', 'withdrawn'],
   onboarding: ['ready', 'withdrawn'],
   ready: ['staffed', 'withdrawn'],
+  // Not withdrawable on purpose: a staffed expert leaves via project removal (staffed > ready), then may withdraw.
   staffed: ['ready'],
   declined: [],
   withdrawn: [],
@@ -28,26 +29,28 @@ export function canTransition(from: ApplicationStatus, to: ApplicationStatus): b
   return TRANSITIONS[from].includes(to);
 }
 
+const isDone = (s: StepState): boolean => s === 'passed' || s === 'waived';
+
 export type StatusStep = { kind: StepKind; state: StepState };
 
 /**
  * The status the system moves an application to on its own. Human decisions (pass, decline,
  * offer, staff) are never returned here; those go through `canTransition`.
- * - submitted > in_assessment: the job has an assessment step.
- * - onboarding > ready: every step is passed or waived.
+ * - submitted > in_assessment: the job has an assessment step that is still open.
+ * - onboarding > ready: there are steps and every one is passed or waived.
  * Otherwise the current status comes back unchanged.
  */
 export function nextStatus(
   app: { status: ApplicationStatus },
   steps: readonly StatusStep[],
 ): ApplicationStatus {
-  if (app.status === 'submitted' && steps.some((s) => s.kind === 'assessment')) {
+  if (
+    app.status === 'submitted' &&
+    steps.some((s) => s.kind === 'assessment' && !isDone(s.state))
+  ) {
     return 'in_assessment';
   }
-  if (
-    app.status === 'onboarding' &&
-    steps.every((s) => s.state === 'passed' || s.state === 'waived')
-  ) {
+  if (app.status === 'onboarding' && steps.length > 0 && steps.every((s) => isDone(s.state))) {
     return 'ready';
   }
   return app.status;

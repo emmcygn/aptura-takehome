@@ -28,18 +28,34 @@ const ASSESSMENT_BOUND: readonly StepKind[] = ['assessment', 'project_test'];
 
 const isDone = (s: StepState): boolean => s === 'passed' || s === 'waived';
 
-function matchesCarried(step: JobStepInput, r: CarriedResult, now: Date): boolean {
-  if (!r.passed || r.kind !== step.kind) return false;
-  if (r.expiresAt !== null && r.expiresAt.getTime() <= now.getTime()) return false;
+function sameTarget(step: JobStepInput, r: CarriedResult): boolean {
+  if (r.kind !== step.kind) return false;
   if (ASSESSMENT_BOUND.includes(step.kind)) {
     return (r.assessmentId ?? null) === (step.assessmentId ?? null);
   }
   return true;
 }
 
+/** The newest result for this step decides: it must have passed and not be expired. */
+function carriesOver(step: JobStepInput, results: readonly CarriedResult[], now: Date): boolean {
+  let latest: CarriedResult | undefined;
+  for (const r of results) {
+    if (
+      sameTarget(step, r) &&
+      (!latest || r.completedAt.getTime() > latest.completedAt.getTime())
+    ) {
+      latest = r;
+    }
+  }
+  if (!latest || !latest.passed) return false;
+  return latest.expiresAt === null || latest.expiresAt.getTime() > now.getTime();
+}
+
 /**
  * Works out the state of every step of an application, ordered by position.
- * - A passed, unexpired carried result marks the step `passed` with `carriedOver: true`.
+ * - A stored passed/waived state is kept as is (a waiver is never overwritten by a carried result).
+ * - Otherwise, if the most recent matching carried result passed and has not expired, the step is
+ *   `passed` with `carriedOver: true`.
  * - Steps unlock strictly in order: the first step that is not passed/waived is the current one
  *   (`in_progress` / `failed` if it already is, otherwise `available`); every later unfinished
  *   step is `locked`. Later steps that are already passed/waived stay as they are.
@@ -56,12 +72,12 @@ export function resolveSteps(
   return [...jobSteps]
     .sort((a, b) => a.position - b.position)
     .map((step): ResolvedStep => {
-      if (carriedResults.some((r) => matchesCarried(step, r, now))) {
-        return { jobStepId: step.id, state: 'passed', carriedOver: true };
-      }
       const known = stored.get(step.id);
       if (known !== undefined && isDone(known)) {
         return { jobStepId: step.id, state: known, carriedOver: false };
+      }
+      if (carriesOver(step, carriedResults, now)) {
+        return { jobStepId: step.id, state: 'passed', carriedOver: true };
       }
       if (currentFound) {
         return { jobStepId: step.id, state: 'locked', carriedOver: false };

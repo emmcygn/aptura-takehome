@@ -87,6 +87,24 @@ describe('resolveSteps', () => {
     expect(r[0]?.carriedOver).toBe(false);
   });
 
+  it('keeps a stored waived state over a carried result', () => {
+    const r = resolveSteps(jobSteps, [carried()], [{ jobStepId: 's-cv', state: 'waived' }], now);
+    expect(r[0]).toEqual({ jobStepId: 's-cv', state: 'waived', carriedOver: false });
+  });
+
+  it('uses the most recent matching result: a newer failure beats an older pass', () => {
+    const older = carried({ completedAt: new Date('2026-02-01T00:00:00Z') });
+    const newer = carried({ passed: false, completedAt: new Date('2026-03-01T00:00:00Z') });
+    expect(resolveSteps(jobSteps, [older, newer], [], now)[0]?.carriedOver).toBe(false);
+    expect(resolveSteps(jobSteps, [newer, older], [], now)[0]?.carriedOver).toBe(false);
+  });
+
+  it('uses the most recent matching result: a newer pass beats an older failure', () => {
+    const older = carried({ passed: false, completedAt: new Date('2026-02-01T00:00:00Z') });
+    const newer = carried({ completedAt: new Date('2026-03-01T00:00:00Z') });
+    expect(resolveSteps(jobSteps, [newer, older], [], now)[0]?.carriedOver).toBe(true);
+  });
+
   it('ignores a carried-over result that did not pass', () => {
     const r = resolveSteps(jobSteps, [carried({ passed: false })], [], now);
     expect(r[0]?.carriedOver).toBe(false);

@@ -105,6 +105,23 @@ describe('nextStatus', () => {
     ).toBe('onboarding');
   });
 
+  it('keeps onboarding when there are no steps (no evidence)', () => {
+    expect(nextStatus({ status: 'onboarding' }, [])).toBe('onboarding');
+  });
+
+  it('keeps submitted when every assessment step is already done (ops decides)', () => {
+    expect(
+      nextStatus({ status: 'submitted' }, [
+        { kind: 'cv', state: 'passed' },
+        { kind: 'assessment', state: 'passed' },
+        { kind: 'project_test', state: 'waived' },
+      ]),
+    ).toBe('submitted');
+    expect(nextStatus({ status: 'submitted' }, [{ kind: 'assessment', state: 'waived' }])).toBe(
+      'submitted',
+    );
+  });
+
   it('never auto-advances ops decisions', () => {
     for (const status of [
       'draft',
