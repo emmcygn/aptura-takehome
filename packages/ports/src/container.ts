@@ -1,0 +1,155 @@
+import type { Env } from '@aptura/config';
+import { FakeESign } from './adapters/fake-esign.js';
+import { FakeEmbedding } from './adapters/fake-embedding.js';
+import { FakeIdentity } from './adapters/fake-identity.js';
+import { FakeLlm } from './adapters/fake-llm.js';
+import { MemoryFakeStateStore, type FakeStateStore } from './adapters/fake-state.js';
+import { FakeTranscription } from './adapters/fake-transcription.js';
+import { S3BlobStore } from './adapters/s3-blob.js';
+import { SmtpEmail } from './adapters/smtp-email.js';
+import { SqsQueue } from './adapters/sqs-queue.js';
+import type { BlobStore } from './blob.js';
+import type { EmailPort } from './email.js';
+import type { EmbeddingPort } from './embedding.js';
+import type { ESignPort } from './esign.js';
+import type { IdentityPort } from './identity.js';
+import type { LlmPort } from './llm.js';
+import { consoleLogger, type Logger } from './logger.js';
+import { MemoryDedupeStore, type DedupeStore, type Queue } from './queue.js';
+import type { TranscriptionPort } from './transcription.js';
+
+export interface Ports {
+  blob: BlobStore;
+  queue: Queue;
+  llm: LlmPort;
+  embedding: EmbeddingPort;
+  identity: IdentityPort;
+  esign: ESignPort;
+  transcription: TranscriptionPort;
+  email: EmailPort;
+  dedupe: DedupeStore;
+}
+
+/** Ports that are chosen by a `*_PROVIDER` env var. */
+export interface AdapterKinds {
+  llm: LlmPort;
+  embedding: EmbeddingPort;
+  identity: IdentityPort;
+  esign: ESignPort;
+  transcription: TranscriptionPort;
+}
+
+export type AdapterKind = keyof AdapterKinds;
+
+/** What a factory may build from. `blob` is there for adapters that store files. */
+export interface AdapterContext {
+  env: Env;
+  blob: BlobStore;
+  /** Shared by the fake identity and e-sign adapters. */
+  fakeState: FakeStateStore;
+}
+
+export type AdapterFactory<K extends AdapterKind> = (ctx: AdapterContext) => AdapterKinds[K];
+
+const PROVIDER_VARS = {
+  llm: 'LLM_PROVIDER',
+  embedding: 'EMBEDDING_PROVIDER',
+  identity: 'IDENTITY_PROVIDER',
+  esign: 'ESIGN_PROVIDER',
+  transcription: 'TRANSCRIPTION_PROVIDER',
+} as const satisfies Record<AdapterKind, keyof Env>;
+
+const registry = new Map<string, AdapterFactory<AdapterKind>>();
+
+function registryKey(kind: AdapterKind, name: string): string {
+  return `${kind}:${name}`;
+}
+
+/**
+ * Makes `name` a valid value for the kind's `*_PROVIDER` env var. Feature
+ * teams call this at startup to plug in a real provider.
+ */
+export function registerAdapter<K extends AdapterKind>(
+  kind: K,
+  name: string,
+  factory: AdapterFactory<K>,
+): void {
+  const key = registryKey(kind, name);
+  if (registry.has(key)) throw new Error(`adapter already registered: ${kind} "${name}"`);
+  registry.set(key, factory as AdapterFactory<AdapterKind>);
+}
+
+registerAdapter('llm', 'fake', () => new FakeLlm());
+registerAdapter('embedding', 'fake', () => new FakeEmbedding());
+registerAdapter(
+  'identity',
+  'fake',
+  ({ env, fakeState }) => new FakeIdentity({ expertAppUrl: env.EXPERT_APP_URL, store: fakeState }),
+);
+registerAdapter(
+  'esign',
+  'fake',
+  ({ env, blob, fakeState }) =>
+    new FakeESign({ expertAppUrl: env.EXPERT_APP_URL, blob, store: fakeState }),
+);
+registerAdapter('transcription', 'fake', () => new FakeTranscription());
+
+function resolveAdapter<K extends AdapterKind>(kind: K, ctx: AdapterContext): AdapterKinds[K] {
+  const variable = PROVIDER_VARS[kind];
+  const name = ctx.env[variable];
+  const factory = registry.get(registryKey(kind, name ?? ''));
+  if (factory === undefined) {
+    const known = [...registry.keys()]
+      .filter((k) => k.startsWith(`${kind}:`))
+      .map((k) => k.slice(kind.length + 1));
+    throw new Error(
+      `${variable}="${name}" is not available: no ${kind} adapter is registered under that name ` +
+        `(registered: ${known.join(', ')}). Set ${variable}=fake or call registerAdapter('${kind}', '${name}', ...) at startup.`,
+    );
+  }
+  return factory(ctx) as AdapterKinds[K];
+}
+
+export interface ContainerOptions {
+  /** Cross-process dedupe for `Queue.enqueue`. Defaults to in-process only. */
+  dedupe?: DedupeStore;
+  /**
+   * Where fake identity and e-sign sessions live. Pass a database-backed store
+   * so every API instance and the worker see the same sessions; the default is
+   * private to this container.
+   */
+  fakeState?: FakeStateStore;
+  logger?: Logger;
+}
+
+/** Wires every port from env: real S3/SQS/SMTP, and the provider-selected adapters. */
+export function buildContainer(env: Env, opts: ContainerOptions = {}): Ports {
+  const logger = opts.logger ?? consoleLogger;
+  if (opts.dedupe === undefined && env.NODE_ENV === 'production') {
+    logger.warn(
+      'buildContainer: no DedupeStore passed in production; dedupeKey only de-duplicates within this process',
+    );
+  }
+  const dedupe = opts.dedupe ?? new MemoryDedupeStore();
+  const blob = new S3BlobStore(env);
+  const ctx: AdapterContext = {
+    env,
+    blob,
+    fakeState: opts.fakeState ?? new MemoryFakeStateStore(),
+  };
+  return {
+    blob,
+    queue: new SqsQueue({
+      env,
+      dedupe,
+      ...(opts.logger !== undefined ? { logger: opts.logger } : {}),
+    }),
+    llm: resolveAdapter('llm', ctx),
+    embedding: resolveAdapter('embedding', ctx),
+    identity: resolveAdapter('identity', ctx),
+    esign: resolveAdapter('esign', ctx),
+    transcription: resolveAdapter('transcription', ctx),
+    email: new SmtpEmail(env),
+    dedupe,
+  };
+}

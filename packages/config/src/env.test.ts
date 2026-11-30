@@ -43,7 +43,14 @@ describe('loadEnv', () => {
     expect(env.ANTHROPIC_API_KEY).toBe('sk-test');
   });
 
-  it('rejects an unknown LLM_PROVIDER', () => {
-    expect(() => loadEnv({ ...example, LLM_PROVIDER: 'openai' })).toThrow(/LLM_PROVIDER/);
+  it('accepts any LLM_PROVIDER name (adapters are registered at startup)', () => {
+    expect(loadEnv({ ...example, LLM_PROVIDER: 'openai' }).LLM_PROVIDER).toBe('openai');
+    expect(loadEnv({ ...example, LLM_PROVIDER: undefined }).LLM_PROVIDER).toBe('fake');
+  });
+
+  it('SQS_REGION is optional and empty counts as unset', () => {
+    expect(loadEnv(example).SQS_REGION).toBeUndefined();
+    expect(loadEnv({ ...example, SQS_REGION: '' }).SQS_REGION).toBeUndefined();
+    expect(loadEnv({ ...example, SQS_REGION: 'eu-west-1' }).SQS_REGION).toBe('eu-west-1');
   });
 });
