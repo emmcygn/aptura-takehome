@@ -1,0 +1,10 @@
+node_modules
+dist
+.env
+.superpowers/
+cdk.out
+playwright-report
+test-results
+.turbo
+*.tsbuildinfo
+.DS_Store

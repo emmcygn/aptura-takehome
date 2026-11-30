@@ -1,0 +1,37 @@
+{
+  "name": "aptura",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "packageManager": "pnpm@10.34.9",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev:up": "docker compose up -d --wait postgres minio elasticmq mailpit && docker compose run --rm minio-init",
+    "dev:down": "docker compose down",
+    "dev": "pnpm --parallel --filter @aptura/api --filter @aptura/worker --filter @aptura/expert --filter @aptura/ops run dev",
+    "db:generate": "pnpm --filter @aptura/db run db:generate",
+    "db:migrate": "pnpm --filter @aptura/db run db:migrate",
+    "db:seed": "pnpm --filter @aptura/db run db:seed",
+    "db:reset": "pnpm --filter @aptura/db run db:reset",
+    "lint": "eslint .",
+    "typecheck": "pnpm -r --if-present run typecheck",
+    "test": "pnpm -r --if-present run test",
+    "test:e2e": "pnpm -r --if-present run test:e2e",
+    "build": "pnpm -r --if-present run build",
+    "infra:synth": "pnpm --filter @aptura/infra run synth",
+    "format": "prettier --write ."
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^22.20.7",
+    "eslint": "^10.16.0",
+    "globals": "^17.14.0",
+    "prettier": "^3.10.1",
+    "tsx": "^4.23.15",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^5.1.2"
+  }
+}

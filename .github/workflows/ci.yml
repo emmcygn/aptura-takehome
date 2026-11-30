@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: aptura
+          POSTGRES_PASSWORD: aptura
+          POSTGRES_DB: aptura
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U aptura -d aptura"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://aptura:aptura@localhost:5433/aptura
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install Postgres extensions
+        run: psql "$DATABASE_URL" -f docker/postgres/init.sql
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
