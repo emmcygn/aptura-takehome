@@ -18,6 +18,8 @@ const envSchema = z
 
     SQS_ENDPOINT: z.preprocess(emptyToUndefined, z.url().optional()),
     SQS_QUEUE_URL: z.url(),
+    /** Falls back to S3_REGION where unset. */
+    SQS_REGION: optionalString,
 
     SMTP_URL: z.string().min(1),
     EMAIL_FROM: z.string().min(1),
@@ -29,7 +31,7 @@ const envSchema = z
     SESSION_SECRET: z.string().min(32, 'must be at least 32 characters'),
     SEED_PASSWORD: z.string().min(1),
 
-    LLM_PROVIDER: z.enum(['fake', 'anthropic']).default('fake'),
+    LLM_PROVIDER: z.string().min(1).default('fake'),
     ANTHROPIC_API_KEY: optionalString,
     EMBEDDING_PROVIDER: z.string().min(1).default('fake'),
     IDENTITY_PROVIDER: z.string().min(1).default('fake'),

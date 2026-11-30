@@ -32,6 +32,14 @@ describe('FakeIdentity', () => {
     });
   });
 
+  it('keeps the first final result', async () => {
+    const idv = make();
+    const { providerRef } = await idv.createSession({ expertId: 'e1', returnUrl: 'http://x' });
+    await idv.resolve(providerRef, { status: 'rejected', reason: 'first' });
+    await idv.resolve(providerRef, { status: 'approved' });
+    expect(await idv.getResult(providerRef)).toEqual({ status: 'rejected', reason: 'first' });
+  });
+
   it('gives each session its own ref and errors on unknown refs', async () => {
     const idv = make();
     const a = await idv.createSession({ expertId: 'e1', returnUrl: 'http://x' });

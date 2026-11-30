@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { PDFDocument, StandardFonts, rgb, type PDFFont } from 'pdf-lib';
 import type { BlobStore } from '../blob.js';
 import type { ESignPort } from '../esign.js';
-import { MemoryFakeStateStore, type FakeStateStore } from './fake-state.js';
+import { MemoryFakeStateStore, isRecord, type FakeStateStore } from './fake-state.js';
 
 export interface Envelope {
   contractId: string;
@@ -20,13 +20,13 @@ export interface Envelope {
  */
 export class FakeESign implements ESignPort {
   private readonly expertAppUrl: string;
-  private readonly store: FakeStateStore<Envelope>;
+  private readonly store: FakeStateStore;
   private readonly blob: BlobStore;
 
-  constructor(opts: { expertAppUrl: string; blob: BlobStore; store?: FakeStateStore<Envelope> }) {
+  constructor(opts: { expertAppUrl: string; blob: BlobStore; store?: FakeStateStore }) {
     this.expertAppUrl = opts.expertAppUrl.replace(/\/+$/, '');
     this.blob = opts.blob;
-    this.store = opts.store ?? new MemoryFakeStateStore<Envelope>();
+    this.store = opts.store ?? new MemoryFakeStateStore();
   }
 
   async createEnvelope(a: {
@@ -73,8 +73,20 @@ export class FakeESign implements ESignPort {
   private async require(providerRef: string): Promise<Envelope> {
     const envelope = await this.store.get(providerRef);
     if (envelope === undefined) throw new Error(`unknown e-sign envelope: ${providerRef}`);
+    if (!isEnvelope(envelope)) throw new Error(`corrupt e-sign envelope: ${providerRef}`);
     return envelope;
   }
+}
+
+function isEnvelope(value: unknown): value is Envelope {
+  return (
+    isRecord(value) &&
+    typeof value.contractId === 'string' &&
+    typeof value.html === 'string' &&
+    isRecord(value.signer) &&
+    typeof value.returnUrl === 'string' &&
+    (value.status === 'sent' || value.status === 'signed' || value.status === 'declined')
+  );
 }
 
 function safeSegment(value: string): string {

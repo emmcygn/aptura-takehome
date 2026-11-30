@@ -3,6 +3,7 @@ import { FakeESign } from './adapters/fake-esign.js';
 import { FakeEmbedding } from './adapters/fake-embedding.js';
 import { FakeIdentity } from './adapters/fake-identity.js';
 import { FakeLlm } from './adapters/fake-llm.js';
+import { MemoryFakeStateStore, type FakeStateStore } from './adapters/fake-state.js';
 import { FakeTranscription } from './adapters/fake-transcription.js';
 import { S3BlobStore } from './adapters/s3-blob.js';
 import { SmtpEmail } from './adapters/smtp-email.js';
@@ -13,7 +14,7 @@ import type { EmbeddingPort } from './embedding.js';
 import type { ESignPort } from './esign.js';
 import type { IdentityPort } from './identity.js';
 import type { LlmPort } from './llm.js';
-import type { Logger } from './logger.js';
+import { consoleLogger, type Logger } from './logger.js';
 import { MemoryDedupeStore, type DedupeStore, type Queue } from './queue.js';
 import type { TranscriptionPort } from './transcription.js';
 
@@ -44,6 +45,8 @@ export type AdapterKind = keyof AdapterKinds;
 export interface AdapterContext {
   env: Env;
   blob: BlobStore;
+  /** Shared by the fake identity and e-sign adapters. */
+  fakeState: FakeStateStore;
 }
 
 export type AdapterFactory<K extends AdapterKind> = (ctx: AdapterContext) => AdapterKinds[K];
@@ -81,12 +84,13 @@ registerAdapter('embedding', 'fake', () => new FakeEmbedding());
 registerAdapter(
   'identity',
   'fake',
-  ({ env }) => new FakeIdentity({ expertAppUrl: env.EXPERT_APP_URL }),
+  ({ env, fakeState }) => new FakeIdentity({ expertAppUrl: env.EXPERT_APP_URL, store: fakeState }),
 );
 registerAdapter(
   'esign',
   'fake',
-  ({ env, blob }) => new FakeESign({ expertAppUrl: env.EXPERT_APP_URL, blob }),
+  ({ env, blob, fakeState }) =>
+    new FakeESign({ expertAppUrl: env.EXPERT_APP_URL, blob, store: fakeState }),
 );
 registerAdapter('transcription', 'fake', () => new FakeTranscription());
 
@@ -109,14 +113,30 @@ function resolveAdapter<K extends AdapterKind>(kind: K, ctx: AdapterContext): Ad
 export interface ContainerOptions {
   /** Cross-process dedupe for `Queue.enqueue`. Defaults to in-process only. */
   dedupe?: DedupeStore;
+  /**
+   * Where fake identity and e-sign sessions live. Pass a database-backed store
+   * so every API instance and the worker see the same sessions; the default is
+   * private to this container.
+   */
+  fakeState?: FakeStateStore;
   logger?: Logger;
 }
 
 /** Wires every port from env: real S3/SQS/SMTP, and the provider-selected adapters. */
 export function buildContainer(env: Env, opts: ContainerOptions = {}): Ports {
+  const logger = opts.logger ?? consoleLogger;
+  if (opts.dedupe === undefined && env.NODE_ENV === 'production') {
+    logger.warn(
+      'buildContainer: no DedupeStore passed in production; dedupeKey only de-duplicates within this process',
+    );
+  }
   const dedupe = opts.dedupe ?? new MemoryDedupeStore();
   const blob = new S3BlobStore(env);
-  const ctx: AdapterContext = { env, blob };
+  const ctx: AdapterContext = {
+    env,
+    blob,
+    fakeState: opts.fakeState ?? new MemoryFakeStateStore(),
+  };
   return {
     blob,
     queue: new SqsQueue({

@@ -9,7 +9,7 @@ import {
 import { afterAll, describe, expect, it } from 'vitest';
 import { MemoryQueue } from './adapters/memory-queue.js';
 import { SqsQueue } from './adapters/sqs-queue.js';
-import { MemoryDedupeStore, type Queue } from './queue.js';
+import { DEFAULT_DEDUPE_TTL_SECONDS, MemoryDedupeStore, QueueError, type Queue } from './queue.js';
 import { testEnv } from './test-env.js';
 
 const quiet = { warn: () => undefined, error: () => undefined };
@@ -26,6 +26,8 @@ interface Harness {
   /** Raw bodies of messages parked in the dead-letter queue. */
   deadLetters(): Promise<{ name: string }[]>;
   cleanup(): Promise<void>;
+  /** Only set for real SQS queues. */
+  queueUrl?: string;
 }
 
 const MAX_RECEIVE = 5;
@@ -83,6 +85,7 @@ async function sqsHarness(): Promise<Harness> {
   });
   return {
     queue,
+    queueUrl,
     async deadLetters() {
       const out = await sqs.send(
         new ReceiveMessageCommand({
@@ -233,6 +236,37 @@ describe.each(harnesses)('Queue contract: %s', (_name, make) => {
     expect(Date.now() - start).toBeGreaterThanOrEqual(900);
   });
 
+  it.each([901, 1.5, -1, Number.NaN])(
+    'rejects delaySeconds=%s with a QueueError',
+    async (delaySeconds) => {
+      const { queue } = await setup();
+      await expect(queue.enqueue('test.ping', { n: 1 }, { delaySeconds })).rejects.toBeInstanceOf(
+        QueueError,
+      );
+    },
+  );
+
+  it('accepts delaySeconds at both ends of the range', async () => {
+    const { queue } = await setup();
+    await expect(
+      queue.enqueue('test.ping', { n: 1 }, { delaySeconds: 0 }),
+    ).resolves.toBeUndefined();
+    await expect(
+      queue.enqueue('test.ping', { n: 1 }, { delaySeconds: 900 }),
+    ).resolves.toBeUndefined();
+  });
+
+  it('does not claim the dedupeKey when the delay is invalid', async () => {
+    const { queue } = await setup();
+    const key = `k-${randomUUID()}`;
+    await expect(
+      queue.enqueue('test.ping', { n: 1 }, { delaySeconds: 901, dedupeKey: key }),
+    ).rejects.toBeInstanceOf(QueueError);
+    await expect(
+      queue.enqueue('test.ping', { n: 1 }, { delaySeconds: 1, dedupeKey: key }),
+    ).resolves.toBeUndefined();
+  });
+
   it('resolves consume after abort, once in-flight handlers finish', async () => {
     const { queue } = await setup();
     let finished = false;
@@ -267,5 +301,76 @@ describe('MemoryDedupeStore', () => {
     await store.claim('a', 60);
     await store.release('a');
     expect(await store.claim('a', 60)).toBe(true);
+  });
+});
+
+class RecordingDedupeStore extends MemoryDedupeStore {
+  readonly claimed: { key: string; ttlSeconds: number }[] = [];
+  readonly releases: string[] = [];
+
+  override claim(key: string, ttlSeconds: number): Promise<boolean> {
+    this.claimed.push({ key, ttlSeconds });
+    return super.claim(key, ttlSeconds);
+  }
+
+  override release(key: string): Promise<void> {
+    this.releases.push(key);
+    return super.release(key);
+  }
+}
+
+describe('dedupe claim lifecycle', () => {
+  it('claims for 300 seconds by default and honours dedupeTtlSeconds', async () => {
+    const store = new RecordingDedupeStore();
+    const q = new MemoryQueue({ dedupe: store, logger: quiet });
+    await q.enqueue('test.ping', { n: 1 }, { dedupeKey: 'a' });
+    const custom = new MemoryQueue({ dedupe: store, dedupeTtlSeconds: 42, logger: quiet });
+    await custom.enqueue('test.ping', { n: 1 }, { dedupeKey: 'b' });
+    expect(DEFAULT_DEDUPE_TTL_SECONDS).toBe(300);
+    expect(store.claimed).toEqual([
+      { key: 'a', ttlSeconds: 300 },
+      { key: 'b', ttlSeconds: 42 },
+    ]);
+
+    const h = await sqsHarness();
+    try {
+      const sqsStore = new RecordingDedupeStore();
+      const sqsQueue = new SqsQueue({
+        env: testEnv({ SQS_QUEUE_URL: h.queueUrl as string }),
+        dedupe: sqsStore,
+        dedupeTtlSeconds: 7,
+        logger: quiet,
+      });
+      await sqsQueue.enqueue('test.ping', { n: 1 }, { dedupeKey: 'c' });
+      expect(sqsStore.claimed).toEqual([{ key: 'c', ttlSeconds: 7 }]);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('releases the claim when the send fails, so a retry gets through', async () => {
+    const store = new RecordingDedupeStore();
+    const broken = new SqsQueue({
+      env: testEnv({ SQS_QUEUE_URL: 'http://localhost:9324/000000000000/does-not-exist-queue' }),
+      dedupe: store,
+      logger: quiet,
+    });
+    const key = `k-${randomUUID()}`;
+    await expect(broken.enqueue('test.ping', { n: 1 }, { dedupeKey: key })).rejects.toThrow();
+    expect(store.releases).toEqual([key]);
+
+    const h = await sqsHarness();
+    try {
+      const working = new SqsQueue({
+        env: testEnv({ SQS_QUEUE_URL: h.queueUrl as string }),
+        dedupe: store,
+        logger: quiet,
+      });
+      await working.enqueue('test.ping', { n: 2 }, { dedupeKey: key });
+      expect(store.claimed.map((c) => c.key)).toEqual([key, key]);
+      expect(store.releases).toEqual([key]);
+    } finally {
+      await h.cleanup();
+    }
   });
 });

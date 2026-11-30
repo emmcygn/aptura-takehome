@@ -43,15 +43,46 @@ export interface Queue {
  * Cross-process "have I seen this key" store backing `dedupeKey`. The API task
  * supplies a Postgres-backed one; in-process `MemoryDedupeStore` is the default
  * and only de-duplicates within a single process.
+ *
+ * `enqueue` runs claim, then send, then `release` if the send failed. A crash
+ * between claim and send would still lose the job for the claim's TTL. This
+ * store does not close that window: the caller's transactional outbox does
+ * (the API enqueues from committed `events` rows and retries until it
+ * succeeds, so a lost claim window only delays, never drops, the job).
  */
 export interface DedupeStore {
   /** True if this call claimed the key; false if it was already claimed. */
   claim(key: string, ttlSeconds: number): Promise<boolean>;
-  /** Frees a claim, used when the send that followed it failed. */
-  release?(key: string): Promise<void>;
+  /** Frees a claim; called when the send that followed it failed. */
+  release(key: string): Promise<void>;
 }
 
-export const DEDUPE_TTL_SECONDS = 24 * 60 * 60;
+/** How long a `dedupeKey` claim lasts unless the adapter is told otherwise. */
+export const DEFAULT_DEDUPE_TTL_SECONDS = 300;
+
+/** SQS accepts a per-message delay of 0 to 900 whole seconds. */
+export const MAX_DELAY_SECONDS = 900;
+
+export class QueueError extends Error {
+  constructor(
+    readonly code: 'invalid_delay',
+    message: string,
+  ) {
+    super(message);
+    this.name = 'QueueError';
+  }
+}
+
+/** Throws `QueueError` unless `delaySeconds` is an integer from 0 to 900 (or unset). */
+export function assertValidDelay(delaySeconds: number | undefined): void {
+  if (delaySeconds === undefined) return;
+  if (!Number.isInteger(delaySeconds) || delaySeconds < 0 || delaySeconds > MAX_DELAY_SECONDS) {
+    throw new QueueError(
+      'invalid_delay',
+      `delaySeconds must be an integer from 0 to ${MAX_DELAY_SECONDS}, got ${delaySeconds}`,
+    );
+  }
+}
 
 export class MemoryDedupeStore implements DedupeStore {
   private readonly claims = new Map<string, number>();

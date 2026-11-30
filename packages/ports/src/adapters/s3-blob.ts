@@ -21,6 +21,11 @@ export class S3BlobStore implements BlobStore {
     this.bucket = env.S3_BUCKET;
     this.client = new S3Client({
       region: env.S3_REGION,
+      // The SDK default adds an empty-body CRC32 to presigned PUTs (and a
+      // checksum-mode flag to GETs). Real S3 rejects the PUT because the
+      // checksum does not match the bytes the client uploads; MinIO ignores it.
+      requestChecksumCalculation: 'WHEN_REQUIRED',
+      responseChecksumValidation: 'WHEN_REQUIRED',
       ...(env.S3_ENDPOINT !== undefined ? { endpoint: env.S3_ENDPOINT, forcePathStyle: true } : {}),
       ...(env.S3_ACCESS_KEY_ID !== undefined && env.S3_SECRET_ACCESS_KEY !== undefined
         ? {

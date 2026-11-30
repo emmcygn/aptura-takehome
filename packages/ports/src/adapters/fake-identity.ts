@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { IdentityPort } from '../identity.js';
-import { MemoryFakeStateStore, type FakeStateStore } from './fake-state.js';
+import { MemoryFakeStateStore, isRecord, type FakeStateStore } from './fake-state.js';
 
 export type IdentityResult = { status: 'pending' | 'approved' | 'rejected'; reason?: string };
 
@@ -18,11 +18,11 @@ export type IdentityOutcome = { status: 'approved' } | { status: 'rejected'; rea
  */
 export class FakeIdentity implements IdentityPort {
   private readonly expertAppUrl: string;
-  private readonly store: FakeStateStore<IdentitySession>;
+  private readonly store: FakeStateStore;
 
-  constructor(opts: { expertAppUrl: string; store?: FakeStateStore<IdentitySession> }) {
+  constructor(opts: { expertAppUrl: string; store?: FakeStateStore }) {
     this.expertAppUrl = opts.expertAppUrl.replace(/\/+$/, '');
-    this.store = opts.store ?? new MemoryFakeStateStore<IdentitySession>();
+    this.store = opts.store ?? new MemoryFakeStateStore();
   }
 
   async createSession(a: {
@@ -49,6 +49,7 @@ export class FakeIdentity implements IdentityPort {
   /** Called by the fake identity page when the expert approves or rejects. */
   async resolve(providerRef: string, outcome: IdentityOutcome): Promise<IdentitySession> {
     const session = await this.require(providerRef);
+    if (session.result.status !== 'pending') return session; // keep the first final answer
     const result: IdentityResult =
       outcome.status === 'rejected' && outcome.reason !== undefined
         ? { status: 'rejected', reason: outcome.reason }
@@ -61,6 +62,17 @@ export class FakeIdentity implements IdentityPort {
   private async require(providerRef: string): Promise<IdentitySession> {
     const session = await this.store.get(providerRef);
     if (session === undefined) throw new Error(`unknown identity session: ${providerRef}`);
+    if (!isIdentitySession(session)) throw new Error(`corrupt identity session: ${providerRef}`);
     return session;
   }
+}
+
+function isIdentitySession(value: unknown): value is IdentitySession {
+  return (
+    isRecord(value) &&
+    typeof value.expertId === 'string' &&
+    typeof value.returnUrl === 'string' &&
+    isRecord(value.result) &&
+    typeof value.result.status === 'string'
+  );
 }

@@ -8,8 +8,9 @@ import {
 import type { Env } from '@aptura/config';
 import { consoleLogger, type Logger } from '../logger.js';
 import {
-  DEDUPE_TTL_SECONDS,
+  DEFAULT_DEDUPE_TTL_SECONDS,
   MemoryDedupeStore,
+  assertValidDelay,
   decodeJob,
   encodeJob,
   findHandler,
@@ -20,9 +21,11 @@ import {
 } from '../queue.js';
 
 export interface SqsQueueOptions {
-  env: Pick<Env, 'SQS_ENDPOINT' | 'SQS_QUEUE_URL' | 'S3_REGION'>;
+  env: Pick<Env, 'SQS_ENDPOINT' | 'SQS_QUEUE_URL' | 'SQS_REGION' | 'S3_REGION'>;
   /** Cross-process dedupe. Defaults to in-process only. */
   dedupe?: DedupeStore;
+  /** How long a `dedupeKey` claim lasts. Default 300. */
+  dedupeTtlSeconds?: number;
   logger?: Logger;
   /** Long-poll length; SQS allows 0-20. */
   waitTimeSeconds?: number;
@@ -35,6 +38,7 @@ export class SqsQueue implements Queue {
   private readonly client: SQSClient;
   private readonly queueUrl: string;
   private readonly dedupe: DedupeStore;
+  private readonly dedupeTtlSeconds: number;
   private readonly logger: Logger;
   private readonly waitTimeSeconds: number;
 
@@ -42,11 +46,11 @@ export class SqsQueue implements Queue {
     const { env } = opts;
     this.queueUrl = env.SQS_QUEUE_URL;
     this.dedupe = opts.dedupe ?? new MemoryDedupeStore();
+    this.dedupeTtlSeconds = opts.dedupeTtlSeconds ?? DEFAULT_DEDUPE_TTL_SECONDS;
     this.logger = opts.logger ?? consoleLogger;
     this.waitTimeSeconds = opts.waitTimeSeconds ?? 20;
     this.client = new SQSClient({
-      // SQS runs in the same region as the bucket; there is no separate setting.
-      region: env.S3_REGION,
+      region: env.SQS_REGION ?? env.S3_REGION,
       ...(env.SQS_ENDPOINT !== undefined
         ? {
             endpoint: env.SQS_ENDPOINT,
@@ -62,8 +66,9 @@ export class SqsQueue implements Queue {
     payload: JobPayloads[K],
     opts: { delaySeconds?: number; dedupeKey?: string } = {},
   ): Promise<void> {
+    assertValidDelay(opts.delaySeconds);
     if (opts.dedupeKey !== undefined) {
-      const claimed = await this.dedupe.claim(opts.dedupeKey, DEDUPE_TTL_SECONDS);
+      const claimed = await this.dedupe.claim(opts.dedupeKey, this.dedupeTtlSeconds);
       if (!claimed) return;
     }
     try {
@@ -76,7 +81,7 @@ export class SqsQueue implements Queue {
       );
     } catch (error) {
       // The job never reached the queue, so a retry must be allowed through.
-      if (opts.dedupeKey !== undefined) await this.dedupe.release?.(opts.dedupeKey);
+      if (opts.dedupeKey !== undefined) await this.dedupe.release(opts.dedupeKey);
       throw error;
     }
   }

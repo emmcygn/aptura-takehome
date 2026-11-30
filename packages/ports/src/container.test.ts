@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { FakeEmbedding } from './adapters/fake-embedding.js';
 import { FakeLlm } from './adapters/fake-llm.js';
 import { buildContainer, registerAdapter } from './container.js';
+import { MemoryFakeStateStore } from './adapters/fake-state.js';
 import { MemoryDedupeStore } from './queue.js';
 import { testEnv } from './test-env.js';
 
@@ -53,6 +54,44 @@ describe('buildContainer', () => {
     expect(buildContainer(testEnv({ EMBEDDING_PROVIDER: 'registry-test' })).embedding).toBe(
       embedding,
     );
+  });
+
+  it('shares fake identity and e-sign state across containers via fakeState', async () => {
+    const fakeState = new MemoryFakeStateStore();
+    const a = buildContainer(testEnv(), { fakeState });
+    const b = buildContainer(testEnv(), { fakeState });
+
+    const session = await a.identity.createSession({ expertId: 'e1', returnUrl: 'http://x' });
+    expect(await b.identity.getResult(session.providerRef)).toEqual({ status: 'pending' });
+
+    const envelope = await a.esign.createEnvelope({
+      contractId: 'c1',
+      html: '<p>hi</p>',
+      signer: { name: 'A', email: 'a@example.test' },
+      returnUrl: 'http://x',
+    });
+    expect(await b.esign.getStatus(envelope.providerRef)).toEqual({ status: 'sent' });
+  });
+
+  it('keeps fake state private to a container when no store is passed', async () => {
+    const a = buildContainer(testEnv());
+    const b = buildContainer(testEnv());
+    const session = await a.identity.createSession({ expertId: 'e1', returnUrl: 'http://x' });
+    await expect(b.identity.getResult(session.providerRef)).rejects.toThrow(/unknown identity/);
+  });
+
+  it('warns in production when no dedupe store is passed', () => {
+    const warnings: string[] = [];
+    const logger = { warn: (m: string) => warnings.push(m), error: () => undefined };
+    buildContainer(testEnv({ NODE_ENV: 'production' }), { logger });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/DedupeStore/);
+    buildContainer(testEnv({ NODE_ENV: 'production' }), {
+      logger,
+      dedupe: new MemoryDedupeStore(),
+    });
+    buildContainer(testEnv(), { logger });
+    expect(warnings).toHaveLength(1);
   });
 
   it('refuses to register the same adapter twice', () => {

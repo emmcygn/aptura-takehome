@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { consoleLogger, type Logger } from '../logger.js';
 import {
-  DEDUPE_TTL_SECONDS,
+  DEFAULT_DEDUPE_TTL_SECONDS,
   MemoryDedupeStore,
+  assertValidDelay,
   decodeJob,
   encodeJob,
   findHandler,
@@ -26,6 +27,8 @@ export interface MemoryQueueOptions {
   maxReceiveCount?: number;
   pollIntervalMs?: number;
   dedupe?: DedupeStore;
+  /** How long a `dedupeKey` claim lasts. Default 300. */
+  dedupeTtlSeconds?: number;
   logger?: Logger;
 }
 
@@ -37,9 +40,11 @@ export class MemoryQueue implements Queue {
   private readonly maxReceiveCount: number;
   private readonly pollIntervalMs: number;
   private readonly dedupe: DedupeStore;
+  private readonly dedupeTtlSeconds: number;
   private readonly logger: Logger;
 
   constructor(opts: MemoryQueueOptions = {}) {
+    this.dedupeTtlSeconds = opts.dedupeTtlSeconds ?? DEFAULT_DEDUPE_TTL_SECONDS;
     this.visibilityTimeoutMs = opts.visibilityTimeoutMs ?? 30_000;
     this.maxReceiveCount = opts.maxReceiveCount ?? 5;
     this.pollIntervalMs = opts.pollIntervalMs ?? 10;
@@ -52,8 +57,9 @@ export class MemoryQueue implements Queue {
     payload: JobPayloads[K],
     opts: { delaySeconds?: number; dedupeKey?: string } = {},
   ): Promise<void> {
+    assertValidDelay(opts.delaySeconds);
     if (opts.dedupeKey !== undefined) {
-      const claimed = await this.dedupe.claim(opts.dedupeKey, DEDUPE_TTL_SECONDS);
+      const claimed = await this.dedupe.claim(opts.dedupeKey, this.dedupeTtlSeconds);
       if (!claimed) return;
     }
     this.messages.push({
