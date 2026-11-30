@@ -1,0 +1,405 @@
+import { CfnOutput, Duration, RemovalPolicy, Stack, type StackProps } from 'aws-cdk-lib';
+import * as appscaling from 'aws-cdk-lib/aws-applicationautoscaling';
+import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as cwActions from 'aws-cdk-lib/aws-cloudwatch-actions';
+import * as ec2 from 'aws-cdk-lib/aws-ec2';
+import * as ecs from 'aws-cdk-lib/aws-ecs';
+import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
+import * as iam from 'aws-cdk-lib/aws-iam';
+import * as kms from 'aws-cdk-lib/aws-kms';
+import * as logs from 'aws-cdk-lib/aws-logs';
+import * as sns from 'aws-cdk-lib/aws-sns';
+import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
+import type { Construct } from 'constructs';
+import { isProd, type InfraConfig } from './config.js';
+import { UPLOAD_PREFIXES, type DataStack } from './data-stack.js';
+import { API_PORT, type NetworkStack } from './network-stack.js';
+
+export interface ServicesStackProps extends StackProps {
+  config: InfraConfig;
+  network: NetworkStack;
+  data: DataStack;
+}
+
+/** Header CloudFront adds so that only CloudFront gets an answer from the ALB. */
+export const ORIGIN_VERIFY_HEADER = 'X-Origin-Verify';
+
+/** ECS cluster, ALB, the api and worker services, and their alarms. */
+export class ServicesStack extends Stack {
+  readonly cluster: ecs.Cluster;
+  readonly loadBalancer: elbv2.ApplicationLoadBalancer;
+  readonly apiService: ecs.FargateService;
+  readonly workerService: ecs.FargateService;
+  readonly alertTopic: sns.Topic;
+
+  constructor(scope: Construct, id: string, props: ServicesStackProps) {
+    super(scope, id, props);
+    const { config, network, data } = props;
+    const prod = isProd(config);
+    const logRetention = prod ? logs.RetentionDays.THREE_MONTHS : logs.RetentionDays.ONE_MONTH;
+    const logRemoval = prod ? RemovalPolicy.RETAIN : RemovalPolicy.DESTROY;
+
+    this.cluster = new ecs.Cluster(this, 'Cluster', {
+      clusterName: `aptura-${config.stage}`,
+      vpc: network.vpc,
+      containerInsightsV2: ecs.ContainerInsights.ENABLED,
+    });
+
+    // ---- Container environment, shared by api and worker (every variable in packages/config/src/env.ts)
+    const environment: Record<string, string> = {
+      NODE_ENV: 'production',
+      // Contract with the api/worker Dockerfiles: they bake the RDS global CA
+      // bundle at this path so `sslmode=verify-full` can verify the server.
+      NODE_EXTRA_CA_CERTS: '/etc/ssl/certs/rds-global-bundle.pem',
+      S3_REGION: this.region,
+      SQS_REGION: this.region,
+      S3_BUCKET: data.uploadsBucket.bucketName,
+      SQS_QUEUE_URL: data.queue.queueUrl,
+      EMAIL_FROM: config.emailFrom,
+      // The API is same-origin under the expert distribution at /api.
+      API_URL: `https://${config.expertDomain}/api`,
+      EXPERT_APP_URL: `https://${config.expertDomain}`,
+      OPS_APP_URL: `https://${config.opsDomain}`,
+      LLM_PROVIDER: config.llmProvider,
+      EMBEDDING_PROVIDER: config.embeddingProvider,
+      IDENTITY_PROVIDER: config.identityProvider,
+      ESIGN_PROVIDER: config.esignProvider,
+      TRANSCRIPTION_PROVIDER: config.transcriptionProvider,
+    };
+    const secrets: Record<string, ecs.Secret> = {
+      DATABASE_URL: ecs.Secret.fromSecretsManager(data.databaseUrlSecret),
+      SMTP_URL: ecs.Secret.fromSecretsManager(data.smtpUrlSecret),
+      SESSION_SECRET: ecs.Secret.fromSecretsManager(data.sessionSecret),
+      SEED_PASSWORD: ecs.Secret.fromSecretsManager(data.seedPasswordSecret),
+    };
+    if (config.llmProvider === 'anthropic') {
+      secrets['ANTHROPIC_API_KEY'] = ecs.Secret.fromSecretsManager(
+        data.providerKeysSecret,
+        'ANTHROPIC_API_KEY',
+      );
+    }
+
+    const objectArns = UPLOAD_PREFIXES.map((p) => data.uploadsBucket.arnForObjects(`${p}*`));
+
+    const taskDefinition = (
+      name: 'Api' | 'Worker',
+      repository: DataStack['apiRepository'],
+      objectActions: string[],
+      queueActions: string[],
+    ): ecs.FargateTaskDefinition => {
+      const lower = name.toLowerCase();
+      const definition = new ecs.FargateTaskDefinition(this, `${name}TaskDef`, {
+        family: `aptura-${config.stage}-${lower}`,
+        cpu: 512,
+        memoryLimitMiB: 1024,
+        runtimePlatform: {
+          operatingSystemFamily: ecs.OperatingSystemFamily.LINUX,
+          cpuArchitecture: ecs.CpuArchitecture.X86_64,
+        },
+      });
+      definition.addContainer(lower, {
+        image: ecs.ContainerImage.fromEcrRepository(repository, config.imageTag),
+        environment,
+        secrets,
+        stopTimeout: Duration.seconds(120),
+        logging: ecs.LogDrivers.awsLogs({
+          streamPrefix: lower,
+          logGroup: new logs.LogGroup(this, `${name}LogGroup`, {
+            logGroupName: `/aptura/${config.stage}/${lower}`,
+            retention: logRetention,
+            removalPolicy: logRemoval,
+          }),
+        }),
+        ...(name === 'Api'
+          ? {
+              portMappings: [{ containerPort: API_PORT }],
+              healthCheck: {
+                command: [
+                  'CMD-SHELL',
+                  `node -e "fetch('http://127.0.0.1:${API_PORT}/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"`,
+                ],
+                interval: Duration.seconds(30),
+                timeout: Duration.seconds(5),
+                retries: 3,
+                startPeriod: Duration.seconds(30),
+              },
+            }
+          : {}),
+      });
+
+      // Least privilege: object access only under the upload prefixes, and the one jobs queue.
+      definition.addToTaskRolePolicy(
+        new iam.PolicyStatement({ actions: objectActions, resources: objectArns }),
+      );
+      definition.addToTaskRolePolicy(
+        new iam.PolicyStatement({ actions: queueActions, resources: [data.queue.queueArn] }),
+      );
+      return definition;
+    };
+
+    const apiTask = taskDefinition(
+      'Api',
+      data.apiRepository,
+      ['s3:GetObject', 's3:PutObject', 's3:DeleteObject'],
+      ['sqs:SendMessage', 'sqs:GetQueueUrl', 'sqs:GetQueueAttributes'],
+    );
+    const workerTask = taskDefinition(
+      'Worker',
+      data.workerRepository,
+      ['s3:GetObject', 's3:PutObject'],
+      [
+        'sqs:ReceiveMessage',
+        'sqs:DeleteMessage',
+        'sqs:ChangeMessageVisibility',
+        'sqs:SendMessage',
+        'sqs:GetQueueUrl',
+        'sqs:GetQueueAttributes',
+      ],
+    );
+
+    const privateSubnets: ec2.SubnetSelection = {
+      subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS,
+    };
+    const rollout = {
+      minHealthyPercent: 100,
+      maxHealthyPercent: 200,
+      circuitBreaker: { rollback: true },
+      enableECSManagedTags: true,
+      propagateTags: ecs.PropagatedTagSource.SERVICE,
+      assignPublicIp: false,
+      vpcSubnets: privateSubnets,
+    } as const;
+
+    this.apiService = new ecs.FargateService(this, 'ApiService', {
+      ...rollout,
+      cluster: this.cluster,
+      taskDefinition: apiTask,
+      securityGroups: [network.apiSecurityGroup],
+      healthCheckGracePeriod: Duration.seconds(60),
+    });
+    this.workerService = new ecs.FargateService(this, 'WorkerService', {
+      ...rollout,
+      cluster: this.cluster,
+      taskDefinition: workerTask,
+      securityGroups: [network.workerSecurityGroup],
+    });
+
+    // ---- ALB: HTTPS only, and only CloudFront (via the shared header) gets through.
+    this.loadBalancer = new elbv2.ApplicationLoadBalancer(this, 'Alb', {
+      vpc: network.vpc,
+      internetFacing: true,
+      vpcSubnets: { subnetType: ec2.SubnetType.PUBLIC },
+      securityGroup: network.albSecurityGroup,
+      dropInvalidHeaderFields: true,
+      deletionProtection: prod,
+    });
+    this.loadBalancer.addListener('Http', {
+      port: 80,
+      protocol: elbv2.ApplicationProtocol.HTTP,
+      open: false,
+      defaultAction: elbv2.ListenerAction.redirect({
+        protocol: 'HTTPS',
+        port: '443',
+        permanent: true,
+      }),
+    });
+    const https = this.loadBalancer.addListener('Https', {
+      port: 443,
+      protocol: elbv2.ApplicationProtocol.HTTPS,
+      certificates: [elbv2.ListenerCertificate.fromArn(config.albCertificateArn)],
+      sslPolicy: elbv2.SslPolicy.RECOMMENDED_TLS,
+      open: false,
+      defaultAction: elbv2.ListenerAction.fixedResponse(403, {
+        contentType: 'text/plain',
+        messageBody: 'Forbidden',
+      }),
+    });
+    const apiTargets = https.addTargets('Api', {
+      priority: 10,
+      conditions: [
+        elbv2.ListenerCondition.httpHeader(ORIGIN_VERIFY_HEADER, [
+          data.originVerifySecret.secretValue.unsafeUnwrap(),
+        ]),
+      ],
+      protocol: elbv2.ApplicationProtocol.HTTP,
+      port: API_PORT,
+      targets: [this.apiService],
+      deregistrationDelay: Duration.seconds(30),
+      // /readyz checks the database, so a task that cannot reach it fails the
+      // deployment (and rolls back) instead of taking traffic.
+      healthCheck: {
+        path: '/readyz',
+        healthyHttpCodes: '200',
+        interval: Duration.seconds(15),
+        healthyThresholdCount: 2,
+        unhealthyThresholdCount: 3,
+      },
+    });
+
+    // ---- Autoscaling
+    const apiScaling = this.apiService.autoScaleTaskCount({
+      minCapacity: prod ? 2 : 1,
+      maxCapacity: 10,
+    });
+    apiScaling.scaleOnCpuUtilization('Cpu', {
+      targetUtilizationPercent: 60,
+      scaleOutCooldown: Duration.minutes(1),
+      scaleInCooldown: Duration.minutes(5),
+    });
+
+    const workerScaling = this.workerService.autoScaleTaskCount({
+      minCapacity: 1,
+      maxCapacity: 10,
+    });
+    workerScaling.scaleOnMetric('QueueDepth', {
+      metric: data.queue.metricApproximateNumberOfMessagesVisible({
+        period: Duration.minutes(1),
+        statistic: 'Maximum',
+      }),
+      adjustmentType: appscaling.AdjustmentType.CHANGE_IN_CAPACITY,
+      cooldown: Duration.minutes(2),
+      scalingSteps: [
+        { upper: 0, change: -1 },
+        { lower: 20, change: +1 },
+        { lower: 100, change: +3 },
+        { lower: 500, change: +5 },
+      ],
+    });
+
+    // ---- Alarms. SNS topics need a customer-managed key for CloudWatch to publish to them.
+    const alertKey = new kms.Key(this, 'AlertKey', {
+      enableKeyRotation: true,
+      description: `aptura-${config.stage} alert topic`,
+    });
+    alertKey.addToResourcePolicy(
+      new iam.PolicyStatement({
+        principals: [new iam.ServicePrincipal('cloudwatch.amazonaws.com')],
+        actions: ['kms:Decrypt', 'kms:GenerateDataKey*'],
+        resources: ['*'],
+      }),
+    );
+    this.alertTopic = new sns.Topic(this, 'AlertTopic', {
+      topicName: `aptura-${config.stage}-alerts`,
+      masterKey: alertKey,
+      enforceSSL: true,
+    });
+    if (config.alertEmail !== undefined) {
+      this.alertTopic.addSubscription(new subscriptions.EmailSubscription(config.alertEmail));
+    }
+    const notify = new cwActions.SnsAction(this.alertTopic);
+
+    const requests = this.loadBalancer.metrics.requestCount({
+      period: Duration.minutes(5),
+      statistic: 'Sum',
+    });
+    const serverErrors = this.loadBalancer.metrics.httpCodeTarget(
+      elbv2.HttpCodeTarget.TARGET_5XX_COUNT,
+      { period: Duration.minutes(5), statistic: 'Sum' },
+    );
+    new cloudwatch.Alarm(this, 'Api5xxAlarm', {
+      alarmName: `aptura-${config.stage}-api-5xx-rate`,
+      alarmDescription:
+        'More than 5% of API requests returned 5xx over 5 minutes (min 20 requests)',
+      metric: new cloudwatch.MathExpression({
+        expression: 'IF(requests > 20, 100 * errors / requests, 0)',
+        usingMetrics: { requests, errors: serverErrors },
+        period: Duration.minutes(5),
+        label: 'API 5xx %',
+      }),
+      threshold: 5,
+      evaluationPeriods: 2,
+      datapointsToAlarm: 2,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    }).addAlarmAction(notify);
+
+    // Outage alarms: a DB outage fails /readyz on every target, so the ALB answers
+    // 503 itself and the target-5xx alarm above never sees it.
+    new cloudwatch.Alarm(this, 'AlbServerErrorAlarm', {
+      alarmName: `aptura-${config.stage}-alb-5xx`,
+      alarmDescription: 'The load balancer itself returned 5xx (no healthy targets, or overload)',
+      metric: this.loadBalancer.metrics.httpCodeElb(elbv2.HttpCodeElb.ELB_5XX_COUNT, {
+        period: Duration.minutes(1),
+        statistic: 'Sum',
+      }),
+      threshold: 0,
+      evaluationPeriods: 2,
+      datapointsToAlarm: 2,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    }).addAlarmAction(notify);
+    new cloudwatch.Alarm(this, 'ApiUnhealthyHostsAlarm', {
+      alarmName: `aptura-${config.stage}-api-unhealthy-hosts`,
+      alarmDescription: 'At least one api target is failing its /readyz health check',
+      metric: apiTargets.metrics.unhealthyHostCount({
+        period: Duration.minutes(1),
+        statistic: 'Maximum',
+      }),
+      threshold: 1,
+      evaluationPeriods: 3,
+      datapointsToAlarm: 3,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    }).addAlarmAction(notify);
+    new cloudwatch.Alarm(this, 'ApiNoHealthyHostsAlarm', {
+      alarmName: `aptura-${config.stage}-api-no-healthy-hosts`,
+      alarmDescription: 'No healthy api targets: the API is down',
+      metric: apiTargets.metrics.healthyHostCount({
+        period: Duration.minutes(1),
+        statistic: 'Minimum',
+      }),
+      threshold: 1,
+      evaluationPeriods: 2,
+      datapointsToAlarm: 2,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    }).addAlarmAction(notify);
+    new cloudwatch.Alarm(this, 'WorkerNotRunningAlarm', {
+      alarmName: `aptura-${config.stage}-worker-not-running`,
+      alarmDescription: 'No worker task is running, so jobs are not being processed',
+      metric: new cloudwatch.Metric({
+        namespace: 'ECS/ContainerInsights',
+        metricName: 'RunningTaskCount',
+        dimensionsMap: {
+          ClusterName: this.cluster.clusterName,
+          ServiceName: this.workerService.serviceName,
+        },
+        period: Duration.minutes(1),
+        statistic: 'Minimum',
+      }),
+      threshold: 1,
+      evaluationPeriods: 3,
+      datapointsToAlarm: 3,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    }).addAlarmAction(notify);
+
+    new cloudwatch.Alarm(this, 'DeadLetterQueueAlarm', {
+      alarmName: `aptura-${config.stage}-dlq-not-empty`,
+      alarmDescription: 'A job exhausted its retries and landed in the dead-letter queue',
+      metric: data.deadLetterQueue.metricApproximateNumberOfMessagesVisible({
+        period: Duration.minutes(1),
+        statistic: 'Maximum',
+      }),
+      threshold: 0,
+      evaluationPeriods: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    }).addAlarmAction(notify);
+
+    new cloudwatch.Alarm(this, 'DatabaseCpuAlarm', {
+      alarmName: `aptura-${config.stage}-db-cpu`,
+      alarmDescription: 'Database CPU above 80% for 15 minutes',
+      metric: data.database.metricCPUUtilization({ period: Duration.minutes(5) }),
+      threshold: 80,
+      evaluationPeriods: 3,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    }).addAlarmAction(notify);
+
+    new CfnOutput(this, 'AlbDnsName', {
+      value: this.loadBalancer.loadBalancerDnsName,
+      description: `Point a DNS record for ${config.apiDomain} here`,
+    });
+  }
+}

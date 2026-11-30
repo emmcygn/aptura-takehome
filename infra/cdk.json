@@ -1,0 +1,11 @@
+{
+  "app": "tsx bin/app.ts",
+  "versionReporting": false,
+  "pathMetadata": false,
+  "assetMetadata": false,
+  "watch": { "include": ["bin/**", "lib/**"] },
+  "context": {
+    "stage": "dev",
+    "@aws-cdk/core:defaultCrossStackReferences": "strong"
+  }
+}

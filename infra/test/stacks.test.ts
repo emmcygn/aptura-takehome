@@ -1,0 +1,670 @@
+import { readFileSync } from 'node:fs';
+import { App } from 'aws-cdk-lib';
+import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { createInfra, type InfraStacks } from '../lib/infra.js';
+import { loadConfig, PLACEHOLDER_CERT_ARN, type InfraConfig } from '../lib/config.js';
+
+const REAL_CERT =
+  'arn:aws:acm:us-east-1:111111111111:certificate/11111111-1111-1111-1111-111111111111';
+
+function configFor(context: Record<string, unknown>): InfraConfig {
+  return loadConfig((key) => context[key]);
+}
+
+interface Synthed {
+  stacks: InfraStacks;
+  network: Template;
+  data: Template;
+  services: Template;
+  web: Template;
+}
+
+function synth(context: Record<string, unknown>): Synthed {
+  const app = new App();
+  const stacks = createInfra(app, configFor(context));
+  return {
+    stacks,
+    network: Template.fromStack(stacks.network),
+    data: Template.fromStack(stacks.data),
+    services: Template.fromStack(stacks.services),
+    web: Template.fromStack(stacks.web),
+  };
+}
+
+const prodContext = {
+  stage: 'prod',
+  expertDomain: 'experts.aptura.test',
+  opsDomain: 'ops.aptura.test',
+  apiDomain: 'api-origin.aptura.test',
+  emailDomain: 'aptura.test',
+  albCertificateArn: REAL_CERT,
+  cloudfrontCertificateArn: REAL_CERT,
+  opsAllowedCidrs: ['198.51.100.0/24'],
+};
+
+type Json = Record<string, unknown>;
+const asJson = (value: unknown): Json => value as Json;
+
+/** Statements of every IAM policy attached to a role whose logical id contains `needle`. */
+function statementsForRole(template: Template, needle: string): Json[] {
+  const policies = template.findResources('AWS::IAM::Policy');
+  const statements: Json[] = [];
+  for (const policy of Object.values(policies)) {
+    const roles = asJson(policy['Properties'])['Roles'] as Json[];
+    if (!roles.some((role) => String(asJson(role)['Ref']).includes(needle))) continue;
+    const document = asJson(asJson(asJson(policy['Properties'])['PolicyDocument']));
+    statements.push(...(document['Statement'] as Json[]));
+  }
+  return statements;
+}
+
+const asArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : [value]);
+
+describe('infrastructure (dev defaults)', () => {
+  let dev: Synthed;
+  let all: Template[];
+
+  beforeAll(() => {
+    dev = synth({ opsAllowedCidrs: ['198.51.100.0/24'] });
+    all = [dev.network, dev.data, dev.services, dev.web];
+  });
+
+  it('synthesizes without error annotations (no lookups, so no credentials needed)', () => {
+    for (const stack of Object.values(dev.stacks)) {
+      const errors = Annotations.fromStack(stack).findError('*', Match.anyValue());
+      expect(errors.map((e) => e.entry.data)).toEqual([]);
+    }
+  });
+
+  describe('S3', () => {
+    it('blocks all public access on every bucket', () => {
+      let buckets = 0;
+      for (const template of all) {
+        const found = template.findResources('AWS::S3::Bucket');
+        for (const bucket of Object.values(found)) {
+          buckets += 1;
+          expect(asJson(bucket['Properties'])['PublicAccessBlockConfiguration']).toEqual({
+            BlockPublicAcls: true,
+            BlockPublicPolicy: true,
+            IgnorePublicAcls: true,
+            RestrictPublicBuckets: true,
+          });
+          expect(asJson(bucket['Properties'])['BucketEncryption']).toBeDefined();
+        }
+      }
+      // uploads + access-logs (data) and expert + ops (web).
+      expect(buckets).toBe(4);
+    });
+
+    it('denies non-TLS requests on every bucket', () => {
+      for (const template of all) {
+        const buckets = Object.keys(template.findResources('AWS::S3::Bucket'));
+        const policies = Object.values(template.findResources('AWS::S3::BucketPolicy'));
+        for (const id of buckets) {
+          const policy = policies.find(
+            (p) => asJson(asJson(p['Properties'])['Bucket'])['Ref'] === id,
+          );
+          expect(policy, `bucket ${id} has a bucket policy`).toBeDefined();
+          const statements = asJson(asJson(asJson(policy)['Properties'])['PolicyDocument'])[
+            'Statement'
+          ] as Json[];
+          const enforcesSsl = statements.some(
+            (s) =>
+              s['Effect'] === 'Deny' &&
+              JSON.stringify(s['Condition']) ===
+                JSON.stringify({ Bool: { 'aws:SecureTransport': 'false' } }),
+          );
+          expect(enforcesSsl, `bucket ${id} denies insecure transport`).toBe(true);
+        }
+      }
+    });
+
+    it('versions the uploads bucket and moves video/ to infrequent access after 30 days', () => {
+      dev.data.hasResourceProperties('AWS::S3::Bucket', {
+        VersioningConfiguration: { Status: 'Enabled' },
+        LifecycleConfiguration: {
+          Rules: Match.arrayWith([
+            Match.objectLike({
+              Prefix: 'video/',
+              Status: 'Enabled',
+              Transitions: [{ StorageClass: 'STANDARD_IA', TransitionInDays: 30 }],
+            }),
+          ]),
+        },
+      });
+    });
+
+    it('allows browser PUT uploads from both front-end origins only', () => {
+      dev.data.hasResourceProperties('AWS::S3::Bucket', {
+        CorsConfiguration: {
+          CorsRules: [
+            Match.objectLike({
+              AllowedMethods: Match.arrayWith(['PUT', 'GET']),
+              AllowedOrigins: ['https://experts.example.com', 'https://ops.example.com'],
+              ExposedHeaders: ['ETag'],
+            }),
+          ],
+        },
+      });
+    });
+  });
+
+  describe('RDS', () => {
+    it('is private, encrypted, backed up, deletion protected and single-AZ in dev', () => {
+      dev.data.hasResourceProperties('AWS::RDS::DBInstance', {
+        Engine: 'postgres',
+        EngineVersion: Match.stringLikeRegexp('^16'),
+        PubliclyAccessible: false,
+        StorageEncrypted: true,
+        DeletionProtection: true,
+        BackupRetentionPeriod: 7,
+        MultiAZ: false,
+      });
+    });
+
+    it('sits in isolated subnets only', () => {
+      const groups = Object.values(dev.data.findResources('AWS::RDS::DBSubnetGroup'));
+      expect(groups).toHaveLength(1);
+      const subnetIds = asJson(groups[0]?.['Properties'])['SubnetIds'] as Json[];
+      expect(subnetIds).toHaveLength(2);
+      for (const subnet of subnetIds) {
+        expect(JSON.stringify(subnet)).toContain('Isolated');
+      }
+    });
+
+    it('is reachable on 5432 from the api and worker security groups and nothing else', () => {
+      const ingress = Object.values(dev.network.findResources('AWS::EC2::SecurityGroupIngress'));
+      const dbRules = ingress.filter((rule) =>
+        JSON.stringify(asJson(rule['Properties'])['GroupId']).includes('DbSecurityGroup'),
+      );
+      const sources = dbRules.map((rule) =>
+        JSON.stringify(asJson(rule['Properties'])['SourceSecurityGroupId']),
+      );
+      expect(sources).toHaveLength(2);
+      expect(sources.some((s) => s.includes('ApiSecurityGroup'))).toBe(true);
+      expect(sources.some((s) => s.includes('WorkerSecurityGroup'))).toBe(true);
+      for (const rule of dbRules) {
+        expect(asJson(rule['Properties'])['FromPort']).toBe(5432);
+        expect(asJson(rule['Properties'])['CidrIp']).toBeUndefined();
+      }
+      const inline = Object.entries(dev.network.findResources('AWS::EC2::SecurityGroup')).filter(
+        ([id]) => id.includes('DbSecurityGroup'),
+      );
+      for (const [, group] of inline) {
+        expect(asJson(group['Properties'])['SecurityGroupIngress']).toBeUndefined();
+      }
+    });
+  });
+
+  describe('SQS', () => {
+    it('routes the jobs queue to its DLQ after 5 receives and encrypts both', () => {
+      dev.data.hasResourceProperties('AWS::SQS::Queue', {
+        QueueName: 'aptura-dev-jobs',
+        SqsManagedSseEnabled: true,
+        RedrivePolicy: { maxReceiveCount: 5, deadLetterTargetArn: Match.anyValue() },
+      });
+      dev.data.hasResourceProperties('AWS::SQS::Queue', {
+        QueueName: 'aptura-dev-jobs-dlq',
+        SqsManagedSseEnabled: true,
+      });
+    });
+
+    it('uses the unsuffixed names in prod', () => {
+      const prod = synth(prodContext);
+      prod.data.hasResourceProperties('AWS::SQS::Queue', { QueueName: 'aptura-jobs' });
+      prod.data.hasResourceProperties('AWS::SQS::Queue', { QueueName: 'aptura-jobs-dlq' });
+    });
+  });
+
+  describe('ECS', () => {
+    it('runs api and worker in private subnets with circuit-breaker rollback', () => {
+      const services = Object.values(dev.services.findResources('AWS::ECS::Service'));
+      expect(services).toHaveLength(2);
+      for (const service of services) {
+        const props = asJson(service['Properties']);
+        expect(props['LaunchType']).toBe('FARGATE');
+        expect(
+          asJson(asJson(props['NetworkConfiguration'])['AwsvpcConfiguration'])['AssignPublicIp'],
+        ).toBe('DISABLED');
+        expect(asJson(props['DeploymentConfiguration'])['DeploymentCircuitBreaker']).toEqual({
+          Enable: true,
+          Rollback: true,
+        });
+      }
+    });
+
+    it('turns on container insights', () => {
+      dev.services.hasResourceProperties('AWS::ECS::Cluster', {
+        ClusterSettings: [{ Name: 'containerInsights', Value: 'enabled' }],
+      });
+    });
+
+    it('sets an explicit retention on every log group', () => {
+      for (const template of [dev.network, dev.data, dev.services]) {
+        for (const group of Object.values(template.findResources('AWS::Logs::LogGroup'))) {
+          expect(asJson(group['Properties'])['RetentionInDays']).toBeTypeOf('number');
+        }
+      }
+    });
+
+    it('scales the api on CPU and the worker on queue depth', () => {
+      dev.services.hasResourceProperties('AWS::ApplicationAutoScaling::ScalingPolicy', {
+        PolicyType: 'TargetTrackingScaling',
+        TargetTrackingScalingPolicyConfiguration: Match.objectLike({
+          PredefinedMetricSpecification: {
+            PredefinedMetricType: 'ECSServiceAverageCPUUtilization',
+          },
+        }),
+      });
+      dev.services.hasResourceProperties('AWS::ApplicationAutoScaling::ScalingPolicy', {
+        PolicyType: 'StepScaling',
+      });
+      const stepAlarms = Object.values(dev.services.findResources('AWS::CloudWatch::Alarm')).filter(
+        (alarm) =>
+          asJson(alarm['Properties'])['MetricName'] === 'ApproximateNumberOfMessagesVisible' &&
+          (asJson(alarm['Properties'])['AlarmActions'] as unknown[] | undefined)?.some((action) =>
+            JSON.stringify(action).includes('WorkerServiceTaskCountTargetQueueDepth'),
+          ),
+      );
+      expect(stepAlarms.length).toBeGreaterThan(0);
+    });
+  });
+
+  describe('task roles', () => {
+    for (const [service, needle] of [
+      ['api', 'ApiTaskDefTaskRole'],
+      ['worker', 'WorkerTaskDefTaskRole'],
+    ] as const) {
+      it(`${service} role is limited to the S3 prefixes and the one queue`, () => {
+        const statements = statementsForRole(dev.services, needle);
+        expect(statements.length).toBeGreaterThan(0);
+
+        const s3 = statements.filter((s) =>
+          asArray(s['Action']).some((a) => String(a).startsWith('s3:')),
+        );
+        const sqs = statements.filter((s) =>
+          asArray(s['Action']).some((a) => String(a).startsWith('sqs:')),
+        );
+        expect(s3.length + sqs.length).toBe(statements.length);
+        expect(s3.length).toBeGreaterThan(0);
+        expect(sqs.length).toBeGreaterThan(0);
+
+        for (const statement of statements) {
+          expect(statement['Effect']).toBe('Allow');
+          for (const action of asArray(statement['Action'])) {
+            expect(String(action)).not.toMatch(/\*$/);
+          }
+          expect(JSON.stringify(statement['Resource'])).not.toBe('"*"');
+        }
+        for (const statement of s3) {
+          const resources = JSON.stringify(statement['Resource']);
+          expect(resources).toContain('/cv/*');
+          expect(resources).toContain('/document/*');
+          expect(resources).toContain('/video/*');
+          // bucket-wide ARN (no object path) would allow ListBucket etc.
+          expect(asArray(statement['Resource'])).toHaveLength(3);
+        }
+        for (const statement of sqs) {
+          expect(asArray(statement['Resource'])).toHaveLength(1);
+          expect(JSON.stringify(statement['Resource'])).not.toContain('dlq');
+        }
+      });
+    }
+  });
+
+  describe('load balancer', () => {
+    it('terminates TLS with the ACM cert and redirects HTTP', () => {
+      dev.services.hasResourceProperties('AWS::ElasticLoadBalancingV2::Listener', {
+        Port: 443,
+        Protocol: 'HTTPS',
+        Certificates: [{ CertificateArn: PLACEHOLDER_CERT_ARN }],
+        SslPolicy: Match.stringLikeRegexp('TLS'),
+        DefaultActions: [Match.objectLike({ Type: 'fixed-response' })],
+      });
+      dev.services.hasResourceProperties('AWS::ElasticLoadBalancingV2::Listener', {
+        Port: 80,
+        Protocol: 'HTTP',
+        DefaultActions: [
+          Match.objectLike({
+            Type: 'redirect',
+            RedirectConfig: Match.objectLike({ Protocol: 'HTTPS', StatusCode: 'HTTP_301' }),
+          }),
+        ],
+      });
+      dev.services.hasResourceProperties('AWS::ElasticLoadBalancingV2::LoadBalancer', {
+        Scheme: 'internet-facing',
+        LoadBalancerAttributes: Match.arrayWith([
+          { Key: 'routing.http.drop_invalid_header_fields.enabled', Value: 'true' },
+        ]),
+      });
+    });
+
+    it('gates readiness on /readyz', () => {
+      dev.services.hasResourceProperties('AWS::ElasticLoadBalancingV2::TargetGroup', {
+        Port: 4000,
+        HealthCheckPath: '/readyz',
+        TargetType: 'ip',
+      });
+    });
+  });
+
+  describe('alarms', () => {
+    it('alarms when anything lands in the DLQ', () => {
+      dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        Namespace: 'AWS/SQS',
+        MetricName: 'ApproximateNumberOfMessagesVisible',
+        Dimensions: [{ Name: 'QueueName', Value: Match.anyValue() }],
+        ComparisonOperator: 'GreaterThanThreshold',
+        Threshold: 0,
+        AlarmActions: Match.anyValue(),
+      });
+      const dlqAlarm = Object.values(dev.services.findResources('AWS::CloudWatch::Alarm')).find(
+        (alarm) =>
+          JSON.stringify(asJson(alarm['Properties'])['Dimensions'] ?? '').includes('DeadLetter'),
+      );
+      expect(dlqAlarm).toBeDefined();
+    });
+
+    it('alarms on API 5xx rate and database CPU', () => {
+      dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        AlarmName: 'aptura-dev-api-5xx-rate',
+        Metrics: Match.anyValue(),
+      });
+      dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        Namespace: 'AWS/RDS',
+        MetricName: 'CPUUtilization',
+        Threshold: 80,
+      });
+    });
+
+    it('delivers alarms through an encrypted topic', () => {
+      dev.services.hasResourceProperties('AWS::SNS::Topic', { KmsMasterKeyId: Match.anyValue() });
+    });
+  });
+
+  describe('CloudFront', () => {
+    it('serves /api/* from the ALB on both distributions, over TLS 1.2+', () => {
+      const distributions = Object.values(dev.web.findResources('AWS::CloudFront::Distribution'));
+      expect(distributions).toHaveLength(2);
+      for (const distribution of distributions) {
+        const config = asJson(asJson(distribution['Properties'])['DistributionConfig']);
+        const behaviors = config['CacheBehaviors'] as Json[];
+        expect(behaviors).toHaveLength(1);
+        expect(behaviors[0]?.['PathPattern']).toBe('/api/*');
+        expect(behaviors[0]?.['ViewerProtocolPolicy']).toBe('redirect-to-https');
+        expect(asJson(config['ViewerCertificate'])['MinimumProtocolVersion']).toBe('TLSv1.2_2021');
+        const origins = config['Origins'] as Json[];
+        const apiOrigin = origins.find(
+          (origin) => origin['DomainName'] === 'api-origin.example.com',
+        );
+        expect(apiOrigin).toBeDefined();
+        expect(asJson(apiOrigin?.['CustomOriginConfig'])['OriginProtocolPolicy']).toBe(
+          'https-only',
+        );
+        expect(JSON.stringify(apiOrigin?.['OriginCustomHeaders'])).toContain('X-Origin-Verify');
+      }
+    });
+
+    it('puts the ops distribution behind an IP allow-list WAF that blocks by default', () => {
+      dev.web.hasResourceProperties('AWS::WAFv2::WebACL', {
+        Scope: 'CLOUDFRONT',
+        DefaultAction: { Block: {} },
+        Rules: [Match.objectLike({ Action: { Allow: {} } })],
+      });
+      dev.web.hasResourceProperties('AWS::WAFv2::IPSet', {
+        Scope: 'CLOUDFRONT',
+        Addresses: ['198.51.100.0/24'],
+      });
+      const withAcl = Object.values(dev.web.findResources('AWS::CloudFront::Distribution')).filter(
+        (d) => asJson(asJson(d['Properties'])['DistributionConfig'])['WebACLId'] !== undefined,
+      );
+      // Every distribution has an ACL; only ops uses the allow-list one.
+      expect(withAcl).toHaveLength(2);
+      const opsAcl = Object.entries(dev.web.findResources('AWS::WAFv2::WebACL')).find(
+        ([, acl]) => asJson(acl['Properties'])['Name'] === 'aptura-dev-ops',
+      );
+      const opsDistribution = withAcl.find((d) => JSON.stringify(d).includes('ops.example.com'));
+      expect(JSON.stringify(opsDistribution)).toContain(String(opsAcl?.[0]));
+    });
+
+    it('does not rewrite API errors into the SPA shell', () => {
+      for (const distribution of Object.values(
+        dev.web.findResources('AWS::CloudFront::Distribution'),
+      )) {
+        const config = asJson(asJson(distribution['Properties'])['DistributionConfig']);
+        expect(config['CustomErrorResponses']).toBeUndefined();
+      }
+      dev.web.resourceCountIs('AWS::CloudFront::Function', 1);
+    });
+  });
+
+  describe('secrets and email', () => {
+    it('generates a SESSION_SECRET of at least 32 characters', () => {
+      dev.data.hasResourceProperties('AWS::SecretsManager::Secret', {
+        Name: 'aptura/dev/session-secret',
+        GenerateSecretString: Match.objectLike({ PasswordLength: 64 }),
+      });
+    });
+
+    it('verifies a domain identity with DKIM and a TLS-required configuration set', () => {
+      dev.data.hasResourceProperties('AWS::SES::EmailIdentity', {
+        EmailIdentity: 'example.com',
+      });
+      dev.data.hasResourceProperties('AWS::SES::ConfigurationSet', {
+        DeliveryOptions: { TlsPolicy: 'REQUIRE' },
+      });
+    });
+  });
+
+  describe('review fixes', () => {
+    it('tags each API origin with the distribution it came through', () => {
+      const edges: string[] = [];
+      for (const distribution of Object.values(
+        dev.web.findResources('AWS::CloudFront::Distribution'),
+      )) {
+        const config = asJson(asJson(distribution['Properties'])['DistributionConfig']);
+        const apiOrigin = (config['Origins'] as Json[]).find(
+          (o) => o['DomainName'] === 'api-origin.example.com',
+        );
+        const headers = apiOrigin?.['OriginCustomHeaders'] as Json[];
+        const edge = headers.find((h) => h['HeaderName'] === 'X-Aptura-Edge');
+        expect(edge, 'X-Aptura-Edge header').toBeDefined();
+        edges.push(String(edge?.['HeaderValue']));
+      }
+      expect(edges.sort()).toEqual(['expert', 'ops']);
+    });
+
+    it('puts the expert distribution behind a rate limit (block) and the common rule set (count)', () => {
+      const acls = Object.values(dev.web.findResources('AWS::WAFv2::WebACL'));
+      expect(acls).toHaveLength(2);
+      dev.web.hasResourceProperties('AWS::WAFv2::WebACL', {
+        Scope: 'CLOUDFRONT',
+        DefaultAction: { Allow: {} },
+        Rules: Match.arrayWith([
+          Match.objectLike({
+            Action: { Block: {} },
+            Statement: {
+              RateBasedStatement: Match.objectLike({ Limit: 2000, AggregateKeyType: 'IP' }),
+            },
+          }),
+          Match.objectLike({
+            OverrideAction: { Count: {} },
+            Statement: {
+              ManagedRuleGroupStatement: Match.objectLike({
+                VendorName: 'AWS',
+                Name: 'AWSManagedRulesCommonRuleSet',
+              }),
+            },
+          }),
+        ]),
+      });
+      const withAcl = Object.values(dev.web.findResources('AWS::CloudFront::Distribution')).filter(
+        (d) => asJson(asJson(d['Properties'])['DistributionConfig'])['WebACLId'] !== undefined,
+      );
+      expect(withAcl).toHaveLength(2);
+    });
+
+    it('alarms on ELB-generated 5xx, unhealthy and healthy host counts, and a stopped worker', () => {
+      dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        Namespace: 'AWS/ApplicationELB',
+        MetricName: 'HTTPCode_ELB_5XX_Count',
+        AlarmActions: Match.anyValue(),
+      });
+      dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        Namespace: 'AWS/ApplicationELB',
+        MetricName: 'UnHealthyHostCount',
+        ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+        Threshold: 1,
+        AlarmActions: Match.anyValue(),
+      });
+      dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        Namespace: 'AWS/ApplicationELB',
+        MetricName: 'HealthyHostCount',
+        ComparisonOperator: 'LessThanThreshold',
+        Threshold: 1,
+        AlarmActions: Match.anyValue(),
+      });
+      dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        Namespace: 'ECS/ContainerInsights',
+        MetricName: 'RunningTaskCount',
+        ComparisonOperator: 'LessThanThreshold',
+        Threshold: 1,
+        AlarmActions: Match.anyValue(),
+      });
+    });
+
+    it('verifies the RDS certificate chain and forces TLS server-side', () => {
+      dev.data.hasResourceProperties('AWS::SecretsManager::Secret', {
+        Name: 'aptura/dev/database-url',
+        SecretString: Match.anyValue(),
+      });
+      const urlSecret = Object.values(dev.data.findResources('AWS::SecretsManager::Secret')).find(
+        (secret) => asJson(secret['Properties'])['Name'] === 'aptura/dev/database-url',
+      );
+      expect(JSON.stringify(urlSecret)).toContain('sslmode=verify-full');
+      expect(JSON.stringify(urlSecret)).not.toContain('sslmode=require');
+      dev.data.hasResourceProperties('AWS::RDS::DBParameterGroup', {
+        Parameters: Match.objectLike({ 'rds.force_ssl': '1' }),
+      });
+      for (const family of ['api', 'worker']) {
+        const def = Object.values(dev.services.findResources('AWS::ECS::TaskDefinition')).find(
+          (d) => JSON.stringify(d).includes(`"Name":"${family}"`),
+        );
+        const container = (
+          asJson(def?.['Properties'])['ContainerDefinitions'] as Json[]
+        )[0] as Json;
+        expect(container['Environment']).toContainEqual({
+          Name: 'NODE_EXTRA_CA_CERTS',
+          Value: '/etc/ssl/certs/rds-global-bundle.pem',
+        });
+      }
+    });
+
+    it('refuses prod with an example.com email domain', () => {
+      expect(() => configFor({ ...prodContext, emailDomain: undefined })).toThrow(/emailDomain/);
+    });
+  });
+
+  describe('container environment', () => {
+    const envSource = readFileSync(
+      new URL('../../packages/config/src/env.ts', import.meta.url),
+      'utf8',
+    );
+    const schemaBody = envSource.slice(
+      envSource.indexOf('z\n  .object({'),
+      envSource.indexOf('.superRefine'),
+    );
+    const envKeys = [...schemaBody.matchAll(/^ {4}([A-Z][A-Z0-9_]*):/gm)].map(
+      (m) => m[1] as string,
+    );
+
+    /** Provided by the task role, not by static keys. */
+    const intentionallyUnset = new Set([
+      'S3_ENDPOINT',
+      'SQS_ENDPOINT',
+      'S3_ACCESS_KEY_ID',
+      'S3_SECRET_ACCESS_KEY',
+    ]);
+
+    function containerNames(template: Template, family: string): Set<string> {
+      const defs = Object.values(template.findResources('AWS::ECS::TaskDefinition'));
+      const def = defs.find((d) => JSON.stringify(d).includes(`"${family}"`));
+      expect(def, `task definition ${family}`).toBeDefined();
+      const container = (asJson(def?.['Properties'])['ContainerDefinitions'] as Json[])[0] as Json;
+      const names = [
+        ...((container['Environment'] as Json[] | undefined) ?? []).map((e) => String(e['Name'])),
+        ...((container['Secrets'] as Json[] | undefined) ?? []).map((s) => String(s['Name'])),
+      ];
+      return new Set(names);
+    }
+
+    it('parses the schema keys it checks against', () => {
+      expect(envKeys).toContain('DATABASE_URL');
+      expect(envKeys).toContain('TRANSCRIPTION_PROVIDER');
+      expect(envKeys.length).toBeGreaterThanOrEqual(22);
+    });
+
+    for (const family of ['api', 'worker']) {
+      it(`wires every env.ts variable into the ${family} container`, () => {
+        const names = containerNames(dev.services, family);
+        const missing = envKeys.filter(
+          (key) => !names.has(key) && !intentionallyUnset.has(key) && key !== 'ANTHROPIC_API_KEY',
+        );
+        expect(missing).toEqual([]);
+        for (const key of intentionallyUnset) expect(names.has(key)).toBe(false);
+      });
+    }
+
+    it('keeps credentials in Secrets Manager, not plain env', () => {
+      const secretNames = ['DATABASE_URL', 'SESSION_SECRET', 'SEED_PASSWORD', 'SMTP_URL'];
+      const def = Object.values(dev.services.findResources('AWS::ECS::TaskDefinition'))[0];
+      const container = (asJson(def?.['Properties'])['ContainerDefinitions'] as Json[])[0] as Json;
+      const plain = ((container['Environment'] as Json[]) ?? []).map((e) => String(e['Name']));
+      const secret = ((container['Secrets'] as Json[]) ?? []).map((s) => String(s['Name']));
+      for (const name of secretNames) {
+        expect(secret).toContain(name);
+        expect(plain).not.toContain(name);
+      }
+    });
+
+    it('injects ANTHROPIC_API_KEY only when the anthropic provider is selected', () => {
+      expect(containerNames(dev.services, 'api').has('ANTHROPIC_API_KEY')).toBe(false);
+      const anthropic = synth({ llmProvider: 'anthropic' });
+      expect(containerNames(anthropic.services, 'api').has('ANTHROPIC_API_KEY')).toBe(true);
+      expect(containerNames(anthropic.services, 'worker').has('ANTHROPIC_API_KEY')).toBe(true);
+    });
+  });
+});
+
+describe('infrastructure (prod)', () => {
+  let prod: Synthed;
+
+  beforeAll(() => {
+    prod = synth(prodContext);
+  });
+
+  it('turns Multi-AZ on and keeps the other guarantees', () => {
+    prod.data.hasResourceProperties('AWS::RDS::DBInstance', {
+      MultiAZ: true,
+      DeletionProtection: true,
+      BackupRetentionPeriod: 7,
+      StorageEncrypted: true,
+      PubliclyAccessible: false,
+    });
+  });
+
+  it('refuses to synth prod with the placeholder certificates', () => {
+    expect(() =>
+      configFor({
+        ...prodContext,
+        albCertificateArn: undefined,
+        cloudfrontCertificateArn: undefined,
+      }),
+    ).toThrow(/albCertificateArn, cloudfrontCertificateArn/);
+  });
+
+  it('refuses an unknown stage', () => {
+    expect(() => configFor({ stage: 'qa' })).toThrow(/stage/);
+  });
+});

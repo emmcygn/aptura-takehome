@@ -1,0 +1,224 @@
+import { Duration, RemovalPolicy, SecretValue, Stack, type StackProps } from 'aws-cdk-lib';
+import * as ec2 from 'aws-cdk-lib/aws-ec2';
+import * as ecr from 'aws-cdk-lib/aws-ecr';
+import * as logs from 'aws-cdk-lib/aws-logs';
+import * as rds from 'aws-cdk-lib/aws-rds';
+import * as s3 from 'aws-cdk-lib/aws-s3';
+import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
+import * as ses from 'aws-cdk-lib/aws-ses';
+import * as sqs from 'aws-cdk-lib/aws-sqs';
+import type { Construct } from 'constructs';
+import { isProd, queueName, type InfraConfig } from './config.js';
+import type { NetworkStack } from './network-stack.js';
+
+export interface DataStackProps extends StackProps {
+  config: InfraConfig;
+  network: NetworkStack;
+}
+
+/** Key prefixes the application writes under. The task roles are scoped to these. */
+export const UPLOAD_PREFIXES = ['cv/', 'document/', 'video/'] as const;
+
+export const MAX_RECEIVE_COUNT = 5;
+
+/** Postgres, the uploads bucket, the job queue, secrets, image repos and SES. */
+export class DataStack extends Stack {
+  readonly database: rds.DatabaseInstance;
+  readonly uploadsBucket: s3.Bucket;
+  readonly queue: sqs.Queue;
+  readonly deadLetterQueue: sqs.Queue;
+
+  readonly databaseUrlSecret: secretsmanager.Secret;
+  readonly sessionSecret: secretsmanager.Secret;
+  readonly seedPasswordSecret: secretsmanager.Secret;
+  readonly smtpUrlSecret: secretsmanager.Secret;
+  /** JSON secret holding third-party keys, e.g. `ANTHROPIC_API_KEY`. */
+  readonly providerKeysSecret: secretsmanager.Secret;
+  /** Shared token CloudFront sends so the ALB only answers CloudFront. */
+  readonly originVerifySecret: secretsmanager.Secret;
+
+  readonly apiRepository: ecr.Repository;
+  readonly workerRepository: ecr.Repository;
+
+  constructor(scope: Construct, id: string, props: DataStackProps) {
+    super(scope, id, props);
+    const { config, network } = props;
+    const prod = isProd(config);
+    const retain = prod ? RemovalPolicy.RETAIN : RemovalPolicy.RETAIN_ON_UPDATE_OR_DELETE;
+    const prefix = `aptura/${config.stage}`;
+
+    // ---- Postgres 16 (pgvector is enabled by `CREATE EXTENSION vector` in a migration)
+    const parameterGroup = new rds.ParameterGroup(this, 'DbParameters', {
+      engine: rds.DatabaseInstanceEngine.postgres({ version: rds.PostgresEngineVersion.VER_16 }),
+      description: 'Aptura Postgres 16: TLS required',
+      parameters: { 'rds.force_ssl': '1' },
+    });
+
+    this.database = new rds.DatabaseInstance(this, 'Database', {
+      engine: rds.DatabaseInstanceEngine.postgres({ version: rds.PostgresEngineVersion.VER_16 }),
+      instanceType: prod
+        ? ec2.InstanceType.of(ec2.InstanceClass.M7G, ec2.InstanceSize.LARGE)
+        : ec2.InstanceType.of(ec2.InstanceClass.T4G, ec2.InstanceSize.MEDIUM),
+      vpc: network.vpc,
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
+      securityGroups: [network.dbSecurityGroup],
+      publiclyAccessible: false,
+      databaseName: 'aptura',
+      credentials: rds.Credentials.fromGeneratedSecret('aptura', {
+        secretName: `${prefix}/db-credentials`,
+        // Alphanumerics only, so the password can sit in a URL without escaping.
+        excludeCharacters: ' %+~`#$&*()|[]{}:;<>?!\'/@"\\=^,.-_',
+      }),
+      parameterGroup,
+      multiAz: prod,
+      allocatedStorage: prod ? 100 : 20,
+      maxAllocatedStorage: prod ? 500 : 100,
+      storageType: rds.StorageType.GP3,
+      storageEncrypted: true,
+      backupRetention: Duration.days(7),
+      preferredBackupWindow: '03:00-04:00',
+      preferredMaintenanceWindow: 'sun:04:30-sun:05:30',
+      copyTagsToSnapshot: true,
+      deletionProtection: true,
+      removalPolicy: prod ? RemovalPolicy.RETAIN : RemovalPolicy.SNAPSHOT,
+      autoMinorVersionUpgrade: true,
+      monitoringInterval: Duration.seconds(60),
+      enablePerformanceInsights: true,
+      cloudwatchLogsExports: ['postgresql', 'upgrade'],
+      cloudwatchLogsRetention: prod
+        ? logs.RetentionDays.THREE_MONTHS
+        : logs.RetentionDays.ONE_MONTH,
+    });
+
+    // ---- Secrets
+    const dbSecret = this.database.secret;
+    if (dbSecret === undefined) throw new Error('RDS generated credentials are required');
+    this.databaseUrlSecret = new secretsmanager.Secret(this, 'DatabaseUrlSecret', {
+      secretName: `${prefix}/database-url`,
+      description: 'DATABASE_URL built from the RDS credentials secret',
+      secretStringValue: SecretValue.unsafePlainText(
+        [
+          'postgres://aptura:',
+          dbSecret.secretValueFromJson('password').unsafeUnwrap(),
+          '@',
+          this.database.dbInstanceEndpointAddress,
+          ':',
+          this.database.dbInstanceEndpointPort,
+          '/aptura?sslmode=verify-full',
+        ].join(''),
+      ),
+    });
+
+    this.sessionSecret = new secretsmanager.Secret(this, 'SessionSecret', {
+      secretName: `${prefix}/session-secret`,
+      generateSecretString: { passwordLength: 64, excludePunctuation: true },
+    });
+    this.seedPasswordSecret = new secretsmanager.Secret(this, 'SeedPasswordSecret', {
+      secretName: `${prefix}/seed-password`,
+      generateSecretString: { passwordLength: 24, excludePunctuation: true },
+    });
+    this.originVerifySecret = new secretsmanager.Secret(this, 'OriginVerifySecret', {
+      secretName: `${prefix}/origin-verify`,
+      generateSecretString: { passwordLength: 48, excludePunctuation: true },
+    });
+    // Created with a placeholder: SES SMTP credentials are derived outside
+    // CloudFormation, so an operator overwrites this value once after deploy.
+    this.smtpUrlSecret = new secretsmanager.Secret(this, 'SmtpUrlSecret', {
+      secretName: `${prefix}/smtp-url`,
+      description:
+        'SMTP_URL, e.g. smtps://USER:PASS@email-smtp.<region>.amazonaws.com:465. Set after deploy.',
+      secretStringValue: SecretValue.unsafePlainText(
+        `smtps://REPLACE_ME:REPLACE_ME@email-smtp.${config.region}.amazonaws.com:465`,
+      ),
+    });
+    this.providerKeysSecret = new secretsmanager.Secret(this, 'ProviderKeysSecret', {
+      secretName: `${prefix}/provider-keys`,
+      description: 'JSON of third-party keys. Set ANTHROPIC_API_KEY after deploy.',
+      secretObjectValue: { ANTHROPIC_API_KEY: SecretValue.unsafePlainText('REPLACE_ME') },
+    });
+
+    // ---- S3
+    const accessLogs = new s3.Bucket(this, 'AccessLogsBucket', {
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      enforceSSL: true,
+      objectOwnership: s3.ObjectOwnership.BUCKET_OWNER_PREFERRED,
+      lifecycleRules: [{ id: 'expire-logs', expiration: Duration.days(365) }],
+      removalPolicy: retain,
+    });
+
+    this.uploadsBucket = new s3.Bucket(this, 'UploadsBucket', {
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      enforceSSL: true,
+      versioned: true,
+      serverAccessLogsBucket: accessLogs,
+      serverAccessLogsPrefix: 'uploads/',
+      cors: [
+        {
+          // Browsers PUT straight to S3 using presigned URLs.
+          allowedMethods: [s3.HttpMethods.PUT, s3.HttpMethods.GET, s3.HttpMethods.HEAD],
+          allowedOrigins: [`https://${config.expertDomain}`, `https://${config.opsDomain}`],
+          allowedHeaders: ['*'],
+          exposedHeaders: ['ETag'],
+          maxAge: 3000,
+        },
+      ],
+      lifecycleRules: [
+        {
+          id: 'video-to-infrequent-access',
+          prefix: 'video/',
+          transitions: [
+            { storageClass: s3.StorageClass.INFREQUENT_ACCESS, transitionAfter: Duration.days(30) },
+          ],
+        },
+        {
+          id: 'expire-old-versions',
+          noncurrentVersionExpiration: Duration.days(90),
+          abortIncompleteMultipartUploadAfter: Duration.days(7),
+        },
+      ],
+      removalPolicy: retain,
+    });
+
+    // ---- SQS
+    this.deadLetterQueue = new sqs.Queue(this, 'JobsDeadLetterQueue', {
+      queueName: queueName(config, 'jobs-dlq'),
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
+      enforceSSL: true,
+      retentionPeriod: Duration.days(14),
+    });
+    this.queue = new sqs.Queue(this, 'JobsQueue', {
+      queueName: queueName(config, 'jobs'),
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
+      enforceSSL: true,
+      visibilityTimeout: Duration.minutes(5),
+      receiveMessageWaitTime: Duration.seconds(20),
+      retentionPeriod: Duration.days(4),
+      deadLetterQueue: { queue: this.deadLetterQueue, maxReceiveCount: MAX_RECEIVE_COUNT },
+    });
+
+    // ---- Image repositories (pushed to before the services stack deploys)
+    const repository = (name: string): ecr.Repository =>
+      new ecr.Repository(this, `${name}Repository`, {
+        repositoryName: `aptura-${config.stage}/${name.toLowerCase()}`,
+        imageScanOnPush: true,
+        imageTagMutability: ecr.TagMutability.IMMUTABLE,
+        encryption: ecr.RepositoryEncryption.AES_256,
+        lifecycleRules: [{ maxImageCount: 30 }],
+        removalPolicy: retain,
+      });
+    this.apiRepository = repository('Api');
+    this.workerRepository = repository('Worker');
+
+    // ---- SES: domain identity (DKIM records are stack outputs to publish in DNS)
+    const configurationSet = new ses.ConfigurationSet(this, 'EmailConfigurationSet', {
+      tlsPolicy: ses.ConfigurationSetTlsPolicy.REQUIRE,
+      reputationMetrics: true,
+    });
+    new ses.EmailIdentity(this, 'EmailIdentity', {
+      identity: ses.Identity.domain(config.emailDomain),
+      configurationSet,
+    });
+  }
+}
