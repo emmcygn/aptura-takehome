@@ -54,7 +54,11 @@ importers:
 
   packages/db: {}
 
-  packages/domain: {}
+  packages/domain:
+    dependencies:
+      '@aptura/db':
+        specifier: workspace:*
+        version: link:../db
 
   packages/ports: {}
 
