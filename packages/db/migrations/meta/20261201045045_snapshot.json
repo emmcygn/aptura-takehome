@@ -1,5 +1,5 @@
 {
-  "id": "2ce99762-293f-4065-858d-4af9490d664c",
+  "id": "fc482e6d-b735-42b8-9b56-962f952fda04",
   "prevId": "2552008a-7029-43f2-b466-97b1bb16a9d7",
   "version": "7",
   "dialect": "postgresql",
@@ -2308,6 +2308,14 @@
       },
       "policies": {},
       "checkConstraints": {
+        "assessment_result_baselines_decided_at_range": {
+          "name": "assessment_result_baselines_decided_at_range",
+          "value": "isfinite(\"decided_at\") AND \"decided_at\" >= timestamptz '0001-01-01 00:00:00+00'\n      AND \"decided_at\" < timestamptz '10000-01-01 00:00:00+00'"
+        },
+        "assessment_result_baselines_expires_at_range": {
+          "name": "assessment_result_baselines_expires_at_range",
+          "value": "isfinite(\"expires_at\") AND \"expires_at\" >= timestamptz '0001-01-01 00:00:00+00'\n      AND \"expires_at\" < timestamptz '10000-01-01 00:00:00+00'"
+        },
         "assessment_result_baselines_kind_check": {
           "name": "assessment_result_baselines_kind_check",
           "value": "\"kind\" IN ('assessment', 'project_test')"
@@ -2582,6 +2590,14 @@
       },
       "policies": {},
       "checkConstraints": {
+        "expert_step_results_decided_at_range": {
+          "name": "expert_step_results_decided_at_range",
+          "value": "isfinite(\"decided_at\") AND \"decided_at\" >= timestamptz '0001-01-01 00:00:00+00'\n      AND \"decided_at\" < timestamptz '10000-01-01 00:00:00+00'"
+        },
+        "expert_step_results_expires_at_range": {
+          "name": "expert_step_results_expires_at_range",
+          "value": "isfinite(\"expires_at\") AND \"expires_at\" >= timestamptz '0001-01-01 00:00:00+00'\n      AND \"expires_at\" < timestamptz '10000-01-01 00:00:00+00'"
+        },
         "expert_step_results_kind_check": {
           "name": "expert_step_results_kind_check",
           "value": "\"kind\" IN ('cv', 'details', 'assessment', 'identity', 'contract', 'project_test')"
@@ -3012,6 +3028,30 @@
       },
       "policies": {},
       "checkConstraints": {
+        "assessment_attempts_started_at_range": {
+          "name": "assessment_attempts_started_at_range",
+          "value": "isfinite(\"started_at\") AND \"started_at\" >= timestamptz '0001-01-01 00:00:00+00'\n      AND \"started_at\" < timestamptz '10000-01-01 00:00:00+00'"
+        },
+        "assessment_attempts_due_at_range": {
+          "name": "assessment_attempts_due_at_range",
+          "value": "isfinite(\"due_at\") AND \"due_at\" >= timestamptz '0001-01-01 00:00:00+00'\n      AND \"due_at\" < timestamptz '10000-01-01 00:00:00+00'"
+        },
+        "assessment_attempts_submitted_at_range": {
+          "name": "assessment_attempts_submitted_at_range",
+          "value": "isfinite(\"submitted_at\") AND \"submitted_at\" >= timestamptz '0001-01-01 00:00:00+00'\n      AND \"submitted_at\" < timestamptz '10000-01-01 00:00:00+00'"
+        },
+        "assessment_attempts_graded_at_range": {
+          "name": "assessment_attempts_graded_at_range",
+          "value": "isfinite(\"graded_at\") AND \"graded_at\" >= timestamptz '0001-01-01 00:00:00+00'\n      AND \"graded_at\" < timestamptz '10000-01-01 00:00:00+00'"
+        },
+        "assessment_attempts_ended_at_range": {
+          "name": "assessment_attempts_ended_at_range",
+          "value": "isfinite(\"ended_at\") AND \"ended_at\" >= timestamptz '0001-01-01 00:00:00+00'\n      AND \"ended_at\" < timestamptz '10000-01-01 00:00:00+00'"
+        },
+        "assessment_attempts_created_at_range": {
+          "name": "assessment_attempts_created_at_range",
+          "value": "isfinite(\"created_at\") AND \"created_at\" >= timestamptz '0001-01-01 00:00:00+00'\n      AND \"created_at\" < timestamptz '10000-01-01 00:00:00+00'"
+        },
         "assessment_attempts_application_pair_check": {
           "name": "assessment_attempts_application_pair_check",
           "value": "(application_step_id IS NULL) = (application_id IS NULL)"
@@ -3214,6 +3254,10 @@
       },
       "policies": {},
       "checkConstraints": {
+        "assessment_attempt_grants_created_at_range": {
+          "name": "assessment_attempt_grants_created_at_range",
+          "value": "isfinite(\"created_at\") AND \"created_at\" >= timestamptz '0001-01-01 00:00:00+00'\n      AND \"created_at\" < timestamptz '10000-01-01 00:00:00+00'"
+        },
         "assessment_attempt_grants_quota_floor_check": {
           "name": "assessment_attempt_grants_quota_floor_check",
           "value": "quota_floor >= 1"

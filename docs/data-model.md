@@ -517,7 +517,9 @@ The cutoff applies to open attempts at the saved due time plus 5,000 millisecond
 inclusive at equality. Evaluate the exact timestamp in SQL for writes and comparisons.
 A reader using the millisecond command clock can wait until the first representable
 millisecond at or after the cutoff. Command readers carry PostgreSQL timestamp text
-through comparisons and writes. Current-result and progress views may render JavaScript dates.
+through comparisons and writes. The millisecond cutoff helper accepts a `Date` or exact
+UTC text in `YYYY-MM-DDTHH:mm:ss.ffffffZ` format. Current-result and progress views may
+render JavaScript dates.
 
 ### `assessment_attempt_grants`
 
@@ -2002,9 +2004,14 @@ payloads using the recorded actor role.
 
 ### Assessment results migration
 
-Run `assessment_results` after the reviewed `platform_tables` migration. If the platform
-snapshot changes, regenerate the new migration and place its marked hand-written block
-before the generated source and progress checks. Reapply roles before restarting writers.
+Run `assessment_results` after the reviewed `platform_tables` migration. The result and
+baseline decision and expiry times, attempt start, due, submission, grade, end and creation
+times, and grant creation time must be finite and within UTC years 1 through 9999.
+Nullable timestamps keep their existing meaning. The migration checks existing rows under
+table locks before changing schema or data and reports the table, row ID and column on failure.
+If the platform snapshot changes, regenerate the new migration. Keep the marked timestamp
+preflight before generated DDL and the marked backfill and trigger block before the generated
+source and progress checks. Reapply roles before restarting writers.
 The legacy assessment stub wrote instant step completions through a different path.
 Connect the saved-attempt reconcile job before enabling new live assessment writes.
 The reset seed records explicit result sources, and the API and worker expose the

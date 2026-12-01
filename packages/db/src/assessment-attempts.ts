@@ -4,6 +4,7 @@ import { assertTransaction, lockUserRows } from './expert-lock.js';
 import { assessmentAttempts, assessments, assessmentVersions, users } from './schema/index.js';
 
 const cutoffGraceMs = 5_000;
+const exactUtcTimestamp = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3})(\d{3})Z$/;
 
 /** Encode a database instant without going through the driver's Date decoder. */
 export function assessmentTimestampText<T extends string | null = string>(
@@ -14,15 +15,24 @@ export function assessmentTimestampText<T extends string | null = string>(
 
 /** Use the exact cutoff for SQL predicates and timestamp writes. */
 export function assessmentAttemptCutoffSql(dueAt: SQLWrapper): SQL {
-  return sql`(${dueAt} + ${sql.raw(String(cutoffGraceMs))} * interval '1 millisecond')`;
+  return sql`((${dueAt})::timestamptz + ${sql.raw(String(cutoffGraceMs))} * interval '1 millisecond')`;
 }
 
-/** Return the first millisecond at which the command's sampled clock reaches cutoff. */
+/** Round cutoff up to a clock tick. Text must be the exact UTC database encoding. */
 export function getAttemptCutoff(dueAt: Date | string | null): Date | null {
   if (dueAt === null) return null;
-  const dueMs = dueAt instanceof Date ? dueAt.getTime() : Date.parse(dueAt);
-  const subMillisecond = typeof dueAt === 'string' && /\.\d{3}\d*[1-9]\d*Z$/.test(dueAt);
-  return new Date(dueMs + cutoffGraceMs + Number(subMillisecond));
+  const exact = typeof dueAt === 'string' ? exactUtcTimestamp.exec(dueAt) : null;
+  const millisText = exact === null ? null : `${exact[1]}Z`;
+  const due = dueAt instanceof Date ? dueAt : new Date(millisText ?? NaN);
+  if (
+    !Number.isFinite(due.getTime()) ||
+    due.getUTCFullYear() < 1 ||
+    due.getUTCFullYear() > 9999 ||
+    (millisText !== null && (due.toISOString() !== millisText || exact?.[0] !== dueAt))
+  ) {
+    throw new RangeError('Invalid assessment due time');
+  }
+  return new Date(due.getTime() + cutoffGraceMs + Number(exact !== null && exact[2] !== '000'));
 }
 
 export function assessmentAttemptsRemainingSql(

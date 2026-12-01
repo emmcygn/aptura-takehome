@@ -142,6 +142,19 @@ function forbiddenWrites(
     return false;
   }
 
+  function savedBuilder(expression: ts.Expression): ts.Expression | undefined {
+    if (!ts.isIdentifier(expression)) return expression;
+    const declaration = checker?.getSymbolAtLocation(expression)?.valueDeclaration;
+    if (
+      declaration !== undefined &&
+      ts.isVariableDeclaration(declaration) &&
+      declaration.getSourceFile() === source
+    ) {
+      return declaration.initializer;
+    }
+    return undefined;
+  }
+
   function canVoid(values: ts.Expression | undefined): boolean {
     if (values === undefined || !ts.isObjectLiteralExpression(values)) return true;
     return values.properties.some((property) => {
@@ -189,17 +202,14 @@ function forbiddenWrites(
     if (ts.isCallExpression(node)) {
       const fn = originalName(node.expression);
       const table = node.arguments[0];
-      if (
-        fn === 'set' &&
-        ts.isPropertyAccessExpression(node.expression) &&
-        ts.isCallExpression(node.expression.expression)
-      ) {
-        const update = node.expression.expression;
-        const target = update.arguments[0];
+      if (fn === 'set' && ts.isPropertyAccessExpression(node.expression)) {
+        const update = savedBuilder(node.expression.expression);
         if (
+          update !== undefined &&
+          ts.isCallExpression(update) &&
           originalName(update.expression) === 'update' &&
-          target !== undefined &&
-          originalName(target) === 'assessmentAttempts' &&
+          update.arguments[0] !== undefined &&
+          originalName(update.arguments[0]) === 'assessmentAttempts' &&
           canVoid(table) &&
           !isDirectVoidAllowed(node)
         ) {
@@ -258,6 +268,33 @@ it('detects direct attempt voids through ORM and raw SQL', () => {
     'raw attempt void',
     'raw attempt void',
   ]);
+});
+
+it.each([
+  {
+    name: 'reports a void on a saved attempt update builder',
+    writes: `const attemptUpdate = tx.update(assessmentAttempts);
+             attemptUpdate.set({ status: 'voided' });`,
+    expected: ['ORM attempt void'],
+  },
+  {
+    name: 'allows non-void updates and shadowed builders for another table',
+    writes: `const attemptUpdate = tx.update(assessmentAttempts);
+             attemptUpdate.set({ status: 'expired' });
+             {
+               const attemptUpdate = tx.update(anotherTable);
+               attemptUpdate.set({ status: 'voided' });
+             }`,
+    expected: [],
+  },
+])('$name', ({ writes, expected }) => {
+  const filename = 'fixture.ts';
+  const source = ts.createSourceFile(filename, writes, ts.ScriptTarget.Latest, true);
+  const options = { noLib: true, types: [] };
+  const host = ts.createCompilerHost(options);
+  host.getSourceFile = (name) => (name === filename ? source : undefined);
+  const checker = ts.createProgram([filename], options, host).getTypeChecker();
+  expect(forbiddenWrites(source, checker)).toEqual(expected);
 });
 
 it('restricts event, outbox and attempt void writes to their approved entry points', () => {

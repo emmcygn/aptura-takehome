@@ -16,6 +16,7 @@ import {
   STEP_KINDS,
   STEP_RESULT_STATUSES,
 } from '../enums.js';
+import { assessmentTimestampRange } from './assessment-timestamps.js';
 import { assessmentAttempts } from './assessment-attempts.js';
 import { assessments } from './assessments.js';
 import {
@@ -212,6 +213,8 @@ export const expertStepResults = pgTable(
     unique('expert_step_results_expert_step_unique')
       .on(t.expertId, t.kind, t.assessmentId)
       .nullsNotDistinct(),
+    assessmentTimestampRange('expert_step_results', 'decided_at'),
+    assessmentTimestampRange('expert_step_results', 'expires_at'),
     check('expert_step_results_kind_check', inList('kind', STEP_KINDS)),
     check('expert_step_results_status_check', inList('status', STEP_RESULT_STATUSES)),
     check('expert_step_results_assessment_check', assessmentIffAssessmentKind()),
@@ -267,6 +270,8 @@ export const assessmentResultBaselines = pgTable(
       foreignColumns: [expertProfiles.userId],
     }).onDelete('restrict'),
     unique('assessment_result_baselines_key_unique').on(t.expertId, t.assessmentId, t.kind),
+    assessmentTimestampRange('assessment_result_baselines', 'decided_at'),
+    assessmentTimestampRange('assessment_result_baselines', 'expires_at'),
     check('assessment_result_baselines_kind_check', inList('kind', ['assessment', 'project_test'])),
     check('assessment_result_baselines_status_check', inList('status', STEP_RESULT_STATUSES)),
     check('assessment_result_baselines_score_check', scoreRange('score')),

@@ -1,3 +1,6 @@
+import { assessmentAttemptCutoffSql } from '@aptura/db';
+import { sql } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { describe, expect, it } from 'vitest';
 import { getAttemptCutoff, hasAttemptReachedCutoff, toAttemptProgress } from './attempts.js';
 
@@ -12,6 +15,41 @@ describe('attempt cutoff', () => {
     const due = '2026-12-01T12:00:00.123456Z';
     expect(hasAttemptReachedCutoff(due, new Date('2026-12-01T12:00:05.123Z'))).toBe(false);
     expect(hasAttemptReachedCutoff(due, new Date('2026-12-01T12:00:05.124Z'))).toBe(true);
+  });
+
+  it.each([
+    ['0001-01-01T00:00:00.000001Z', '0001-01-01T00:00:05.001Z'],
+    ['2026-12-01T12:00:00.123000Z', '2026-12-01T12:00:05.123Z'],
+    ['9999-12-31T23:59:59.999999Z', '+010000-01-01T00:00:05.000Z'],
+  ])('rounds the UTC cutoff for %s to %s', (due, expected) => {
+    expect(getAttemptCutoff(due)?.toISOString()).toBe(expected);
+  });
+
+  it.each([
+    '2026-12-01T12:00:00.123456+00',
+    '2026-12-01T07:00:00.123456-05:00',
+    '2026-12-01T17:30:00.123456+05:30',
+    '2026-12-01T12:00:00.123Z',
+    '2026-02-30T12:00:00.123456Z',
+    'infinity',
+    '-infinity',
+    '0000-12-31T23:59:59.999999Z',
+    '+010000-01-01T00:00:00.000000Z',
+  ])('rejects noncanonical cutoff text %s', (due) => {
+    expect(() => getAttemptCutoff(due)).toThrow(RangeError);
+  });
+
+  it('rejects invalid and out-of-range Date inputs', () => {
+    for (const due of [new Date(NaN), new Date('0000-01-01'), new Date('+010000-01-01')]) {
+      expect(() => getAttemptCutoff(due)).toThrow(RangeError);
+    }
+  });
+
+  it('casts a bound text operand in the SQL cutoff', () => {
+    const due = '2026-12-01T12:00:00.123456Z';
+    const query = new PgDialect().sqlToQuery(assessmentAttemptCutoffSql(sql`${due}`));
+    expect(query.sql).toContain('$1)::timestamptz');
+    expect(query.params).toEqual([due]);
   });
 
   it('keeps untimed attempts without a cutoff', () => {

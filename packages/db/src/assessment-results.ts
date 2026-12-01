@@ -1,4 +1,4 @@
-import { sql, type SQL } from 'drizzle-orm';
+import { sql, type SQL, type SQLWrapper } from 'drizzle-orm';
 import { assessmentTimestampText } from './assessment-attempts.js';
 import type { Db, Tx } from './client.js';
 import type { StepKind, StepResultStatus } from './enums.js';
@@ -48,6 +48,14 @@ function distinctIds(ids: readonly string[]): string[] {
 
 function time(value: Date | SQL): SQL {
   return value instanceof Date ? sql`${value.toISOString()}::timestamptz` : value;
+}
+
+// Convert only view values. PostgreSQL's default timestamp text can be parsed
+// as a different year by JavaScript for dates near the lower bound.
+function resultDate(value: SQLWrapper) {
+  return sql`floor(extract(epoch FROM ${value}) * 1000)`.mapWith(
+    (millis: string) => new Date(Number(millis)),
+  );
 }
 
 function filter(column: SQL, ids: readonly string[] | undefined): SQL {
@@ -144,8 +152,8 @@ async function getCurrent(
       kind: sql<TestStepKind>`r.kind`,
       status: sql<StepResultStatus>`r.status`,
       score: sql`r.score`.mapWith(expertStepResults.score),
-      decidedAt: sql`r.decided_at`.mapWith(expertStepResults.decidedAt),
-      expiresAt: sql`r.expires_at`.mapWith(expertStepResults.expiresAt),
+      decidedAt: resultDate(sql`r.decided_at`),
+      expiresAt: resultDate(sql`r.expires_at`) as SQL<Date | null>,
       updatedAt: sql`r.updated_at`.mapWith(expertStepResults.updatedAt),
       sourceKind: sql<ResultSource['kind']>`r.source_kind`,
       sourceId: sql<string>`r.source_id`,
@@ -185,8 +193,8 @@ async function getPassState(
       WHEN s.expires_at <= clock.as_of THEN 'expired'
       ELSE 'current'
     END`,
-    decidedAt: sql`s.decided_at`.mapWith(expertStepResults.decidedAt),
-    expiresAt: sql`s.expires_at`.mapWith(expertStepResults.expiresAt),
+    decidedAt: resultDate(sql`s.decided_at`),
+    expiresAt: resultDate(sql`s.expires_at`) as SQL<Date | null>,
   }).from(sql`(${source}) s
     JOIN public.users u ON u.id = s.expert_id AND u.anonymized_at IS NULL
     CROSS JOIN (SELECT ${time(input.asOf)} AS as_of) clock

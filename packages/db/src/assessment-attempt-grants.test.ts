@@ -292,6 +292,43 @@ describe('grant-aware attempt quota', () => {
       reason: 'account_blocked',
     });
   });
+
+  it('checks the grant creation timestamp and preserves it during erasure', async () => {
+    const { expert, start, input } = await setup(1);
+    await db.transaction((tx) => start(tx, 1));
+    const request = input();
+    const id = newId();
+    const insert = (date: string) =>
+      db.insert(assessmentAttemptGrants).values({
+        ...request,
+        id,
+        quotaFloor: 2,
+        createdAt: sql`${date}::timestamptz`,
+      });
+    for (const date of [
+      'infinity',
+      '-infinity',
+      '0001-12-31 23:59:59+00 BC',
+      '10000-01-01 00:00:00+00',
+    ]) {
+      expect(await rejectionOf(insert(date).execute())).toEqual({
+        code: '23514',
+        constraint: 'assessment_attempt_grants_created_at_range',
+      });
+    }
+    const first = '0001-01-01T00:00:00.000Z';
+    await insert(first);
+    await db.transaction((tx) => eraseExpertPersonalData(tx, expert.id, { actorUserId: null }));
+    const [grant] = await db
+      .select({
+        sameCreatedAt: sql<boolean>`${assessmentAttemptGrants.createdAt} = ${first}::timestamptz`,
+        reason: assessmentAttemptGrants.reason,
+        inputHash: assessmentAttemptGrants.inputHash,
+      })
+      .from(assessmentAttemptGrants)
+      .where(eq(assessmentAttemptGrants.id, id));
+    expect(grant).toEqual({ sameCreatedAt: true, reason: null, inputHash: null });
+  });
 });
 
 it('keeps three immutable grants across versions and replays before target checks', async () => {

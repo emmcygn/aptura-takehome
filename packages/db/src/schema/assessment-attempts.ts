@@ -14,6 +14,7 @@ import {
 } from 'drizzle-orm/pg-core';
 import { ATTEMPT_STATUSES } from '../enums.js';
 import { applicationSteps, applications } from './applications.js';
+import { assessmentTimestampRange } from './assessment-timestamps.js';
 import { assessmentVersions } from './assessments.js';
 import { createdAt, id, inList, score, scoreRange, timestamptz, updatedAt } from './columns.js';
 import { expertProfiles } from './experts.js';
@@ -91,6 +92,12 @@ export const assessmentAttempts = pgTable(
       foreignColumns: [applications.id, applications.expertId],
     }).onDelete('restrict'),
     // A composite foreign key is not checked while one of its columns is null.
+    assessmentTimestampRange('assessment_attempts', 'started_at'),
+    assessmentTimestampRange('assessment_attempts', 'due_at'),
+    assessmentTimestampRange('assessment_attempts', 'submitted_at'),
+    assessmentTimestampRange('assessment_attempts', 'graded_at'),
+    assessmentTimestampRange('assessment_attempts', 'ended_at'),
+    assessmentTimestampRange('assessment_attempts', 'created_at'),
     check(
       'assessment_attempts_application_pair_check',
       sql`(application_step_id IS NULL) = (application_id IS NULL)`,

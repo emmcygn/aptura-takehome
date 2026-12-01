@@ -1,3 +1,44 @@
+-- BEGIN HAND-WRITTEN ASSESSMENT TIMESTAMP PREFLIGHT
+-- Run before generated DDL. Hold the same table locks needed by the DDL so
+-- a writer cannot invalidate the scan before the checks are in place.
+LOCK TABLE public.assessment_attempts, public.expert_step_results IN ACCESS EXCLUSIVE MODE;
+--> statement-breakpoint
+DO $$
+DECLARE
+  bad record;
+BEGIN
+  SELECT * INTO bad
+  FROM (
+    SELECT 'assessment_attempts' AS table_name, a.id, stamp.column_name, stamp.value
+    FROM public.assessment_attempts a
+    CROSS JOIN LATERAL (VALUES
+      ('started_at', a.started_at), ('due_at', a.due_at), ('submitted_at', a.submitted_at),
+      ('graded_at', a.graded_at), ('created_at', a.created_at)
+    ) AS stamp(column_name, value)
+    UNION ALL
+    SELECT 'expert_step_results', r.id, stamp.column_name, stamp.value
+    FROM public.expert_step_results r
+    CROSS JOIN LATERAL (VALUES
+      ('decided_at', r.decided_at), ('expires_at', r.expires_at)
+    ) AS stamp(column_name, value)
+  ) AS saved
+  WHERE NOT isfinite(saved.value)
+     OR saved.value < timestamptz '0001-01-01 00:00:00+00'
+     OR saved.value >= timestamptz '10000-01-01 00:00:00+00'
+  LIMIT 1;
+
+  IF FOUND THEN
+    RAISE EXCEPTION 'existing timestamp is outside UTC years 1–9999; nothing was changed: % row %: %',
+      bad.table_name, bad.id, bad.column_name
+      USING ERRCODE = 'check_violation',
+            TABLE = bad.table_name,
+            CONSTRAINT = bad.table_name || '_' || bad.column_name || '_range';
+  END IF;
+END
+$$;
+--> statement-breakpoint
+-- END HAND-WRITTEN ASSESSMENT TIMESTAMP PREFLIGHT
+
 CREATE TABLE "assessment_result_baselines" (
 	"id" uuid PRIMARY KEY NOT NULL,
 	"expert_id" uuid NOT NULL,
@@ -11,6 +52,10 @@ CREATE TABLE "assessment_result_baselines" (
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone NOT NULL,
 	CONSTRAINT "assessment_result_baselines_key_unique" UNIQUE("expert_id","assessment_id","kind"),
+	CONSTRAINT "assessment_result_baselines_decided_at_range" CHECK (isfinite("decided_at") AND "decided_at" >= timestamptz '0001-01-01 00:00:00+00'
+      AND "decided_at" < timestamptz '10000-01-01 00:00:00+00'),
+	CONSTRAINT "assessment_result_baselines_expires_at_range" CHECK (isfinite("expires_at") AND "expires_at" >= timestamptz '0001-01-01 00:00:00+00'
+      AND "expires_at" < timestamptz '10000-01-01 00:00:00+00'),
 	CONSTRAINT "assessment_result_baselines_kind_check" CHECK ("kind" IN ('assessment', 'project_test')),
 	CONSTRAINT "assessment_result_baselines_status_check" CHECK ("status" IN ('passed', 'failed')),
 	CONSTRAINT "assessment_result_baselines_score_check" CHECK ("score" IS NULL OR ("score" >= 0 AND "score" <= 100)),
@@ -28,6 +73,8 @@ CREATE TABLE "assessment_attempt_grants" (
 	"quota_floor" integer NOT NULL,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "assessment_attempt_grants_request_unique" UNIQUE("expert_id","request_id"),
+	CONSTRAINT "assessment_attempt_grants_created_at_range" CHECK (isfinite("created_at") AND "created_at" >= timestamptz '0001-01-01 00:00:00+00'
+      AND "created_at" < timestamptz '10000-01-01 00:00:00+00'),
 	CONSTRAINT "assessment_attempt_grants_quota_floor_check" CHECK (quota_floor >= 1),
 	CONSTRAINT "assessment_attempt_grants_private_fields_check" CHECK (
     (reason IS NULL AND input_hash IS NULL) OR
@@ -432,7 +479,23 @@ ALTER TABLE public.assessment_attempt_grants ENABLE ALWAYS TRIGGER assessment_at
 -- END HAND-WRITTEN ASSESSMENT RESULTS SQL
 
 ALTER TABLE "application_steps" ADD CONSTRAINT "application_steps_result_source_check" CHECK (num_nonnulls(result_attempt_id, result_baseline_id) <= 1);--> statement-breakpoint
+ALTER TABLE "expert_step_results" ADD CONSTRAINT "expert_step_results_decided_at_range" CHECK (isfinite("decided_at") AND "decided_at" >= timestamptz '0001-01-01 00:00:00+00'
+      AND "decided_at" < timestamptz '10000-01-01 00:00:00+00');--> statement-breakpoint
+ALTER TABLE "expert_step_results" ADD CONSTRAINT "expert_step_results_expires_at_range" CHECK (isfinite("expires_at") AND "expires_at" >= timestamptz '0001-01-01 00:00:00+00'
+      AND "expires_at" < timestamptz '10000-01-01 00:00:00+00');--> statement-breakpoint
 ALTER TABLE "expert_step_results" ADD CONSTRAINT "expert_step_results_source_check" CHECK (num_nonnulls(source_attempt_id, source_baseline_id) = CASE WHEN assessment_id IS NULL THEN 0 ELSE 1 END);--> statement-breakpoint
+ALTER TABLE "assessment_attempts" ADD CONSTRAINT "assessment_attempts_started_at_range" CHECK (isfinite("started_at") AND "started_at" >= timestamptz '0001-01-01 00:00:00+00'
+      AND "started_at" < timestamptz '10000-01-01 00:00:00+00');--> statement-breakpoint
+ALTER TABLE "assessment_attempts" ADD CONSTRAINT "assessment_attempts_due_at_range" CHECK (isfinite("due_at") AND "due_at" >= timestamptz '0001-01-01 00:00:00+00'
+      AND "due_at" < timestamptz '10000-01-01 00:00:00+00');--> statement-breakpoint
+ALTER TABLE "assessment_attempts" ADD CONSTRAINT "assessment_attempts_submitted_at_range" CHECK (isfinite("submitted_at") AND "submitted_at" >= timestamptz '0001-01-01 00:00:00+00'
+      AND "submitted_at" < timestamptz '10000-01-01 00:00:00+00');--> statement-breakpoint
+ALTER TABLE "assessment_attempts" ADD CONSTRAINT "assessment_attempts_graded_at_range" CHECK (isfinite("graded_at") AND "graded_at" >= timestamptz '0001-01-01 00:00:00+00'
+      AND "graded_at" < timestamptz '10000-01-01 00:00:00+00');--> statement-breakpoint
+ALTER TABLE "assessment_attempts" ADD CONSTRAINT "assessment_attempts_ended_at_range" CHECK (isfinite("ended_at") AND "ended_at" >= timestamptz '0001-01-01 00:00:00+00'
+      AND "ended_at" < timestamptz '10000-01-01 00:00:00+00');--> statement-breakpoint
+ALTER TABLE "assessment_attempts" ADD CONSTRAINT "assessment_attempts_created_at_range" CHECK (isfinite("created_at") AND "created_at" >= timestamptz '0001-01-01 00:00:00+00'
+      AND "created_at" < timestamptz '10000-01-01 00:00:00+00');--> statement-breakpoint
 ALTER TABLE "assessment_attempts" ADD CONSTRAINT "assessment_attempts_progress_check" CHECK (CASE
         WHEN status = 'in_progress' THEN
           awaiting IS NOT NULL AND awaiting IN ('expert', 'system') AND end_reason IS NULL

@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import { check, index, integer, pgTable, text, unique, uuid } from 'drizzle-orm/pg-core';
+import { assessmentTimestampRange } from './assessment-timestamps.js';
 import { assessments } from './assessments.js';
 import { createdAt, id } from './columns.js';
 import { expertProfiles } from './experts.js';
@@ -26,6 +27,7 @@ export const assessmentAttemptGrants = pgTable(
   },
   (t) => [
     unique('assessment_attempt_grants_request_unique').on(t.expertId, t.requestId),
+    assessmentTimestampRange('assessment_attempt_grants', 'created_at'),
     check('assessment_attempt_grants_quota_floor_check', sql`quota_floor >= 1`),
     check(
       'assessment_attempt_grants_private_fields_check',

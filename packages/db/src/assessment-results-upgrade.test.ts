@@ -10,8 +10,10 @@ import {
 } from './assessment-attempts.js';
 import { assessmentResults, readAssessmentResultCandidate } from './assessment-results.js';
 import { createDb } from './client.js';
+import { eraseExpertPersonalData } from './erasure.js';
 import { newId } from './ids.js';
 import { MIGRATIONS_FOLDER, runMigrations } from './migrate.js';
+import { assessmentAttempts } from './schema/assessment-attempts.js';
 import {
   makeApplication,
   makeAssessment,
@@ -22,6 +24,15 @@ import {
   rejectionOf,
 } from './testing/fixtures.js';
 import { createScratchDatabase, migrationsUpTo } from './testing/scratch.js';
+
+const rejectedDates = [
+  'infinity',
+  '-infinity',
+  '0001-12-31 23:59:59+00 BC',
+  '10000-01-01 00:00:00+00',
+];
+const firstDate = '0001-01-01T00:00:00.000000Z';
+const lastDate = '9999-12-31T23:59:59.999999Z';
 
 it('upgrades real pre-results rows and rolls the entire migration back on failure', async () => {
   const file = readdirSync(MIGRATIONS_FOLDER).find((name) =>
@@ -103,6 +114,54 @@ it('upgrades real pre-results rows and rolls the entire migration back on failur
         (${undatedVoidId}, ${unknownExpert.id}, ${assessment.id}, ${version.id}, NULL, 3,
           'voided', ${original}, NULL, NULL, NULL, NULL, NULL, ${original})
     `);
+
+    const [journalBefore] = await db.execute(
+      sql`SELECT count(*) FROM drizzle.__drizzle_migrations`,
+    );
+    for (const [table, column, id] of [
+      ['expert_step_results', 'decided_at', resultId],
+      ['expert_step_results', 'expires_at', resultId],
+      ['assessment_attempts', 'due_at', openId],
+    ] as const) {
+      const row = sql`public.${sql.identifier(table)}`;
+      const timestamp = sql.identifier(column);
+      const touch = sql.identifier(`${table}_set_updated_at`);
+      await db.execute(sql`ALTER TABLE ${row} DISABLE TRIGGER ${touch}`);
+      if (column === 'decided_at') {
+        await db.execute(sql`UPDATE ${row} SET expires_at = NULL WHERE id = ${id}`);
+      }
+      // Keep the legacy expiry-after-decision check satisfied while testing the upgrade.
+      const dates = column === 'expires_at' ? [rejectedDates[0], rejectedDates[3]] : rejectedDates;
+      for (const date of dates) {
+        await db.execute(
+          sql`UPDATE ${row} SET ${timestamp} = ${date}::timestamptz WHERE id = ${id}`,
+        );
+        await expect(runMigrations(db, { migrationsFolder: upgrade })).rejects.toThrow(
+          `${table} row ${id}: ${column}`,
+        );
+        const [unchanged] = await db.execute(sql`
+          SELECT ${timestamp} = ${date}::timestamptz AS same_value,
+                 to_regclass('public.assessment_result_baselines') IS NULL AS no_baselines,
+                 NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.assessment_attempts'::regclass
+                             AND attname = 'ended_at' AND NOT attisdropped) AS no_progress_columns
+          FROM ${row} WHERE id = ${id}
+        `);
+        expect(unchanged).toEqual({
+          same_value: true,
+          no_baselines: true,
+          no_progress_columns: true,
+        });
+        const [journalAfter] = await db.execute(
+          sql`SELECT count(*) FROM drizzle.__drizzle_migrations`,
+        );
+        expect(journalAfter).toEqual(journalBefore);
+      }
+      await db.execute(
+        sql`UPDATE ${row} SET ${timestamp} = ${column === 'expires_at' ? expiry : original}::timestamptz WHERE id = ${id}`,
+      );
+      await db.execute(sql`ALTER TABLE ${row} ENABLE TRIGGER ${touch}`);
+    }
+
     appendFileSync(join(invalid, `${tag}.sql`), '\n--> statement-breakpoint\nSELECT 1 / 0;\n');
     await expect(runMigrations(db, { migrationsFolder: invalid })).rejects.toThrow();
     const [afterFailure] = await db.execute<{ baseline: string | null; result: boolean }>(sql`
@@ -245,6 +304,13 @@ it('upgrades real pre-results rows and rolls the entire migration back on failur
     expect([...predicates]).toEqual(
       [false, true, true, false, false, false].map((reached) => ({ reached })),
     );
+    const dueDate = new Date('2026-01-01T12:00:00.123Z');
+    expect([
+      ...(await db.execute(sql`
+        SELECT ${assessmentAttemptCutoffSql(sql`${original}`)} = '2026-01-01T12:00:05.123456Z'::timestamptz AS text_ok,
+               ${assessmentAttemptCutoffSql(sql.param(dueDate, assessmentAttempts.dueAt))} = '2026-01-01T12:00:05.123Z'::timestamptz AS date_ok
+      `)),
+    ]).toEqual([{ text_ok: true, date_ok: true }]);
 
     const retry = () =>
       db.transaction((tx) => readAssessmentRetryAt(tx, unknownExpert.id, assessment.id));
@@ -266,6 +332,7 @@ it('upgrades real pre-results rows and rolls the entire migration back on failur
       SET ended_at = now() WHERE id = ${unknownId}`),
       ),
     ).toMatchObject({ constraint: 'assessment_attempts_end_time' });
+
     expect(
       await rejectionOf(
         db.execute(sql`UPDATE public.assessment_attempts
@@ -286,6 +353,89 @@ it('upgrades real pre-results rows and rolls the entire migration back on failur
       SET ended_at = NULL WHERE id = ${newIdAfterUpgrade}`),
       ),
     ).toMatchObject({ constraint: 'assessment_attempts_end_time' });
+    const insertAttempt = (date: string) =>
+      db.execute<{ id: string }>(sql`
+      INSERT INTO public.assessment_attempts
+        (id, expert_id, assessment_id, assessment_version_id, attempt_number, status, started_at, due_at)
+      VALUES (${newId()}, ${unknownExpert.id}, ${assessment.id}, ${version.id}, 5, 'in_progress',
+              ${firstDate}::timestamptz, ${date}::timestamptz)
+      RETURNING id
+    `);
+    const insertResult = (date: string) =>
+      db.execute(sql`
+      INSERT INTO public.expert_step_results (id, expert_id, kind, status, decided_at)
+      VALUES (${newId()}, ${unknownExpert.id}, 'identity', 'passed', ${date}::timestamptz)
+    `);
+    const insertBaseline = (decided: string, expires: string | null) =>
+      db.execute<{ id: string }>(sql`
+      INSERT INTO public.assessment_result_baselines
+        (id, expert_id, assessment_id, kind, status, decided_at, expires_at, updated_at)
+      VALUES (${newId()}, ${unknownExpert.id}, ${assessment.id}, 'assessment', 'passed',
+              ${decided}::timestamptz, ${expires}::timestamptz, now())
+      RETURNING id
+    `);
+    for (const date of rejectedDates) {
+      const checked = (constraint: string) => ({ code: '23514', constraint });
+      expect(await rejectionOf(insertAttempt(date))).toEqual(
+        checked('assessment_attempts_due_at_range'),
+      );
+      expect(
+        await rejectionOf(
+          db.execute(sql`UPDATE public.assessment_attempts
+        SET due_at = ${date}::timestamptz WHERE id = ${openId}`),
+        ),
+      ).toEqual(checked('assessment_attempts_due_at_range'));
+      expect(await rejectionOf(insertResult(date))).toEqual(
+        checked('expert_step_results_decided_at_range'),
+      );
+      expect(await rejectionOf(insertBaseline(date, null))).toEqual(
+        checked('assessment_result_baselines_decided_at_range'),
+      );
+      expect(
+        await rejectionOf(
+          db.execute(sql`UPDATE public.expert_step_results
+        SET decided_at = ${date}::timestamptz, expires_at = NULL WHERE id = ${resultId}`),
+        ),
+      ).toEqual(checked('expert_step_results_decided_at_range'));
+    }
+    const [edgeAttempt] = await insertAttempt(lastDate);
+    if (edgeAttempt === undefined) throw new Error('Missing boundary attempt');
+
+    expect(await readSavedAssessmentAttempts(db, unknownExpert.id, [edgeAttempt.id])).toMatchObject(
+      [{ startedAt: firstDate, dueAt: lastDate }],
+    );
+    await insertResult(firstDate);
+    expect(await rejectionOf(insertBaseline(firstDate, 'infinity'))).toMatchObject({
+      constraint: 'assessment_result_baselines_expires_at_range',
+    });
+    const [edgeBaseline] = await insertBaseline(firstDate, lastDate);
+    if (edgeBaseline === undefined) throw new Error('Missing boundary baseline');
+    await db.execute(sql`INSERT INTO public.expert_step_results
+      (id, expert_id, assessment_id, kind, status, decided_at, expires_at, source_baseline_id)
+      VALUES (${newId()}, ${unknownExpert.id}, ${assessment.id}, 'assessment', 'passed',
+              ${firstDate}::timestamptz, ${lastDate}::timestamptz, ${edgeBaseline.id})`);
+    const edgeDates = { decidedAt: new Date(firstDate), expiresAt: new Date(lastDate) };
+    expect(
+      await assessmentResults.getCurrent(db, {
+        expertIds: [unknownExpert.id],
+        asOf: new Date(firstDate),
+      }),
+    ).toMatchObject([edgeDates]);
+    expect(
+      await assessmentResults.getPassState(db, {
+        expertId: unknownExpert.id,
+        assessmentId: assessment.id,
+        stepKind: 'assessment',
+        source: { kind: 'baseline', id: edgeBaseline.id },
+        asOf: new Date(firstDate),
+      }),
+    ).toEqual({ status: 'current', ...edgeDates });
+    await db.execute(sql`UPDATE public.expert_step_results
+      SET expires_at = ${lastDate}::timestamptz WHERE expert_id = ${unknownExpert.id} AND kind = 'identity'`);
+    await db.transaction((tx) =>
+      eraseExpertPersonalData(tx, unknownExpert.id, { actorUserId: null }),
+    );
+    expect(await readSavedAssessmentAttempts(db, unknownExpert.id, [edgeAttempt.id])).toEqual([]);
   } finally {
     await db.$client.end();
     await scratch.drop();
