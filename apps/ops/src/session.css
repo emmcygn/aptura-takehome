@@ -1,4 +1,4 @@
 /* Radix mounts mobile navigation and dialogs outside the app root. */
-body:has(#root [data-private-page][hidden]) > :not(#root) {
+body[data-private-covered] > :not(#root) {
   display: none !important;
 }

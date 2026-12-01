@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ProblemText } from './auth';
 import { PageLoading } from './page-view';
 import type { PageProps } from './pages';
-import { describeProblem } from './problems';
+import { SessionFenceError, describeProblem } from './problems';
 import { safeReturnPath } from './return-path';
 import { usePrivateApi } from './router';
 import type { ApiScope } from './trpc';
@@ -16,7 +16,23 @@ type Answer = Pick<View, 'status' | 'returnUrl'>;
 type Problem = ReturnType<typeof describeProblem>;
 
 const uncertainMessage = "We don't know yet if your answer was saved";
-const uncertainWrites = new WeakMap<ApiScope, Set<string>>();
+const answerPrefix = 'aptura:expert:fake-answer:';
+
+async function answerKey(ref: string) {
+  // The provider reference is private. Persist only a digest and a random marker.
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(ref));
+  return (
+    answerPrefix +
+    new Uint8Array(digest).reduce((key, byte) => key + byte.toString(16).padStart(2, '0'), '')
+  );
+}
+
+function releaseAnswer(key: string, marker: string | null) {
+  if (marker === null) return;
+  return navigator.locks.request(key, () => {
+    if (localStorage.getItem(key) === marker) localStorage.removeItem(key);
+  });
+}
 
 const fallback = '/onboarding';
 
@@ -60,35 +76,39 @@ type State<T> =
   | { phase: 'open'; view: T; problem?: Problem }
   | { phase: 'finished'; answer: Answer; details: T };
 
-function useFakePage<T extends View>(
-  scope: ApiScope,
-  key: string,
-  read: (signal: AbortSignal) => Promise<T>,
-) {
+function useFakePage<T extends View>(key: string, read: (signal: AbortSignal) => Promise<T>) {
   const [state, setState] = useState<State<T>>({ phase: 'loading' });
   const [saving, setSaving] = useState(false);
   const active = useRef<AbortController | null>(null);
   const locked = useRef(false);
+  const storageKey = useRef<string | undefined>(undefined);
 
   const check = useCallback(
     async (attempts = 1, original?: Problem) => {
       active.current?.abort();
       const operation = new AbortController();
       active.current = operation;
-      const uncertain = uncertainWrites.get(scope)?.has(key) ?? false;
-      setState({ phase: uncertain ? 'reading-result' : 'loading' });
+      let uncertain = false;
       try {
+        const slot = await answerKey(key);
+        if (operation.signal.aborted) return;
+        storageKey.current = slot;
+        const marker = localStorage.getItem(slot);
+        uncertain = marker !== null;
+        setState({ phase: uncertain ? 'reading-result' : 'loading' });
         for (let attempt = 0; attempt < attempts; attempt++) {
           const view = await read(operation.signal);
           if (operation.signal.aborted) return;
           if (typeof view.returnUrl !== 'string') throw new Error('Invalid provider response');
           if (isResult(view.status)) {
-            uncertainWrites.get(scope)?.delete(key);
+            await releaseAnswer(slot, marker);
+            if (operation.signal.aborted) return;
             setState({ phase: 'finished', answer: view, details: view });
             return;
           }
           if (view.status !== 'pending' && view.status !== 'sent')
             throw new Error('Invalid provider status');
+          uncertain = localStorage.getItem(slot) !== null;
           if (!uncertain) {
             setState({ phase: 'open', view });
             return;
@@ -98,16 +118,23 @@ function useFakePage<T extends View>(
       } catch (error) {
         if (!operation.signal.aborted) {
           const problem = describeProblem(error, 'fake');
-          setState({ phase: uncertain ? 'uncertain' : 'error', problem });
+          setState({ phase: uncertain && !problem.unavailable ? 'uncertain' : 'error', problem });
         }
       }
     },
-    [key, read, scope],
+    [key, read],
   );
 
   useEffect(() => {
     void check();
-    return () => active.current?.abort();
+    const onStorage = (event: StorageEvent) => {
+      if (!locked.current && (event.key === null || event.key === storageKey.current)) void check();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      active.current?.abort();
+    };
   }, [check]);
 
   async function answer(send: (signal: AbortSignal) => Promise<Answer>) {
@@ -116,31 +143,59 @@ function useFakePage<T extends View>(
     setSaving(true);
     const operation = new AbortController();
     active.current = operation;
-    const records = uncertainWrites.get(scope) ?? new Set<string>();
-    uncertainWrites.set(scope, records);
-    records.add(key);
+    const slot = storageKey.current;
+    const marker = crypto.randomUUID();
+    let claimed = false;
     try {
+      if (!slot || !navigator.locks) throw new SessionFenceError('unavailable');
+      try {
+        claimed = await navigator.locks.request(slot, { signal: operation.signal }, () => {
+          operation.signal.throwIfAborted();
+          if (localStorage.getItem(slot) !== null) return false;
+          localStorage.setItem(slot, marker);
+          if (localStorage.getItem(slot) !== marker) throw new SessionFenceError('unavailable');
+          return true;
+        });
+      } catch {
+        throw new SessionFenceError('unavailable');
+      }
+      if (!claimed) {
+        await check();
+        return;
+      }
+      if (operation.signal.aborted) {
+        await releaseAnswer(slot, marker);
+        return;
+      }
       const saved = await send(operation.signal);
       if (!operation.signal.aborted) {
         if (!isResult(saved.status) || typeof saved.returnUrl !== 'string') {
           throw new Error('Unknown saved result');
         }
-        records.delete(key);
-        setState({ phase: 'finished', answer: saved, details: state.view });
+        await releaseAnswer(slot, marker);
+        if (!operation.signal.aborted)
+          setState({ phase: 'finished', answer: saved, details: state.view });
       }
     } catch (error) {
       if (operation.signal.aborted) return;
       const problem = describeProblem(error, 'fake');
-      if (
+      if (!claimed || !slot) {
+        setState({ phase: 'error', problem });
+      } else if (problem.unavailable) {
+        setState({ phase: 'error', problem });
+      } else if (
         problem.uncertain ||
-        problem.unavailable ||
         problem.reason === 'try_again' ||
         problem.reason === 'conflict'
       ) {
         await check(2, problem.retryable ? problem : undefined);
       } else {
-        records.delete(key);
-        setState({ phase: 'open', view: state.view, problem });
+        try {
+          await releaseAnswer(slot, marker);
+          if (!operation.signal.aborted) setState({ phase: 'open', view: state.view, problem });
+        } catch {
+          if (!operation.signal.aborted) setState({ phase: 'uncertain', problem });
+        }
       }
     } finally {
       locked.current = false;
@@ -175,6 +230,11 @@ function Status({
     return (
       <Card>
         <p role="status">{uncertainMessage}</p>
+        <p>
+          A pending status can mean your answer is still saving. This browser blocks another answer
+          while it checks your saved result. Another browser may still offer an answer. Only the
+          first saved answer counts.
+        </p>
         {state.problem && <ProblemText problem={state.problem} />}
         <Button onClick={() => check()}>Check status again</Button>
         <BackLink href={fallback} />
@@ -248,7 +308,7 @@ function IdentityPage({ providerRef: ref }: { providerRef: string }) {
     (signal: AbortSignal) => rpc.fakeProviders.identity.get.query({ ref }, { signal }),
     [rpc, ref],
   );
-  const { state, saving, answer, check } = useFakePage(scope, `identity:${ref}`, read);
+  const { state, saving, answer, check } = useFakePage(`identity:${ref}`, read);
   if (state.phase !== 'open') return <Status state={state} check={check} />;
   return (
     <Card>
@@ -301,9 +361,16 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
     },
     [rpc, ref],
   );
-  const { state, saving, answer, check } = useFakePage(scope, `sign:${ref}`, read);
+  const { state, saving, answer, check } = useFakePage(`sign:${ref}`, read);
   const [signatureDraft, setSignatureDraft] = useState('');
   const [invalidSignature, setInvalidSignature] = useState<string>();
+  const unavailable = state.phase === 'error' && state.problem.unavailable;
+  useEffect(() => {
+    if (unavailable) {
+      setSignatureDraft('');
+      setInvalidSignature(undefined);
+    }
+  }, [unavailable]);
   if (state.phase === 'finished') {
     return (
       <>

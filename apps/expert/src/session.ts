@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { ConnectionError, SessionFenceError, describeProblem } from './problems';
 import { SITE } from './site';
 import { createApi, createApiScope, type ApiScope } from './trpc';
 
@@ -6,7 +7,7 @@ const channelName = `aptura:${SITE}:session-change`;
 const pendingPrefix = `${channelName}:`;
 type Api = ReturnType<typeof createApi>;
 type User = NonNullable<Awaited<ReturnType<Api['auth']['me']['query']>>['user']>;
-type Account = { user: User; sessionVersion?: string };
+type Account = { user: User };
 type Status =
   | { state: 'checking' | 'changing' | 'suspended' | 'signed-out' }
   | { state: 'ready' }
@@ -19,14 +20,23 @@ type Snapshot = Status & {
 };
 type AuthIntent = { kind: 'sign-in' | 'sign-up'; email: string } | { kind: 'sign-out' };
 
-function storedChanges() {
+const requestTimeout = 30_000;
+const lockRetryDelay = 200;
+type Phase = 'start' | 'dispatched' | 'signing-out' | 'settled';
+
+function readFence() {
+  if (!navigator.locks) return undefined;
   try {
-    const pending = Object.keys(localStorage)
-      .filter((key) => key.startsWith(pendingPrefix))
-      .map((key) => key.slice(pendingPrefix.length));
-    return { stamp: localStorage.getItem(channelName), pending };
+    const stamp = localStorage.getItem(channelName);
+    // Older builds recorded separate markers with no proof of dispatch or completion.
+    const legacy = Object.keys(localStorage).some((key) => key.startsWith(pendingPrefix));
+    if (legacy) return { stamp, phase: 'legacy' as const };
+    if (stamp === null) return { stamp, phase: 'settled' as const };
+    const entry = /^([a-f0-9-]{36}):(start|dispatched|signing-out|settled)$/.exec(stamp);
+    if (entry) return { stamp, phase: entry[2] as Phase };
+    return /^[a-f0-9-]{36}$/.test(stamp) ? { stamp, phase: 'settled' as const } : undefined;
   } catch {
-    return { stamp: null, pending: [] };
+    return undefined;
   }
 }
 
@@ -47,35 +57,37 @@ function verified(reply: Awaited<ReturnType<Api['auth']['me']['query']>>): Accou
     throw new Error('Invalid account response');
   }
   if (user.role !== SITE) return undefined;
-  const sessionVersion = 'sessionVersion' in reply ? reply.sessionVersion : undefined;
-  if (sessionVersion !== undefined && (typeof sessionVersion !== 'string' || !sessionVersion)) {
-    throw new Error('Invalid session version');
-  }
-  return { user, sessionVersion };
+  return { user };
 }
 
 export function createSession() {
   const api = createApi();
   const listeners = new Set<() => void>();
-  const announced = new Set<string>();
   let channel: BroadcastChannel | undefined;
-  let broadcastStamp: string | undefined;
   let checking: AbortController | undefined;
-  let changing: string | undefined;
+  let retry: number | undefined;
+  let changing = false;
   let suspended = false;
   let intent: AuthIntent | undefined;
+  let sessionProblem: { userId: string; message: string } | undefined;
   let version = 0;
   let lifetime = new AbortController();
-  let observed = changes().stamp;
+  let observed = readFence()?.stamp;
   let snapshot: Snapshot = { state: 'checking', scope: newScope(), revision: 0 };
 
-  function changes() {
-    const stored = storedChanges();
-    const pending = new Set([...stored.pending, ...announced]);
-    return {
-      pending: pending.size > 0,
-      stamp: JSON.stringify([stored.stamp, broadcastStamp ?? null, [...pending].sort()]),
-    };
+  function record(id: string, phase: Phase) {
+    const stamp = `${id}:${phase}`;
+    try {
+      localStorage.setItem(channelName, stamp);
+      if (localStorage.getItem(channelName) !== stamp) throw new Error('Session marker not saved');
+    } catch {
+      throw new SessionFenceError('unavailable');
+    }
+    try {
+      channel?.postMessage('changed');
+    } catch {
+      // Notifications are hints. Every acceptance reads the marker under the lock.
+    }
   }
 
   function newScope() {
@@ -83,16 +95,44 @@ export function createSession() {
       () => {
         const started = version;
         function assertCurrent() {
-          if (observe()) void check();
+          const fence = readFence();
+          if (!fence || fence.stamp !== observed || fence.phase !== 'settled') {
+            if (snapshot.state === 'ready') void check();
+            throw abort();
+          }
           if (started !== version || snapshot.scope !== scope || snapshot.state !== 'ready') {
             throw abort();
           }
         }
         assertCurrent();
-        return { signal: lifetime.signal, assertCurrent };
+        const signal = lifetime.signal;
+        return {
+          signal,
+          assertCurrent,
+          async confirmCurrent() {
+            await navigator.locks.request(channelName, { mode: 'shared', signal }, assertCurrent);
+            assertCurrent();
+          },
+        };
       },
-      () => {
-        if (snapshot.scope === scope) discard({ state: 'signed-out' });
+      (failure) => {
+        if (snapshot.scope !== scope) return;
+        if (failure.status === 401 && failure.reason === 'signed_out') {
+          discard({ state: 'signed-out' });
+        } else if (
+          failure.status === 409 &&
+          (failure.reason === 'session_changed' ||
+            (String(SITE) === 'expert' && failure.reason === 'expert_erased'))
+        ) {
+          if (snapshot.account) {
+            sessionProblem = {
+              userId: snapshot.account.user.id,
+              message: describeProblem(failure).message,
+            };
+          }
+          discard({ state: 'checking' });
+          void check();
+        }
       },
     );
     return scope;
@@ -132,47 +172,78 @@ export function createSession() {
     checking = undefined;
   }
 
-  function observe() {
-    const { stamp, pending } = changes();
-    if (stamp === observed) return false;
-    observed = stamp;
-    cancelCheck();
-    discard({ state: pending ? 'changing' : 'checking' });
-    return true;
-  }
-
   async function check() {
-    observe();
-    if (changing || suspended || changes().pending || checking) return;
+    if (changing || suspended || checking) return;
+    window.clearTimeout(retry);
+    const initial = readFence();
+    if (initial?.stamp !== observed || !initial) {
+      observed = initial?.stamp;
+      discard({ state: 'checking' });
+    }
     const operation = new AbortController();
     checking = operation;
-    pause({ state: 'checking' });
+    pause({ state: initial?.phase === 'settled' ? 'checking' : 'changing' });
+    const timeout = window.setTimeout(() => operation.abort(), requestTimeout);
     try {
-      const read = () => api.auth.me.query(undefined, { signal: operation.signal });
-      const reply = navigator.locks
-        ? await navigator.locks.request(
-            channelName,
-            { mode: 'shared', signal: operation.signal },
-            read,
-          )
-        : await read();
-      const account = verified(reply);
+      if (!initial || !navigator.locks) throw new SessionFenceError('unavailable');
+      const result = await navigator.locks.request(
+        channelName,
+        { ifAvailable: true },
+        async (lock) => {
+          if (!lock) return;
+          const fence = readFence();
+          if (!fence) throw new SessionFenceError('unavailable');
+          const account = verified(
+            await api.auth.me.query(undefined, { signal: operation.signal }),
+          );
+          const current = readFence();
+          if (!current || current.stamp !== fence.stamp || current.phase !== fence.phase) {
+            throw new SessionFenceError('unavailable');
+          }
+          // A detached tab cannot dispatch after losing its lock. Once the request
+          // has been sent, only response headers or proof of revocation settle it.
+          // Sign-out cannot set a cookie, and null proves there is no session to reveal.
+          if (fence.phase === 'start' || (fence.phase === 'signing-out' && !account)) {
+            record(crypto.randomUUID(), 'settled');
+          } else if (fence.phase !== 'settled') {
+            throw new SessionFenceError('unsettled');
+          }
+          return { account, fence: readFence() };
+        },
+      );
       if (checking !== operation) return;
-      if (observe()) {
-        void check();
+      if (!result) {
+        pause({ state: 'changing' });
+        retry = window.setTimeout(() => void check(), lockRetryDelay);
         return;
+      }
+      const current = readFence();
+      if (
+        !result.fence ||
+        !current ||
+        result.fence.stamp !== current.stamp ||
+        current.phase !== 'settled'
+      ) {
+        discard({ state: 'checking' });
+        retry = window.setTimeout(() => void check(), 0);
+        return;
+      }
+      const { account } = result;
+      if (observed !== result.fence.stamp) {
+        observed = result.fence.stamp;
+        discard({ state: 'checking' });
       }
       const previous = snapshot.account;
       const notice =
         account && intent && intent.kind !== 'sign-out' && !matchesIntent(intent, account)
           ? 'A different account is signed in. Check the account name before continuing.'
-          : undefined;
+          : account && sessionProblem?.userId === account.user.id
+            ? sessionProblem.message
+            : undefined;
+      if (!account || sessionProblem?.userId !== account.user.id) sessionProblem = undefined;
       intent = undefined;
       if (!account) discard({ state: 'signed-out' });
-      else if (
-        previous?.user.id === account.user.id &&
-        previous.sessionVersion === account.sessionVersion
-      ) {
+      else if (previous?.user.id === account.user.id) {
         snapshot = { ...snapshot, state: 'ready', account, notice };
         notify();
       } else {
@@ -180,34 +251,12 @@ export function createSession() {
       }
     } catch (error) {
       if (checking === operation) {
-        if (observe()) void check();
-        else pause({ state: 'error', error });
+        pause({ state: 'error', error: operation.signal.aborted ? new ConnectionError() : error });
       }
     } finally {
+      window.clearTimeout(timeout);
       if (checking === operation) checking = undefined;
     }
-  }
-
-  function publish(phase: 'start' | 'finish', id: string) {
-    try {
-      if (phase === 'start') localStorage.setItem(pendingPrefix + id, 'pending');
-      else {
-        try {
-          localStorage.setItem(channelName, id);
-        } finally {
-          localStorage.removeItem(pendingPrefix + id);
-        }
-      }
-    } catch {
-      // Channel delivery covers browsers that deny storage access.
-    }
-    if (phase === 'start') announced.add(id);
-    else {
-      announced.delete(id);
-      broadcastStamp = id;
-    }
-    channel?.postMessage({ phase, id });
-    observe();
   }
 
   function matchesIntent(expected: AuthIntent, account?: Account) {
@@ -216,39 +265,81 @@ export function createSession() {
       : account?.user.email.toLowerCase() === expected.email.toLowerCase();
   }
 
-  async function change(expected: AuthIntent, action: () => Promise<boolean>) {
-    observe();
-    if (changing || checking || suspended || changes().pending) return;
-    const id = crypto.randomUUID();
-    changing = id;
+  async function change(
+    expected: AuthIntent,
+    action: (client: Api, signal: AbortSignal) => Promise<boolean>,
+  ) {
+    if (changing || checking || suspended) return;
+    const fence = readFence();
+    if (!fence || fence.stamp !== observed || fence.phase !== 'settled') {
+      await check();
+      throw new SessionFenceError('unavailable');
+    }
+    const hadAccount = Boolean(snapshot.account);
+    changing = true;
+    sessionProblem = undefined;
     intent = expected;
-    publish('start', id);
-
+    discard({ state: 'changing' });
+    const operation = new AbortController();
+    const timeout = window.setTimeout(() => operation.abort(), requestTimeout);
     let failure: { error: unknown } | undefined;
-    const perform = async () => {
-      if (!(await action())) throw new Error('Invalid authentication response');
-    };
     try {
-      if (navigator.locks) await navigator.locks.request(channelName, perform);
-      else await perform();
+      await navigator.locks.request(channelName, { ifAvailable: true }, async (lock) => {
+        const current = readFence();
+        if (!lock || !current || current.phase !== 'settled' || current.stamp !== fence.stamp) {
+          throw new SessionFenceError('unavailable');
+        }
+        const id = crypto.randomUUID();
+        record(id, 'start');
+        const writer = createApi(undefined, undefined, {
+          beforeFetch() {
+            operation.signal.throwIfAborted();
+            record(id, expected.kind === 'sign-out' ? 'signing-out' : 'dispatched');
+          },
+          onHeaders(response) {
+            // Final headers settle any cookie change. A gateway can send its own
+            // response while an origin write can still revoke the previous session.
+            const requestId = response.headers.get('x-request-id') ?? '';
+            const fromApi = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(requestId);
+            if ((hadAccount || expected.kind === 'sign-out') && !fromApi) return;
+            record(id, 'settled');
+          },
+        });
+        if (!(await action(writer, operation.signal))) {
+          throw new Error('Invalid authentication response');
+        }
+      });
     } catch (error) {
       failure = { error };
     } finally {
-      changing = undefined;
-      publish('finish', id);
+      window.clearTimeout(timeout);
+      changing = false;
       await check();
+      if (
+        snapshot.state === 'error' &&
+        snapshot.error instanceof SessionFenceError &&
+        snapshot.error.kind === 'unsettled' &&
+        failure?.error instanceof Error &&
+        failure.error.cause instanceof ConnectionError
+      ) {
+        pause({ state: 'error', error: new SessionFenceError('lost') });
+      }
     }
 
-    const verified = snapshot.state === 'ready' || snapshot.state === 'signed-out';
-    if (verified && matchesIntent(expected, snapshot.account)) return;
+    const settled = snapshot.state === 'ready' || snapshot.state === 'signed-out';
+    if (settled && matchesIntent(expected, snapshot.account)) return;
     if (failure) throw failure.error;
-    if (verified) throw new Error('Authentication result did not match the verified session');
+    if (settled) throw new Error('Authentication result did not match the verified session');
   }
 
   return {
     getSnapshot: () => snapshot,
     canReveal(revision: number) {
-      if (observe()) queueMicrotask(() => void check());
+      const fence = readFence();
+      if (!fence || fence.stamp !== observed || fence.phase !== 'settled') {
+        queueMicrotask(() => void check());
+        return false;
+      }
       return snapshot.state === 'ready' && snapshot.revision === revision;
     },
     subscribe(notify: () => void) {
@@ -266,6 +357,7 @@ export function createSession() {
       };
       const onHide = () => {
         suspended = true;
+        window.clearTimeout(retry);
         cancelCheck();
         pause({ state: 'suspended' });
       };
@@ -273,13 +365,17 @@ export function createSession() {
         if (document.visibilityState === 'hidden') onHide();
         else onReturn();
       };
+      const onChange = () => {
+        const fence = readFence();
+        if (!fence || fence.stamp !== observed || fence.phase !== 'settled') void check();
+      };
       const onStorage = (event: StorageEvent) => {
         if (
           event.key === null ||
           event.key === channelName ||
           event.key.startsWith(pendingPrefix)
         ) {
-          if (observe()) void check();
+          onChange();
         }
       };
       const onRestore = (event: PageTransitionEvent) => {
@@ -288,33 +384,13 @@ export function createSession() {
           onReturn();
         }
       };
-      if (typeof window.BroadcastChannel === 'function') {
-        channel = new window.BroadcastChannel(channelName);
-        channel.addEventListener('message', (event: MessageEvent<unknown>) => {
-          const message = event.data;
-          if (message === 'probe') {
-            if (changing) channel?.postMessage({ phase: 'start', id: changing });
-            return;
-          }
-          if (
-            typeof message !== 'object' ||
-            message === null ||
-            !('phase' in message) ||
-            !('id' in message) ||
-            typeof message.id !== 'string' ||
-            !/^[a-f0-9-]{36}$/.test(message.id)
-          ) {
-            return;
-          }
-          if (message.phase === 'start') announced.add(message.id);
-          else if (message.phase === 'finish') {
-            announced.delete(message.id);
-            broadcastStamp = message.id;
-          } else return;
-          if (observe()) void check();
-        });
-        if (changing) channel.postMessage({ phase: 'start', id: changing });
-        else channel.postMessage('probe');
+      try {
+        if (typeof window.BroadcastChannel === 'function') {
+          channel = new window.BroadcastChannel(channelName);
+          channel.addEventListener('message', onChange);
+        }
+      } catch {
+        // Storage events and lock acquisition also observe changes.
       }
       window.addEventListener('focus', onReturn);
       window.addEventListener('storage', onStorage);
@@ -323,7 +399,12 @@ export function createSession() {
       window.addEventListener('popstate', onReturn);
       document.addEventListener('visibilitychange', onVisibility);
       const poll = window.setInterval(() => {
-        if (document.visibilityState !== 'hidden' && snapshot.state === 'ready') void check();
+        if (
+          document.visibilityState !== 'hidden' &&
+          (snapshot.state === 'ready' || readFence()?.phase === 'signing-out')
+        ) {
+          void check();
+        }
       }, 60_000);
       if (document.visibilityState === 'hidden') onHide();
       else onReturn();
@@ -343,19 +424,22 @@ export function createSession() {
     signIn(input: Parameters<Api['auth']['signIn']['mutate']>[0]) {
       return change(
         { kind: 'sign-in', email: input.email },
-        async () => (await api.auth.signIn.mutate(input)).user?.role === SITE,
+        async (client, signal) =>
+          (await client.auth.signIn.mutate(input, { signal })).user?.role === SITE,
       );
     },
     signUp(input: Parameters<Api['auth']['signUp']['mutate']>[0]) {
       return change(
         { kind: 'sign-up', email: input.email },
-        async () => (await api.auth.signUp.mutate(input)).user?.role === SITE,
+        async (client, signal) =>
+          (await client.auth.signUp.mutate(input, { signal })).user?.role === SITE,
       );
     },
     signOut() {
       return change(
         { kind: 'sign-out' },
-        async () => (await api.auth.signOut.mutate()).ok === true,
+        async (client, signal) =>
+          (await client.auth.signOut.mutate(undefined, { signal })).ok === true,
       );
     },
   };

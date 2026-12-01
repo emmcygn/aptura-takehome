@@ -3,6 +3,12 @@ import { SITE } from './site';
 
 export class ConnectionError extends Error {}
 
+export class SessionFenceError extends Error {
+  constructor(readonly kind: 'unavailable' | 'unsettled' | 'lost') {
+    super('Session could not be verified');
+  }
+}
+
 function field(value: unknown, key: string): unknown {
   return typeof value === 'object' && value !== null && Object.hasOwn(value, key)
     ? Reflect.get(value, key)
@@ -78,6 +84,8 @@ const messages: Readonly<Partial<Record<string, string>>> = {
   record_locked: 'This record can no longer be changed.',
   precondition_failed: 'Complete the previous steps and try again.',
   bad_request: 'Check your information and try again.',
+  session_changed: 'Your session changed. Check your session before continuing.',
+  expert_erased: 'Your personal data has been erased. This action is unavailable.',
   signed_out: 'Your session has ended. Please sign in again.',
   wrong_role: 'This action is unavailable for your account.',
   not_found: 'This page is unavailable.',
@@ -108,7 +116,14 @@ export function describeProblem(error: unknown, context: ProblemContext = 'page'
   const offline = cause instanceof ConnectionError;
   const timing = retryTiming(failure?.retryAfter);
   let message = 'Something went wrong. Please try again.';
-  if (offline) {
+  if (cause instanceof SessionFenceError) {
+    message =
+      cause.kind === 'unavailable'
+        ? 'This browser could not coordinate your session. Allow site storage and try again in a supported browser.'
+        : cause.kind === 'lost'
+          ? 'We could not connect. Check your connection and try again.'
+          : 'An earlier sign-in or sign-out could still affect your session. We cannot safely show your account.';
+  } else if (offline) {
     message = 'We could not connect. Check your connection and try again.';
   } else if (status === 503) {
     message = timing

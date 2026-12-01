@@ -1,45 +1,26 @@
+import { webcrypto } from 'node:crypto';
 import '@testing-library/jest-dom/vitest';
 import { cleanup } from '@testing-library/react';
 import { afterEach, beforeEach, vi } from 'vitest';
+import { wireReply, type Reply } from './wire';
+
+export { account, requestId, wireReply, type Reply } from './wire';
 
 beforeEach(() => {
   vi.stubGlobal('scrollTo', () => undefined);
+  localStorage.clear();
+  vi.stubGlobal('BroadcastChannel', undefined);
+  vi.stubGlobal('crypto', webcrypto);
+  installLocks();
 });
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
+  Reflect.deleteProperty(navigator, 'locks');
+  localStorage.clear();
   vi.unstubAllGlobals();
 });
-
-export const account = {
-  id: 'expert-1',
-  role: 'expert',
-  fullName: 'Alex Example',
-  email: 'alex@example.test',
-} as const;
-
-export type Reply = {
-  data?: unknown;
-  reason?: string;
-  code?: string;
-  status?: number;
-  retryAfter?: string;
-  fields?: Record<string, string[]>;
-  plainError?: boolean;
-};
-
-const errors: Record<number, readonly [number, string]> = {
-  400: [-32600, 'BAD_REQUEST'],
-  401: [-32001, 'UNAUTHORIZED'],
-  403: [-32003, 'FORBIDDEN'],
-  404: [-32004, 'NOT_FOUND'],
-  409: [-32009, 'CONFLICT'],
-  410: [-32010, 'GONE'],
-  413: [-32013, 'PAYLOAD_TOO_LARGE'],
-  429: [-32029, 'TOO_MANY_REQUESTS'],
-  500: [-32603, 'INTERNAL_SERVER_ERROR'],
-  503: [-32603, 'SERVICE_UNAVAILABLE'],
-};
 
 export function network(respond: (path: string, input: unknown) => Reply | Promise<Reply>) {
   const fetch = vi.fn(async (resource: RequestInfo | URL, init?: RequestInit) => {
@@ -56,45 +37,94 @@ export function network(respond: (path: string, input: unknown) => Reply | Promi
     const path = url.pathname.slice('/api/trpc/'.length);
     const raw = init.body ?? url.searchParams.get('input');
     const input: unknown = typeof raw === 'string' ? JSON.parse(raw) : undefined;
-    const reply = await respond(path, input);
-    const status = reply.status ?? 200;
-    const [numeric, code] = errors[status] ?? [-32603, 'INTERNAL_SERVER_ERROR'];
-    const headers = {
-      'content-type': 'application/json',
-      'x-request-id': 'request-123',
-      ...(reply.retryAfter ? { 'retry-after': reply.retryAfter } : {}),
-    };
-    return new Response(
-      JSON.stringify(
-        reply.reason
-          ? reply.plainError
-            ? {
-                error: {
-                  reason: reply.reason,
-                  message: 'Private diagnostics',
-                  requestId: 'request-123',
-                },
-              }
-            : {
-                error: {
-                  code: numeric,
-                  message: 'Private diagnostics must stay hidden',
-                  data: {
-                    code: reply.code ?? code,
-                    reason: reply.reason,
-                    requestId: 'request-123',
-                    httpStatus: status,
-                    ...(reply.reason === 'invalid_input' && reply.fields
-                      ? { fieldErrors: reply.fields }
-                      : {}),
-                  },
-                },
-              }
-          : { result: { data: reply.data } },
-      ),
-      { status, headers },
-    );
+    return wireReply(path, await respond(path, input));
   });
   vi.stubGlobal('fetch', fetch);
   return fetch;
+}
+
+export function installLocks(enabled = true) {
+  const queues = new Map<string, { mode: LockMode; run: () => void }[]>();
+  const held = new Map<string, LockMode[]>();
+
+  function drain(name: string) {
+    const queue = queues.get(name);
+    const active = held.get(name) ?? [];
+    held.set(name, active);
+    while (queue?.length) {
+      const next = queue[0];
+      if (!next) return;
+      if (active.includes('exclusive') || (active.length && next.mode === 'exclusive')) return;
+      queue.shift();
+      next.run();
+    }
+  }
+
+  function request<T>(
+    name: string,
+    options: LockOptions | ((lock: Lock | null) => T | Promise<T>),
+    callback?: (lock: Lock | null) => T | Promise<T>,
+  ): Promise<T> {
+    const settings = typeof options === 'function' ? {} : options;
+    const action = typeof options === 'function' ? options : callback;
+    if (!action) throw new Error('Missing lock callback');
+    const mode = settings.mode ?? 'exclusive';
+    return new Promise<T>((resolve, reject) => {
+      const queue = queues.get(name) ?? [];
+      queues.set(name, queue);
+      const entry = {
+        mode,
+        run() {
+          settings.signal?.removeEventListener('abort', abort);
+          const active = held.get(name);
+          if (!active) throw new Error('Missing active lock queue');
+          active.push(mode);
+          const release = () => {
+            active.splice(active.indexOf(mode), 1);
+            drain(name);
+          };
+          void Promise.resolve()
+            .then(() => action({ name, mode }))
+            .then(
+              (value) => {
+                release();
+                resolve(value);
+              },
+              (error: unknown) => {
+                release();
+                reject(error);
+              },
+            );
+        },
+      };
+      function abort() {
+        const index = queue.indexOf(entry);
+        if (index >= 0) queue.splice(index, 1);
+        reject(settings.signal?.reason);
+        drain(name);
+      }
+      if (settings.signal?.aborted) {
+        abort();
+        return;
+      }
+      settings.signal?.addEventListener('abort', abort, { once: true });
+      const active = held.get(name) ?? [];
+      if (
+        settings.ifAvailable &&
+        (queue.length || active.includes('exclusive') || (active.length && mode === 'exclusive'))
+      ) {
+        void Promise.resolve()
+          .then(() => action(null))
+          .then(resolve, reject);
+      } else {
+        queue.push(entry);
+        drain(name);
+      }
+    });
+  }
+
+  Object.defineProperty(navigator, 'locks', {
+    configurable: true,
+    value: enabled ? { request } : undefined,
+  });
 }

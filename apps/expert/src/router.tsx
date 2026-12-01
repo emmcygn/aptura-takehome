@@ -168,16 +168,48 @@ function SignedInLayout() {
     accountId: string;
     problem: ReturnType<typeof describeProblem>;
   }>();
+  const revealedRevision = useRef<number | undefined>(undefined);
+  const lastFocus = useRef<{ element: HTMLElement; revision: number } | undefined>(undefined);
   useLayoutEffect(() => {
-    // Apply the cover during pagehide, before the browser can freeze this DOM.
-    // React will reveal a verified account on its next commit.
     return session.subscribe(() => {
+      const next = session.getSnapshot();
+      if (next.state === 'ready') return;
+      const element = document.activeElement;
+      if (
+        revealedRevision.current !== undefined &&
+        element instanceof HTMLElement &&
+        (gate.current?.contains(element) ||
+          element.closest('[role="dialog"], [role="alertdialog"], [role="menu"]'))
+      ) {
+        lastFocus.current = { element, revision: revealedRevision.current };
+      }
+      revealedRevision.current = undefined;
+      document.body.setAttribute('data-private-covered', '');
       if (gate.current) {
         gate.current.hidden = true;
         gate.current.setAttribute('inert', '');
       }
     });
   }, [session]);
+  useLayoutEffect(() => () => document.body.removeAttribute('data-private-covered'), []);
+  useLayoutEffect(() => {
+    if (status.state === 'signed-out') {
+      lastFocus.current = undefined;
+      document.body.removeAttribute('data-private-covered');
+    }
+    if (status.state !== 'ready' || !session.canReveal(status.revision)) return;
+    document.body.removeAttribute('data-private-covered');
+    revealedRevision.current = status.revision;
+    const previous = lastFocus.current;
+    lastFocus.current = undefined;
+    if (
+      previous?.revision === status.revision &&
+      previous.element.isConnected &&
+      !previous.element.closest('[hidden], [inert]')
+    ) {
+      previous.element.focus({ preventScroll: true });
+    }
+  }, [session, status]);
 
   const canonical = contractedSearch(href);
   if (canonical !== href) return <Replace to={canonical} />;

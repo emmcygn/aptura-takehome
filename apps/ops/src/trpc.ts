@@ -25,9 +25,17 @@ export function combineSignals(first?: AbortSignal | null, second?: AbortSignal 
   return { signal: controller.signal, cleanup };
 }
 
-type Authorize = () => { signal: AbortSignal; assertCurrent: () => void };
+type Authorize = () => {
+  signal: AbortSignal;
+  assertCurrent: () => void;
+  confirmCurrent: () => Promise<void>;
+};
 
-export function createApi(authorize?: Authorize, onExpired?: () => void) {
+export function createApi(
+  authorize?: Authorize,
+  onProblem?: (failure: HttpFailure) => void,
+  authWrite?: { beforeFetch: () => void; onHeaders: (response: Response) => void },
+) {
   return createTRPCClient<AppRouter>({
     links: [
       httpLink<AppRouter>({
@@ -41,7 +49,9 @@ export function createApi(authorize?: Authorize, onExpired?: () => void) {
             request?.assertCurrent();
           };
           try {
+            if (request) await request.confirmCurrent();
             assertCurrent();
+            authWrite?.beforeFetch();
             let response: Response;
             try {
               response = await fetch(url, {
@@ -55,11 +65,13 @@ export function createApi(authorize?: Authorize, onExpired?: () => void) {
               assertCurrent();
               throw new ConnectionError();
             }
+            authWrite?.onHeaders(response);
             const body: unknown = await response.json().catch(() => undefined);
+            if (request) await request.confirmCurrent();
             assertCurrent();
             if (!response.ok || !hasResult(body)) {
               const failure = new HttpFailure(response, body);
-              if (failure.status === 401 && failure.reason === 'signed_out') onExpired?.();
+              onProblem?.(failure);
               throw failure;
             }
             return new (class extends Response {
@@ -77,7 +89,7 @@ export function createApi(authorize?: Authorize, onExpired?: () => void) {
   });
 }
 
-export function createApiScope(authorize: Authorize, onExpired: () => void) {
+export function createApiScope(authorize: Authorize, onProblem: (failure: HttpFailure) => void) {
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: {
@@ -90,7 +102,7 @@ export function createApiScope(authorize: Authorize, onExpired: () => void) {
       mutations: { retry: false },
     },
   });
-  const rpc = createApi(authorize, onExpired);
+  const rpc = createApi(authorize, onProblem);
   return {
     rpc,
     queryClient,
@@ -103,6 +115,7 @@ export function createApiScope(authorize: Authorize, onExpired: () => void) {
         queryFn: async ({ signal }) => {
           const request = authorize();
           const data = await read(rpc, signal);
+          await request.confirmCurrent();
           request.assertCurrent();
           signal.throwIfAborted();
           return data;

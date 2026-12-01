@@ -54,7 +54,7 @@ export function DropdownMenu({ trigger, items, heading, align = 'end' }: Dropdow
           align={align}
           sideOffset={4}
           collisionPadding={8}
-          className="z-50 max-h-(--radix-dropdown-menu-content-available-height) min-w-44 overflow-y-auto rounded-md border border-line bg-canvas p-1 text-ui text-ink shadow-lg"
+          className="z-50 max-h-(--radix-dropdown-menu-content-available-height) max-w-(--radix-dropdown-menu-content-available-width) min-w-[min(11rem,var(--radix-dropdown-menu-content-available-width))] overflow-y-auto wrap-anywhere rounded-md border border-line bg-canvas p-1 text-ui text-ink shadow-lg"
           onCloseAutoFocus={() => {
             const action = chosen.current;
             chosen.current = null;
