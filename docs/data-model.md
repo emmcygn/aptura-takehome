@@ -1163,6 +1163,27 @@ residual risk is described in
 | `freeze_used_job_step()`                                      | `job_steps`                                                                               | `BEFORE UPDATE` when `kind` or `assessment_id` changes: raises `23001` if any `application_steps` row uses the step.                                                                                                                                                                                                                                                      | Passed steps must keep meaning what they meant.                                             |
 | `touch_status_changed_at()`                                   | `applications`, `application_steps`                                                       | `BEFORE UPDATE` when `status` changes and the writer left `status_changed_at` alone: sets it to `clock_timestamp()`. `now()` is the start of the transaction, so an older transaction that commits last would move the clock back.                                                                                                                                        | Every queue sorts by it; one forgetful writer would misorder all of them.                   |
 
+Assessment delivery adds these guards. Most raise `23001` with the constraint in brackets.
+Their triggers are `ENABLE ALWAYS` unless noted:
+
+- `check_assessment_attempt_child_owner()`: delivery, receipts, decisions and actions must
+  name the attempt's own expert (`23514`, `assessment_attempt_child_owner`). These are
+  ordinary triggers. It takes no lock, because an attempt's expert cannot change.
+- `preserve_assessment_history()`: receipts, decisions and actions cannot be changed,
+  deleted or truncated. Private columns can only be cleared (`assessment_history_frozen`).
+- `preserve_assessment_time_limit()`: a delivery row keeps its attempt, expert and original
+  limit, and cannot be deleted or truncated (`assessment_original_time_limit_frozen`).
+- `check_assessment_adjustment_change()`: extra time goes from requested to approved or
+  declined, and from approved to replaced or withdrawn. A saved decision never changes.
+  Deciding needs a request ID and hash, and only a withdrawal has a withdrawal hash
+  (`assessment_adjustment_frozen`).
+- `check_assessment_adjustment_insert()`: inserted extra time follows the same rules for
+  request IDs and hashes (`23514`, `assessment_adjustment_incomplete`).
+- `check_assessment_adjustment_removal()`: extra time can only be deleted once its expert's
+  `anonymized_at` is set, and never truncated (`assessment_adjustment_frozen`). It takes no
+  lock, because `anonymized_at` never changes once it is set. `users_guard_erasure`
+  enforces that, but it is not `ENABLE ALWAYS`, so it does not run in replica mode.
+
 Every function has a fixed `search_path` of `pg_catalog, pg_temp` and names tables with
 their schema, so a caller's `search_path` or temporary tables cannot redirect it. A test
 checks every function in `public`; add
@@ -1183,11 +1204,15 @@ checks every function in `public`; add
    `contract_templates` → `contract_template_versions` → `job_steps` →
    `expert_profiles` → `applications` → `application_steps` → `offers` →
    `contracts` → `files` → `upload_objects` and `expert_cv_attachments` → `notes` →
-   `assessment_attempts` → `assessment_attempt_grants` → `assessment_result_baselines` →
+   `assessment_attempts` → `assessment_attempt_delivery` → `assessment_start_receipts` →
+   `assessment_decisions` → `assessment_attempt_actions` → `assessment_adjustments` →
+   `assessment_attempt_grants` → `assessment_result_baselines` →
    `expert_step_results` → `identity_verifications` → `integrity_signals` →
    `project_assignments` → `sessions` → `fake_operations` → `fake_provider_states` →
-   `fake_pdf_artifacts` → `events` → `notifications`. Erasure locks shared integrity signals
-   by ID and records `user.erased` after the CV, fake-provider retirement and module scrub writes.
+   `fake_pdf_artifacts` → `events` → `notifications` → `assessment_recovery_progress`.
+   Attempt recovery moves its saved position last, just before the `recovery_leases` fence.
+   Erasure locks shared integrity signals by ID and records `user.erased` after the CV,
+   fake-provider retirement and module scrub writes.
 
    During erasure, the advice to take shared parent locks before writing children
    applies to `beforeErase`. Before its first write, plan and lock every non-null
@@ -1205,6 +1230,12 @@ checks every function in `public`; add
    taken by FKs or triggers. This includes unchanged FKs rechecked when a row is
    updated again, even on repeat erasure. Do that work in `beforeErase` or in a
    separate transaction, such as a queued job.
+
+Before any new assessment write that saves an ops request ID is turned on, all such writes
+must take one transaction-level advisory lock on the ops user and that ID.
+`grantAssessmentAttempt` does not take it yet, so add it there first. The lock comes before
+every other lock, including user locks, and before the check for an earlier use of the ID.
+No unique index covers every table that saves these IDs. Each transaction takes only one lock.
 
 Grant and limited Start serialize on the expert's `FOR NO KEY UPDATE` lock.
 Grant takes `FOR SHARE` on the active ops actor in ascending user-ID order so the
@@ -1366,7 +1397,11 @@ lock, so it throws. The function performs these steps in one transaction.
 12. `fake_provider_states` deletes provider data and fences unfiled PDF reservations. Its
     operation records remain opaque, and filed PDFs follow the hold and tombstone rules.
 13. Registered `run` hooks scrub module rows and queue cleanup with the supplied
-    transaction. They run for every erasure, including signed-contract releases.
+    transaction. They run for every erasure, including signed-contract releases. The
+    assessments module has no hook yet, so no code may write to its delivery tables until one
+    is added. That hook must clear its hashes, reasons, marks, feedback and notes, delete extra
+    time, and queue a job for each unfinished attempt. That job ends the attempt in a later
+    transaction, because updating it again here could lock shared rows too late.
 14. `events` appends one `user.erased` event on the first erasure. Retries and later hold
     releases keep the original event.
 15. `notifications` deletes the expert's notifications. The erasure entry point flushes
@@ -1435,6 +1470,11 @@ still works. Tables covered:
 | `offers` (through the application)  | a `message`                                                                                                                                                           |
 | `project_assignments`               | a `role_title` or `removal_note`                                                                                                                                      |
 | `notifications` (recipient)         | any insert, so **leave erased recipients out of a fan-out**: one of them fails the whole statement; changes to recipient, content or `last_error`                     |
+
+`refuse_personal_data_after_erasure()` also refuses any insert into
+`assessment_attempt_delivery`, `assessment_start_receipts`, `assessment_decisions`,
+`assessment_attempt_actions` and `assessment_adjustments`. It refuses a new
+`last_save_hash` on a delivery row, and any update to extra time.
 
 Not covered: `events` (see its payload rule); free text about an expert that has no link to
 them, such as a notification to ops that names them; feature-team tables, which need their
@@ -1842,8 +1882,8 @@ worker and migration task share the master-derived credentials and retain owner 
    image, and reusing the `api` family would create a revision that CDK does not know about.
 4. Run it once (`aws ecs run-task`) in the private subnets with the API's security group and
    the command `["node", "migrate.js"]`. Wait for it to stop.
-5. **Continue only if the container's exit code is 0.** If it is not, stop here: the old version is
-   still running. Files that were already applied stay applied; the one that failed is rolled
+5. **Continue only if the container's exit code is 0.** If it is not, stop here and keep the API
+   and worker stopped. Files that were already applied stay applied; the one that failed is rolled
    back, unless it is marked `aptura:no-transaction`. The task reports a fixed failure diagnostic.
 6. Deploy the services stack with the new `imageTag`.
 
@@ -1998,7 +2038,8 @@ app update. If any step fails, keep the pause in place through recovery and depl
    For an interrupted concurrent index build, confirm it has stopped and follow
    the invalid-index recovery instructions before retrying. For a pay migration failure,
    complete the rollback checks below before retrying. Keep the full pause in place.
-5. Verify all seven upgrade journal entries, including pay, and both validated FKs.
+5. Verify that every migration in the journal was applied, including pay, and that both FKs
+   are validated.
    Apply the grants below after the last migration and before any writer restarts.
    Keep legacy deletion jobs and consumers paused while auditing previously marked files.
 
@@ -2094,12 +2135,12 @@ The schema does not create roles (they are cluster-wide and belong to the infras
 code), but its guarantees assume this split. Until it exists, the application is the table
 owner and could switch its own guard rails off with DDL.
 
-| Role              | Used by                                                 | Rights                                                                                                                                                                              |
-| ----------------- | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `aptura_owner`    | `pnpm db:migrate` in the deploy pipeline only           | owns every object; member of `rds_superuser` only if also responsible for the one-off `CREATE EXTENSION`                                                                            |
-| `aptura_app`      | API and workers                                         | `SELECT, INSERT, UPDATE, DELETE` on tables, no DDL; on `events` only `SELECT, INSERT`; on `users` no `UPDATE` of `anonymized_at`. Not a member of `aptura_owner` or `aptura_eraser` |
-| `aptura_eraser`   | only the connection that runs `eraseExpertPersonalData` | as `aptura_app`, plus `UPDATE` on all of `users` and `EXECUTE` on `clear_signed_contract_personal_data`                                                                             |
-| `aptura_readonly` | analysts, support tooling                               | `SELECT`; consider column grants that leave out the **High** columns in the PII map                                                                                                 |
+| Role              | Used by                                                 | Rights                                                                                                                                                                                                      |
+| ----------------- | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `aptura_owner`    | `pnpm db:migrate` in the deploy pipeline only           | owns every object; member of `rds_superuser` only if also responsible for the one-off `CREATE EXTENSION`                                                                                                    |
+| `aptura_app`      | API and workers                                         | `SELECT, INSERT, UPDATE, DELETE` on tables except as limited below, no DDL; on `events` only `SELECT, INSERT`; on `users` no `UPDATE` of `anonymized_at`. Not a member of `aptura_owner` or `aptura_eraser` |
+| `aptura_eraser`   | only the connection that runs `eraseExpertPersonalData` | as `aptura_app`, plus the extra rights below (such as `DELETE` on `assessment_adjustments`), `UPDATE` on all of `users` and `EXECUTE` on `clear_signed_contract_personal_data`                              |
+| `aptura_readonly` | analysts, support tooling                               | `SELECT`; consider column grants that leave out the **High** columns in the PII map                                                                                                                         |
 
 ```sql
 -- Run as aptura_owner after the last migration, before restarting any writer.
@@ -2114,6 +2155,15 @@ REVOKE UPDATE, DELETE, TRUNCATE ON assessment_result_baselines FROM aptura_app, 
 GRANT UPDATE (id) ON assessment_result_baselines TO aptura_app;
 REVOKE UPDATE, DELETE, TRUNCATE ON assessment_attempt_grants FROM aptura_app, aptura_eraser;
 GRANT UPDATE (reason, input_hash) ON assessment_attempt_grants TO aptura_eraser;
+-- Assessment history is append-only. Only erasure may clear its private columns.
+REVOKE UPDATE, DELETE, TRUNCATE ON assessment_start_receipts, assessment_decisions, assessment_attempt_actions FROM aptura_app, aptura_eraser;
+GRANT UPDATE (input_hash) ON assessment_start_receipts TO aptura_eraser;
+GRANT UPDATE (marks, feedback, internal_note, reason, input_hash) ON assessment_decisions TO aptura_eraser;
+GRANT UPDATE (reason, input_hash) ON assessment_attempt_actions TO aptura_eraser;
+REVOKE DELETE, TRUNCATE ON assessment_attempt_delivery FROM aptura_app, aptura_eraser;
+-- The app decides extra time. Only erasure deletes it.
+REVOKE DELETE, TRUNCATE ON assessment_adjustments FROM aptura_app;
+REVOKE TRUNCATE ON assessment_adjustments FROM aptura_eraser;
 
 REVOKE DELETE, TRUNCATE ON upload_objects FROM aptura_app, aptura_eraser;
 -- The app may change accounts but not mark one as erased. It needs UPDATE on at
