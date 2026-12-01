@@ -1071,10 +1071,12 @@ checks every function in `public`; add
    `users` → `projects` → `jobs` → `assessments` → `assessment_versions` →
    `contract_templates` → `contract_template_versions` → `job_steps` →
    `expert_profiles` → `applications` → `application_steps` → `offers` →
-   `contracts` → `files` → `notes` → `assessment_attempts` → `assessment_attempt_grants` → `assessment_result_baselines` → `expert_step_results` →
-   `identity_verifications` → `events` → `integrity_signals` → `project_assignments` →
-   `sessions` → `fake_operations` → `fake_provider_states` → `fake_pdf_artifacts` → `notifications`. Erasure already locks any shared integrity
-   signal rows by ID and inserts its new event after the other writes.
+   `contracts` → `files` → `upload_objects` and `expert_cv_attachments` → `notes` →
+   `assessment_attempts` → `assessment_attempt_grants` → `assessment_result_baselines` →
+   `expert_step_results` → `identity_verifications` → `integrity_signals` →
+   `project_assignments` → `sessions` → `fake_operations` → `fake_provider_states` →
+   `fake_pdf_artifacts` → `events` → `notifications`. Erasure locks shared integrity signals
+   by ID and records the event after the CV and fake-provider retirement writes.
 
 Grant and limited Start serialize on the expert's `FOR NO KEY UPDATE` lock.
 Grant takes `FOR SHARE` on the active ops actor in ascending user-ID order so the
@@ -1211,15 +1213,19 @@ lock, so it throws. The function performs these steps in one transaction.
 9. `integrity_signals` clears evidence and resolution notes when either expert matches.
 10. `project_assignments` clears `removal_note` and `role_title`.
 11. `sessions` deletes the expert's sessions.
-12. `events` appends one `user.erased` event. Prior payloads remain immutable.
-13. `notifications` deletes the expert's notifications.
+12. `fake_provider_states` deletes provider data and fences unfiled PDF reservations. Its
+    operation records remain opaque, and filed PDFs follow the hold and tombstone rules.
+13. `events` appends one `user.erased` event on the first erasure. Retries and later hold
+    releases keep the original event.
+14. `notifications` deletes the expert's notifications.
 
 A feature team whose tables hold personal data erases it in the same transaction after
 calling the function. Plan any additional user locks as part of the initial ordered set.
 Recordings and other large objects are covered by the file retirement step. Fake provider
 state is deleted in the same transaction, and unfiled PDFs retain key-only cleanup records.
-Erasure returns these separately as `fakePdfKeys`. The fake PDF worker processes the ledger
-after commit. Use `storageKeys` only with the file tombstone eligibility checks below.
+Erasure reports these separately as `fakePdfKeys`. The fake PDF worker owns those deletions
+after commit. Use `storageKeys` only with the file tombstone eligibility
+checks below.
 
 ### No personal data after erasure
 
@@ -1272,8 +1278,9 @@ another transaction can issue a grant before retirement locks the file. Save the
 tombstone was first seen if the wait must survive a restart. Otherwise, start the full
 wait again. Issuers must check availability under a lock that
 conflicts with retirement and must never issue new grants for tombstones. Account for
-uploads started before expiry that can still complete before deleting the object. If an
-expiry or completion bound is unknown, keep the file out of the sweep until it is known.
+uploads started before expiry that can still complete. Where storage has no enforced
+completion deadline, use the staging grace and repeat-probe procedure below. Skip other
+unmanaged keys whose upload mechanism or expiry is unknown.
 
 ```sql
 SELECT f.id, f.storage_key
@@ -1292,16 +1299,24 @@ The general tombstone sweep also excludes keys in `upload_objects` for the
 same file. Erasure omits those keys from `storageKeys` because the upload worker
 already owns them. It requeues published final keys on retirement.
 
-For new staging keys, the upload worker records a conservative latest expiry
-using the full 900 seconds measured after signing. For an older key with no expiry,
-it records a deadline after first observing the committed tombstone. Both waits
-include the enforced upper completion bound for a PUT started before expiry.
-Deployments without a verified completion bound leave staging objects out of
-the deletion sweep. Candidates can still be cleaned. Retries account for
-lost replies and process death with durable cleanup leases. For a candidate whose
-PUT started and was never published, keep its permanent fence and repeat deletion
-daily after a success, since an ambiguous PUT can land after the first deletion.
-For versioned storage, a current-key delete does not erase older versions.
+For new staging keys the worker uses the conservative expiry saved after signing (900
+seconds). For legacy staging it first observes a committed tombstone and saves a full
+900-second lifetime from that observation. A supplied `stagingPutCompletionMs` is a verified
+storage or ingress bound and adds to either wait. With `null` the worker first deletes only
+after an additional 900-second grace, then probes daily under the existing durable fence.
+Presign expiry bounds the start of a PUT. A request that starts in time can still finish
+after the grace, so the worker probes for a late object and deletes only when one exists.
+The probe queue and permanent reservation history grow with the number of staging keys.
+The worker limits each batch, and settled late writes are removed when their key is reached.
+Retiring those probes needs an enforced transfer deadline or storage lifecycle for a dedicated
+staging namespace. A fenced unpublished candidate with a possibly in-flight PUT also gets
+daily probes. Current-key deletion leaves older versions to the bucket lifecycle.
+
+The same upload worker discovers unmanaged file tombstones in `cv/`, `document/` and
+`video/`, outside the canonical historical upload-key shape. Under the user and file locks it
+rechecks that there is no hold and claims the key by inserting a durable cleanup reservation.
+The file and fake-PDF scans exclude each other's keys: an existing file row puts the PDF
+under file retention, and an unfiled PDF stays with the fake PDF worker.
 
 Apply the per-file upload expiry check before using any selected key. Revalidate queued
 keys against these conditions, including keys returned by erasure. After the object
@@ -1528,6 +1543,13 @@ Notes for whoever builds search and runs the database:
   migrations. Existing releases have no durable proof, so the new column starts null on
   every contract. Reapply a verified historical approval through the erasure workflow
   with its exact contract IDs if it needs to be recorded.
+- After `20261201045045_assessment_results`, apply `20261201050358_cv_attachments` and
+  then `20261201050430_fake_operations`. Run them with existing writers paused. CV DDL
+  takes locks on `files` and `applications` through validation and index creation. The
+  backfill reserves canonical old upload keys, leaves old bytes unchecked, and leaves
+  historical application links null. The provider migration reserves valid old fake
+  references and leaves existing PDF reservations intact. The CV trigger functions use
+  `pg_catalog, pg_temp` and qualify application tables explicitly.
 - **Databases built from the first baseline (`6ca6500`)** cannot be migrated forward. The
   runner recognises them by their journal timestamps and stops before it changes anything.
   `pnpm db:reset` deletes the data and rebuilds the database.
@@ -1865,16 +1887,14 @@ owner and could switch its own guard rails off with DDL.
 REVOKE ALL ON SCHEMA drizzle FROM PUBLIC, aptura_app, aptura_eraser, aptura_readonly;
 GRANT USAGE ON SCHEMA public TO aptura_app, aptura_eraser, aptura_readonly;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO aptura_app, aptura_eraser;
-REVOKE UPDATE, DELETE, TRUNCATE ON events FROM aptura_app, aptura_eraser;
+REVOKE UPDATE, DELETE, TRUNCATE ON events, expert_cv_attachments, fake_operations FROM aptura_app, aptura_eraser;
 REVOKE TRUNCATE ON files, contracts, assessment_attempts FROM aptura_app, aptura_eraser;
 REVOKE DELETE ON assessment_attempts FROM aptura_app, aptura_eraser;
 REVOKE UPDATE, DELETE, TRUNCATE ON assessment_result_baselines FROM aptura_app, aptura_eraser;
 REVOKE UPDATE, DELETE, TRUNCATE ON assessment_attempt_grants FROM aptura_app, aptura_eraser;
 GRANT UPDATE (reason, input_hash) ON assessment_attempt_grants TO aptura_eraser;
 
-REVOKE UPDATE, DELETE, TRUNCATE ON events, expert_cv_attachments FROM aptura_app, aptura_eraser;
 REVOKE DELETE, TRUNCATE ON upload_objects FROM aptura_app, aptura_eraser;
-REVOKE TRUNCATE ON files, contracts FROM aptura_app, aptura_eraser;
 -- The app may change accounts but not mark one as erased. It needs UPDATE on at
 -- least one column of users: the guard triggers lock rows there as the caller.
 REVOKE UPDATE ON users FROM aptura_app;
@@ -1965,12 +1985,14 @@ or DDL rights. The seed creates:
   an identity check in progress, signed contracts, two active assignments and one ended
   one (with a removal reason), notes, notifications, and an event for every state change;
 - one returning expert whose second application had every step carried over;
-- one duplicate account (a declined expert back under a Gmail alias) with two open
+- one duplicate account (a declined expert back under a plus-address alias) with two open
   integrity signals.
 
 Logins are listed in `packages/db/README.md`. Every seed account uses the password in
-`SEED_PASSWORD`. Seeded `files` rows have no objects behind them in S3, and seeded
-profiles have no embedding (the embedding provider belongs to the matching team).
+`SEED_PASSWORD`. Normal reset materializes synthetic CV bytes through the same bounded
+confirmation path as regular uploads, then attaches them to the seeded profiles. Standalone
+`db:seed` creates metadata. Seeded signed-contract metadata still has no PDF object, and
+seeded profiles have no embedding. Use a disposable database and uploads bucket for resets.
 
 ## Review decisions
 
@@ -2067,9 +2089,11 @@ meaning of IDs, enum labels, dates and numeric fields before registering them.
 Switch writers to `pipeline.reconcile_attempt` and use current saved attempts. Deploy
 compatible workers before enabling that producer. This foundation has no deployed legacy
 step backlog. Use the outbox recovery command for saved jobs once the platform is deployed.
-The upload recovery hook runs the durable upload-object queue. Configure a verified
-PUT completion bound before enabling staging deletion. Version-aware S3 deletion
-remains part of the storage work.
+The existing worker object-cleanup loop runs one fake-PDF batch and one upload batch on
+startup and then every minute. The upload batch is also exposed as a recovery hook for the
+future Postgres lease. Fake PDF and upload claims already use durable per-key leases. Drain
+workers that still write placeholder profile facts before deploying this build. The
+compatibility `profile.parse` handler acknowledges deliveries without writing facts.
 The erasure owner must persist exact approved signed contract IDs when granting release and
 reuse the saved list for any retry. A later approval needs a new decision and list.
 

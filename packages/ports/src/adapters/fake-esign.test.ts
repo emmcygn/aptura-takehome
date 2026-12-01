@@ -344,6 +344,7 @@ it('retries PDF cleanup after the delete reply is lost', async () => {
   const { providerRef } = await esign.createEnvelope(input);
   const { signedPdfKey } = await esign.resolve(providerRef, 'signed');
   if (signedPdfKey === undefined) throw new Error('Expected signed PDF');
+  const head = vi.spyOn(blob, 'head');
   const remove = blob.delete.bind(blob);
   const deletion = vi.spyOn(blob, 'delete').mockImplementationOnce(async (key) => {
     await remove(key);
@@ -355,7 +356,8 @@ it('retries PDF cleanup after the delete reply is lost', async () => {
   );
   expect(await esign.getEnvelope(providerRef)).toBeUndefined();
   await esign.cleanup(input.operationId, { retainPdfKey: null });
-  expect(deletion.mock.calls).toEqual([[signedPdfKey], [signedPdfKey]]);
+  expect(head).toHaveBeenNthCalledWith(2, signedPdfKey);
+  expect(deletion.mock.calls).toEqual([[signedPdfKey]]);
   expect(await blob.head(signedPdfKey)).toBeUndefined();
 });
 
@@ -379,7 +381,7 @@ it.each(['upload', 'cleanup'] as const)(
       name: 'FakeStateUnavailable',
     });
     expect(await blob.head(key)).toBeUndefined();
-    expect(deletion.mock.calls).toEqual([[key], [key]]);
+    expect(deletion.mock.calls).toEqual([[key]]);
   },
 );
 
@@ -403,4 +405,18 @@ it('retries deleting a signed PDF when cleanup committed but the reply was lost'
   expect(await blob.head(signedPdfKey)).toBeDefined();
   await new FakeESign(options).cleanup(envelope.operationId, { retainPdfKey: null });
   expect(await blob.head(signedPdfKey)).toBeUndefined();
+});
+
+it('does not issue a second object delete when a fenced cleanup key is already absent', async () => {
+  const blob = new MemoryBlobStore();
+  const store = new MemoryFakeStateStore();
+  const key = 'document/contracts/settled.pdf';
+  vi.spyOn(store, 'cleanup').mockResolvedValue([key]);
+  const remove = vi.spyOn(blob, 'delete');
+  const esign = new FakeESign({ expertAppUrl: 'http://localhost:5173', blob, store });
+
+  await blob.put(key, new Uint8Array([1]), 'application/pdf');
+  await esign.cleanup(envelope.operationId, { retainPdfKey: null });
+  await esign.cleanup(envelope.operationId, { retainPdfKey: null });
+  expect(remove.mock.calls).toEqual([[key]]);
 });

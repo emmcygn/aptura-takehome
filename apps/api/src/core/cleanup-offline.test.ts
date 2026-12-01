@@ -1,7 +1,8 @@
-import type { Db } from '@aptura/db';
+import { createDb, type Db } from '@aptura/db';
+import { MemoryBlobStore } from '@aptura/ports';
 import { expect, it, vi } from 'vitest';
 import { silentLogger } from '../testing/logger.js';
-import { runCleanup } from './cleanup.js';
+import { runCleanup, runObjectCleanup } from './cleanup.js';
 
 it('yields a busy cleanup pass before its emergency deadline without starting a late batch', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
@@ -21,4 +22,22 @@ it('yields a busy cleanup pass before its emergency deadline without starting a 
     signal.abort();
     vi.useRealTimers();
   }
+});
+
+it('runs one fake PDF batch and one upload batch before sleeping and stops on shutdown', async () => {
+  const stop = new AbortController();
+  const execute = vi.fn().mockResolvedValue([]);
+  const db: Db = Object.assign(createDb('postgres://unit:unit@localhost/unit'), { execute });
+  const log = silentLogger;
+  const blob = new MemoryBlobStore();
+  const cleanup = runObjectCleanup({ db, log, blob }, stop.signal);
+
+  try {
+    await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(2));
+  } finally {
+    stop.abort();
+    await cleanup;
+    await db.$client.end();
+  }
+  expect(execute).toHaveBeenCalledTimes(2);
 });

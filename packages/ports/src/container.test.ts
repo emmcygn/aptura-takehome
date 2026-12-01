@@ -3,11 +3,39 @@ import { describe, expect, it } from 'vitest';
 import { FakeIdentity } from './adapters/fake-identity.js';
 import { FakeESign } from './adapters/fake-esign.js';
 import { FakeEmbedding } from './adapters/fake-embedding.js';
+import { FakeTranscription } from './adapters/fake-transcription.js';
 import { FakeLlm } from './adapters/fake-llm.js';
 import { buildContainer, registerAdapter } from './container.js';
 import { MemoryFakeStateStore } from './adapters/fake-state.js';
 import { MemoryDedupeStore } from './queue.js';
 import { testEnv } from './test-env.js';
+
+const productionAdapters = {
+  NODE_ENV: 'production',
+  LLM_PROVIDER: 'production-test',
+  EMBEDDING_PROVIDER: 'production-test',
+  TRANSCRIPTION_PROVIDER: 'production-test',
+  IDENTITY_PROVIDER: 'production-test',
+  ESIGN_PROVIDER: 'production-test',
+} as const;
+
+function unavailable(): Promise<never> {
+  return Promise.reject(new Error('Test adapter called unexpectedly'));
+}
+
+registerAdapter('llm', 'production-test', () => ({ generateObject: unavailable }));
+registerAdapter('embedding', 'production-test', () => ({ dimensions: 1024, embed: unavailable }));
+registerAdapter('transcription', 'production-test', () => ({ transcribe: unavailable }));
+registerAdapter('identity', 'production-test', () => ({
+  createSession: unavailable,
+  cleanup: unavailable,
+  getResult: unavailable,
+}));
+registerAdapter('esign', 'production-test', () => ({
+  createEnvelope: unavailable,
+  cleanup: unavailable,
+  getStatus: unavailable,
+}));
 
 describe('buildContainer', () => {
   it('wires every port with fakes for the provider-selected ones', async () => {
@@ -99,24 +127,7 @@ describe('buildContainer', () => {
   it('warns in production when no dedupe store is passed', () => {
     const warnings: string[] = [];
     const logger = { warn: (m: string) => warnings.push(m), error: () => undefined };
-    registerAdapter('identity', 'production-test', () => ({
-      createSession: () => Promise.reject(new Error('unused')),
-      cleanup: () => Promise.resolve(),
-      getResult: () => Promise.resolve({ status: 'pending' }),
-    }));
-    registerAdapter('esign', 'production-test', () => ({
-      createEnvelope: () => Promise.reject(new Error('unused')),
-      cleanup: () => Promise.resolve(),
-      getStatus: () => Promise.resolve({ status: 'sent' }),
-    }));
-    const env = testEnv({
-      NODE_ENV: 'production',
-      LLM_PROVIDER: 'fake',
-      EMBEDDING_PROVIDER: 'fake',
-      TRANSCRIPTION_PROVIDER: 'fake',
-      IDENTITY_PROVIDER: 'production-test',
-      ESIGN_PROVIDER: 'production-test',
-    });
+    const env = testEnv(productionAdapters);
     buildContainer(env, { logger });
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toMatch(/DedupeStore/);
@@ -136,15 +147,7 @@ describe('buildContainer', () => {
 it.each(['IDENTITY_PROVIDER', 'ESIGN_PROVIDER'] as const)(
   'refuses fake %s in production',
   (setting) => {
-    const env = testEnv({
-      NODE_ENV: 'production',
-      LLM_PROVIDER: 'fake',
-      EMBEDDING_PROVIDER: 'fake',
-      TRANSCRIPTION_PROVIDER: 'fake',
-      IDENTITY_PROVIDER: 'unregistered',
-      ESIGN_PROVIDER: 'unregistered',
-      [setting]: 'fake',
-    });
+    const env = testEnv({ ...productionAdapters, [setting]: 'fake' });
     expect(() => buildContainer(env)).toThrow(new RegExp(setting + '.*fake.*production'));
   },
 );
@@ -160,16 +163,8 @@ it('refuses fake identity and e-sign implementations even under another name in 
     'fake-esign-alias',
     ({ env, blob }) => new FakeESign({ expertAppUrl: env.EXPERT_APP_URL, blob }),
   );
-  registerAdapter('identity', 'real-identity-alias-test', () => ({
-    createSession: () => Promise.reject(new Error('unused')),
-    cleanup: () => Promise.resolve(),
-    getResult: () => Promise.resolve({ status: 'pending' }),
-  }));
   const env = testEnv({
-    NODE_ENV: 'production',
-    LLM_PROVIDER: 'fake',
-    EMBEDDING_PROVIDER: 'fake',
-    TRANSCRIPTION_PROVIDER: 'fake',
+    ...productionAdapters,
     IDENTITY_PROVIDER: 'fake-identity-alias',
     ESIGN_PROVIDER: 'fake-esign-alias',
   });
@@ -178,10 +173,33 @@ it('refuses fake identity and e-sign implementations even under another name in 
   );
   expect(() =>
     buildContainer(
-      { ...env, IDENTITY_PROVIDER: 'real-identity-alias-test' },
+      { ...env, IDENTITY_PROVIDER: 'production-test' },
       {
         dedupe: new MemoryDedupeStore(),
       },
     ),
   ).toThrow(/ESIGN_PROVIDER.*fake.*production/);
 });
+
+it.each([
+  ['llm', 'LLM_PROVIDER', () => new FakeLlm()],
+  ['embedding', 'EMBEDDING_PROVIDER', () => new FakeEmbedding()],
+  ['transcription', 'TRANSCRIPTION_PROVIDER', () => new FakeTranscription()],
+] as const)(
+  'rejects a production %s fake under its default name and an alias',
+  (kind, setting, factory) => {
+    registerAdapter(kind, 'production-alias', factory);
+    // Keep the other settings registered so missing configuration cannot mask the alias.
+    const env = testEnv(productionAdapters);
+    for (const name of ['fake', 'production-alias']) {
+      expect(() =>
+        buildContainer(
+          { ...env, [setting]: name },
+          {
+            dedupe: new MemoryDedupeStore(),
+          },
+        ),
+      ).toThrow(new RegExp(setting + '.*fake.*production'));
+    }
+  },
+);

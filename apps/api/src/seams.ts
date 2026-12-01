@@ -1,8 +1,10 @@
 import type { Env } from '@aptura/config';
 import { assessmentResults, type Db, type StepKind } from '@aptura/db';
 import type { MatchingService, Ports, StepRunner } from '@aptura/ports';
+import type { CvContracts } from './contracts/cv.js';
 import type { AssessmentResults } from './contracts/results.js';
 import { createAssessmentRunners } from './modules/assessments/step-runner.js';
+import { cvContracts } from './modules/experts/cv-service.js';
 import { createMatchingService } from './modules/matching/service.js';
 import { createOnboardingRunners } from './modules/onboarding/step-runner.js';
 
@@ -21,6 +23,7 @@ export interface SeamDeps {
 export interface Seams {
   matching: MatchingService;
   assessmentResults: AssessmentResults;
+  cv: CvContracts;
   /** By step kind. `cv` and `details` are plain forms and have no runner. */
   stepRunners: ReadonlyMap<StepKind, StepRunner>;
 }
@@ -33,5 +36,5 @@ export function createSeams(deps: SeamDeps): Seams {
     }
     stepRunners.set(runner.kind, runner);
   }
-  return { matching: createMatchingService(deps), assessmentResults, stepRunners };
+  return { matching: createMatchingService(deps), assessmentResults, cv: cvContracts, stepRunners };
 }

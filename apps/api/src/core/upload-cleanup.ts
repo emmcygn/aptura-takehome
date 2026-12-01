@@ -1,11 +1,11 @@
 import { contracts, files, lockUserRows, newId, uploadObjects, type Db, type Tx } from '@aptura/db';
 import { UPLOAD_TTL_SECONDS, type BlobStore } from '@aptura/ports';
-import { and, asc, eq, isNotNull, isNull, ne, notExists, or, sql } from 'drizzle-orm';
+import { and, eq, isNotNull, isNull, ne, notExists, or, sql } from 'drizzle-orm';
 
 type CleanupOptions = {
   limit: number;
   signal: AbortSignal;
-  /** Upper bound enforced by storage or ingress, including in-flight presigned PUTs. */
+  /** Enforced PUT completion bound. Null uses one grant lifetime of grace and keeps probing. */
   stagingPutCompletionMs: number | null;
 };
 
@@ -13,19 +13,19 @@ const now = sql`clock_timestamp()`;
 const shortly = sql`clock_timestamp() + interval '5 minutes'`;
 const tomorrow = sql`clock_timestamp() + interval '1 day'`;
 
+function stagingGraceSeconds(bound: number | null): number {
+  return bound === null ? UPLOAD_TTL_SECONDS : bound / 1000;
+}
+
 function due(bound: number | null) {
   return and(
     isNotNull(uploadObjects.nextCleanupAt),
     sql`${uploadObjects.nextCleanupAt} <= ${now}`,
     or(
       eq(uploadObjects.kind, 'candidate'),
-      bound === null
-        ? undefined
-        : or(
-            eq(uploadObjects.kind, 'legacy_staging'),
-            isNotNull(uploadObjects.cleanupToken),
-            sql`${uploadObjects.nextCleanupAt} <= ${now} - make_interval(secs => ${bound / 1000})`,
-          ),
+      eq(uploadObjects.kind, 'legacy_staging'),
+      isNotNull(uploadObjects.cleanupToken),
+      sql`${uploadObjects.nextCleanupAt} <= ${now} - make_interval(secs => ${stagingGraceSeconds(bound)})`,
     ),
   );
 }
@@ -43,7 +43,14 @@ function heldEvidence(db: Db | Tx, fileId: typeof files.id | string) {
     );
 }
 
-type Target = { fileId: string; ownerId: string; storageKey: string };
+type Target = { fileId: string; ownerId: string; storageKey: string; managed: boolean };
+
+/** The generic upload API can only sign the canonical key reserved by the upload migration. */
+function unmanagedTombstone() {
+  return sql`${files.deletedAt} IS NOT NULL AND ${files.purgedAt} IS NULL
+    AND ${files.storageKey} ~ '^(cv|document|video)/'
+    AND ${files.storageKey} <> ${files.kind} || '/' || ${files.ownerUserId} || '/' || ${files.id}`;
+}
 
 /**
  * Process a bounded batch. The indexed due time is the durable queue position.
@@ -63,46 +70,45 @@ export async function cleanUpUploads(
   }
   signal.throwIfAborted();
   const ready = due(stagingPutCompletionMs);
-  const targets = await db
-    .select({
-      fileId: files.id,
-      ownerId: files.ownerUserId,
-      storageKey: uploadObjects.storageKey,
-    })
-    .from(uploadObjects)
-    .innerJoin(files, eq(files.id, uploadObjects.fileId))
-    .where(
-      and(
-        ready,
-        or(ne(files.storageKey, uploadObjects.storageKey), notExists(heldEvidence(db, files.id))),
-      ),
-    )
-    .orderBy(asc(uploadObjects.nextCleanupAt), asc(uploadObjects.storageKey))
-    .limit(Math.min(limit, 100));
+  const batchSize = Math.min(limit, 100);
+  const targets = await db.execute<Target>(sql`
+    SELECT "fileId", "ownerId", "storageKey", managed FROM (
+      (SELECT ${files.id} AS "fileId", ${files.ownerUserId} AS "ownerId",
+          ${uploadObjects.storageKey} AS "storageKey", true AS managed,
+          ${uploadObjects.nextCleanupAt} AS due_at
+        FROM ${uploadObjects} JOIN ${files} ON ${files.id} = ${uploadObjects.fileId}
+        WHERE ${ready}
+          AND (${ne(files.storageKey, uploadObjects.storageKey)} OR NOT EXISTS (${heldEvidence(db, files.id)}))
+        ORDER BY due_at, "storageKey" LIMIT ${batchSize})
+      UNION ALL
+      (SELECT ${files.id}, ${files.ownerUserId}, ${files.storageKey}, false, ${files.deletedAt}
+        FROM ${files}
+        WHERE ${unmanagedTombstone()}
+          AND NOT EXISTS (SELECT 1 FROM public.upload_objects o
+            WHERE o.file_id = ${files.id} AND o.storage_key = ${files.storageKey})
+          AND NOT EXISTS (${heldEvidence(db, files.id)})
+        ORDER BY ${files.deletedAt}, ${files.storageKey} LIMIT ${batchSize})
+    ) AS due ORDER BY due_at, "storageKey" LIMIT ${batchSize}
+  `);
 
   let failed = false;
   for (const target of targets) {
     signal.throwIfAborted();
     try {
-      const leased = await db.transaction((tx) =>
-        claimUploadCleanup(tx, target, stagingPutCompletionMs),
+      const leased = await db.transaction(
+        (tx) => claimUploadCleanup(tx, target, stagingPutCompletionMs),
+        { isolationLevel: 'read committed' },
       );
       if (leased === null) continue;
       signal.throwIfAborted();
-      if (leased.deleteObject) {
-        // A HEAD on repeat work avoids piling up delete markers on versioned
-        // storage. If absence cannot be established, retry the delete.
-        const present =
-          !leased.repeat ||
-          (await blob.head(target.storageKey).then(
-            (meta) => meta !== undefined,
-            () => true,
-          ));
+      if (leased.deleteObject && (await blob.head(target.storageKey)) !== undefined) {
         signal.throwIfAborted();
-        if (present) await blob.delete(target.storageKey);
+        await blob.delete(target.storageKey);
       }
       signal.throwIfAborted();
-      await db.transaction((tx) => acknowledgeUploadCleanup(tx, target, leased));
+      await db.transaction((tx) => acknowledgeUploadCleanup(tx, target, leased), {
+        isolationLevel: 'read committed',
+      });
     } catch {
       // Keep the lease for retry. Never log object addresses or SDK errors.
       failed = true;
@@ -147,11 +153,44 @@ async function acknowledgeUploadCleanup(
 async function claimUploadCleanup(tx: Tx, target: Target, bound: number | null) {
   await lockUserRows(tx, [target.ownerId], []);
   const [file] = await tx
-    .select()
+    .select({
+      id: files.id,
+      ownerUserId: files.ownerUserId,
+      storageKey: files.storageKey,
+      deletedAt: files.deletedAt,
+    })
     .from(files)
     .where(eq(files.id, target.fileId))
     .for('no key update');
   if (file?.ownerUserId !== target.ownerId) return null;
+  if (!target.managed) {
+    // Revalidate a generic candidate under the same file lock as managed claims.
+    const [eligible] = await tx
+      .select({ id: files.id })
+      .from(files)
+      .where(
+        and(
+          eq(files.id, file.id),
+          eq(files.storageKey, target.storageKey),
+          unmanagedTombstone(),
+          notExists(heldEvidence(tx, files.id)),
+        ),
+      );
+    if (eligible === undefined) return null;
+    const token = newId();
+    const [reserved] = await tx
+      .insert(uploadObjects)
+      .values({
+        fileId: file.id,
+        storageKey: target.storageKey,
+        kind: 'candidate',
+        nextCleanupAt: shortly,
+        cleanupToken: token,
+      })
+      .onConflictDoNothing()
+      .returning({ key: uploadObjects.storageKey });
+    return reserved === undefined ? null : { token, deleteObject: true, repeat: false };
+  }
   const key = eq(uploadObjects.storageKey, target.storageKey);
   const [object] = await tx
     .select()
@@ -177,14 +216,13 @@ async function claimUploadCleanup(tx: Tx, target: Target, bound: number | null) 
     if (object.kind === 'legacy_staging') return null;
   }
   if (object.kind === 'legacy_staging' && object.cleanupToken === null) {
-    if (bound === null) return null;
     // For legacy grants with unknown expiry, start from this observation of
     // the committed tombstone, and save that deadline before returning.
     await tx
       .update(uploadObjects)
       .set({
         cleanupToken: token,
-        nextCleanupAt: sql`clock_timestamp() + make_interval(secs => ${UPLOAD_TTL_SECONDS + bound / 1000})`,
+        nextCleanupAt: sql`clock_timestamp() + make_interval(secs => ${UPLOAD_TTL_SECONDS + stagingGraceSeconds(bound)})`,
       })
       .where(key);
     return null;
@@ -196,6 +234,8 @@ async function claimUploadCleanup(tx: Tx, target: Target, bound: number | null) 
     deleteObject: !unpublished || object.writeStartedAt !== null,
     // Storage may complete an ambiguous write after cancellation or process
     // death. Keep retrying its delete even after a successful response.
-    repeat: unpublished && object.writeStartedAt !== null,
+    repeat:
+      (unpublished && object.writeStartedAt !== null) ||
+      (object.kind !== 'candidate' && bound === null),
   };
 }

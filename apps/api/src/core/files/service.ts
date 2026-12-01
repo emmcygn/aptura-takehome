@@ -17,14 +17,13 @@ import {
 import { assertUploadAllowed, UPLOAD_TTL_SECONDS } from '@aptura/ports';
 import { and, eq, gt, isNotNull, isNull, sql } from 'drizzle-orm';
 import type { Context } from '../../context.js';
-import { rethrowDatabaseError } from '../../errors.js';
+import { rethrowDatabaseError } from '../errors/database-connection.js';
 import type { FileViewPurpose } from '../core-events.js';
 import { AppError } from '../errors/app-error.js';
 import { checkRequestDeadline } from '../http/deadline.js';
 import { recordEvent } from '../events/record-event.js';
 import { consumeRateLimit, type RateLimit } from '../rate-limit.js';
 import { retryableTransaction } from '../transaction.js';
-import { boundedUploadReader } from './bounded-reader.js';
 import { checkUploadBytes } from './check-upload.js';
 
 export const UPLOAD_PURPOSES = ['cv', 'video', 'document'] as const;
@@ -158,12 +157,11 @@ async function storageOperation<T>(work: () => Promise<T>, signal: AbortSignal):
 
 /** Reserve a fresh key for each attempt. A retry can never overwrite an earlier copy. */
 export async function confirmUpload(
-  ctx: Pick<Context, 'db' | 'ports' | 'env' | 'deadline'>,
+  ctx: Pick<Context, 'db' | 'env' | 'deadline'> & { ports: Pick<Context['ports'], 'blob'> },
   user: User,
   fileId: string,
 ): Promise<void> {
   const blob = ctx.ports.blob;
-  const read = boundedUploadReader(blob);
   const signal = AbortSignal.any([
     AbortSignal.timeout(20_000),
     ...(ctx.deadline ? [ctx.deadline] : []),
@@ -188,7 +186,6 @@ export async function confirmUpload(
         ),
       );
     if (grant === undefined) throw uploadMismatch();
-    if (read === undefined) throw uploadUnavailable();
 
     const deps = { db: tx, env: ctx.env };
     await consumeRateLimit(deps, CONFIRM_LIMITS.actor, [user.id]);
@@ -201,7 +198,7 @@ export async function confirmUpload(
       nextCleanupAt: sql`clock_timestamp() + interval '2 minutes'`,
     });
     checkRequestDeadline(signal);
-    return { file, read, candidate };
+    return { file, candidate };
   }).catch(rethrowDatabaseError);
   if (reserved === null) return;
 
@@ -224,7 +221,7 @@ export async function confirmUpload(
     throw uploadMismatch();
   const body = await storageOperation(
     () =>
-      reserved.read(file.storageKey, {
+      blob.get(file.storageKey, {
         maxBytes: Math.min(file.sizeBytes, limit.maxBytes),
         signal,
       }),

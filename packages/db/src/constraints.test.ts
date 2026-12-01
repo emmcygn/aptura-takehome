@@ -367,10 +367,14 @@ describe('users', () => {
   it('derives a normalised email for duplicate detection', async () => {
     const tag = newId().replaceAll('-', '');
     const gmail = await makeUser('expert', { email: `Jo.Smith.${tag}+jobs@Googlemail.com` });
+    const gmailOriginal = await makeUser('expert', { email: `josmith${tag}@gmail.com` });
     const other = await makeUser('expert', { email: `Jo.Smith.${tag}+jobs@Example.test` });
+    const otherOriginal = await makeUser('expert', { email: `jo.smith.${tag}@example.test` });
 
     expect(gmail.emailNormalized).toBe(`josmith${tag}@gmail.com`);
+    expect(gmail.emailNormalized).toBe(gmailOriginal.emailNormalized);
     expect(other.emailNormalized).toBe(`jo.smith.${tag}@example.test`);
+    expect(other.emailNormalized).toBe(otherOriginal.emailNormalized);
   });
 
   it('rejects a role outside expert and ops', async () => {

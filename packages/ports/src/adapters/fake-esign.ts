@@ -85,10 +85,7 @@ export class FakeESign implements ESignPort {
   ): Promise<void> {
     const ref = operationReference('env', operationId);
     const keys = await this.store.cleanup(ref, retainPdfKey);
-    for (const key of keys) {
-      await this.blob.delete(key);
-      await this.store.releaseArtifact(ref, key);
-    }
+    for (const key of keys) await this.deleteArtifact(ref, key);
   }
 
   async getStatus(
@@ -165,8 +162,12 @@ export class FakeESign implements ESignPort {
     // An ambiguous write can have promoted the artifact. A missing reservation
     // can mean promotion or erasure, so only delete after fencing promotion.
     if (!(await this.store.abandonArtifact(providerRef, key, true))) return;
-    await this.blob.delete(key);
-    await this.store.releaseArtifact(providerRef, key);
+    await this.deleteArtifact(providerRef, key);
+  }
+
+  private async deleteArtifact(ref: string, key: string): Promise<void> {
+    if ((await this.blob.head(key)) !== undefined) await this.blob.delete(key);
+    await this.store.releaseArtifact(ref, key);
   }
 
   private async require(providerRef: string): Promise<Envelope> {

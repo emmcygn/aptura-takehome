@@ -259,7 +259,7 @@ it('pins demo application evidence and publishes the actual demo files on reset'
     expect(file).toMatchObject({ sizeBytes: cv.bytes.length, checkedAt: expect.any(Date) });
     if (file === undefined) throw new Error('Missing demo file');
     expect(
-      await blob.readBounded(file.storageKey, {
+      await blob.get(file.storageKey, {
         maxBytes: cv.bytes.length,
         signal: new AbortController().signal,
       }),

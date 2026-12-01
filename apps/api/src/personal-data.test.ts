@@ -14,6 +14,7 @@ import type { Context } from './context.js';
 import { signIn, signOut, signUp } from './core/auth/service.js';
 import { findSession, renewSession } from './core/auth/sessions.js';
 import { cleanUpFakePdfs } from './core/cleanup.js';
+import { BoundedTestBlob, smallPdf } from './core/files/file-test-fixtures.js';
 import { confirmUpload, createViewUrl, requestUpload } from './core/files/service.js';
 import { writeNotifications } from './modules/notifications/write-notifications.js';
 import { createTestApp, insertAccount, TEST_PASSWORD } from './testing/app.js';
@@ -21,10 +22,14 @@ import { insertUser, useTestDatabase } from './testing/database.js';
 import { raceErasure } from './testing/lock-race.js';
 
 const database = useTestDatabase();
-const upload = { purpose: 'document', contentType: 'application/pdf', bytes: 1 } as const;
+const upload = {
+  purpose: 'document',
+  contentType: 'application/pdf',
+  bytes: smallPdf().byteLength,
+} as const;
 
 function context(db: Db, user: Context['user'], predecessor: string | null = null) {
-  const { deps } = createTestApp(db);
+  const { deps } = createTestApp(db, { ports: { blob: new BoundedTestBlob() } });
   return {
     ...deps,
     user,
@@ -109,7 +114,7 @@ it.each(['before', 'after'] as const)('handles erasure %s upload reservation', a
   if (when === 'before') {
     await raceErasure(database, when, owner.id, async (db) => {
       await expect(requestUpload({ ...ctx, db }, owner, upload)).rejects.toMatchObject({
-        name: 'ExpertErasedError',
+        reason: 'file_not_found',
       });
     });
     expect(await db.select().from(files).where(eq(files.ownerUserId, owner.id))).toEqual([]);
@@ -131,15 +136,21 @@ it.each(['before', 'after'] as const)('handles erasure %s upload confirmation', 
   const { fileId } = await requestUpload(ctx, owner, upload);
   const [file] = await db.select().from(files).where(eq(files.id, fileId));
   if (!file) throw new Error('Missing upload');
-  await ctx.ports.blob.put(file.storageKey, Buffer.from('x'), upload.contentType);
-  await raceErasure(database, when, owner.id, async (db) => {
-    const confirmation = confirmUpload({ ...ctx, db }, owner, fileId);
-    if (when === 'before') {
-      await expect(confirmation).rejects.toMatchObject({ name: 'ExpertErasedError' });
-    } else {
-      await confirmation;
-    }
-  });
+  await ctx.ports.blob.put(file.storageKey, smallPdf(), upload.contentType);
+  await raceErasure(
+    database,
+    when,
+    owner.id,
+    async (db) => {
+      const confirmation = confirmUpload({ ...ctx, db }, owner, fileId);
+      if (when === 'before') {
+        await expect(confirmation).rejects.toMatchObject({ reason: 'file_not_found' });
+      } else {
+        await confirmation;
+      }
+    },
+    { skipMatches: 2 },
+  );
   const [saved] = await db.select().from(files).where(eq(files.id, fileId));
   expect(saved?.deletedAt).toBeInstanceOf(Date);
   expect(saved?.uploadedAt).toEqual(when === 'before' ? null : expect.any(Date));
@@ -158,14 +169,15 @@ it.each(['before', 'after'] as const)('handles erasure %s an ops file audit', as
     storageKey: key,
     kind: 'document',
     contentType: upload.contentType,
-    sizeBytes: 1,
+    sizeBytes: upload.bytes,
     uploadedAt: new Date(),
+    checkedAt: new Date(),
   });
-  await ctx.ports.blob.put(key, Buffer.from('x'), upload.contentType);
+  await ctx.ports.blob.put(key, smallPdf(), upload.contentType);
   await raceErasure(database, when, owner.id, async (db) => {
     const view = createViewUrl({ ...ctx, db }, ops, id, 'document_review');
     if (when === 'before') {
-      await expect(view).rejects.toMatchObject({ name: 'ExpertErasedError' });
+      await expect(view).rejects.toMatchObject({ reason: 'file_not_found' });
     } else {
       await expect(view).resolves.toMatchObject({ url: expect.any(String), expiresInSeconds: 60 });
     }
@@ -278,7 +290,7 @@ it('refuses confirmation if the file changes owner during storage verification',
   const { fileId } = await requestUpload(ctx, owner, upload);
   const [file] = await db.select().from(files).where(eq(files.id, fileId));
   if (!file) throw new Error('Missing upload');
-  await ctx.ports.blob.put(file.storageKey, Buffer.from('x'), upload.contentType);
+  await ctx.ports.blob.put(file.storageKey, smallPdf(), upload.contentType);
   const head = ctx.ports.blob.head.bind(ctx.ports.blob);
   vi.spyOn(ctx.ports.blob, 'head').mockImplementationOnce(async (key) => {
     const stored = await head(key);

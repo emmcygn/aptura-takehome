@@ -573,11 +573,19 @@ describe('seed', () => {
       SELECT email_normalized, count(*)::int AS accounts
       FROM users GROUP BY email_normalized HAVING count(*) > 1
     `);
+    const nonReserved = await db.execute(sql`
+      SELECT id FROM public.users WHERE email::text !~ '@(example[.]com|aptura[.]test)$'
+    `);
+    const privatePayloads = await db.execute(sql`
+      SELECT id FROM public.events WHERE type = 'integrity_signal.raised' AND payload ? 'relatedExpertId'
+    `);
+    expect(nonReserved).toEqual([]);
+    expect(privatePayloads).toEqual([]);
     const signals = await db.select().from(integritySignals);
     const [eventCount] = await db.select({ value: count() }).from(events);
 
     expect(withoutEvents).toEqual([]);
-    expect(duplicates).toEqual([{ email_normalized: 'faridhaddad@gmail.com', accounts: 2 }]);
+    expect(duplicates).toEqual([{ email_normalized: 'farid.haddad@example.com', accounts: 2 }]);
     expect(signals.map((signal) => signal.kind).sort()).toEqual([
       'duplicate_email',
       'duplicate_phone',

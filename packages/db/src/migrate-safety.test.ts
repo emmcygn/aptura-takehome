@@ -340,6 +340,18 @@ ${marker === '' ? '' : 'BEGIN;\n--> statement-breakpoint\n'}SELECT 1 / 0;`,
   });
 });
 
+// These scenarios stop before the CV migration adds checked_at.
+const historicalFileColumns = {
+  ...getTableColumns(files),
+  checkedAt: sql<null>`NULL`,
+};
+
+async function insertHistoricalFile(db: Db, id: string, ownerId: string, kind: 'contract' | 'cv') {
+  await db.execute(sql`INSERT INTO public.files
+    (id, owner_user_id, kind, storage_key, content_type, size_bytes)
+    VALUES (${id}, ${ownerId}, ${kind}, ${id}, 'application/pdf', 1)`);
+}
+
 const holdsMigration = '20261201022857_contract_pdf_holds';
 const upgradeThroughHolds = (db: Db) =>
   runMigrations(db, { migrationsFolder: migrationsUpTo(holdsMigration) });
@@ -508,14 +520,7 @@ describe('upgrading a database from ca6df7f', () => {
   async function fileOfAnOpsUser(db: Db, kind: 'contract' | 'cv'): Promise<string> {
     const ops = await makeUser(db, 'ops');
     const id = newId();
-    await db.insert(files).values({
-      id,
-      ownerUserId: ops.id,
-      kind,
-      storageKey: id,
-      contentType: 'application/pdf',
-      sizeBytes: 1,
-    });
+    await insertHistoricalFile(db, id, ops.id, kind);
     return id;
   }
 
@@ -596,7 +601,9 @@ describe('upgrading a database from ca6df7f', () => {
     {
       rule: 'erased experts with personal data in applications',
       create: async (db) => {
-        const [application] = await db.select().from(applications);
+        const [application] = await db
+          .select({ expertId: applications.expertId })
+          .from(applications);
         const expertId = application?.expertId ?? '';
         await db.update(users).set({ anonymizedAt: new Date() }).where(eq(users.id, expertId));
         await db
@@ -694,16 +701,8 @@ describe('file ownership upgrade', () => {
     const expert = await makeUser(writers, 'expert');
     const { template, version } = await makeContractTemplate(writers, ops.id);
     const [pdf, cv] = [newId(), newId()] as const;
-    await writers.insert(files).values(
-      ([pdf, cv] as const).map((id, i) => ({
-        id,
-        storageKey: id,
-        ownerUserId: ops.id,
-        kind: i === 0 ? ('contract' as const) : ('cv' as const),
-        contentType: 'application/pdf',
-        sizeBytes: 1,
-      })),
-    );
+    await insertHistoricalFile(writers, pdf, ops.id, 'contract');
+    await insertHistoricalFile(writers, cv, ops.id, 'cv');
     const contract = {
       id: newId(),
       templateId: template.id,
@@ -797,7 +796,10 @@ describe('file ownership upgrade', () => {
         })
         .where(eq(users.id, contract.expertId));
       const before = await readPdf();
-      const [file] = await writers.select().from(files).where(eq(files.id, pdf));
+      const [file] = await writers
+        .select(historicalFileColumns)
+        .from(files)
+        .where(eq(files.id, pdf));
       if (!file) throw new Error('missing PDF fixture');
       const repair = () =>
         writers.execute<{ id: string }>(sql`
@@ -840,7 +842,10 @@ describe('file ownership upgrade', () => {
         expect(await state()).toEqual({ applied: 5, keys: 0, indexes: 3 });
       }
       const retained = await readPdf();
-      const [finalFile] = await writers.select().from(files).where(eq(files.id, pdf));
+      const [finalFile] = await writers
+        .select(historicalFileColumns)
+        .from(files)
+        .where(eq(files.id, pdf));
       expect(retained).toEqual(before);
       expect(finalFile).toEqual({
         ...file,
@@ -864,7 +869,7 @@ describe('file ownership upgrade', () => {
     expect(await state()).toEqual({ applied: 3, keys: 0, indexes: 0 });
     await writers.update(files).set({ originalFilename: null, sha256: null }).where(where);
     expect(await finishUpgrade(migrator)).toHaveLength(5);
-    const [file] = await writers.select().from(files).where(where);
+    const [file] = await writers.select(historicalFileColumns).from(files).where(where);
     expect(file).toMatchObject({
       deletedAt: expect.any(Date),
       originalFilename: null,
@@ -884,7 +889,7 @@ describe('file ownership upgrade', () => {
     const attempt = await rejectionOrSuccess(
       writers.update(files).set({ purgedAt: new Date() }).where(where).execute(),
     );
-    const [file] = await writers.select().from(files).where(where);
+    const [file] = await writers.select(historicalFileColumns).from(files).where(where);
     expect(file).toMatchObject({ deletedAt, purgedAt: null });
     expect(attempt).toEqual({ code: '23001', constraint: 'files_signed_pdf_held' });
     const result = await writers.transaction((tx) =>
@@ -946,7 +951,10 @@ describe('file ownership upgrade', () => {
     expect(held?.signedFileId).toBe(pdf);
     expect(linked?.cvFileId).toBe(cv);
     for (const id of [pdf, cv]) {
-      const [file] = await writers.select().from(files).where(eq(files.id, id));
+      const [file] = await writers
+        .select(historicalFileColumns)
+        .from(files)
+        .where(eq(files.id, id));
       expect(file).toMatchObject({ deletedAt: null, purgedAt: null });
     }
   }, 30_000);

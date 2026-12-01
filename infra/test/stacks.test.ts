@@ -4,12 +4,8 @@ import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { createDeps } from '../../apps/api/src/deps.js';
 import { loadEnv } from '../../packages/config/src/index.js';
-import {
-  registerAdapter,
-  FakeIdentity,
-  FakeESign,
-  FakeLlm,
-} from '../../packages/ports/src/index.js';
+import { registerProviderStandIns } from '../../apps/api/src/testing/provider-stand-ins.js';
+import { registerAdapter } from '../../packages/ports/src/index.js';
 import { createInfra, type InfraStacks } from '../lib/infra.js';
 import { loadConfig, PLACEHOLDER_CERT_ARN, type InfraConfig } from '../lib/config.js';
 
@@ -53,25 +49,15 @@ const prodContext = {
 
 const hostedProviders = [
   ['llmProvider', 'LLM_PROVIDER', 'anthropic'],
-  ['embeddingProvider', 'EMBEDDING_PROVIDER', 'fake'],
+  ['embeddingProvider', 'EMBEDDING_PROVIDER', 'infra-test'],
   ['identityProvider', 'IDENTITY_PROVIDER', 'infra-test'],
   ['esignProvider', 'ESIGN_PROVIDER', 'infra-test'],
-  ['transcriptionProvider', 'TRANSCRIPTION_PROVIDER', 'fake'],
+  ['transcriptionProvider', 'TRANSCRIPTION_PROVIDER', 'infra-test'],
 ] as const;
 
-registerAdapter('llm', 'anthropic', () => new FakeLlm());
-registerAdapter(
-  'identity',
-  'infra-test',
-  ({ env, fakeState }) => new FakeIdentity({ expertAppUrl: env.EXPERT_APP_URL, store: fakeState }),
-);
-registerAdapter(
-  'esign',
-  'infra-test',
-  ({ env, fakeState, blob }) =>
-    new FakeESign({ expertAppUrl: env.EXPERT_APP_URL, blob, store: fakeState }),
-);
-
+registerProviderStandIns('infra-test');
+const unexpected = (): Promise<never> => Promise.reject(new Error('Unexpected provider call'));
+registerAdapter('llm', 'anthropic', () => ({ generateObject: unexpected }));
 describe.each([undefined, '', '  '] as const)('provider context %j', (missing) => {
   it.each(hostedProviders)('fails startup for %s in both containers', (key, setting) => {
     const providers = Object.fromEntries(hostedProviders.map(([key, , value]) => [key, value]));
@@ -104,6 +90,7 @@ describe.each([undefined, '', '  '] as const)('provider context %j', (missing) =
 });
 
 type Json = Record<string, unknown>;
+
 const asJson = (value: unknown): Json => value as Json;
 
 /** Statements of every IAM policy attached to a role whose logical id contains `needle`. */
@@ -374,8 +361,18 @@ describe('infrastructure (dev defaults)', () => {
         const cleanup = s3.filter((statement) => statement['Action'] === 's3:DeleteObject');
         expect(cleanup).toHaveLength(service === 'worker' ? 1 : 0);
         if (service === 'worker') {
-          expect(JSON.stringify(cleanup[0]?.['Resource'])).toContain('/document/contracts/*');
-          expect(asArray(cleanup[0]?.['Resource'])).toHaveLength(1);
+          expect(cleanup).toEqual([
+            {
+              Action: 's3:DeleteObject',
+              Effect: 'Allow',
+              Resource: ['cv/*', 'document/*', 'video/*'].map((prefix) => ({
+                'Fn::Join': [
+                  '',
+                  [{ 'Fn::ImportValue': expect.stringMatching(/Uploads/) }, '/' + prefix],
+                ],
+              })),
+            },
+          ]);
         }
         for (const statement of s3.filter(
           (statement) => !list.includes(statement) && !cleanup.includes(statement),

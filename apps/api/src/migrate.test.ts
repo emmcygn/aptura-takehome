@@ -77,8 +77,13 @@ it.each([false, true])(
 it.each(['migrate', 'seed', 'reset'] as const)(
   'sanitizes driver setup in the local %s command',
   (command) => {
-    const result = spawnSync(process.execPath, ['--import', 'tsx', `src/cli/${command}.ts`], {
-      cwd: fileURLToPath(new URL('../../../packages/db/', import.meta.url)),
+    const entry =
+      command === 'reset'
+        ? new URL('./reset.ts', import.meta.url)
+        : new URL(`../../../packages/db/src/cli/${command}.ts`, import.meta.url);
+    const cwd = command === 'reset' ? '../' : '../../../packages/db/';
+    const result = spawnSync(process.execPath, ['--import', 'tsx', fileURLToPath(entry)], {
+      cwd: fileURLToPath(new URL(cwd, import.meta.url)),
       env: { ...env, DATABASE_URL: `${env.DATABASE_URL}?channel_binding=${canary}` },
       encoding: 'utf8',
       timeout: 5_000,
@@ -88,3 +93,22 @@ it.each(['migrate', 'seed', 'reset'] as const)(
     expect(result.stderr).toBe(`db:${command}: command failed\n`);
   },
 );
+
+it('refuses reset in production before connecting or materializing demo data', () => {
+  const result = spawnSync(process.execPath, ['--import', 'tsx', 'src/reset.ts'], {
+    env: {
+      ...env,
+      NODE_ENV: 'production',
+      LLM_PROVIDER: 'unconfigured',
+      EMBEDDING_PROVIDER: 'unconfigured',
+      IDENTITY_PROVIDER: 'unconfigured',
+      ESIGN_PROVIDER: 'unconfigured',
+      TRANSCRIPTION_PROVIDER: 'unconfigured',
+    },
+    encoding: 'utf8',
+    timeout: 5_000,
+  });
+  expect(result.status).toBe(1);
+  expect(result.stdout).toBe('');
+  expect(result.stderr).toBe('db:reset refuses to run when NODE_ENV=production\n');
+});

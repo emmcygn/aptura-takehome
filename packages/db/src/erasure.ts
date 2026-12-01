@@ -38,7 +38,7 @@ export type EraseExpertOptions = {
 export interface EraseExpertResult {
   /** Unmanaged pending tombstone keys. After commit and upload expiry, delete and acknowledge each purge once. */
   storageKeys: string[];
-  /** Unfiled fake PDFs with durable cleanup records. These are not file tombstones. */
+  /** Unfiled fake PDF keys already scheduled for the fake PDF worker. */
   fakePdfKeys: string[];
   /** Checks the identity vendor must be asked to delete on its side. */
   identityChecks: { provider: string; providerReference: string }[];
@@ -231,7 +231,9 @@ export async function eraseCoreExpertPersonalData(
     .returning({
       storageKey: files.storageKey,
       purgedAt: files.purgedAt,
-      unmanaged: notExists(managedUpload).mapWith(Boolean),
+      unmanaged: (additionalErasure !== undefined ? notExists(managedUpload) : sql`true`).mapWith(
+        Boolean,
+      ),
     });
 
   await tx
@@ -282,16 +284,17 @@ export async function eraseCoreExpertPersonalData(
     SELECT 1 FROM ${contracts}
     WHERE ${and(eq(contracts.expertId, expertId), isNotNull(contracts.signedFileId), remainsHeld)}
   ) AS kept`);
-  await appendEventRow(tx, {
-    id: newId(),
-    actorUserId: options.actorUserId,
-    actorRole: options.actorUserId === null ? 'system' : 'ops',
-    type: 'user.erased',
-    subjectType: 'user',
-    subjectId: expertId,
-    expertId,
-    payload: { keptSignedContracts: held?.kept === true },
-  });
+  if (expert.anonymizedAt === null)
+    await appendEventRow(tx, {
+      id: newId(),
+      actorUserId: options.actorUserId,
+      actorRole: options.actorUserId === null ? 'system' : 'ops',
+      type: 'user.erased',
+      subjectType: 'user',
+      subjectId: expertId,
+      expertId,
+      payload: { keptSignedContracts: held?.kept === true },
+    });
 
   await tx.delete(notifications).where(eq(notifications.recipientUserId, expertId));
 

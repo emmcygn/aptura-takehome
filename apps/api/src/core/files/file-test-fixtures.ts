@@ -1,5 +1,4 @@
-import { MemoryBlobStore } from '@aptura/ports';
-import { connectBoundedUploadReader } from './bounded-reader.js';
+import { MemoryBlobStore, type BlobReadOptions } from '@aptura/ports';
 
 export const PDF = 'application/pdf';
 
@@ -27,33 +26,12 @@ export function smallPdf(): Buffer {
   );
 }
 
-// Keep an independent byte snapshot so tests fail if confirmation calls the
-// legacy, unbounded get method rather than the connected reader.
+/** Require both controls on every byte read made through an upload fixture. */
 export class BoundedTestBlob extends MemoryBlobStore {
-  private readonly snapshots = new Map<string, Uint8Array>();
-
-  constructor(connect = true) {
-    super();
-    if (connect) connectBoundedUploadReader(this, this.readBounded);
-  }
-
-  readonly readBounded = async (
-    key: string,
-    { maxBytes, signal }: { maxBytes: number; signal: AbortSignal },
-  ) => {
-    signal.throwIfAborted();
-    const bytes = this.snapshots.get(key);
-    if (bytes === undefined || bytes.length > maxBytes) throw new Error('Invalid test read');
-    return bytes.slice();
-  };
-
-  override async put(key: string, body: Uint8Array, contentType: string, signal?: AbortSignal) {
-    await super.put(key, body, contentType, signal);
-    this.snapshots.set(key, body.slice());
-  }
-
-  override async delete(key: string) {
-    await super.delete(key);
-    this.snapshots.delete(key);
+  override get(key: string, options?: BlobReadOptions): Promise<Uint8Array> {
+    if (options?.maxBytes === undefined || options.signal === undefined) {
+      throw new Error('Test blob requires a bounded and abortable read');
+    }
+    return super.get(key, options);
   }
 }

@@ -121,7 +121,7 @@ export const cvContracts = createCvContracts();
 
 /** Reset supplies synthetic bytes after their seed transaction commits. */
 export async function materializeDemoCv(
-  ctx: Pick<Context, 'db' | 'env' | 'ports'>,
+  ctx: Pick<Context, 'db' | 'env'> & { ports: Pick<Context['ports'], 'blob'> },
   input: { fileId: string; bytes: Uint8Array; contentType: string },
 ): Promise<void> {
   if (ctx.env.NODE_ENV === 'production') throw new Error('Demo CVs are disabled in production');

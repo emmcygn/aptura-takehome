@@ -162,7 +162,7 @@ const EXPERTS: readonly ExpertSeed[] = [
   },
   {
     fullName: 'Farid Haddad',
-    email: 'farid.haddad@gmail.com',
+    email: 'farid.haddad@example.com',
     phone: '+971 50 555 0106',
     countryCode: 'AE',
     timezone: 'Asia/Dubai',
@@ -251,10 +251,10 @@ const EXPERTS: readonly ExpertSeed[] = [
     signedUpDaysAgo: 40,
   },
   {
-    // Same person as Farid Haddad, back under a Gmail alias after a decline.
-    // Both accounts normalise to faridhaddad@gmail.com and share a phone.
+    // Same person as Farid Haddad, back under a plus-address alias after a decline.
+    // Both accounts normalise to farid.haddad@example.com and share a phone.
     fullName: 'Farid H. Haddad',
-    email: 'faridhaddad+apply@gmail.com',
+    email: 'farid.haddad+apply@example.com',
     phone: '+971 (50) 555-0106',
     countryCode: 'AE',
     timezone: 'Asia/Dubai',
@@ -1274,7 +1274,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         createdAt: daysAgo(5),
       },
       {
-        expertId: idOf('farid.haddad@gmail.com'),
+        expertId: idOf('farid.haddad@example.com'),
         authorUserId: olivia,
         projectId: null,
         body: 'Declined on the quiz. May re-apply after the 72 hour cooldown.',
@@ -1296,8 +1296,8 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
     }
 
     // --- Integrity: the declined expert came back under an alias -------------
-    const alias = idOf('faridhaddad+apply@gmail.com');
-    const original = idOf('farid.haddad@gmail.com');
+    const alias = idOf('farid.haddad+apply@example.com');
+    const original = idOf('farid.haddad@example.com');
     for (const kind of ['duplicate_email', 'duplicate_phone'] as const) {
       const id = newId();
       await tx.insert(integritySignals).values({
@@ -1320,7 +1320,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         type: 'integrity_signal.raised',
         subjectType: 'integrity_signal',
         subjectId: id,
-        payload: { kind, relatedExpertId: original },
+        payload: { kind },
       });
     }
 

@@ -15,7 +15,6 @@ import { newId } from './ids.js';
 import { MIGRATIONS_FOLDER, runMigrations } from './migrate.js';
 import { assessmentAttempts } from './schema/assessment-attempts.js';
 import {
-  makeApplication,
   makeAssessment,
   makeJob,
   makeJobStep,
@@ -58,7 +57,9 @@ it('upgrades real pre-results rows and rolls the entire migration back on failur
       WHERE id = ${version.id}`);
     const project = await makeProject(db, ops.id);
     const job = await makeJob(db, ops.id, project.id);
-    const application = await makeApplication(db, expert.id, job.id);
+    const applicationId = newId();
+    await db.execute(sql`INSERT INTO public.applications (id, expert_id, job_id)
+      VALUES (${applicationId}, ${expert.id}, ${job.id})`);
     const jobStep = await makeJobStep(db, job.id, 1, 'project_test', assessment.id);
     const failedJobStep = await makeJobStep(db, job.id, 2, 'assessment', assessment.id);
     const stepId = newId();
@@ -81,8 +82,8 @@ it('upgrades real pre-results rows and rolls the entire migration back on failur
       INSERT INTO public.application_steps
         (id, application_id, job_id, job_step_id, status, score, carried_over, status_changed_at, updated_at)
       VALUES
-        (${stepId}, ${application.id}, ${job.id}, ${jobStep.id}, 'passed', NULL, true, ${original}, ${original}),
-        (${failedStepId}, ${application.id}, ${job.id}, ${failedJobStep.id}, 'failed', 25, false, ${original}, ${original})
+        (${stepId}, ${applicationId}, ${job.id}, ${jobStep.id}, 'passed', NULL, true, ${original}, ${original}),
+        (${failedStepId}, ${applicationId}, ${job.id}, ${failedJobStep.id}, 'failed', 25, false, ${original}, ${original})
     `);
     await db.execute(sql`
       INSERT INTO public.expert_step_results
@@ -432,6 +433,27 @@ it('upgrades real pre-results rows and rolls the entire migration back on failur
     ).toEqual({ status: 'current', ...edgeDates });
     await db.execute(sql`UPDATE public.expert_step_results
       SET expires_at = ${lastDate}::timestamptz WHERE expert_id = ${unknownExpert.id} AND kind = 'identity'`);
+    const legacyFileId = newId();
+    const legacyFileKey = `cv/${unknownExpert.id}/${legacyFileId}`;
+    const legacyRef = `fake-idv-${newId()}`;
+    await db.execute(sql`INSERT INTO public.files
+      (id, owner_user_id, kind, storage_key, content_type, size_bytes)
+      VALUES (${legacyFileId}, ${unknownExpert.id}, 'cv', ${legacyFileKey}, 'text/plain', 4)`);
+    await db.execute(sql`INSERT INTO public.fake_provider_states (ref, expert_id, value)
+      VALUES (${legacyRef}, ${unknownExpert.id}, '{"status":"pending"}')`);
+
+    expect(await runMigrations(db)).toHaveLength(2);
+    expect(
+      await db.execute(sql`SELECT f.checked_at, o.kind, o.next_cleanup_at IS NOT NULL AS scheduled
+      FROM public.files f JOIN public.upload_objects o ON o.file_id = f.id
+      WHERE f.id = ${legacyFileId} AND o.storage_key = ${legacyFileKey}`),
+    ).toEqual([{ checked_at: null, kind: 'legacy_staging', scheduled: true }]);
+    expect(
+      await db.execute(sql`SELECT ref FROM public.fake_operations WHERE ref = ${legacyRef}`),
+    ).toEqual([{ ref: legacyRef }]);
+    expect(
+      await db.execute(sql`SELECT cv_file_id FROM public.applications WHERE id = ${applicationId}`),
+    ).toEqual([{ cv_file_id: null }]);
     await db.transaction((tx) =>
       eraseExpertPersonalData(tx, unknownExpert.id, { actorUserId: null }),
     );

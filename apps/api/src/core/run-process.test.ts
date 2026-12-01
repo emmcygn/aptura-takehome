@@ -1,25 +1,29 @@
 import { loadEnv } from '@aptura/config';
 import { registerAdapter } from '@aptura/ports';
 import { expect, it, vi } from 'vitest';
+import { registerProviderStandIns } from '../testing/provider-stand-ins.js';
 import { createDeps } from '../deps.js';
 import { createProcessDeps } from './run-process.js';
 
 it('allows registered production test adapters through API and worker startup validation', async () => {
   const identity = {
     createSession: () => Promise.reject(new Error('test only')),
+    cleanup: () => Promise.resolve(),
     getResult: () => Promise.resolve({ status: 'pending' as const }),
   };
   const esign = {
     createEnvelope: () => Promise.reject(new Error('test only')),
+    cleanup: () => Promise.resolve(),
     getStatus: () => Promise.resolve({ status: 'sent' as const }),
   };
   registerAdapter('identity', 'process-test-identity', () => identity);
   registerAdapter('esign', 'process-test-esign', () => esign);
+  registerProviderStandIns('process-test');
   const env = loadEnv({
     NODE_ENV: 'production',
-    LLM_PROVIDER: 'fake',
-    EMBEDDING_PROVIDER: 'fake',
-    TRANSCRIPTION_PROVIDER: 'fake',
+    LLM_PROVIDER: 'process-test',
+    EMBEDDING_PROVIDER: 'process-test',
+    TRANSCRIPTION_PROVIDER: 'process-test',
     IDENTITY_PROVIDER: 'process-test-identity',
     ESIGN_PROVIDER: 'process-test-esign',
     DATABASE_URL: 'postgres://unit:test@localhost/unit',

@@ -4,6 +4,7 @@ import { TRPCError, type TRPCDefaultErrorShape } from '@trpc/server';
 import { ZodError } from 'zod';
 import { AppError } from './core/errors/app-error.js';
 import { coreConstraintErrors, type ConstraintError } from './core/errors/constraint-errors.js';
+import { databaseUnavailable, databaseConnectionCodes } from './core/errors/database-connection.js';
 import { findDatabaseError } from './core/errors/describe-error.js';
 import { mergeUnique } from './core/registry/merge.js';
 import { currentRequestId } from './core/request-context.js';
@@ -19,6 +20,8 @@ import { constraintErrors as profiles } from './modules/profiles/errors.js';
 import { constraintErrors as projects } from './modules/projects/errors.js';
 import { constraintErrors as search } from './modules/search/errors.js';
 import { constraintErrors as staffing } from './modules/staffing/errors.js';
+
+export { rethrowDatabaseError } from './core/errors/database-connection.js';
 
 /*
  * The one place where errors become API errors. Procedures let database errors
@@ -81,27 +84,6 @@ const uploadMessages = {
   upload_too_large: 'The file is empty or too large.',
 } as const;
 
-const databaseUnavailable = {
-  code: 'SERVICE_UNAVAILABLE',
-  reason: 'database_unavailable',
-  message: 'The database is temporarily unavailable. Please try again.',
-} as const;
-const databaseConnectionCodes = new Set([
-  'CONNECT_TIMEOUT',
-  'QUEUE_TIMEOUT',
-  'QUERY_TIMEOUT',
-  'CONNECTION_CLOSED',
-  'CONNECTION_DESTROYED',
-  'CONNECTION_ENDED',
-  'ECONNREFUSED',
-  'ECONNRESET',
-  'ETIMEDOUT',
-  'ENOTFOUND',
-  'EPIPE',
-  'EAI_AGAIN',
-  'EHOSTUNREACH',
-  'ENETUNREACH',
-]);
 const expertErased = {
   code: 'CONFLICT',
   reason: 'expert_erased',
@@ -150,19 +132,6 @@ export function toAppError(error: unknown): AppError | undefined {
       ? byConstraint.get(constraint)
       : undefined) ?? bySqlState[sqlState];
   return spec === undefined ? undefined : new AppError({ ...spec, cause: error });
-}
-
-/** A raw connection failure at the boundary of a DB-only operation. */
-export function rethrowDatabaseError(error: unknown): never {
-  if (
-    error instanceof Error &&
-    'code' in error &&
-    typeof error.code === 'string' &&
-    databaseConnectionCodes.has(error.code)
-  ) {
-    throw new AppError({ ...databaseUnavailable, cause: error });
-  }
-  throw error;
 }
 
 /** Turns whatever a procedure threw into a tRPC error with the right code. */

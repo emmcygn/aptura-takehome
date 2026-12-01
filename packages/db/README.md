@@ -10,12 +10,12 @@ Run from the repository root. Like the apps, they get their settings from `loadE
 and never overrides a variable that is already set. In production it reads no file, and
 `NODE_ENV=production` must be set.
 
-| Command            | What it does                                                                                               |
-| ------------------ | ---------------------------------------------------------------------------------------------------------- |
-| `pnpm db:generate` | Writes a new migration from changes in `src/schema/*.ts`. Needs no database.                               |
-| `pnpm db:migrate`  | Applies migrations that have not run yet.                                                                  |
-| `pnpm db:seed`     | Fills an empty database with demo data. Does nothing if it is already there.                               |
-| `pnpm db:reset`    | Drops every table, migrates and seeds. Safe to repeat. Refuses to run (as does `db:seed`) in `production`. |
+| Command            | What it does                                                                                                                                          |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pnpm db:generate` | Writes a new migration from changes in `src/schema/*.ts`. Needs no database.                                                                          |
+| `pnpm db:migrate`  | Applies migrations that have not run yet.                                                                                                             |
+| `pnpm db:seed`     | Fills an empty database with demo data. Does nothing if it is already there.                                                                          |
+| `pnpm db:reset`    | Drops every table, migrates, seeds and uploads checked demo CVs to the configured uploads bucket. Refuses to run (as does `db:seed`) in `production`. |
 
 After replacing the API branch migration with `20261201031941_platform_tables`, developers with an
 existing **local development database** must run `pnpm db:reset`. Confirm the configured
@@ -26,22 +26,22 @@ must use the deployment migration process.
 
 Every account uses the password in `SEED_PASSWORD` (see `.env.example`).
 
-| Role   | Email                         | Where the account is in the pipeline                |
-| ------ | ----------------------------- | --------------------------------------------------- |
-| ops    | `olivia.park@aptura.test`     | Ops user                                            |
-| ops    | `marcus.reid@aptura.test`     | Ops user                                            |
-| expert | `amara.okafor@example.com`    | `draft`: signed up, nothing uploaded                |
-| expert | `benedikt.larsen@example.com` | `submitted`: CV and details done                    |
-| expert | `chiara.romano@example.com`   | `in_assessment`: quiz in progress                   |
-| expert | `dev.malhotra@example.com`    | `in_assessment`: written answer waiting for review  |
-| expert | `elena.petrova@example.com`   | `passed`: waiting for an offer                      |
-| expert | `farid.haddad@gmail.com`      | `declined`: failed the quiz                         |
-| expert | `grace.nakamura@example.com`  | `offered`: offer sent, not answered                 |
-| expert | `hugo.almeida@example.com`    | `onboarding`: identity check in progress            |
-| expert | `ines.castillo@example.com`   | `ready`: in the talent pool, one past project       |
-| expert | `jonas.weber@example.com`     | `staffed`, plus a second application carried over   |
-| expert | `keiko.tanaka@example.com`    | `staffed`                                           |
-| expert | `faridhaddad+apply@gmail.com` | `withdrawn`: duplicate of Farid, flagged for review |
+| Role   | Email                            | Where the account is in the pipeline                |
+| ------ | -------------------------------- | --------------------------------------------------- |
+| ops    | `olivia.park@aptura.test`        | Ops user                                            |
+| ops    | `marcus.reid@aptura.test`        | Ops user                                            |
+| expert | `amara.okafor@example.com`       | `draft`: signed up, nothing uploaded                |
+| expert | `benedikt.larsen@example.com`    | `submitted`: CV and details done                    |
+| expert | `chiara.romano@example.com`      | `in_assessment`: quiz in progress                   |
+| expert | `dev.malhotra@example.com`       | `in_assessment`: written answer waiting for review  |
+| expert | `elena.petrova@example.com`      | `passed`: waiting for an offer                      |
+| expert | `farid.haddad@example.com`       | `declined`: failed the quiz                         |
+| expert | `grace.nakamura@example.com`     | `offered`: offer sent, not answered                 |
+| expert | `hugo.almeida@example.com`       | `onboarding`: identity check in progress            |
+| expert | `ines.castillo@example.com`      | `ready`: in the talent pool, one past project       |
+| expert | `jonas.weber@example.com`        | `staffed`, plus a second application carried over   |
+| expert | `keiko.tanaka@example.com`       | `staffed`                                           |
+| expert | `farid.haddad+apply@example.com` | `withdrawn`: duplicate of Farid, flagged for review |
 
 ## Using it
 

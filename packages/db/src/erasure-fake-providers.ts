@@ -15,8 +15,8 @@ export async function eraseFakeProviderStates(tx: Tx, expertId: string): Promise
     .returning({ ref: fakeProviderStates.ref, value: fakeProviderStates.value });
 
   if (deleted.length === 0) return [];
-  // Detach pending uploads in the same transaction. An immediate deletion is
-  // useful, but a PUT already in flight can still arrive after it.
+  // Fence pending uploads in the erasure transaction. The PDF worker owns
+  // deletion and repeats its check for a PUT already in flight.
   const filedArtifact = tx
     .select({ id: files.id })
     .from(files)

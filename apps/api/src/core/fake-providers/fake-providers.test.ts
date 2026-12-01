@@ -1,6 +1,7 @@
 import type { Env } from '@aptura/config';
 import {
   contracts,
+  events,
   contractTemplates,
   contractTemplateVersions,
   eraseExpertPersonalData,
@@ -27,6 +28,7 @@ import {
 import { insertUser, useTestDatabase } from '../../testing/database.js';
 import { latch, lockRace, raceErasure, userForUpdate } from '../../testing/lock-race.js';
 import * as cleanupTasks from '../cleanup.js';
+import { cleanUpUploads } from '../upload-cleanup.js';
 import { PgFakeStateStore } from './store.js';
 
 const database = useTestDatabase();
@@ -542,15 +544,6 @@ it('preserves an aged PDF reservation through cleanup so erasure can collect it 
   expect(await target.deps.ports.blob.head(key)).toBeUndefined();
 });
 
-// Both the reviewed and current schemas can use this fixture. The migration
-// itself never probes old local schemas.
-async function hasPdfLedger(): Promise<boolean> {
-  const [row] = await database.db.execute<{ has_ledger: boolean }>(sql`
-    SELECT to_regclass('public.fake_pdf_artifacts') IS NOT NULL AS has_ledger
-  `);
-  return row?.has_ledger === true;
-}
-
 it('deletes a PDF that lands after successful erasure deletion and retries failed cleanup', async () => {
   const owner = await signedIn('expert');
   const ref = await startContract(owner.id);
@@ -586,10 +579,9 @@ it('deletes a PDF that lands after successful erasure deletion and retries faile
     resume();
     expect((await signing).status).toBe(500);
     expect(await blob.head(key)).toBeDefined();
-    const confirmRecord = (await hasPdfLedger())
-      ? sql`SELECT 1 FROM fake_pdf_artifacts WHERE storage_key = ${key}`
-      : sql`SELECT 1 FROM fake_provider_states WHERE value->>'signedPdfKey' = ${key}`;
-    expect(await database.db.execute(confirmRecord)).toHaveLength(1);
+    expect(
+      await database.db.select().from(fakePdfArtifacts).where(eq(fakePdfArtifacts.storageKey, key)),
+    ).toHaveLength(1);
 
     const due = () =>
       database.db.execute(sql`
@@ -634,12 +626,10 @@ it('reclaims a crashed signer’s expired reservations without forgetting its ke
   for (const key of keys.slice(0, 16)) expect(await store.reserveArtifact(ref, key)).toBe(true);
   const extra = keys[16] ?? '';
   expect(await store.reserveArtifact(ref, extra)).toBe(false);
-  const age = (await hasPdfLedger())
-    ? sql`UPDATE fake_pdf_artifacts SET upload_until = now() - interval '1 second'
-        WHERE envelope_ref = ${ref}`
-    : sql`UPDATE fake_provider_states SET created_at = now() - interval '1 minute'
-        WHERE value->>'envelopeRef' = ${ref}`;
-  await database.db.execute(age);
+  await database.db
+    .update(fakePdfArtifacts)
+    .set({ uploadUntil: new Date(0) })
+    .where(eq(fakePdfArtifacts.envelopeRef, ref));
   expect(
     await owner.browser.mutate('expert', 'fakeProviders.esign.sign', {
       answerId: newId(),
@@ -1088,6 +1078,128 @@ it.each(['upload', 'cleanup'] as const)(
     expect(await adapters(database.db).esign.getEnvelope(ref)).toBeUndefined();
   },
 );
+
+it.each([true, false])(
+  'routes an erased signed PDF with filed evidence=%s to one cleanup owner',
+  async (linked) => {
+    const { db } = database;
+    const owner = await insertUser(db, 'expert');
+    const ref = await startContract(owner.id);
+    const { signedPdfKey: key } = await adapters(db).esign.resolve(ref, 'signed', newId());
+    if (key === undefined) throw new Error('Missing signed PDF');
+
+    const blob = target.deps.ports.blob;
+    const [contract] = await db
+      .select({ id: contracts.id })
+      .from(contracts)
+      .where(eq(contracts.esignReference, ref));
+    if (contract === undefined) throw new Error('Missing contract');
+    if (linked) {
+      const fileId = newId();
+      const sha256 = 'a'.repeat(64);
+      await db.insert(files).values({
+        id: fileId,
+        ownerUserId: owner.id,
+        kind: 'contract',
+        storageKey: key,
+        contentType: 'application/pdf',
+        sizeBytes: (await blob.head(key))?.sizeBytes ?? 0,
+        uploadedAt: new Date(),
+        sha256,
+      });
+      await db
+        .update(contracts)
+        .set({
+          status: 'signed',
+          signedAt: new Date(),
+          signedFileId: fileId,
+          signedSha256: sha256,
+        })
+        .where(eq(contracts.id, contract.id));
+    }
+    const remove = vi.spyOn(blob, 'delete');
+    const cleanup = async (db: Db) => {
+      const signal = new AbortController().signal;
+      await cleanUpUploads(db, blob, { limit: 100, stagingPutCompletionMs: null, signal });
+      await cleanupTasks.cleanUpFakePdfs(db, blob, signal);
+    };
+
+    const erased = await erase(db, owner.id);
+    expect(erased.storageKeys).toEqual([]);
+    expect(erased.fakePdfKeys).toEqual(linked ? [] : [key]);
+    await cleanup(db);
+    expect((await blob.head(key)) !== undefined).toBe(linked);
+    if (linked) {
+      const released = await db.transaction((tx) =>
+        eraseExpertPersonalData(tx, owner.id, {
+          actorUserId: null,
+          keepSignedContracts: false,
+          approvedSignedContractIds: [contract.id],
+        }),
+      );
+      expect(released.storageKeys).toEqual([key]);
+      // A share lock on the file isolates the retirement claim from the user lock.
+      await lockRace(database, {
+        first: (db) =>
+          db.transaction(async (tx) => {
+            await tx
+              .select({ id: files.id })
+              .from(files)
+              .where(eq(files.storageKey, key))
+              .for('share');
+          }),
+        second: cleanup,
+        waitsOn:
+          /select "id", "owner_user_id", "storage_key", "deleted_at" from "files" .* for no key update$/i,
+      });
+    }
+    await erase(db, owner.id);
+    await cleanup(db);
+    expect(await blob.head(key)).toBeUndefined();
+    expect(remove.mock.calls.filter(([deleted]) => deleted === key)).toEqual([[key]]);
+    expect(
+      await db
+        .select()
+        .from(events)
+        .where(and(eq(events.expertId, owner.id), eq(events.type, 'user.erased'))),
+    ).toHaveLength(1);
+  },
+);
+
+it('shares the PDF deletion claim between explicit provider cleanup and the worker', async () => {
+  const { db } = database;
+  const owner = await insertUser(db, 'expert');
+  const ref = await startContract(owner.id);
+  const esign = adapters(db).esign;
+  const { signedPdfKey: key } = await esign.resolve(ref, 'signed', newId());
+  if (key === undefined) throw new Error('Missing signed PDF');
+  await erase(db, owner.id);
+
+  const blob = target.deps.ports.blob;
+  const entered = latch();
+  const proceed = latch();
+  const head = blob.head.bind(blob);
+  const call = vi.spyOn(blob, 'head').mockImplementationOnce(async (storageKey) => {
+    expect(storageKey).toBe(key);
+    entered.resolve();
+    await proceed.promise;
+    return head(storageKey);
+  });
+  const remove = vi.spyOn(blob, 'delete');
+  const explicit = esign.cleanup(ref.slice('fake-env-'.length), { retainPdfKey: null });
+  try {
+    await Promise.race([entered.promise, explicit]);
+    expect(call).toHaveBeenCalledWith(key);
+    await cleanupTasks.cleanUpFakePdfs(db, blob, new AbortController().signal);
+    expect(remove.mock.calls.filter(([deleted]) => deleted === key)).toEqual([]);
+  } finally {
+    proceed.resolve();
+    await explicit;
+    call.mockRestore();
+  }
+  expect(remove.mock.calls.filter(([deleted]) => deleted === key)).toEqual([[key]]);
+  expect(await blob.head(key)).toBeUndefined();
+});
 
 it('retries cleanup after erasure and preserves filed evidence and its deleted-file policy', async () => {
   const owner = await insertUser(database.db, 'expert');

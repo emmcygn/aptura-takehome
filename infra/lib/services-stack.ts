@@ -217,7 +217,7 @@ export class ServicesStack extends Stack {
     workerTask.addToTaskRolePolicy(
       new iam.PolicyStatement({
         actions: ['s3:DeleteObject'],
-        resources: [data.uploadsBucket.arnForObjects('document/contracts/*')],
+        resources: objectArns,
       }),
     );
 

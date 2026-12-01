@@ -3,7 +3,6 @@ import { users, type Db, type UserRole } from '@aptura/db';
 import { loadTestEnv } from '@aptura/db/testing';
 import {
   buildContainer,
-  registerAdapter,
   FakeEmbedding,
   FakeESign,
   FakeIdentity,
@@ -27,6 +26,7 @@ import type { ApiErrorData } from '../errors.js';
 import { createSeams } from '../seams.js';
 import { buildServer } from '../server.js';
 import { insertUser } from './database.js';
+import { registerProviderStandIns } from './provider-stand-ins.js';
 import { silentLogger } from './logger.js';
 
 export const TEST_PASSWORD = 'correct horse battery staple';
@@ -55,15 +55,7 @@ export function createTestPorts(db: Db, env: Env, blob: BlobStore = new MemoryBl
 }
 
 const TEST_ADAPTER = 'test-adapter';
-registerAdapter('identity', TEST_ADAPTER, () => ({
-  createSession: () => Promise.reject(new Error('identity test adapter has no session flow')),
-  getResult: () => Promise.resolve({ status: 'pending' }),
-}));
-registerAdapter('esign', TEST_ADAPTER, () => ({
-  createEnvelope: () => Promise.reject(new Error('e-sign test adapter has no envelope flow')),
-  getStatus: () => Promise.resolve({ status: 'sent' }),
-}));
-
+registerProviderStandIns(TEST_ADAPTER);
 type TestPorts<Blob extends BlobStore> = Ports & { blob: Blob };
 
 export interface TestApp<Blob extends BlobStore = MemoryBlobStore> {
@@ -92,7 +84,17 @@ export function createTestApp(db: Db, options: TestAppOptions<BlobStore> = {}): 
       env.IDENTITY_PROVIDER = TEST_ADAPTER;
     if (env.NODE_ENV === 'production' || env.ESIGN_PROVIDER !== 'fake')
       env.ESIGN_PROVIDER = TEST_ADAPTER;
+    if (env.NODE_ENV === 'production') {
+      env.LLM_PROVIDER = TEST_ADAPTER;
+      env.EMBEDDING_PROVIDER = TEST_ADAPTER;
+      env.TRANSCRIPTION_PROVIDER = TEST_ADAPTER;
+    }
     const registered = buildContainer(env, { dedupe: ports.dedupe });
+    if (env.NODE_ENV === 'production') {
+      ports.llm = registered.llm;
+      ports.embedding = registered.embedding;
+      ports.transcription = registered.transcription;
+    }
     if (env.IDENTITY_PROVIDER === TEST_ADAPTER) ports.identity = registered.identity;
     if (env.ESIGN_PROVIDER === TEST_ADAPTER) ports.esign = registered.esign;
   }

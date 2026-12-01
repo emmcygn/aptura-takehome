@@ -31,9 +31,7 @@ import { useTestDatabase } from '../../testing/database.js';
 import { readEvent } from '../events/read-event.js';
 import { confirmUpload, createViewUrl } from './service.js';
 import { BoundedTestBlob, PDF, smallPdf } from './file-test-fixtures.js';
-import { boundedUploadReader, connectBoundedUploadReader } from './bounded-reader.js';
 import { cleanUpUploads } from '../upload-cleanup.js';
-import { cvContracts } from '../../modules/experts/cv-service.js';
 
 const database = useTestDatabase();
 
@@ -374,26 +372,6 @@ describe('createViewUrl', () => {
 describe('with MinIO', () => {
   it('uploads, refuses another size, confirms and downloads', async () => {
     const blob = new S3BlobStore(target.deps.env);
-    // This branch's S3 adapter still has only unbounded get. Exercise real
-    // PUT/GET URLs while bounding the test's streamed read independently.
-    connectBoundedUploadReader(blob, async (key, { maxBytes, signal }) => {
-      const response = await fetch(await blob.presignDownload(key), { signal });
-      const reader = response.body?.getReader();
-      if (!response.ok || reader === undefined) throw new Error('Test download failed');
-      const bytes = new Uint8Array(maxBytes);
-      let offset = 0;
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) return bytes.slice(0, offset);
-          if (offset + value.length > maxBytes) throw new Error('Test read overflow');
-          bytes.set(value, offset);
-          offset += value.length;
-        }
-      } finally {
-        await reader.cancel();
-      }
-    });
     const real = createTestApp(database.db, { ports: { blob } });
     const expert = await signedIn('expert', real);
     const body = new TextEncoder().encode('my cv');
@@ -616,18 +594,18 @@ it('limits total views by an ops actor even when the next file has no prior view
   expect((await view(otherOps, nextId)).status).toBe(200);
 });
 
-it('fails closed without a bounded reader and rejects bytes that contradict the upload', async () => {
-  const blob = new BoundedTestBlob(false);
+it('passes a byte limit and signal to the blob reader and rejects contradictory bytes', async () => {
+  const blob = new BoundedTestBlob();
   const app = createTestApp(database.db, { ports: { blob } });
   const person = await signedIn('expert', app);
   const data = await requested(person);
   await blob.simulateUpload(data.url, data.headers, new Uint8Array(4));
-  const unbounded = vi.spyOn(blob, 'get');
+  const get = vi.spyOn(blob, 'get');
 
-  expect((await confirm(person, data.fileId)).error?.data.reason).toBe('upload_unavailable');
-  expect(unbounded).not.toHaveBeenCalled();
-  connectBoundedUploadReader(blob, blob.readBounded);
   expect((await confirm(person, data.fileId)).error?.data.reason).toBe('upload_mismatch');
+  expect(get.mock.calls).toEqual([
+    [(await fileRow(data.fileId)).storageKey, { maxBytes: 4, signal: expect.any(AbortSignal) }],
+  ]);
   expect((await fileRow(data.fileId)).checkedAt).toBeNull();
 });
 
@@ -649,10 +627,8 @@ it('issues a CV link for the checked copy and scopes generic and specialized vie
   await blob.put(staging, Buffer.from('My CV B.'), 'text/plain');
   expect((await confirm(expert, upload.fileId)).status).toBe(200);
   expect((await fileRow(upload.fileId)).storageKey).toBe(final.storageKey);
-  const read = boundedUploadReader(blob);
-  if (read === undefined) throw new Error('Missing bounded test reader');
   expect(
-    await read(final.storageKey, { maxBytes: 8, signal: new AbortController().signal }),
+    await blob.get(final.storageKey, { maxBytes: 8, signal: new AbortController().signal }),
   ).toEqual(new Uint8Array(Buffer.from('My CV A.')));
 
   for (const user of [expert, ops]) expect((await view(user, upload.fileId)).status).toBe(404);
@@ -755,6 +731,95 @@ it('keeps staging until grant expiry plus the completion bound, then retires aba
   remove.mockRestore();
 });
 
+it('waits for a full grant lifetime after expiry and catches an arbitrarily late staging PUT', async () => {
+  const person = await signedIn('expert');
+  const { fileId, key } = await stagedText(person);
+  const { db } = database;
+  const blob = target.deps.ports.blob;
+  const remove = vi.spyOn(blob, 'delete');
+  const sweep = () =>
+    cleanUpUploads(db, blob, {
+      limit: 100,
+      stagingPutCompletionMs: null,
+      signal: new AbortController().signal,
+    });
+  const schedule = (secondsAgo: number) =>
+    db
+      .update(uploadObjects)
+      .set({ nextCleanupAt: sql`clock_timestamp() - make_interval(secs => ${secondsAgo})` })
+      .where(eq(uploadObjects.storageKey, key));
+
+  await schedule(60);
+  await sweep();
+  expect((await fileRow(fileId)).deletedAt).toBeNull();
+  expect(await blob.head(key)).toBeDefined();
+
+  await schedule(901);
+  await sweep();
+  expect((await fileRow(fileId)).purgedAt).toBeInstanceOf(Date);
+  expect(await blob.head(key)).toBeUndefined();
+  await schedule(1);
+  await sweep();
+  expect(remove.mock.calls.filter(([removed]) => removed === key)).toHaveLength(1);
+
+  await blob.put(key, Buffer.from('late'), 'text/plain');
+  await schedule(1);
+  await sweep();
+  expect(await blob.head(key)).toBeUndefined();
+  expect(remove.mock.calls.filter(([removed]) => removed === key)).toHaveLength(2);
+});
+
+it('waits for the erasure user lock and routes an attached CV to just one cleanup owner', async () => {
+  const person = await signedIn('expert');
+  const { fileId, key: staging } = await stagedText(person);
+  expect((await confirm(person, fileId)).status).toBe(200);
+  expect((await person.browser.mutate('expert', 'experts.attachCv', { fileId })).data).toEqual({
+    status: 'attached',
+    fileId,
+    parseId: null,
+  });
+  const final = (await fileRow(fileId)).storageKey;
+  const blob = target.deps.ports.blob;
+  const remove = vi.spyOn(blob, 'delete');
+  const sweep = (db: Db) =>
+    cleanUpUploads(db, blob, {
+      limit: 100,
+      stagingPutCompletionMs: null,
+      signal: new AbortController().signal,
+    });
+  // Make the old staging reservation due independently of whether erasure has committed.
+  await database.db
+    .update(uploadObjects)
+    .set({ nextCleanupAt: new Date(0) })
+    .where(eq(uploadObjects.storageKey, staging));
+  const erase = (db: Db) =>
+    db.transaction((tx) => eraseExpertPersonalData(tx, person.id, { actorUserId: null }));
+  const [erasure] = await lockRace(database, {
+    first: erase,
+    pauseAfter: userForUpdate,
+    inspectFirst: async () => {
+      expect(remove.mock.calls.filter(([key]) => key === staging)).toEqual([]);
+    },
+    second: sweep,
+    waitsOn: userForUpdate,
+  });
+  expect(erasure).toMatchObject({ storageKeys: [], fakePdfKeys: [] });
+  await sweep(database.db);
+  await erase(database.db);
+  await sweep(database.db);
+  expect(await blob.head(staging)).toBeUndefined();
+  expect(await blob.head(final)).toBeUndefined();
+  expect(remove.mock.calls.filter(([key]) => key === final || key === staging).sort()).toEqual(
+    [[final], [staging]].sort(),
+  );
+  expect(
+    await database.db
+      .select()
+      .from(events)
+      .where(and(eq(events.expertId, person.id), eq(events.type, 'user.erased'))),
+  ).toHaveLength(1);
+});
+
 it('retries a fenced final copy after a late PUT following erasure', async () => {
   const person = await signedIn('expert');
   const { fileId, key } = await stagedText(person);
@@ -852,7 +917,7 @@ it.each(['before', 'after'] as const)('serializes confirmation %s attachment', a
   const person = await signedIn('expert');
   const { fileId } = await stagedText(person);
   const finalize = (db: Db) => confirmUpload(serviceContext(db, person), person, fileId);
-  const attach = (db: Db) => cvContracts.attachCv(db, { expertId: person.id, fileId });
+  const attach = (db: Db) => target.deps.seams.cv.attachCv(db, { expertId: person.id, fileId });
   if (when === 'before') {
     const [, result] = await lockRace(database, {
       first: finalize,
@@ -995,7 +1060,7 @@ it('keeps bounded-storage errors and private keys out of the HTTP response and l
   const staging = (await fileRow(upload.fileId)).storageKey;
   await blob.simulateUpload(upload.url, upload.headers, Buffer.from('a cv'));
   const canary = 'private error from the storage adapter';
-  connectBoundedUploadReader(blob, () => Promise.reject(new Error(`${canary}: ${staging}`)));
+  vi.spyOn(blob, 'get').mockRejectedValueOnce(new Error(`${canary}: ${staging}`));
   const result = await confirm(expert, upload.fileId);
   expect(result.status).toBe(503);
   expect(result.error?.data.reason).toBe('upload_unavailable');

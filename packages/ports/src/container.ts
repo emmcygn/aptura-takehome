@@ -59,6 +59,15 @@ const PROVIDER_VARS = {
   transcription: 'TRANSCRIPTION_PROVIDER',
 } as const satisfies Record<AdapterKind, keyof Env>;
 
+const FAKE_IMPLEMENTATIONS = {
+  llm: FakeLlm,
+  embedding: FakeEmbedding,
+  identity: FakeIdentity,
+  esign: FakeESign,
+  transcription: FakeTranscription,
+};
+
+const providerKinds = Object.keys(PROVIDER_VARS) as AdapterKind[];
 const registry = new Map<string, AdapterFactory<AdapterKind>>();
 
 function registryKey(kind: AdapterKind, name: string): string {
@@ -122,11 +131,7 @@ function resolveAdapter<K extends AdapterKind>(kind: K, ctx: AdapterContext): Ad
   } catch {
     throw new ProviderConfigurationError(variable, 'initialization');
   }
-  if (
-    ctx.env.NODE_ENV === 'production' &&
-    ((kind === 'identity' && adapter instanceof FakeIdentity) ||
-      (kind === 'esign' && adapter instanceof FakeESign))
-  ) {
+  if (ctx.env.NODE_ENV === 'production' && adapter instanceof FAKE_IMPLEMENTATIONS[kind]) {
     throw new ProviderConfigurationError(variable, 'fake');
   }
   return adapter as AdapterKinds[K];
@@ -147,12 +152,10 @@ export interface ContainerOptions {
 /** Wires every port from env: real S3/SQS/SMTP, and the provider-selected adapters. */
 export function buildContainer(env: Env, opts: ContainerOptions = {}): Ports {
   if (env.NODE_ENV === 'production') {
-    for (const setting of ['IDENTITY_PROVIDER', 'ESIGN_PROVIDER'] as const) {
-      if (env[setting] === 'fake') throw new ProviderConfigurationError(setting, 'fake');
-    }
-    // Report missing provider configuration before initializing any factory.
-    for (const kind of ['llm', 'embedding', 'identity', 'esign', 'transcription'] as const) {
+    // Report invalid provider configuration before initializing any factory.
+    for (const kind of providerKinds) {
       const setting = PROVIDER_VARS[kind];
+      if (env[setting] === 'fake') throw new ProviderConfigurationError(setting, 'fake');
       if (!registry.has(registryKey(kind, env[setting] ?? ''))) {
         throw new ProviderConfigurationError(setting, 'unregistered');
       }
