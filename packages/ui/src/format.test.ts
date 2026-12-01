@@ -119,6 +119,39 @@ describe('formatDate and formatDateTime', () => {
     },
   );
 
+  it.each([
+    '2026-02-31T12:00:00Z',
+    '2026-02-29T12:00:00Z',
+    '2100-02-29T12:00:00Z',
+    '2026-04-31T23:30:00-05:00',
+    '2026-13-01T12:00:00Z',
+    '2026-12-00T12:00:00Z',
+    '2026-12-01T25:00:00Z',
+    '2026-12-01T12:60:00Z',
+    '2026-12-01T12:00:00+99:99',
+  ])('rejects the impossible time %s instead of moving it to another date', (value) => {
+    const options = { timeZone: 'UTC' };
+    expect(() => formatDate(value, options)).toThrow(RangeError);
+    expect(() => formatDateTime(value, options)).toThrow(RangeError);
+    expect(() => formatRelativeTime(value, { ...options, now: 0 })).toThrow(RangeError);
+    expect(() => formatRelativeTime(0, { ...options, now: value })).toThrow(RangeError);
+  });
+
+  it.each([
+    ['2028-02-29T12:00:00Z', '29 Feb 2028, 12:00 UTC'],
+    ['2000-02-29T12:00:00Z', '29 Feb 2000, 12:00 UTC'],
+    ['2028-02-29T23:30:00-05:00', '1 Mar 2028, 04:30 UTC'],
+    ['2028-03-01T00:30:00+05:30', '29 Feb 2028, 19:00 UTC'],
+    ['2026-12-31T23:30:00-09:30', '1 Jan 2027, 09:00 UTC'],
+    ['2026-12-01T12:00:00+14:00', '30 Nov 2026, 22:00 UTC'],
+    ['2026-12-01T12:00:00+0545', '1 Dec 2026, 06:15 UTC'],
+    ['2026-12-01T12:00:00+05', '1 Dec 2026, 07:00 UTC'],
+    ['2026-12-01T12:00Z', '1 Dec 2026, 12:00 UTC'],
+    ['2026-12-01T12:00:00.123456Z', '1 Dec 2026, 12:00 UTC'],
+  ])('accepts %s', (value, expected) => {
+    expect(formatDateTime(value, { timeZone: 'UTC' })).toBe(expected);
+  });
+
   it('rejects a date without a time where a time is needed', () => {
     expect(() => formatDateTime('2026-12-01', { timeZone: 'UTC' })).toThrow(RangeError);
   });

@@ -1,5 +1,5 @@
 import { DropdownMenu as RadixMenu } from 'radix-ui';
-import { useRef, type ReactElement, type ReactNode } from 'react';
+import { useRef, useState, type ReactElement, type ReactNode } from 'react';
 import { cn } from './cn.js';
 import { useDensity } from './density.js';
 import { BaseLink } from './link.js';
@@ -31,11 +31,24 @@ const itemStyles =
 export function DropdownMenu({ trigger, items, heading, align = 'end' }: DropdownMenuProps) {
   const density = useDensity();
   const chosen = useRef<(() => void) | null>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const [landmark, setLandmark] = useState<HTMLElement | null>(null);
 
   return (
-    <RadixMenu.Root>
-      <RadixMenu.Trigger asChild>{trigger}</RadixMenu.Trigger>
-      <RadixMenu.Portal>
+    <RadixMenu.Root
+      // A modal menu hides the rest of the page from screen readers, but leaves its links and
+      // buttons focusable.
+      modal={false}
+      // Open inside the button's landmark, so screen readers can find the menu that way. Dialogs
+      // are outside both landmarks, so their menus open at the end of the page.
+      onOpenChange={(open) => {
+        if (open) setLandmark(triggerRef.current?.closest<HTMLElement>('main, header') ?? null);
+      }}
+    >
+      <RadixMenu.Trigger ref={triggerRef} asChild>
+        {trigger}
+      </RadixMenu.Trigger>
+      <RadixMenu.Portal container={landmark}>
         <RadixMenu.Content
           data-density={density}
           align={align}
@@ -56,20 +69,21 @@ export function DropdownMenu({ trigger, items, heading, align = 'end' }: Dropdow
           )}
           {items.map((item) => {
             const className = cn(itemStyles, item.tone === 'danger' && 'text-danger');
-            return item.href === undefined ? (
+            // Browsers still follow a link marked as disabled, so a disabled link is a plain item.
+            return item.href === undefined || item.disabled ? (
               <RadixMenu.Item
                 key={item.label}
                 disabled={item.disabled}
                 className={className}
                 onSelect={() => {
-                  chosen.current = item.onSelect;
+                  chosen.current = item.onSelect ?? null;
                 }}
               >
                 {item.icon}
                 {item.label}
               </RadixMenu.Item>
             ) : (
-              <RadixMenu.Item key={item.label} asChild disabled={item.disabled}>
+              <RadixMenu.Item key={item.label} asChild>
                 <BaseLink href={item.href} className={className}>
                   {item.icon}
                   {item.label}

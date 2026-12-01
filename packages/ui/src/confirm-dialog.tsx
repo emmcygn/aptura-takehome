@@ -1,5 +1,5 @@
 import { AlertDialog } from 'radix-ui';
-import { useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Button } from './button.js';
 import { useDensity } from './density.js';
 import { dialogStyles, overlayStyles } from './dialog.js';
@@ -39,16 +39,25 @@ export type ConfirmDialogProps = {
 
 const defaultErrorMessage = (): string => 'Something went wrong. Please try again.';
 
-/** Asks before doing something that matters. It cannot be closed while the action is running. */
+/**
+ * Asks before doing something that matters. People cannot close it while the action is running. If
+ * the app closes it anyway, the late result is ignored, including any error, so handle errors in
+ * `onConfirm` if they still matter by then. To switch record without closing, change its `key`.
+ */
 export function ConfirmDialog(props: ConfirmDialogProps) {
   const { open, onOpenChange, title, description, reason } = props;
   const density = useDensity();
   const focus = useReturnFocus();
   const reasonRef = useRef<HTMLTextAreaElement>(null);
-  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
 
   return (
-    <AlertDialog.Root open={open} onOpenChange={(next) => !busy && onOpenChange(next)}>
+    <AlertDialog.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (!busyRef.current) onOpenChange(next);
+      }}
+    >
       <AlertDialog.Portal>
         <AlertDialog.Overlay className={overlayStyles} />
         <AlertDialog.Content
@@ -73,8 +82,9 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
                 {description}
               </AlertDialog.Description>
             </div>
-            {/* Removed when the dialog closes, so the reason and any error start fresh. */}
-            <ConfirmBody {...props} reasonRef={reasonRef} onBusyChange={setBusy} />
+            {/* Removed when the dialog closes, so each opening has its own reason, error and
+                busy state. */}
+            <ConfirmBody {...props} reasonRef={reasonRef} busyRef={busyRef} />
           </div>
         </AlertDialog.Content>
       </AlertDialog.Portal>
@@ -91,31 +101,50 @@ function ConfirmBody({
   onConfirm,
   getErrorMessage = defaultErrorMessage,
   reasonRef,
-  onBusyChange,
+  busyRef,
 }: ConfirmDialogProps & {
   reasonRef: RefObject<HTMLTextAreaElement | null>;
-  onBusyChange: (busy: boolean) => void;
+  busyRef: RefObject<boolean>;
 }) {
   const [text, setText] = useState('');
   const [reasonMissing, setReasonMissing] = useState(false);
+  const [missingAttempts, setMissingAttempts] = useState(0);
   const [failure, setFailure] = useState<string | null>(null);
+  const isCurrent = useRef(false);
+
+  // This component lasts for one opening. Once that ends, a late result must change nothing.
+  useEffect(() => {
+    isCurrent.current = true;
+    busyRef.current = false;
+    return () => {
+      isCurrent.current = false;
+      busyRef.current = false;
+    };
+  }, [busyRef]);
+
+  // Waits until the error is on the page and linked to the box, so screen readers read both.
+  useEffect(() => {
+    if (missingAttempts > 0) reasonRef.current?.focus();
+  }, [missingAttempts, reasonRef]);
 
   const confirm = useAsyncAction(async () => {
     const trimmed = text.trim();
     if (reason?.required && trimmed === '') {
       setReasonMissing(true);
-      reasonRef.current?.focus();
+      setMissingAttempts((count) => count + 1);
       return;
     }
     setFailure(null);
-    onBusyChange(true);
+    busyRef.current = true;
     try {
       await onConfirm(trimmed);
+      if (!isCurrent.current) return;
+      busyRef.current = false;
       onOpenChange(false);
     } catch (error) {
+      if (!isCurrent.current) return;
+      busyRef.current = false;
       setFailure(getErrorMessage(error));
-    } finally {
-      onBusyChange(false);
     }
   });
 

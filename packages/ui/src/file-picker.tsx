@@ -1,5 +1,5 @@
 import { FileText, Upload, X } from 'lucide-react';
-import { useId, useRef, type ComponentProps } from 'react';
+import { useEffect, useId, useLayoutEffect, useReducer, useRef, type ComponentProps } from 'react';
 import { IconButton } from './button.js';
 import { cn } from './cn.js';
 import { useFieldControl } from './field.js';
@@ -9,7 +9,9 @@ export type FilePickerProps = Omit<
   ComponentProps<'input'>,
   'type' | 'value' | 'defaultValue' | 'onChange' | 'children' | 'ref'
 > & {
+  /** The chosen files. These are the files shown, and the files submitted under `name`. */
   files: readonly File[];
+  /** Also called with an empty list when the form is reset. */
   onFilesChange: (files: File[]) => void;
   /** Text on the button. Defaults to "Choose file" or "Choose files". */
   buttonLabel?: string;
@@ -21,19 +23,50 @@ const fileKey = (file: File): string => `${file.name}:${file.size}:${file.lastMo
  * Chooses files; it does not upload or check them. `accept` only filters the file dialog, so still
  * check type and size yourself, and pass any problem to the surrounding `Field`'s `error`.
  * With `multiple`, new files are added to the list. Otherwise a new file replaces the old one.
+ *
+ * It uses two inputs. The first opens the file dialog, and is emptied after each choice so the same
+ * file can be chosen again. The second is hidden and holds exactly `files`, for the form to submit.
  */
 export function FilePicker({
   files,
   onFilesChange,
   multiple = false,
   buttonLabel = multiple ? 'Choose files' : 'Choose file',
+  name,
+  form,
   disabled,
   className,
   ...props
 }: FilePickerProps) {
-  const inputRef = useRef<HTMLInputElement>(null);
+  const chooserRef = useRef<HTMLInputElement>(null);
+  const submittedRef = useRef<HTMLInputElement>(null);
+  const [, copyFilesAgain] = useReducer((count: number) => count + 1, 0);
   const generatedId = useId();
-  const control = useFieldControl({ id: generatedId, ...props });
+  const { required, ...control } = useFieldControl({ id: generatedId, ...props });
+
+  // Runs after every render, so the hidden input always matches what is on screen.
+  useLayoutEffect(() => {
+    const input = submittedRef.current;
+    if (!input) return;
+    const held = [...(input.files ?? [])];
+    if (held.length === files.length && held.every((file, index) => file === files[index])) return;
+    const transfer = new DataTransfer();
+    for (const file of files) transfer.items.add(file);
+    input.files = transfer.files;
+  });
+
+  // A reset empties the hidden input, so empty the list too. Listening on the window means the
+  // app's own handlers have already run, and may have cancelled the reset.
+  useEffect(() => {
+    const onReset = (event: Event): void => {
+      if (event.defaultPrevented || event.target !== chooserRef.current?.form) return;
+      if (files.length > 0) onFilesChange([]);
+      // The browser resets inputs after this event. If the app kept its files, put them back.
+      setTimeout(copyFilesAgain, 0);
+    };
+    window.addEventListener('reset', onReset);
+    return () => window.removeEventListener('reset', onReset);
+  });
 
   const add = (chosen: File[]): void => {
     if (chosen.length === 0) return;
@@ -44,7 +77,7 @@ export function FilePicker({
   const remove = (file: File): void => {
     onFilesChange(files.filter((other) => other !== file));
     // The Remove button is about to disappear, so move focus somewhere sensible first.
-    inputRef.current?.focus();
+    chooserRef.current?.focus();
   };
 
   const summary =
@@ -57,17 +90,20 @@ export function FilePicker({
   return (
     <div className={cn('flex flex-col gap-2', className)}>
       <div className="relative w-fit">
-        {/* The real input stays in the page for keyboards and screen readers; the label is the visible button. */}
+        {/* This input stays available to keyboards and screen readers; the label is the visible button. */}
         <input
           {...control}
-          ref={inputRef}
+          ref={chooserRef}
           type="file"
+          form={form}
           multiple={multiple}
           disabled={disabled}
+          // This input is always empty, so it can only be required until there is a file.
+          required={required && files.length === 0}
+          aria-required={required || undefined}
           className="peer sr-only"
           onChange={(event) => {
             const chosen = [...(event.target.files ?? [])];
-            // Clear it, so choosing the same file again still counts as a change.
             event.target.value = '';
             add(chosen);
           }}
@@ -85,6 +121,17 @@ export function FilePicker({
           {buttonLabel}
         </label>
       </div>
+      {name !== undefined && (
+        <input
+          ref={submittedRef}
+          type="file"
+          hidden
+          multiple
+          name={name}
+          form={form}
+          disabled={disabled}
+        />
+      )}
       <p role="status" className="sr-only">
         {summary}
       </p>

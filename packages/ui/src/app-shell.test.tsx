@@ -1,9 +1,10 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AppShell, type AppShellProps } from './app-shell.js';
 import type { LinkProps } from './link.js';
 import { expectAccessible } from './test/axe.js';
+import { stubMatchMedia } from './test/match-media.js';
 import { UiProvider } from './ui-provider.js';
 
 function TestLink({ onClick, ...props }: LinkProps) {
@@ -84,6 +85,17 @@ describe('AppShell', () => {
     expect(screen.getAllByRole('button', { name: 'Notifications' })).toHaveLength(1);
   });
 
+  it('gives a disabled link in the user menu nothing to open', async () => {
+    renderShell({
+      userMenu: { name: 'Ada', items: [{ label: 'Payments', href: '/pay', disabled: true }] },
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Ada' }));
+    const item = screen.getByRole('menuitem', { name: 'Payments' });
+    expect(item).toHaveAttribute('aria-disabled', 'true');
+    expect(item.closest('a')).toBeNull();
+    expect(item).not.toHaveAttribute('href');
+  });
+
   it('opens the user menu with the keyboard and runs its actions', async () => {
     renderShell();
     const trigger = screen.getByRole('button', { name: /Ada Lovelace/ });
@@ -121,19 +133,25 @@ describe('AppShell mobile navigation', () => {
     await waitFor(() => expect(screen.getByRole('main')).toHaveFocus());
   });
 
-  it('closes if the window becomes wide, so it cannot trap focus out of sight', async () => {
-    let onChange: (event: { matches: boolean }) => void = () => {};
-    vi.stubGlobal('matchMedia', () => ({
-      matches: false,
-      addEventListener: (_type: string, listener: typeof onChange) => {
-        onChange = listener;
-      },
-      removeEventListener: () => {},
-    }));
+  it('closes and focuses the content if the window becomes wide, and only then', async () => {
+    const setWide = stubMatchMedia(false);
     renderShell();
-    await userEvent.click(screen.getByRole('button', { name: 'Open menu' }));
-    expect(screen.getByRole('dialog')).toBeInTheDocument();
-    onChange({ matches: true });
+    const opener = screen.getByRole('button', { name: 'Open menu' });
+    // Widening while the menu is closed must not affect where focus goes later.
+    act(() => setWide(true));
+    act(() => setWide(false));
+    await userEvent.click(opener);
+    await userEvent.keyboard('{Escape}');
+    await waitFor(() => expect(opener).toHaveFocus());
+
+    await userEvent.click(opener);
+    act(() => setWide(true));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('main')).toHaveFocus());
+
+    act(() => setWide(false));
+    await userEvent.click(opener);
+    await userEvent.keyboard('{Escape}');
+    await waitFor(() => expect(opener).toHaveFocus());
   });
 });

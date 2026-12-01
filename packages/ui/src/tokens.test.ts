@@ -50,6 +50,11 @@ const graphicPairs: [graphic: string, background: string][] = [
   ['focus', 'canvas'],
   ['focus', 'subtle'],
   ['focus', 'hover'],
+  // A secondary button's outline while hovered, and the markers for the current page and tab
+  ['control', 'hover'],
+  ['accent', 'hover'],
+  ['accent', 'canvas'],
+  ['danger', 'canvas'],
 ];
 
 describe('colour tokens', () => {

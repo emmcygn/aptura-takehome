@@ -93,18 +93,21 @@ export function CardSkeleton() {
 }
 
 export type LoadingProps = {
-  /** Read out by screen readers, such as "Loading jobs". */
+  /** Shown above the skeletons and read out by screen readers, such as "Loading jobs". */
   label: string;
   /** The skeletons to show. */
   children: ReactNode;
   className?: string;
 };
 
-/** Wrap skeletons in this, so screen readers hear one message instead of empty shapes. */
+/**
+ * Wrap skeletons in this, so screen readers hear one message instead of empty shapes. The message
+ * is also visible, because skeletons are too pale to be the only sign that something is loading.
+ */
 export function Loading({ label, children, className }: LoadingProps) {
   return (
     <div role="status">
-      <span className="sr-only">{label}</span>
+      <p className="mb-2 text-sm text-ink-muted">{label}</p>
       <div aria-hidden="true" className={cn('flex flex-col gap-stack', className)}>
         {children}
       </div>

@@ -87,12 +87,22 @@ export type DateOptions = LocaleOption & {
 };
 
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
-const HAS_OFFSET = /T.*(?:Z|[+-]\d{2}:?\d{2})$/i;
+// The date, the time, then Z or an offset such as +05:30, +0530 or +05.
+const TIMESTAMP =
+  /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(?:Z|([+-]\d{2}):?(\d{2})?)$/i;
 
-function toInstant(value: Instant): Date {
-  const date = new Date(value);
-  const ambiguous = typeof value === 'string' && !HAS_OFFSET.test(value);
-  if (ambiguous || Number.isNaN(date.getTime())) {
+/** Reads a moment in time, and throws `RangeError` for anything unclear or impossible. */
+export function toInstant(value: Instant): Date {
+  let parsed = value;
+  if (typeof value === 'string') {
+    const [, day = '', time, offsetHours, offsetMinutes = '00'] = TIMESTAMP.exec(value) ?? [];
+    // Checked as written, before the offset is applied, because an offset can change the date.
+    if (day !== '') toCalendarDate(day);
+    // Not every browser reads every offset format, so always use +05:30.
+    parsed = `${day}T${time}${offsetHours ? `${offsetHours}:${offsetMinutes}` : 'Z'}`;
+  }
+  const date = new Date(parsed);
+  if (Number.isNaN(date.getTime())) {
     throw new RangeError(`Expected a moment in time with a time zone, got "${String(value)}"`);
   }
   return date;

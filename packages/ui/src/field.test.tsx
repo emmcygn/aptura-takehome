@@ -1,10 +1,10 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { useState, type ReactElement } from 'react';
+import { useState, type FormEvent, type ReactElement } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { Checkbox, RadioGroup } from './choice.js';
 import { Field } from './field.js';
-import { FilePicker } from './file-picker.js';
+import { FilePicker, type FilePickerProps } from './file-picker.js';
 import { Input, Select, Textarea } from './input.js';
 import { expectAccessible } from './test/axe.js';
 
@@ -214,5 +214,128 @@ describe('FilePicker', () => {
     expect(input).toHaveValue('');
     await userEvent.upload(input, cv);
     expect(screen.getByText('cv.pdf')).toBeVisible();
+  });
+});
+
+describe('FilePicker in a form', () => {
+  const cv = new File(['hello'], 'cv.pdf', { type: 'application/pdf' });
+  const letter = new File(['hi'], 'letter.pdf', { type: 'application/pdf' });
+  let setFiles: (files: File[]) => void = () => {};
+  const onReset = vi.fn();
+
+  function Example({
+    multiple = false,
+    keep = () => true,
+    ...props
+  }: { multiple?: boolean; keep?: (file: File) => boolean } & Partial<FilePickerProps>) {
+    const [files, set] = useState<File[]>([]);
+    setFiles = set;
+    return (
+      <form onReset={onReset}>
+        <Field label="CV">
+          <FilePicker
+            name="cv"
+            multiple={multiple}
+            files={files}
+            onFilesChange={(next) => set(next.filter(keep))}
+            {...props}
+          />
+        </Field>
+        <button type="reset">Clear</button>
+      </form>
+    );
+  }
+  const getForm = (): HTMLFormElement => {
+    const form = document.querySelector('form');
+    if (!form) throw new Error('no form');
+    return form;
+  };
+  /** The names shown on screen must always match the names the form would submit. */
+  const expectFiles = (names: string[]): void => {
+    const shown = screen.queryAllByRole('listitem').map((item) => item.textContent);
+    const submitted = new FormData(getForm())
+      .getAll('cv')
+      .flatMap((entry) => (entry instanceof File && entry.name !== '' ? [entry.name] : []));
+    expect(submitted).toEqual(names);
+    expect(shown).toHaveLength(names.length);
+    names.forEach((name, index) => expect(shown[index]).toContain(name));
+  };
+  const upload = (files: File | File[]) => userEvent.upload(screen.getByLabelText(/CV/), files);
+
+  it('submits the file that is shown, after choosing, replacing and removing', async () => {
+    render(<Example />);
+    expectFiles([]);
+    await upload(cv);
+    expectFiles(['cv.pdf']);
+    await upload(letter);
+    expectFiles(['letter.pdf']);
+    await userEvent.click(screen.getByRole('button', { name: 'Remove letter.pdf' }));
+    expectFiles([]);
+    await upload(letter);
+    expectFiles(['letter.pdf']);
+  });
+
+  it('submits several files, once each, even if one is chosen again', async () => {
+    render(<Example multiple />);
+    await upload([cv, letter]);
+    await upload(cv);
+    expectFiles(['cv.pdf', 'letter.pdf']);
+    await userEvent.click(screen.getByRole('button', { name: 'Remove cv.pdf' }));
+    expectFiles(['letter.pdf']);
+  });
+
+  it('follows changes made by the parent', async () => {
+    render(<Example multiple />);
+    act(() => setFiles([letter, cv]));
+    expectFiles(['letter.pdf', 'cv.pdf']);
+    act(() => setFiles([]));
+    expectFiles([]);
+  });
+
+  it('does not submit a file the parent rejects', async () => {
+    render(<Example multiple keep={(file) => file.name !== 'letter.pdf'} />);
+    await upload([cv, letter]);
+    expectFiles(['cv.pdf']);
+  });
+
+  it.each([
+    ['a reset button', () => userEvent.click(screen.getByRole('button', { name: 'Clear' }))],
+    ['form.reset()', async () => act(() => getForm().reset())],
+  ])('clears both when the form is reset by %s', async (_name, reset) => {
+    render(<Example multiple />);
+    await upload([cv, letter]);
+    await reset();
+    expectFiles([]);
+    await act(() => new Promise((resolve) => setTimeout(resolve, 5)));
+    expectFiles([]);
+    await upload(cv);
+    expectFiles(['cv.pdf']);
+  });
+
+  it('keeps both when the app cancels the reset, or ignores it', async () => {
+    onReset.mockImplementationOnce((event: FormEvent) => event.preventDefault());
+    const { unmount } = render(<Example />);
+    await upload(cv);
+    await userEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 5)));
+    expectFiles(['cv.pdf']);
+    unmount();
+
+    render(<Example files={[letter]} onFilesChange={() => {}} />);
+    await userEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 5)));
+    expectFiles(['letter.pdf']);
+  });
+
+  it('submits nothing while disabled', () => {
+    render(<Example files={[cv]} disabled />);
+    expect(new FormData(getForm()).getAll('cv')).toEqual([]);
+  });
+
+  it('lets a plain form pass its required check once a file is chosen', async () => {
+    render(<Example required />);
+    expect(getForm().checkValidity()).toBe(false);
+    await upload(cv);
+    expect(getForm().checkValidity()).toBe(true);
   });
 });

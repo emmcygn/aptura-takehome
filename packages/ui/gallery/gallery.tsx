@@ -39,6 +39,7 @@ import {
 } from '@aptura/ui';
 import { Bell, Briefcase, FolderOpen, Inbox, Users } from 'lucide-react';
 import { useState } from 'react';
+import { DeclineDialog } from './decline-dialog.js';
 
 // All names and numbers here are made up.
 type Status = StatusBadgeProps['status'];
@@ -133,6 +134,8 @@ function TableSection() {
   const [sort, setSort] = useState<SortState | null>({ columnId: 'name', direction: 'asc' });
   const [page, setPage] = useState(1);
   const [declining, setDeclining] = useState<Applicant | null>(null);
+  const [removing, setRemoving] = useState<Applicant | null>(null);
+  const [refreshing, setRefreshing] = useState(true);
   const shared = {
     label: 'Applicants',
     columns,
@@ -156,12 +159,30 @@ function TableSection() {
                 getRowHref={(row) => `#applicant-${row.id}`}
                 rowActions={(row) => [
                   { label: 'Review', href: `#review-${row.id}` },
+                  { label: 'Contract', href: `#contract-${row.id}`, disabled: true },
                   { label: 'Decline', tone: 'danger', onSelect: () => setDeclining(row) },
+                  { label: 'Remove', tone: 'danger', onSelect: () => setRemoving(row) },
                 ]}
                 sort={sort}
                 onSortChange={setSort}
                 pagination={{ page, pageSize: 20, totalRows: 53, onPageChange: setPage }}
               />
+            ),
+          },
+          {
+            value: 'refreshing',
+            label: 'Refreshing',
+            content: (
+              <div className="flex flex-col gap-stack">
+                <Button onClick={() => setRefreshing(!refreshing)}>
+                  {refreshing ? 'Stop refreshing' : 'Start refreshing'}
+                </Button>
+                <DataTable
+                  {...shared}
+                  rows={applicants}
+                  status={refreshing ? 'loading' : 'ready'}
+                />
+              </div>
             ),
           },
           {
@@ -194,40 +215,71 @@ function TableSection() {
           },
         ]}
       />
+      {declining && (
+        <DeclineDialog key={declining.id} person={declining} onClose={() => setDeclining(null)} />
+      )}
       <ConfirmDialog
-        open={declining !== null}
-        onOpenChange={(open) => !open && setDeclining(null)}
-        title={`Decline ${declining?.name ?? 'applicant'}?`}
-        description="They will get an email, and the reason will be saved in their history."
-        confirmLabel="Decline"
+        open={removing !== null}
+        onOpenChange={(open) => !open && setRemoving(null)}
+        title={`Remove ${removing?.name ?? 'applicant'}?`}
+        description="They will leave this list. Their history will stay."
+        confirmLabel="Remove"
         tone="danger"
         reason={{ label: 'Reason', hint: 'Only the ops team can see this.', required: true }}
         onConfirm={async () => {
           await new Promise((resolve) => setTimeout(resolve, 800));
-          toast({ title: 'Applicant declined' });
+          toast({ title: 'Applicant removed' });
         }}
       />
     </>
   );
 }
 
+type FormErrors = { name?: string; email?: string; pay?: string; ownWork?: string };
+
 function FormSection() {
   const toast = useToast();
   const [files, setFiles] = useState<File[]>([]);
   const [pay, setPay] = useState<'hour' | 'task' | 'case' | null>(null);
+  // Starts with two errors, so the gallery shows what they look like.
+  const [errors, setErrors] = useState<FormErrors>({
+    email: 'Enter an email address, like name@example.com',
+    ownWork: 'Confirm this to continue',
+  });
 
   return (
     <Card title="Form" description="Fields marked * are required.">
       <Form
-        onSubmit={async () => {
+        id="details"
+        onReset={() => {
+          setPay(null);
+          setErrors({});
+        }}
+        onSubmit={async (data) => {
+          const email = String(data.get('email'));
+          const found: FormErrors = {
+            name: data.get('name') ? undefined : 'Enter your full name',
+            email: /^\S+@\S+\.\S+$/.test(email)
+              ? undefined
+              : 'Enter an email address, like name@example.com',
+            pay: pay ? undefined : 'Choose how you would like to be paid',
+            ownWork: data.get('ownWork') ? undefined : 'Confirm this to continue',
+          };
+          setErrors(found);
+          if (Object.values(found).some(Boolean)) return;
           await new Promise((resolve) => setTimeout(resolve, 1500));
+          // Stands in for an error that only the server can find.
+          if (email.startsWith('taken@')) {
+            setErrors({ email: 'This email already has an account' });
+            return;
+          }
           toast({ title: 'Details saved', description: 'You can change them at any time.' });
         }}
       >
-        <Field label="Full name" required hint="As it appears on your ID">
+        <Field label="Full name" required hint="As it appears on your ID" error={errors.name}>
           <Input name="name" autoComplete="name" />
         </Field>
-        <Field label="Email" required error="Enter an email address, like name@example.com">
+        <Field label="Email" required error={errors.email}>
           <Input name="email" type="email" defaultValue="amara@" />
         </Field>
         <Field label="Country">
@@ -244,10 +296,18 @@ function FormSection() {
           <Textarea name="experience" />
         </Field>
         <Field label="CV" hint="PDF or Word, up to 10 MB">
-          <FilePicker files={files} onFilesChange={setFiles} accept=".pdf,.docx" multiple />
+          <FilePicker
+            name="cv"
+            files={files}
+            onFilesChange={setFiles}
+            accept=".pdf,.docx"
+            multiple
+          />
         </Field>
         <RadioGroup
           label="How would you like to be paid?"
+          required
+          error={errors.pay}
           value={pay}
           onValueChange={setPay}
           options={[
@@ -256,12 +316,17 @@ function FormSection() {
             { value: 'case', label: 'Per case' },
           ]}
         />
-        <Checkbox label="All my work will be my own" error="Confirm this to continue" required />
+        <Checkbox
+          name="ownWork"
+          label="All my work will be my own"
+          error={errors.ownWork}
+          required
+        />
         <div className="flex flex-wrap gap-2">
           <Button type="submit" variant="primary" loadingLabel="Saving…">
             Save details
           </Button>
-          <Button>Cancel</Button>
+          <Button type="reset">Clear</Button>
         </div>
       </Form>
     </Card>
@@ -401,6 +466,7 @@ export function Gallery() {
           detail: 'priya@example.com',
           items: [
             { label: 'Profile', href: '#profile' },
+            { label: 'Payments', href: '#payments', disabled: true },
             { label: 'Sign out', onSelect: () => {} },
           ],
         }}

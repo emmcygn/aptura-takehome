@@ -2,7 +2,7 @@ import { cva, type VariantProps } from 'class-variance-authority';
 import { LoaderCircle } from 'lucide-react';
 import { useContext, type ComponentProps, type MouseEvent, type ReactNode } from 'react';
 import { cn } from './cn.js';
-import { FormPendingContext } from './form.js';
+import { FormPendingContext, isSubmitting } from './form.js';
 import { BaseLink, type LinkProps } from './link.js';
 import { useAsyncAction } from './use-async-action.js';
 
@@ -76,12 +76,16 @@ export function Button({
       aria-busy={busy || undefined}
       className={cn(buttonStyles({ variant, size }), className)}
       onClick={(event) => {
-        if (blocked) {
+        // Two clicks can arrive before React re-renders, so `blocked` alone is not enough. The
+        // second click must also be cancelled, or the browser would still submit the form.
+        const repeat =
+          blocked ||
+          (type === 'submit' && isSubmitting(event.currentTarget.form)) ||
+          !action.run(event);
+        if (repeat) {
           event.preventDefault();
           event.stopPropagation();
-          return;
         }
-        action.run(event);
       }}
     >
       {busy ? <LoaderCircle aria-hidden="true" className="motion-safe:animate-spin" /> : icon}

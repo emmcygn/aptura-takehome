@@ -1,9 +1,14 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DataTable, type DataTableColumn, type DataTableProps } from './data-table.js';
 import { expectAccessible } from './test/axe.js';
+import { stubMatchMedia } from './test/match-media.js';
 import { UiProvider } from './ui-provider.js';
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 type Applicant = { id: string; name: string; score: number };
 
@@ -33,22 +38,14 @@ function table(props: Partial<DataTableProps<Applicant>> = {}) {
 }
 
 describe('DataTable content', () => {
-  it('is a named table with row and column headers, and labels cells for narrow screens', async () => {
+  it('is a named table with row and column headers on wide screens', async () => {
     render(table());
     const element = screen.getByRole('table', { name: 'Applicants' });
     expect(within(element).getAllByRole('columnheader')).toHaveLength(3);
     expect(within(element).getByRole('rowheader', { name: 'Ada Lovelace' })).toBeVisible();
-    expect(screen.getByRole('cell', { name: '91' })).toHaveAttribute('data-label', 'Score');
+    expect(screen.getByRole('cell', { name: '91' })).toBeVisible();
+    expect(screen.queryByRole('list', { name: 'Applicants' })).not.toBeInTheDocument();
     await expectAccessible();
-  });
-
-  it('keeps table roles explicit, because the card layout would remove them in some browsers', () => {
-    const { container } = render(table());
-    for (const tag of ['table', 'thead', 'tbody', 'tr', 'th', 'td']) {
-      for (const element of container.querySelectorAll(tag)) {
-        expect(element).toHaveAttribute('role');
-      }
-    }
   });
 
   it('links the first column to the row page', () => {
@@ -57,6 +54,114 @@ describe('DataTable content', () => {
       'href',
       '/applicants/g',
     );
+  });
+});
+
+describe('DataTable on narrow screens', () => {
+  it('is a named list with each column name as real text, once per row', async () => {
+    stubMatchMedia(false);
+    render(
+      table({
+        getRowHref: (row) => `/applicants/${row.id}`,
+        rowActions: (row) => [
+          { label: 'Review', href: `/applicants/${row.id}/review` },
+          { label: 'Contract', href: `/contracts/${row.id}`, disabled: true },
+        ],
+      }),
+    );
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+    const items = within(screen.getByRole('list', { name: 'Applicants' })).getAllByRole('listitem');
+    expect(items).toHaveLength(2);
+    const ada = within(items[0]!);
+    expect(ada.getAllByRole('term').map((term) => term.textContent)).toEqual([
+      'Name',
+      'Score',
+      'Notes',
+    ]);
+    expect(ada.getAllByRole('definition').map((value) => value.textContent)).toEqual([
+      'Ada Lovelace',
+      '91',
+      'None',
+    ]);
+    expect(screen.getAllByRole('link', { name: 'Ada Lovelace' })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: 'Actions for Ada Lovelace' })).toHaveLength(1);
+    await expectAccessible();
+
+    await userEvent.click(ada.getByRole('button'));
+    expect(screen.getByRole('menuitem', { name: 'Contract' }).closest('a')).toBeNull();
+  });
+
+  it('shows placeholders and messages in the same way', async () => {
+    stubMatchMedia(false);
+    const { rerender } = render(table({ rows: [], status: 'loading' }));
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('Loading…');
+    await expectAccessible();
+    rerender(table({ rows: [] }));
+    expect(screen.getByText('Nothing to show yet')).toBeVisible();
+  });
+
+  it('keeps focus on the same row when the layout changes', async () => {
+    const setWide = stubMatchMedia(false);
+    render(table({ getRowHref: (row) => `/applicants/${row.id}` }));
+    screen.getByRole('link', { name: 'Grace Hopper' }).focus();
+    act(() => setWide(true));
+    expect(screen.getByRole('table')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Grace Hopper' })).toHaveFocus();
+    act(() => setWide(false));
+    expect(screen.getByRole('link', { name: 'Grace Hopper' })).toHaveFocus();
+  });
+
+  it('does not take focus when the layout changes if focus was elsewhere', async () => {
+    const setWide = stubMatchMedia(false);
+    render(
+      <>
+        {table({ getRowHref: (row) => `/applicants/${row.id}` })}
+        <button type="button">Other</button>
+      </>,
+    );
+    screen.getByRole('link', { name: 'Grace Hopper' }).focus();
+    await userEvent.click(screen.getByRole('button', { name: 'Other' }));
+    act(() => screen.getByRole('button', { name: 'Other' }).blur());
+    act(() => setWide(true));
+    expect(document.body).toHaveFocus();
+  });
+});
+
+describe('DataTable refresh message', () => {
+  it('is visible text, not a screen-reader-only message or a bare line', () => {
+    render(table({ status: 'loading' }));
+    const status = screen.getByRole('status');
+    expect(status).toHaveTextContent(/^Updating…$/);
+    expect(status).not.toHaveClass('sr-only');
+  });
+
+  it('changes once per refresh, even if rows arrive or the table re-renders meanwhile', async () => {
+    const { rerender } = render(table({ rows: [] }));
+    const status = screen.getByRole('status');
+    expect(status).toBeEmptyDOMElement();
+    const heard: string[] = [];
+    const observer = new MutationObserver(() => {
+      if (status.textContent) heard.push(status.textContent);
+    });
+    observer.observe(status, { childList: true, characterData: true, subtree: true });
+    const settle = () => act(() => Promise.resolve());
+
+    rerender(table({ rows: [], status: 'loading' }));
+    await settle();
+    rerender(table({ status: 'loading' }));
+    await settle();
+    rerender(table({ rows: rows.slice(1), status: 'loading' }));
+    await settle();
+    expect(heard).toEqual(['Loading…']);
+
+    rerender(table());
+    await settle();
+    expect(screen.getByRole('status')).toBe(status);
+    rerender(table({ status: 'loading' }));
+    await settle();
+    expect(heard).toEqual(['Loading…', 'Updating…']);
+    observer.disconnect();
   });
 });
 
@@ -169,9 +274,12 @@ describe('DataTable sorting', () => {
     ]);
   });
 
-  it('offers the same sorting in a select, because narrow screens hide the headers', async () => {
+  it('offers the same sorting in a select on narrow screens, which have no headers', async () => {
+    const setWide = stubMatchMedia(true);
     const onSortChange = vi.fn();
     render(table({ sort: null, onSortChange }));
+    expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
+    act(() => setWide(false));
     await userEvent.selectOptions(
       screen.getByRole('combobox', { name: 'Sort by' }),
       'Score, descending',

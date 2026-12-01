@@ -86,6 +86,8 @@ describe('EmptyState, ErrorState and loading', () => {
       </Loading>,
     );
     expect(screen.getByRole('status')).toHaveTextContent(/^Loading jobs$/);
+    // The pale shapes are too faint to be the only sign of loading, so the text must be visible.
+    expect(screen.getByText('Loading jobs')).not.toHaveClass('sr-only');
     expect(container.querySelector('[aria-hidden="true"]')).not.toBeNull();
     await expectAccessible();
   });

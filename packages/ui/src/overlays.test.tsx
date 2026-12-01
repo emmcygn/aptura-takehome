@@ -1,14 +1,14 @@
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Button } from './button.js';
 import { ConfirmDialog, type ConfirmDialogProps } from './confirm-dialog.js';
 import { Dialog } from './dialog.js';
 import { DropdownMenu } from './dropdown-menu.js';
 import { Tabs } from './tabs.js';
 import { expectAccessible } from './test/axe.js';
-import { deferred } from './test/deferred.js';
+import { deferred, type Deferred } from './test/deferred.js';
 import { useToast } from './toast.js';
 import { Tooltip } from './tooltip.js';
 import { UiProvider } from './ui-provider.js';
@@ -174,9 +174,183 @@ describe('ConfirmDialog', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Open' }));
     expect(screen.getByRole('textbox')).toHaveValue('');
   });
+
+  it('links the missing-reason error before moving focus to the box', async () => {
+    render(<Example reason={reason} />);
+    await userEvent.click(screen.getByRole('button', { name: 'Open' }));
+    const box = screen.getByRole('textbox');
+    const heard: string[] = [];
+    box.addEventListener('focus', () => {
+      const ids = box.getAttribute('aria-describedby')?.split(' ') ?? [];
+      heard.push(ids.map((id) => document.getElementById(id)?.textContent).join(' '));
+    });
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      await userEvent.click(screen.getByRole('button', { name: 'Decline' }));
+      expect(box).toHaveFocus();
+      expect(heard).toHaveLength(attempt);
+      expect(heard.at(-1)).toContain('Enter a reason to continue.');
+    }
+  });
+});
+
+describe('ConfirmDialog when an old request finishes late', () => {
+  const onOpenChange = vi.fn();
+  afterEach(() => onOpenChange.mockReset());
+
+  function dialog(record: string, open: boolean, onConfirm: () => unknown) {
+    return (
+      <UiProvider>
+        <ConfirmDialog
+          open={open}
+          onOpenChange={onOpenChange}
+          title={`Decline ${record}?`}
+          description="They will be told by email."
+          confirmLabel="Decline"
+          reason={{ label: 'Reason' }}
+          onConfirm={onConfirm}
+        />
+      </UiProvider>
+    );
+  }
+  const confirmButton = () => screen.getByRole('button', { name: 'Decline' });
+
+  /** Starts a request for Ada, then the app closes that dialog and opens one for Grace. */
+  async function startAdaThenOpenGrace(onConfirmGrace: () => unknown = () => {}) {
+    const ada = deferred();
+    const { rerender } = render(dialog('Ada', true, () => ada.promise));
+    await userEvent.click(confirmButton());
+    rerender(dialog('Ada', false, () => {}));
+    rerender(dialog('Grace', true, onConfirmGrace));
+    expect(screen.getByRole('alertdialog', { name: 'Decline Grace?' })).toBeInTheDocument();
+    return ada;
+  }
+  const finishers: [string, (work: Deferred) => void][] = [
+    ['succeeds', (work) => work.resolve()],
+    ['fails', (work) => work.reject(new Error('old'))],
+  ];
+
+  it.each(finishers)('leaves the new dialog alone when the old one %s', async (_name, finish) => {
+    const ada = await startAdaThenOpenGrace();
+    expect(confirmButton()).not.toHaveAttribute('aria-busy');
+    await userEvent.type(screen.getByRole('textbox'), 'For Grace');
+
+    await act(async () => finish(ada));
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('textbox')).toHaveValue('For Grace');
+
+    await userEvent.keyboard('{Escape}');
+    expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+  });
+
+  it('can close the new dialog while the old request is still running', async () => {
+    await startAdaThenOpenGrace();
+    await userEvent.keyboard('{Escape}');
+    expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+  });
+
+  it.each(finishers)('keeps the new dialog busy when the old one %s', async (_name, finish) => {
+    const grace = deferred();
+    const ada = await startAdaThenOpenGrace(() => grace.promise);
+    await userEvent.click(confirmButton());
+    await act(async () => finish(ada));
+    expect(confirmButton()).toHaveAttribute('aria-busy', 'true');
+    await userEvent.keyboard('{Escape}');
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    await act(async () => grace.resolve());
+    expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+  });
+
+  it.each(finishers)('does nothing after unmounting when the request %s', async (_name, finish) => {
+    const ada = deferred();
+    const { unmount } = render(dialog('Ada', true, () => ada.promise));
+    await userEvent.click(confirmButton());
+    unmount();
+    await act(async () => finish(ada));
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
 });
 
 describe('DropdownMenu', () => {
+  it('gives a disabled link nothing to open, and skips it with the keyboard', async () => {
+    render(
+      <UiProvider>
+        <DropdownMenu
+          trigger={<Button>Actions</Button>}
+          items={[
+            { label: 'Contract', href: '#contract', disabled: true },
+            { label: 'Review', href: '#review' },
+          ]}
+        />
+      </UiProvider>,
+    );
+    const url = window.location.href;
+    screen.getByRole('button', { name: 'Actions' }).focus();
+    await userEvent.keyboard('{Enter}');
+    expect(screen.getByRole('menuitem', { name: 'Review' })).toHaveFocus();
+
+    const item = screen.getByRole('menuitem', { name: 'Contract' });
+    expect(item).toHaveAttribute('aria-disabled', 'true');
+    expect(item.closest('a')).toBeNull();
+    fireEvent.click(item);
+    fireEvent.click(item, { metaKey: true });
+    fireEvent.keyDown(item, { key: 'Enter' });
+    expect(window.location.href).toBe(url);
+  });
+
+  it('does not hide the rest of the page, which can still hold focus, while open', async () => {
+    render(
+      <UiProvider>
+        <main>
+          <DropdownMenu
+            trigger={<Button>Actions</Button>}
+            items={[{ label: 'Edit', onSelect: () => {} }]}
+          />
+          <Button>Other</Button>
+        </main>
+      </UiProvider>,
+    );
+    await userEvent.click(screen.getByRole('button', { name: 'Actions' }));
+    // Inside the landmark, so people moving between landmarks can still find the menu.
+    expect(screen.getByRole('main')).toContainElement(screen.getByRole('menu'));
+    expect(screen.getByRole('button', { name: 'Other' })).toBeInTheDocument();
+    await expectAccessible(document.body, { fullPage: true });
+
+    await userEvent.click(screen.getByRole('button', { name: 'Other' }));
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Other' })).toHaveFocus();
+  });
+
+  it('works with the keyboard inside a dialog, and Escape closes only the menu', async () => {
+    const onEdit = vi.fn();
+    render(
+      <UiProvider>
+        <Dialog open onOpenChange={() => {}} title="Role">
+          <DropdownMenu
+            trigger={<Button>Actions</Button>}
+            items={[
+              { label: 'Copy', onSelect: () => {} },
+              { label: 'Edit', onSelect: onEdit },
+            ]}
+          />
+        </Dialog>
+      </UiProvider>,
+    );
+    const trigger = screen.getByRole('button', { name: 'Actions' });
+    trigger.focus();
+    await userEvent.keyboard('{Enter}{ArrowDown}');
+    expect(screen.getByRole('menuitem', { name: 'Edit' })).toHaveFocus();
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    await waitFor(() => expect(trigger).toHaveFocus());
+
+    await userEvent.keyboard('{Enter}{ArrowDown}{Enter}');
+    await waitFor(() => expect(onEdit).toHaveBeenCalledTimes(1));
+    expect(trigger).toHaveFocus();
+  });
+
   it('opens, moves and selects with the keyboard, then returns focus', async () => {
     const onEdit = vi.fn();
     const onArchive = vi.fn();

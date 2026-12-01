@@ -131,7 +131,7 @@ function NavList({ items, onChoose }: { items: readonly NavItem[]; onChoose?: ()
             onClick={onChoose}
             className={cn(
               'flex min-h-control items-center gap-2.5 rounded-md border-l-2 border-transparent px-3 text-ink-muted hover:bg-hover hover:text-ink [&_svg]:size-4 [&_svg]:shrink-0',
-              item.active && 'border-brand-emerald bg-hover font-medium text-ink',
+              item.active && 'border-accent bg-hover font-medium text-ink',
             )}
           >
             {item.icon}
@@ -158,18 +158,23 @@ function MobileNav({
 }: Pick<AppShellProps, 'productName' | 'navItems'> & { focusMain: () => void }) {
   const density = useDensity();
   const [open, setOpen] = useState(false);
-  const choseLink = useRef(false);
+  // Set when the menu closes because of a link or a wider screen. Otherwise Radix returns focus to
+  // the menu button.
+  const focusMainNext = useRef(false);
 
-  // The menu button is hidden on wide screens, so an open menu there would trap focus for no reason.
+  // The menu button is hidden on wide screens, so an open menu there would trap focus for no
+  // reason, and focus could not go back to the button.
   useEffect(() => {
-    if (typeof window.matchMedia !== 'function') return;
+    if (!open || typeof window.matchMedia !== 'function') return;
     const query = window.matchMedia(WIDE_SCREEN);
     const onChange = (event: { matches: boolean }): void => {
-      if (event.matches) setOpen(false);
+      if (!event.matches) return;
+      focusMainNext.current = true;
+      setOpen(false);
     };
     query.addEventListener('change', onChange);
     return () => query.removeEventListener('change', onChange);
-  }, []);
+  }, [open]);
 
   return (
     <RadixDialog.Root open={open} onOpenChange={setOpen}>
@@ -185,8 +190,8 @@ function MobileNav({
           aria-describedby={undefined}
           className="fixed inset-y-0 left-0 z-50 flex w-72 max-w-[85vw] flex-col gap-4 overflow-y-auto border-r border-line bg-canvas p-3 text-ui text-ink outline-none"
           onCloseAutoFocus={(event) => {
-            if (!choseLink.current) return; // Radix returns focus to the menu button.
-            choseLink.current = false;
+            if (!focusMainNext.current) return;
+            focusMainNext.current = false;
             event.preventDefault();
             focusMain();
           }}
@@ -205,7 +210,7 @@ function MobileNav({
             <NavList
               items={navItems}
               onChoose={() => {
-                choseLink.current = true;
+                focusMainNext.current = true;
                 setOpen(false);
               }}
             />

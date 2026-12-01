@@ -1,5 +1,11 @@
 import type { ReactNode } from 'react';
-import { formatDate, formatDateTime, formatRelativeTime, type Instant } from './format.js';
+import {
+  formatDate,
+  formatDateTime,
+  formatRelativeTime,
+  toInstant,
+  type Instant,
+} from './format.js';
 
 export type TimelineEntry = {
   id: string;
@@ -47,7 +53,7 @@ export function Timeline({ label, entries, now, timeZone }: TimelineProps) {
               <span className="font-medium">{entry.actor ?? 'System'}</span> {entry.action}
             </p>
             <p className="text-sm text-ink-muted">
-              <time dateTime={new Date(entry.at).toISOString()}>
+              <time dateTime={toInstant(entry.at).toISOString()}>
                 {timeText(entry.at, now, timeZone)}
               </time>
             </p>
