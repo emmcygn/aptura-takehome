@@ -67,7 +67,6 @@ export function WideTable<Row>({
                 index === 0 ? (
                   <th
                     key={column.id}
-                    data-column-id={column.id}
                     scope="row"
                     className={cn(cellStyles, 'font-medium wrap-break-word')}
                   >
@@ -76,7 +75,6 @@ export function WideTable<Row>({
                 ) : (
                   <td
                     key={column.id}
-                    data-column-id={column.id}
                     className={cn(
                       cellStyles,
                       'wrap-break-word',
@@ -159,7 +157,7 @@ export function NarrowList<Row>({
             <dl className="flex flex-col gap-2">
               {columns.map((column, index) =>
                 index === 0 ? (
-                  <div key={column.id} data-column-id={column.id}>
+                  <div key={column.id}>
                     {/* Looks like the card's title, so its column name is for screen readers only. */}
                     <dt className="sr-only">{column.header}</dt>
                     <dd className="font-medium wrap-anywhere">
@@ -167,11 +165,7 @@ export function NarrowList<Row>({
                     </dd>
                   </div>
                 ) : (
-                  <div
-                    key={column.id}
-                    data-column-id={column.id}
-                    className="flex justify-between gap-4"
-                  >
+                  <div key={column.id} className="flex justify-between gap-4">
                     <dt className="shrink-0 text-ink-muted">{column.header}</dt>
                     <dd
                       className={cn(
@@ -322,12 +316,11 @@ function RowActions({ actions, rowLabel }: { actions: readonly MenuItem[]; rowLa
     size: 'sm',
     icon: first.icon,
     'aria-label': `${first.label} ${rowLabel}`,
-    'data-focus-id': `row-action:${first.href ?? first.label}`,
     className: cn('w-fit', first.tone === 'danger' && 'text-danger'),
   } as const;
   if (first.href !== undefined && !first.disabled) {
     return (
-      <ButtonLink {...shared} href={first.href}>
+      <ButtonLink {...shared} href={first.href} data-focus-id={`row-action:${first.href}`}>
         {first.label}
       </ButtonLink>
     );

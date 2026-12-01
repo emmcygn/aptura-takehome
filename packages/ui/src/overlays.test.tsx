@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { useState } from 'react';
+import { StrictMode, useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Button } from './button.js';
 import { ConfirmDialog, type ConfirmDialogProps } from './confirm-dialog.js';
@@ -193,6 +193,110 @@ describe('ConfirmDialog', () => {
   });
 });
 
+function animateConfirmationExit() {
+  const getComputedStyle = window.getComputedStyle.bind(window);
+  return vi.spyOn(window, 'getComputedStyle').mockImplementation((element, pseudo) => {
+    const style = getComputedStyle(element, pseudo);
+    if (element.getAttribute('role') === 'alertdialog') {
+      Object.defineProperty(style, 'animationName', {
+        get: () => (element.getAttribute('data-state') === 'closed' ? 'fade-out' : 'none'),
+      });
+    }
+    return style;
+  });
+}
+
+function finishExit(shell: HTMLElement): void {
+  const event = new Event('animationend', { bubbles: true });
+  Object.defineProperty(event, 'animationName', { value: 'fade-out' });
+  fireEvent(shell, event);
+}
+
+describe('ConfirmDialog exit focus', () => {
+  function view(open: boolean, onOpenChange: (next: boolean) => void, withReason: boolean) {
+    return (
+      <StrictMode>
+        <UiProvider>
+          <button type="button">Open confirmation</button>
+          <ConfirmDialog
+            open={open}
+            onOpenChange={onOpenChange}
+            title="Remove applicant?"
+            description="Their history will stay."
+            confirmLabel="Remove"
+            reason={withReason ? { label: 'Reason' } : undefined}
+            onConfirm={() => {}}
+          />
+        </UiProvider>
+      </StrictMode>
+    );
+  }
+
+  it.each([false, true])(
+    'moves focus into every rapid reopening and restores it after Escape (reason: %s)',
+    async (withReason) => {
+      const styles = animateConfirmationExit();
+      const onOpenChange = vi.fn();
+      try {
+        const { rerender } = render(view(false, onOpenChange, withReason));
+        const opener = screen.getByRole('button', { name: 'Open confirmation' });
+        opener.focus();
+        const returned = vi.fn();
+        opener.addEventListener('focus', returned);
+        rerender(view(true, onOpenChange, withReason));
+        const initialFocus = () =>
+          withReason ? screen.getByRole('textbox') : screen.getByRole('button', { name: 'Cancel' });
+        expect(initialFocus()).toHaveFocus();
+
+        for (let count = 1; count <= 3; count++) {
+          const old = screen.getByRole('alertdialog');
+          await userEvent.keyboard('{Escape}');
+          expect(onOpenChange).toHaveBeenCalledTimes(count);
+          expect(onOpenChange).toHaveBeenLastCalledWith(false);
+          rerender(view(false, onOpenChange, withReason));
+          expect(old).toBeInTheDocument();
+          rerender(view(true, onOpenChange, withReason));
+          expect(initialFocus()).toHaveFocus();
+          expect(screen.getByRole('alertdialog')).not.toBe(old);
+          await userEvent.tab({ shift: true });
+          expect(screen.getByRole('button', { name: 'Remove' })).toHaveFocus();
+          await userEvent.tab();
+          expect(initialFocus()).toHaveFocus();
+          expect(returned).not.toHaveBeenCalled();
+        }
+
+        const last = screen.getByRole('alertdialog');
+        await userEvent.keyboard('{Escape}');
+        expect(onOpenChange).toHaveBeenCalledTimes(4);
+        rerender(view(false, onOpenChange, withReason));
+        finishExit(last);
+        await waitFor(() => expect(opener).toHaveFocus());
+        expect(returned).toHaveBeenCalledTimes(1);
+      } finally {
+        styles.mockRestore();
+      }
+    },
+  );
+
+  it('hides the retained shell, makes it inert and ignores Escape while closing', async () => {
+    const styles = animateConfirmationExit();
+    const onOpenChange = vi.fn();
+    try {
+      const { rerender } = render(view(true, onOpenChange, false));
+      const shell = screen.getByRole('alertdialog');
+      rerender(view(false, onOpenChange, false));
+      expect(shell).toBeInTheDocument();
+      expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+      expect(shell).toHaveAttribute('inert');
+      await userEvent.keyboard('{Escape}');
+      expect(onOpenChange).not.toHaveBeenCalled();
+      finishExit(shell);
+    } finally {
+      styles.mockRestore();
+    }
+  });
+});
+
 describe('ConfirmDialog when an old request finishes late', () => {
   const onOpenChange = vi.fn();
   afterEach(() => onOpenChange.mockReset());
@@ -233,7 +337,7 @@ describe('ConfirmDialog when an old request finishes late', () => {
     rerender(dialog('Grace', true, onConfirmGrace));
     const nextShell = screen.getByRole('alertdialog', { name: 'Decline Grace?' });
     expect(nextShell).toBeInTheDocument();
-    if (animate) expect(nextShell).toBe(shell);
+    if (animate) expect(nextShell).not.toBe(shell);
     return ada;
   }
   const finishers: [string, (work: Deferred) => void][] = [
@@ -290,16 +394,7 @@ describe('ConfirmDialog when an old request finishes late', () => {
   it.each(finishers)(
     'isolates a new request when the old one %s during the exit animation',
     async (_name, finish) => {
-      const getComputedStyle = window.getComputedStyle.bind(window);
-      const styles = vi.spyOn(window, 'getComputedStyle').mockImplementation((element, pseudo) => {
-        const style = getComputedStyle(element, pseudo);
-        if (element.getAttribute('role') === 'alertdialog') {
-          Object.defineProperty(style, 'animationName', {
-            get: () => (element.getAttribute('data-state') === 'closed' ? 'fade-out' : 'none'),
-          });
-        }
-        return style;
-      });
+      const styles = animateConfirmationExit();
       try {
         const grace = deferred();
         const confirmGrace = vi.fn(() => grace.promise);

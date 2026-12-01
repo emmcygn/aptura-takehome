@@ -149,6 +149,8 @@ function TableSection() {
   const [page, setPage] = useState(1);
   const [declining, setDeclining] = useState<Applicant | null>(null);
   const [decline, setDecline] = useState<SavedDecline | null>(null);
+  const [showOpsDecline, setShowOpsDecline] = useState(false);
+  const declineView = showOpsDecline ? 'Ops view' : 'Expert view';
   const [removing, setRemoving] = useState<Applicant | null>(null);
   const [refreshing, setRefreshing] = useState(true);
   const shared = {
@@ -235,24 +237,36 @@ function TableSection() {
           key={declining.id}
           person={declining}
           onClose={() => setDeclining(null)}
-          onSaved={setDecline}
+          onSaved={(saved) => {
+            setShowOpsDecline(false);
+            setDecline(saved);
+          }}
         />
       )}
       {decline && (
-        <div className="grid gap-stack md:grid-cols-2">
+        <div className="flex flex-col items-start gap-2">
+          <Button onClick={() => setShowOpsDecline(!showOpsDecline)}>
+            {showOpsDecline ? 'Show expert view' : 'Show ops view'}
+          </Button>
           <section
-            aria-label="Expert view"
-            className="rounded-lg border border-line bg-canvas p-card"
+            aria-label={declineView}
+            className="w-full rounded-lg border border-line bg-canvas p-card"
           >
-            <h3 className="font-medium">Expert view</h3>
-            <p>{decline.person.name}, your application was declined.</p>
+            <h3 className="font-medium">{declineView}</h3>
+            <p>
+              {showOpsDecline
+                ? `${decline.person.name} was declined.`
+                : `${decline.person.name}, your application was declined.`}
+            </p>
             <p className="wrap-anywhere whitespace-pre-wrap">{decline.reason}</p>
-          </section>
-          <section aria-label="Ops view" className="rounded-lg border border-line bg-canvas p-card">
-            <h3 className="font-medium">Ops view</h3>
-            <p>{decline.person.name} was declined.</p>
-            <p className="font-medium">Private note</p>
-            <p className="wrap-anywhere whitespace-pre-wrap">{decline.note || 'No note added.'}</p>
+            {showOpsDecline && (
+              <>
+                <p className="font-medium">Private note</p>
+                <p className="wrap-anywhere whitespace-pre-wrap">
+                  {decline.note || 'No note added.'}
+                </p>
+              </>
+            )}
           </section>
         </div>
       )}

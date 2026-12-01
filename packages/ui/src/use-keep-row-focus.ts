@@ -1,21 +1,19 @@
 import { Component, createElement, createRef, type ReactNode } from 'react';
 
-const controlAttributes = ['data-focus-id', 'href', 'id', 'name', 'aria-label'] as const;
+const groupSelector = '[data-table-focus-group]';
+const rowSelector = '[data-row-id]';
 
-function identifyControl(control: Element): string {
-  for (const attribute of controlAttributes) {
-    const value = control.getAttribute(attribute);
-    if (value) return `${attribute}:${value}`;
-  }
-  const label = control.textContent?.trim();
-  return label ? `text:${label}` : '';
+function markedControls(row: HTMLElement): HTMLElement[] {
+  return [...row.querySelectorAll<HTMLElement>('[data-focus-id]')].filter(
+    (control) => control.closest(rowSelector) === row,
+  );
 }
 
-function getColumnId(control: Element): string | null {
-  return control.closest('[data-column-id]')?.getAttribute('data-column-id') ?? null;
+function findControls(row: HTMLElement, id: string): HTMLElement[] {
+  return markedControls(row).filter((control) => control.dataset.focusId === id);
 }
 
-type RowFocus = { rowId: string; columnId: string | null; controlId: string };
+type RowFocus = { rowId: string; controlId?: string; finishWatching: () => boolean };
 type RowFocusProps = {
   layout: boolean;
   label: string;
@@ -23,68 +21,117 @@ type RowFocusProps = {
   children: ReactNode;
 };
 
-/** Reads focus before React replaces the old layout, while the focused DOM still exists. */
+/** Reads focus before a commit, while the focused row and any open menu still exist. */
 export class KeepRowFocus extends Component<RowFocusProps, object, RowFocus | null> {
   private readonly container = createRef<HTMLDivElement>();
+  private warnedAboutDuplicates = false;
 
   override getSnapshotBeforeUpdate(previous: RowFocusProps): RowFocus | null {
     const container = this.container.current;
-    if (!container || previous.layout === this.props.layout) return null;
-    const active = container.ownerDocument.activeElement;
-    if (!active) return null;
+    const document = container?.ownerDocument;
+    const active = document?.activeElement;
+    if (!container || !document || !active) return null;
 
-    // Radix labels the portaled menu with its trigger's ID. Treat menu focus as trigger focus.
+    // Resolve the current portaled menu's trigger through its Radix ARIA relationship.
+    // Only a data-focus-id can identify that control across layouts.
     const menu = active.closest('[role="menu"]');
     const triggerId = menu?.getAttribute('aria-labelledby');
-    const control = triggerId ? container.ownerDocument.getElementById(triggerId) : active;
-    const row = control?.closest('[data-row-id]');
-    const rowId = row?.getAttribute('data-row-id');
-    if (!control || !row || rowId == null || !container.contains(row)) return null;
-    return { rowId, columnId: getColumnId(control), controlId: identifyControl(control) };
+    const trigger = triggerId ? document.getElementById(triggerId) : null;
+    const control =
+      trigger && trigger.getAttribute('aria-controls') === menu?.id ? trigger : active;
+    const row = control.closest<HTMLElement>(rowSelector);
+    const rowId = row?.dataset.rowId;
+    if (!row || rowId === undefined || row.closest(groupSelector) !== container) return null;
+
+    const id = control.getAttribute('data-focus-id');
+    const controlId =
+      previous.layout !== this.props.layout && id && findControls(row, id).length === 1
+        ? id
+        : undefined;
+
+    // A ref or layout effect can move focus and blur again during this commit.
+    let focusMoved = false;
+    const noteFocus = () => {
+      focusMoved = true;
+    };
+    document.addEventListener('focusin', noteFocus, true);
+    return {
+      rowId,
+      controlId,
+      finishWatching: () => {
+        document.removeEventListener('focusin', noteFocus, true);
+        return focusMoved;
+      },
+    };
+  }
+
+  override componentDidMount(): void {
+    if (import.meta.env.DEV) this.warnAboutDuplicates();
   }
 
   override componentDidUpdate(
-    _previous: RowFocusProps,
+    previous: RowFocusProps,
     _state: object,
     last: RowFocus | null,
   ): void {
+    const focusMoved = last?.finishWatching();
     const container = this.container.current;
-    if (
-      !container ||
-      !last ||
-      container.ownerDocument.activeElement !== container.ownerDocument.body
-    )
-      return;
+    if (container && last && !focusMoved) {
+      this.restoreFocus(container, last, previous.layout !== this.props.layout);
+    }
+    if (import.meta.env.DEV) this.warnAboutDuplicates();
+  }
 
-    const row = [...container.querySelectorAll<HTMLElement>('[data-row-id]')].find(
-      (element) => element.dataset.rowId === last.rowId,
+  private restoreFocus(container: HTMLDivElement, last: RowFocus, layoutChanged: boolean): void {
+    const document = container.ownerDocument;
+    if (document.activeElement !== document.body) return;
+
+    const row = [...container.querySelectorAll<HTMLElement>(rowSelector)].find(
+      (candidate) =>
+        candidate.dataset.rowId === last.rowId && candidate.closest(groupSelector) === container,
     );
     if (!row) {
       container.focus();
       return;
     }
+    if (!layoutChanged) return;
 
-    if (last.controlId) {
-      const matches = [
-        ...row.querySelectorAll<HTMLElement>(
-          'a[href], button, input, select, textarea, [tabindex], [contenteditable], [data-focus-id]',
-        ),
-      ].filter(
-        (element) =>
-          element.closest('[data-row-id]') === row &&
-          getColumnId(element) === last.columnId &&
-          identifyControl(element) === last.controlId,
-      );
-      if (matches.length === 1) matches[0]?.focus();
+    const matches = last.controlId ? findControls(row, last.controlId) : [];
+    if (matches.length === 1) matches[0]?.focus();
+    if (document.activeElement === document.body) row.focus();
+  }
+
+  private warnAboutDuplicates(): void {
+    const container = this.container.current;
+    if (!container || this.warnedAboutDuplicates) return;
+
+    for (const row of container.querySelectorAll<HTMLElement>(rowSelector)) {
+      if (row.closest(groupSelector) !== container) continue;
+      const ids = markedControls(row)
+        .map((control) => control.dataset.focusId)
+        .filter(Boolean);
+      if (new Set(ids).size !== ids.length) {
+        this.warnedAboutDuplicates = true;
+        console.warn(
+          'DataTable found duplicate data-focus-id values. Give each control a unique data-focus-id within its row.',
+        );
+        return;
+      }
     }
-    if (container.ownerDocument.activeElement === container.ownerDocument.body) row.focus();
   }
 
   override render(): ReactNode {
     const { children, label, className } = this.props;
     return createElement(
       'div',
-      { ref: this.container, role: 'group', 'aria-label': label, tabIndex: -1, className },
+      {
+        ref: this.container,
+        'data-table-focus-group': '',
+        role: 'group',
+        'aria-label': label,
+        tabIndex: -1,
+        className,
+      },
       children,
     );
   }

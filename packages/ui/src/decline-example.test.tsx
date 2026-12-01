@@ -20,7 +20,16 @@ it('shows the decline reason to the expert and the private note only to ops', as
 
   const expert = await screen.findByRole('region', { name: 'Expert view' });
   expect(within(expert).getByText('The role is filled.')).toBeVisible();
-  expect(expert).not.toHaveTextContent('Consider for the next project.');
+  expect(document.body).not.toHaveTextContent('Consider for the next project.');
+  expect(document.body.innerHTML).not.toContain('Consider for the next project.');
+  expect(screen.queryByRole('region', { name: 'Ops view' })).not.toBeInTheDocument();
+
+  await userEvent.click(screen.getByRole('button', { name: 'Show ops view' }));
   const ops = screen.getByRole('region', { name: 'Ops view' });
   expect(within(ops).getByText('Consider for the next project.')).toBeVisible();
+  expect(screen.queryByRole('region', { name: 'Expert view' })).not.toBeInTheDocument();
+
+  await userEvent.click(screen.getByRole('button', { name: 'Show expert view' }));
+  expect(screen.getByRole('region', { name: 'Expert view' })).toBeVisible();
+  expect(document.body.innerHTML).not.toContain('Consider for the next project.');
 });

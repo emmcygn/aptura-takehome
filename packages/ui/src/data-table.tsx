@@ -13,7 +13,7 @@ export type DataTableColumn<Row> = {
   id: string;
   /** Also shown beside each value on narrow screens, except in the first column. */
   header: string;
-  /** Give controls without a stable DOM identifier a `data-focus-id` unique within the cell. */
+  /** Give custom controls a stable `data-focus-id` unique within the row to restore focus on resize. */
   cell: (row: Row) => ReactNode;
   /** Only has an effect when the table has `onSortChange`. */
   sortable?: boolean;
@@ -38,6 +38,7 @@ export type DataTableProps<Row> = {
   columns: readonly DataTableColumn<Row>[];
   /** Already sorted and cut to one page. The table never reorders rows. */
   rows: readonly Row[];
+  /** A stable, unique ID for each row, used to keep focus on the same record. */
   getRowId: (row: Row) => string;
   /** A short name for the row, used in labels such as "Review Ada Lovelace". */
   getRowLabel: (row: Row) => string;
