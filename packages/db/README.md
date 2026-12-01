@@ -22,6 +22,13 @@ existing **local development database** must run `pnpm db:reset`. Confirm the co
 database is your own disposable local instance before running the command. Shared databases
 must use the deployment migration process.
 
+`20261201141057_assessment_delivery` replaces four branch migrations:
+`20261201115200_assessment_delivery`, `20261201121818_assessment_delivery_fixes`,
+`20261201122026_assessment_recovery_progress` and `20261201134636_assessment_delivery_guards`.
+A database that ran any of them cannot be upgraded, and retrying will not fix it. Earlier
+migrations from the same run may already be saved. Recreate it. Use `pnpm db:reset` only on
+your own disposable local database, as described above.
+
 Stop the API and worker before resetting. Use a disposable uploads bucket.
 Seeded CVs overwrite fixed keys under `cv/demo/`. MinIO has no staging expiry
 rule, so a presigned PUT that completes after the final cleanup probe can remain

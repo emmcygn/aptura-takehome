@@ -1231,10 +1231,11 @@ checks every function in `public`; add
    updated again, even on repeat erasure. Do that work in `beforeErase` or in a
    separate transaction, such as a queued job.
 
-Every assessment write that saves an ops request ID takes one transaction-level advisory
-lock on the ops user and that ID. It comes before every other lock, including user locks,
-and before the check for an earlier use of the ID. No unique index covers every table that
-saves these IDs, so any new writer must take this lock too. Each transaction takes only one.
+Before any new assessment write that saves an ops request ID is turned on, all such writes
+must take one transaction-level advisory lock on the ops user and that ID.
+`grantAssessmentAttempt` does not take it yet, so add it there first. The lock comes before
+every other lock, including user locks, and before the check for an earlier use of the ID.
+No unique index covers every table that saves these IDs. Each transaction takes only one lock.
 
 Grant and limited Start serialize on the expert's `FOR NO KEY UPDATE` lock.
 Grant takes `FOR SHARE` on the active ops actor in ascending user-ID order so the
@@ -1385,8 +1386,9 @@ lock, so it throws. The function performs these steps in one transaction.
     operation records remain opaque, and filed PDFs follow the hold and tombstone rules.
 13. Registered `run` hooks scrub module rows and queue cleanup with the supplied
     transaction. They run for every erasure, including signed-contract releases. The
-    assessments hook clears its hashes, reasons, marks, feedback and notes, deletes extra
-    time, and queues a job for each unfinished attempt. That job ends the attempt in a later
+    assessments module has no hook yet, so no code may write to its delivery tables until one
+    is added. That hook must clear its hashes, reasons, marks, feedback and notes, delete extra
+    time, and queue a job for each unfinished attempt. That job ends the attempt in a later
     transaction, because updating it again here could lock shared rows too late.
 14. `events` appends one `user.erased` event on the first erasure. Retries and later hold
     releases keep the original event.
@@ -1864,8 +1866,8 @@ worker and migration task share the master-derived credentials and retain owner 
    image, and reusing the `api` family would create a revision that CDK does not know about.
 4. Run it once (`aws ecs run-task`) in the private subnets with the API's security group and
    the command `["node", "migrate.js"]`. Wait for it to stop.
-5. **Continue only if the container's exit code is 0.** If it is not, stop here: the old version is
-   still running. Files that were already applied stay applied; the one that failed is rolled
+5. **Continue only if the container's exit code is 0.** If it is not, stop here and keep the API
+   and worker stopped. Files that were already applied stay applied; the one that failed is rolled
    back, unless it is marked `aptura:no-transaction`. The task reports a fixed failure diagnostic.
 6. Deploy the services stack with the new `imageTag`.
 
@@ -2020,7 +2022,8 @@ app update. If any step fails, keep the pause in place through recovery and depl
    For an interrupted concurrent index build, confirm it has stopped and follow
    the invalid-index recovery instructions before retrying. For a pay migration failure,
    complete the rollback checks below before retrying. Keep the full pause in place.
-5. Verify all seven upgrade journal entries, including pay, and both validated FKs.
+5. Verify that every migration in the journal was applied, including pay, and that both FKs
+   are validated.
    Apply the grants below after the last migration and before any writer restarts.
    Keep legacy deletion jobs and consumers paused while auditing previously marked files.
 
