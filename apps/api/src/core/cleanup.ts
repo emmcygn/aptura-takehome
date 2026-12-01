@@ -32,7 +32,8 @@ const RULES: readonly { table: string; where: SQL }[] = [
   { table: 'job_dedupe_keys', where: sql`old.expires_at < now()` },
   { table: 'rate_limits', where: sql`old.expires_at < now()` },
   {
-    // Entries with a signed PDF stay until erasure, which needs to find the PDF.
+    // Both envelopes and pending PDF reservations carry signedPdfKey.
+    // Keep those keys discoverable for erasure and durable object cleanup.
     table: 'fake_provider_states',
     where: sql`old.created_at < now() - interval '90 days' AND NOT old.value ? 'signedPdfKey'
       AND NOT EXISTS (SELECT 1 FROM contracts c WHERE c.esign_provider = 'fake' AND c.esign_reference = old.ref)

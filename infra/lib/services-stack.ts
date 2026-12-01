@@ -175,6 +175,17 @@ export class ServicesStack extends Stack {
       ['s3:GetObject', 's3:PutObject', 's3:DeleteObject'],
       ['sqs:GetQueueAttributes'],
     );
+    // A HEAD 403 needs an existence probe scoped to one upload key.
+    apiTask.addToTaskRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['s3:ListBucket'],
+        resources: [data.uploadsBucket.bucketArn],
+        conditions: {
+          StringLike: { 's3:prefix': UPLOAD_PREFIXES.map((prefix) => `${prefix}*`) },
+          NumericEquals: { 's3:max-keys': 1 },
+        },
+      }),
+    );
     const workerTask = taskDefinition(
       'Worker',
       data.workerRepository,
@@ -338,8 +349,7 @@ export class ServicesStack extends Stack {
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     }).addAlarmAction(notify);
 
-    // Outage alarms: a DB outage fails /readyz on every target, so the ALB answers
-    // 503 itself and the target-5xx alarm above never sees it.
+    // Track ALB-generated failures separately from the API's request-level 503s.
     new cloudwatch.Alarm(this, 'AlbServerErrorAlarm', {
       alarmName: `aptura-${config.stage}-alb-5xx`,
       alarmDescription: 'The load balancer itself returned 5xx (no healthy targets, or overload)',

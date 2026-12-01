@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Env } from '@aptura/config';
-import { handleProcessEvents, loadEnvOrExit } from './core/run-process.js';
+import { createProcessDeps, handleProcessEvents, loadEnvOrExit } from './core/run-process.js';
 import { checkReadiness } from './core/http/readiness.js';
 import { createLogger } from './core/logger.js';
 import { createDeps } from './deps.js';
@@ -22,20 +22,35 @@ const logger = createLogger('api');
 
 async function start(): Promise<void> {
   const env = loadEnvOrExit();
-  const deps = createDeps('api', env);
-  const app = buildServer(deps);
+  const { deps, app } = createProcessDeps('api', () => {
+    const deps = createDeps('api', env);
+    return { deps, app: buildServer(deps) };
+  });
+  const stop = new AbortController();
   let queueDiagnostic: NodeJS.Timeout | undefined;
 
   handleProcessEvents(deps.log, async () => {
-    clearTimeout(queueDiagnostic);
-    await app.close();
-    await deps.db.$client.end({ timeout: 5 });
+    stop.abort();
+    clearInterval(queueDiagnostic);
+    try {
+      await app.close();
+    } finally {
+      await deps.db.$client.end({ timeout: 5 });
+    }
   });
 
   for (let attempt = 1; attempt <= 3; attempt++) {
-    if ((await checkReadiness(deps)).ready) {
+    const { ready } = await checkReadiness(deps);
+    if (stop.signal.aborted) return;
+    if (ready) {
       const { host, port } = listenOptions(env);
-      await app.listen({ host, port });
+      try {
+        await app.listen({ host, port });
+      } catch (error) {
+        if (stop.signal.aborted) return;
+        throw error;
+      }
+      if (stop.signal.aborted) return;
       deps.log.info({ port, env: env.NODE_ENV }, 'api listening');
       // A stalled diagnostic never starts another ping. Queue status does not
       // affect either the startup gate or database readiness.
@@ -58,7 +73,12 @@ async function start(): Promise<void> {
       }, 60_000).unref();
       return;
     }
-    if (attempt < 3) await delay(1_000);
+    if (attempt < 3) {
+      await delay(1_000, undefined, { signal: stop.signal }).catch((error: unknown) => {
+        if (!stop.signal.aborted) throw error;
+      });
+      if (stop.signal.aborted) return;
+    }
   }
   deps.log.fatal(
     { check: 'database' },

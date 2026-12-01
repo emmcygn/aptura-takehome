@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -57,6 +57,13 @@ describe('resolveEnvSource', () => {
     write('.env', 'NODE_ENV=production\n');
 
     expect(() => resolveEnvSource({}, root)).toThrow(/NODE_ENV=production.*real environment/);
+  });
+
+  it('reports an unreadable development config without exposing its filesystem path', () => {
+    mkdirSync(join(root, '.env'));
+    expect(() => resolveEnvSource({}, root)).toThrow(
+      /^Could not read the development environment file\.$/,
+    );
   });
 
   it('does not change the environment it is given', () => {

@@ -1,5 +1,5 @@
 import { validJobId, type JobHandlers, type JobMeta } from '@aptura/ports';
-import { errorLabel } from './core/errors/describe-error.js';
+import { describeError, errorLabel } from './core/errors/describe-error.js';
 import { checkDelivery, finishDelivery } from './core/jobs/delivery.js';
 import { applyOnce } from './core/jobs/apply-once.js';
 import type { Handlers, JobContext } from './core/jobs/handler.js';
@@ -50,6 +50,13 @@ function ownedHandlers(): Handlers[] {
 /** A handler whose payload type was erased; `buildJobHandlers` checks the payload first. */
 type AnyHandler = (payload: Record<string, unknown>, ctx: JobContext) => Promise<void>;
 
+/** The error handed back to the queue adapter, with only safe diagnostics. */
+class JobDeliveryError extends Error {
+  constructor(error: unknown) {
+    super(`job failed: ${errorLabel(error)}`, { cause: describeError(error) });
+  }
+}
+
 /**
  * The handlers to give `queue.consume`. Throws at start-up, not when the first
  * job arrives, if a registered job has no handler or two.
@@ -96,7 +103,7 @@ export function buildJobHandlers(
         } catch (error) {
           log.error({ err: error, durationMs: durationMs() }, 'job failed');
           // Reject so the queue redelivers and eventually applies its redrive policy.
-          throw new Error(`job failed: ${errorLabel(error)}`, { cause: error });
+          throw new JobDeliveryError(error);
         }
       });
     };

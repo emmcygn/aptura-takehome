@@ -583,9 +583,10 @@ the expert timeline, notifications and integrity signals.
   `events_no_truncate` (statement trigger) raise. Corrections are new events. Both triggers
   are `ENABLE ALWAYS`, so they also fire when `session_replication_role = replica` (which
   silently switches ordinary triggers off and which `rds_superuser` may set). `TRUNCATE` of
-  another table with `CASCADE` is refused as well when it reaches `events`. What is left is
-  DDL by the table owner (`DISABLE TRIGGER`, `DROP TABLE`), closed by not letting the
-  application connect as the owner; see [Roles and grants](#roles-and-grants).
+  another table with `CASCADE` is refused as well when it reaches `events`. The API and
+  worker currently connect with owner authority, which allows DDL such as `DISABLE TRIGGER`
+  and `DROP TABLE`. The separate runtime roles will remove that authority.
+  See [Roles and grants](#roles-and-grants).
 - FKs use `RESTRICT`, never `SET NULL` or `CASCADE`: both would have to rewrite or remove
   event rows, which the trigger forbids. A user or expert that appears in the log cannot be
   hard-deleted; they are anonymised in place.
@@ -774,7 +775,8 @@ Sliding-window limits (sign-in, sign-up, upload requests) that hold across API p
 - Checking and counting are one `INSERT ... ON CONFLICT DO UPDATE ... WHERE`. Postgres locks
   the row, so requests that arrive together cannot get past the limit.
 - An array instead of a counter, because a fixed window allows twice the limit around its
-  edge. Blocked attempts are not added, so the array never grows past the limit. The intended expiry is the latest accepted hit plus the window.
+  edge. Blocked attempts do not grow the array. On conflict, one timestamp taken after
+  acquiring the row lock supplies both the accepted hit and its expiry.
 - The hash is keyed because emails and IPs are easy to guess from a plain hash.
 
 ### `fake_provider_states`
@@ -792,6 +794,9 @@ It stands in for the vendor's own database and is empty when real providers are 
   contract's expert, so the `contracts` row must be committed before the envelope is created.
 - Answers only ever update a row, and only if it still holds what was read. The first answer
   wins, and a late one cannot bring back a row that erasure deleted.
+- E-sign reserves the planned PDF key in an `esign-artifact` row before storage I/O.
+  Routine row cleanup retains both pending and signed keys for erasure. T5b owns retryable
+  object cleanup, including deletion after an ambiguous PUT can no longer complete.
 - `CASCADE`: like `sessions`, it is worthless without its owner.
 - Index `(created_at)`: the cleanup.
 
@@ -857,9 +862,9 @@ email and phone; it must find nothing. In one transaction the function:
    `resolution_note` → null.
 9. Free text about the person: `applications.decline_reason`, `offers.message`,
    `project_assignments.removal_note` and `role_title` → null.
-10. `sessions`, `notifications`, `fake_provider_states`: deleted. A signed PDF that only the
-    fake provider knows about (it has no `files` row yet) is added to the returned storage
-    keys. One that has a row follows step 3 and the legal hold in step 5.
+10. `sessions`, `notifications`, `fake_provider_states`: deleted. The erasure transaction
+    returns pending and signed PDF keys with no `files` row. PDFs with a row follow step 3
+    and the legal hold in step 5.
 11. `events`: untouched (ids only, which no longer resolve to a person), plus one new
     `user.erased` event so the erasure itself is on the record.
 
@@ -889,7 +894,7 @@ the platform team owns, not by the schema):
 | `outbox_messages`                           | Completed and last sent more than 30 days ago | Delete completed rows. Keep unresolved and quarantined jobs for recovery. |
 | `processed_jobs`                            | 30 days and until the job's outbox row is removed | Delete expired receipts after supported replay is over. |
 | `job_dedupe_keys`, `rate_limits`            | until `expires_at`                              | delete                                  |
-| `fake_provider_states`                      | 90 days for unreferenced state without a signed PDF | Delete unreferenced rows. Erasure handles signed PDFs and other retained provider state. |
+| `fake_provider_states`                      | 90 days for unreferenced state without a reserved or signed PDF key | Delete eligible rows. Erasure handles retained provider state and collects unfiled PDF keys. |
 
 The last four rows and `sessions` are enforced today: the worker runs
 `apps/api/src/core/cleanup.ts` when it starts and then every hour, in small batches.
@@ -1085,9 +1090,10 @@ definition with its own family, run it successfully, and then roll out the servi
 must verify the database schema before listening. ALB and ECS use `/healthz` for liveness.
 A nonessential sampler checks DB-only `/readyz` and emits a separate CloudWatch signal. API
 servers stay up during a shared database outage. Requests that require the database return
-503. The circuit breaker rolls back a failed rollout. Design migrations to remain compatible
-with the previous code, since rollback only replaces the tasks. The migration advisory lock
-serializes DDL, while the deployment pipeline must serialize rollouts.
+503. Queue status is reported separately. The circuit breaker rolls back a failed rollout.
+Design migrations to remain compatible with the previous code, since rollback only replaces
+the tasks. The migration advisory lock serializes DDL, while the deployment pipeline must
+serialize rollouts.
 
 Sign-up deliberately reports `email_taken` under the existing limits. This reveals
 whether the address already has an account. Email verification is needed to remove that
@@ -1097,7 +1103,12 @@ Every AWS stage runs with `NODE_ENV=production`. Set the CDK context `identityPr
 and `esignProvider` to the registered real adapters for that stage. The synth defaults are
 `unconfigured`, so credential-free synth remains available. The AWS service cannot run
 until both real adapters are registered and their stage-specific credentials are wired.
-Selecting `fake` fails production startup.
+Selecting `fake` fails production API and worker startup. The migration task does
+not construct onboarding adapters.
+
+The API uses a one-result S3 list under the exact upload key only when a HEAD returns an
+ambiguous 403. Its task role limits listing to `cv/`, `document/` and `video/` prefixes and
+`s3:max-keys = 1`.
 
 WAF metrics are enabled with request sampling disabled. The uploads bucket omits access
 logs, which can contain presigned URLs. PostgreSQL exports operational logs with routine
@@ -1124,6 +1135,8 @@ owner and could switch its own guard rails off with DDL.
 ```sql
 -- run once as aptura_owner, after the first migration
 GRANT USAGE ON SCHEMA public TO aptura_app, aptura_readonly;
+GRANT USAGE ON SCHEMA drizzle TO aptura_app;
+GRANT SELECT ON drizzle.__drizzle_migrations TO aptura_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO aptura_app;
 REVOKE UPDATE, DELETE, TRUNCATE ON events FROM aptura_app;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO aptura_readonly;
@@ -1245,4 +1258,9 @@ Apply the same retirement discipline to `profile.parse` when introducing `talent
 T5b still owns the immutable final CV copy, byte validation, abandoned upload cleanup and
 durable external deletion. Confirmation currently checks metadata, size and existence.
 An unexpired presigned PUT can replace or recreate the staging object. Version-aware S3
-deletion remains part of the agreed storage work.
+deletion remains part of the agreed storage work. For each file view, the API signs
+outside the transaction, then locks and rechecks the file and commits `file.viewed`
+with `{ fileId, purpose }` and its notification job before returning the URL. This
+records link issuance for both experts and ops. A link issued before later erasure
+is usable while its 60-second signature remains valid and the object is available.
+The event reader normalizes historical `{ kind }` payloads to the current contract.

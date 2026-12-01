@@ -297,7 +297,25 @@ describe('infrastructure (dev defaults)', () => {
           }
           expect(JSON.stringify(statement['Resource'])).not.toBe('"*"');
         }
-        for (const statement of s3) {
+        const list = s3.filter((statement) =>
+          asArray(statement['Action']).includes('s3:ListBucket'),
+        );
+        expect(list).toEqual(
+          service === 'api'
+            ? [
+                {
+                  Action: 's3:ListBucket',
+                  Effect: 'Allow',
+                  Resource: { 'Fn::ImportValue': expect.stringMatching(/Uploads/) },
+                  Condition: {
+                    StringLike: { 's3:prefix': ['cv/*', 'document/*', 'video/*'] },
+                    NumericEquals: { 's3:max-keys': 1 },
+                  },
+                },
+              ]
+            : [],
+        );
+        for (const statement of s3.filter((statement) => !list.includes(statement))) {
           const resources = JSON.stringify(statement['Resource']);
           expect(resources).toContain('/cv/*');
           expect(resources).toContain('/document/*');

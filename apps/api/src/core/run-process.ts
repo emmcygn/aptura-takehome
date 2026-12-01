@@ -4,24 +4,10 @@ import type { AppLogger } from './logger.js';
 /** ECS kills the container 120 seconds after SIGTERM. Leave time to log. */
 const SHUTDOWN_TIMEOUT_MS = 110_000;
 
-export function assertHostedProviders(
-  env: Pick<Env, 'NODE_ENV' | 'IDENTITY_PROVIDER' | 'ESIGN_PROVIDER'>,
-): void {
-  if (env.NODE_ENV !== 'production') return;
-  for (const setting of ['IDENTITY_PROVIDER', 'ESIGN_PROVIDER'] as const) {
-    const provider = env[setting];
-    if (!provider || provider === 'fake' || provider === 'unconfigured') {
-      throw new Error(`${setting} requires a registered real provider in production`);
-    }
-  }
-}
-
 /** Loads the environment, or explains what is wrong with it and exits. */
 export function loadEnvOrExit(): Env {
   try {
-    const env = loadEnv();
-    assertHostedProviders(env);
-    return env;
+    return loadEnv();
   } catch (error) {
     // This message names variables and never holds their values.
     console.error(error instanceof Error ? error.message : 'Invalid environment configuration');
@@ -42,19 +28,13 @@ const STARTUP_SETTINGS = [
 ] as const;
 
 /** Gives the process a fixed startup error even if a provider quotes its configuration. */
-export function createProcessDeps<T>(create: () => T): T {
+export function createProcessDeps<T>(service: 'api' | 'worker', create: () => T): T {
   try {
     return create();
   } catch (error) {
-    const message = error instanceof Error ? error.message : '';
-    const setting = STARTUP_SETTINGS.find(
-      (name) => message.startsWith(`${name}=`) || message.startsWith(`${name} `),
-    );
-    console.error(
-      setting === undefined
-        ? 'Dependency initialization failed'
-        : `Dependency initialization failed for ${setting}`,
-    );
+    const setting = STARTUP_SETTINGS.find((name) => error instanceof Error && error.name === name);
+    const detail = setting === undefined ? '' : ` for ${setting}`;
+    console.error(`${service} startup failed: Dependency initialization failed${detail}`);
     process.exit(1);
   }
 }
@@ -74,16 +54,18 @@ export function handleProcessEvents(log: AppLogger, close: () => Promise<void>):
       log.fatal('shutdown took too long');
       process.exit(1);
     }, SHUTDOWN_TIMEOUT_MS).unref();
-    close().then(
-      () => {
-        log.info('shut down');
-        process.exit(0);
-      },
-      () => {
-        log.fatal('shutdown failed');
-        process.exit(1);
-      },
-    );
+    Promise.resolve()
+      .then(close)
+      .then(
+        () => {
+          log.info('shut down');
+          process.exit(0);
+        },
+        () => {
+          log.fatal('shutdown failed');
+          process.exit(1);
+        },
+      );
   };
   process.on('SIGTERM', shutDown);
   process.on('SIGINT', shutDown);

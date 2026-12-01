@@ -1,3 +1,5 @@
+import { InvalidPayloadError } from '../registry/fields.js';
+
 /** The parts of a database error that are safe to log and to act on. */
 export interface DatabaseErrorInfo {
   sqlState: string;
@@ -74,6 +76,7 @@ function safeCode(error: Error): string | undefined {
 }
 
 function safeName(error: Error): string {
+  if (error instanceof InvalidPayloadError) return 'InvalidPayloadError';
   return ERROR_NAMES.has(error.name) ? error.name : 'Error';
 }
 

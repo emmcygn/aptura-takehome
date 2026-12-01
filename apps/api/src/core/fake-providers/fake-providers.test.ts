@@ -11,10 +11,11 @@ import {
   type UserRole,
 } from '@aptura/db';
 import { FakeIdentity } from '@aptura/ports';
-import { eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestApp, insertAccount, TestBrowser, type TestApp } from '../../testing/app.js';
 import { insertUser, useTestDatabase } from '../../testing/database.js';
+import { cleanUp } from '../cleanup.js';
 import { PgFakeStateStore } from './store.js';
 
 const database = useTestDatabase();
@@ -365,7 +366,7 @@ it('cannot finalize a signature if the contract is voided during storage I/O', a
   expect(await target.deps.ports.esign.getStatus(ref)).toEqual({ status: 'sent' });
 });
 
-it('gives the existing erasure helper the PDF key when erasure wins during PUT', async () => {
+it('preserves an aged PDF reservation through cleanup so erasure can collect it during PUT', async () => {
   const owner = await signedIn('expert');
   const ref = await startContract(owner.id);
   const put = target.deps.ports.blob.put.bind(target.deps.ports.blob);
@@ -374,6 +375,27 @@ it('gives the existing erasure helper the PDF key when erasure wins during PUT',
   vi.spyOn(target.deps.ports.blob, 'put').mockImplementationOnce(async (objectKey, bytes, type) => {
     key = objectKey;
     await put(objectKey, bytes, type);
+    await database.db.insert(fakeProviderStates).values({
+      ref: 'expired-unreferenced-state',
+      expertId: owner.id,
+      value: {},
+    });
+    await database.db
+      .update(fakeProviderStates)
+      .set({ createdAt: sql`now() - interval '91 days'` })
+      .where(eq(fakeProviderStates.expertId, owner.id));
+    expect((await cleanUp(database.db)).fake_provider_states).toBe(1);
+    expect(
+      await database.db
+        .select({ ref: fakeProviderStates.ref })
+        .from(fakeProviderStates)
+        .where(
+          and(
+            eq(fakeProviderStates.expertId, owner.id),
+            eq(fakeProviderStates.ref, 'expired-unreferenced-state'),
+          ),
+        ),
+    ).toEqual([]);
     const erased = await database.db.transaction((tx) =>
       eraseExpertPersonalData(tx, owner.id, { actorUserId: null }),
     );

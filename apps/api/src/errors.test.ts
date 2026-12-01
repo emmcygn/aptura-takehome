@@ -4,12 +4,13 @@ import {
   assessments,
   assessmentVersions,
   events,
+  files,
   jobs,
   newId,
   type Db,
 } from '@aptura/db';
 import { UploadRejectedError } from '@aptura/ports';
-import { sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import type { Context } from './context.js';
@@ -113,19 +114,38 @@ describe('database errors become API errors', () => {
   });
 
   it('a frozen row', async () => {
-    await db.transaction((tx) =>
-      recordEvent(tx, {
-        actor: null,
+    const fileId = newId();
+    const eventId = await db.transaction(async (tx) => {
+      await tx.insert(files).values({
+        id: fileId,
+        ownerUserId: expert.id,
+        kind: 'cv',
+        storageKey: `cv/${expert.id}/${fileId}`,
+        contentType: 'application/pdf',
+        sizeBytes: 1,
+        uploadedAt: new Date(),
+      });
+      return recordEvent(tx, {
+        actor: { id: expert.id, role: 'expert' },
+        expertId: expert.id,
         type: 'file.uploaded',
         subjectType: 'file',
-        subjectId: newId(),
+        subjectId: fileId,
         payload: { kind: 'cv' },
-      }),
-    );
+      });
+    });
 
     await expect(
-      callProcedure((ctx) => ctx.db.update(events).set({ type: 'file.changed' })),
+      callProcedure((ctx) =>
+        ctx.db.update(events).set({ type: 'file.changed' }).where(eq(events.id, eventId)),
+      ),
     ).rejects.toMatchObject({ code: 'CONFLICT', cause: { reason: 'record_locked' } });
+    const [event] = await db.select().from(events).where(eq(events.id, eventId));
+    expect(event).toMatchObject({
+      type: 'file.uploaded',
+      subjectId: fileId,
+      actorUserId: expert.id,
+    });
   });
 
   it('a missing related row, and a unique constraint without its own message', async () => {

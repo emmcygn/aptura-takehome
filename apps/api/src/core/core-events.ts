@@ -12,7 +12,7 @@ export const coreEvents = defineEvents({
   'file.uploaded': { subjectType: 'file', payload: { kind: f.enum(FILE_KINDS) } },
   'file.viewed': { subjectType: 'file', payload: { fileId: f.id(), purpose: f.enum(FILE_KINDS) } },
 
-  /** How a step runner reports its result. Record it with `reportStepCompleted`. */
+  /** How a step runner reports its result. The stub writes it through `completeStubStep`. */
   'step.completed': {
     subjectType: 'application_step',
     payload: {

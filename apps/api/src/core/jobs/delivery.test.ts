@@ -1,4 +1,5 @@
 import {
+  appendEventRow,
   createDb,
   events,
   expertProfiles,
@@ -15,6 +16,7 @@ import { eq, sql } from 'drizzle-orm';
 import { beforeEach, describe, expect, expectTypeOf, it } from 'vitest';
 import { insertUser, useTestDatabase } from '../../testing/database.js';
 import { silentLogger } from '../../testing/logger.js';
+import { readEvent } from '../events/read-event.js';
 import { recordEvent } from '../events/record-event.js';
 import { applyOnce } from './apply-once.js';
 import { checkDelivery, finishDelivery } from './delivery.js';
@@ -222,6 +224,47 @@ describe('recordEvent', () => {
     });
     expect(await eventsOf(expert.id)).toEqual([]);
     expect(await db.select().from(outboxMessages)).toEqual([]);
+  });
+
+  it('binds the view purpose and file ID to the actual file before enqueueing', async () => {
+    const expert = await insertUser(db, 'expert');
+    const fileId = await confirmedFile(expert.id);
+    const view = {
+      ...uploaded(expert.id, fileId),
+      type: 'file.viewed',
+    } as const;
+    await db.transaction(async (tx) => {
+      await expect(
+        recordEvent(tx, { ...view, payload: { fileId, purpose: 'video' } }),
+      ).rejects.toThrow('invalid event subject or attribution');
+      await expect(
+        recordEvent(tx, { ...view, payload: { fileId: newId(), purpose: 'cv' } }),
+      ).rejects.toThrow('invalid event subject or attribution');
+    });
+    expect(await eventsOf(expert.id)).toEqual([]);
+    expect(await db.select().from(outboxMessages)).toEqual([]);
+  });
+
+  it('reads historical views through the current schema without changing saved audit rows', async () => {
+    const expert = await insertUser(db, 'expert');
+    const fileId = await confirmedFile(expert.id);
+    const id = newId();
+    await db.transaction((tx) =>
+      appendEventRow(tx, {
+        id,
+        actorRole: 'expert',
+        actorUserId: expert.id,
+        expertId: expert.id,
+        type: 'file.viewed',
+        subjectType: 'file',
+        subjectId: fileId,
+        payload: { kind: 'cv' },
+      }),
+    );
+    const view = await readEvent(db, id, 'file.viewed');
+    expect(view.payload).toEqual({ fileId, purpose: 'cv' });
+    const [stored] = await db.select().from(events).where(eq(events.id, id));
+    expect(stored?.payload).toEqual({ kind: 'cv' });
   });
 
   it('only takes registered types, with their own payload and subject', () => {

@@ -2,8 +2,10 @@ import { execFile } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { Writable } from 'node:stream';
 import { loadEnv } from '@aptura/config';
-import { createDb } from '@aptura/db';
+import { createDb, newId } from '@aptura/db';
 import { afterAll, expect, it, vi } from 'vitest';
+import { buildJobHandlers } from './job-handlers.js';
+import { defineHandlers } from './core/jobs/handler.js';
 import { checkReadiness } from './core/http/readiness.js';
 
 import { createLogger } from './core/logger.js';
@@ -138,35 +140,69 @@ it('closes an oversized chunked JSON request before procedure execution', async 
   expect(response.headers.connection).toBe('close');
 });
 
-it('logs the setting and exits before listening when production provider setup fails', async () => {
-  const privateValue = 'private-provider-9b6e';
-  const result = await new Promise<{ code: number | string | null | undefined; output: string }>(
-    (resolve) => {
-      execFile(
-        process.execPath,
-        ['--import', 'tsx', 'src/main.ts'],
-        {
-          cwd: new URL('..', import.meta.url),
-          env: {
-            ...Object.fromEntries(
-              Object.entries(env).filter(
-                (entry): entry is [string, string] => typeof entry[1] === 'string',
+it.each([
+  ['api', 'ESIGN_PROVIDER', 'fake'],
+  ['api', 'IDENTITY_PROVIDER', 'private-provider-9b6e'],
+  ['worker', 'ESIGN_PROVIDER', 'fake'],
+  ['worker', 'IDENTITY_PROVIDER', 'private-provider-9b6e'],
+] as const)(
+  '%s logs the setting and exits before serving when %s is invalid',
+  async (service, setting, selected) => {
+    const result = await new Promise<{ code: number | string | null | undefined; output: string }>(
+      (resolve) => {
+        execFile(
+          process.execPath,
+          ['--import', 'tsx', 'src/main.ts'],
+          {
+            cwd: new URL(`../../${service}/`, import.meta.url),
+            env: {
+              ...Object.fromEntries(
+                Object.entries(env).filter(
+                  (entry): entry is [string, string] => typeof entry[1] === 'string',
+                ),
               ),
-            ),
-            NODE_ENV: 'production',
-            IDENTITY_PROVIDER: privateValue,
-            ESIGN_PROVIDER: 'fake',
+              NODE_ENV: 'production',
+              IDENTITY_PROVIDER: 'unknown-identity',
+              ESIGN_PROVIDER: 'unknown-esign',
+              [setting]: selected,
+            },
+            timeout: 5000,
           },
-          timeout: 5000,
-        },
-        (error, stdout, stderr) => resolve({ code: error?.code, output: stdout + stderr }),
-      );
-    },
-  );
-  expect(result.code).toBe(1);
-  expect(result.output).toContain('ESIGN_PROVIDER');
-  expect(result.output).toContain('api startup failed');
-  expect(result.output).not.toMatch(new RegExp(privateValue + '|api listening|postgres://'));
+          (error, stdout, stderr) => resolve({ code: error?.code, output: stdout + stderr }),
+        );
+      },
+    );
+    expect(result.code).toBe(1);
+    expect(result.output.trim()).toBe(
+      `${service} startup failed: Dependency initialization failed for ${setting}`,
+    );
+  },
+);
+
+it('rejects an invalid job before delivery tracking or handler execution, with a fixed label', async () => {
+  const dispatch = vi.fn(() => Promise.resolve());
+  const transaction = vi.spyOn(db, 'transaction');
+  const handlers = buildJobHandlers({ ...deps, db, log }, [
+    defineHandlers({
+      'notification.dispatch': dispatch,
+      'profile.parse': () => Promise.resolve(),
+      'step.completed': () => Promise.resolve(),
+    }),
+  ]);
+  const handle = handlers['notification.dispatch'];
+  if (handle === undefined) throw new Error('missing notification handler');
+  const marker = 'private-job-payload-9b6e';
+  try {
+    const result = handle({ eventId: marker }, { jobId: newId(), messageId: newId(), attempt: 1 });
+    await expect(result).rejects.toThrow(/^job failed: InvalidPayloadError$/);
+    await expect(result).rejects.toHaveProperty('cause', { name: 'InvalidPayloadError' });
+    expect(logs).toContain('InvalidPayloadError');
+    expect(logs).not.toContain(marker);
+    expect(transaction).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  } finally {
+    transaction.mockRestore();
+  }
 });
 
 it('bounds stalled readiness and shares one in-flight probe until it settles', async () => {

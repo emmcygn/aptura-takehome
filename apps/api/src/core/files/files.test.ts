@@ -1,6 +1,6 @@
-import { events, files, newId, rateLimits, type UserRole } from '@aptura/db';
+import { events, files, newId, outboxMessages, rateLimits, type UserRole } from '@aptura/db';
 import { S3BlobStore, UPLOAD_LIMITS } from '@aptura/ports';
-import { and, eq, like } from 'drizzle-orm';
+import { and, eq, like, sql } from 'drizzle-orm';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestApp, insertAccount, TestBrowser, type TestApp } from '../../testing/app.js';
 import { useTestDatabase } from '../../testing/database.js';
@@ -247,6 +247,18 @@ describe('createViewUrl', () => {
     expect(views).toHaveLength(1);
     expect(views[0]).toMatchObject({ actorUserId: owner.id, expertId: owner.id });
     expect(views[0]?.payload).toEqual({ fileId, purpose: 'cv' });
+    const [audit] = views;
+    if (audit === undefined) throw new Error('missing view event');
+    const jobs = await database.db
+      .select()
+      .from(outboxMessages)
+      .where(
+        and(
+          eq(outboxMessages.jobName, 'notification.dispatch'),
+          sql`${outboxMessages.payload}->>'eventId' = ${audit.id}`,
+        ),
+      );
+    expect(jobs).toMatchObject([{ payload: { eventId: audit.id }, requestId: audit.requestId }]);
   });
 
   it('records every time ops opens an expert file, without the link', async () => {
@@ -265,6 +277,19 @@ describe('createViewUrl', () => {
       expertId: owner.id,
       payload: { fileId, purpose: 'cv' },
     });
+  });
+
+  it('returns no URL and leaves no event if storage cannot sign the link', async () => {
+    const owner = await signedIn('expert');
+    const fileId = await uploaded(owner);
+    vi.spyOn(target.deps.ports.blob, 'presignDownload').mockRejectedValueOnce(
+      new Error('private-signing-error-7a9c'),
+    );
+    const result = await view(owner, fileId);
+    expect(result.status).toBe(500);
+    expect(result.data).toBeUndefined();
+    expect(result.raw).not.toContain('private-signing-error-7a9c');
+    expect((await fileEvents(fileId)).map((event) => event.type)).not.toContain('file.viewed');
   });
 
   it('gives ops no link when the view cannot be recorded', async () => {

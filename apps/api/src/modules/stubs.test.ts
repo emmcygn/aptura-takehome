@@ -88,9 +88,9 @@ describe('job handlers', () => {
     });
     handlers = buildJobHandlers(target.deps, [failing]);
 
-    await expect(deliver('notification.dispatch', { eventId: newId() })).rejects.toThrow(
-      /^job failed: Error$/,
-    );
+    const failure = deliver('notification.dispatch', { eventId: newId() });
+    await expect(failure).rejects.toThrow(/^job failed: Error$/);
+    await expect(failure).rejects.toHaveProperty('cause', { name: 'Error' });
   });
 
   it('the payload types of the ports package and of the registry agree', () => {

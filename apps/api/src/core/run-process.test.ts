@@ -1,19 +1,10 @@
 import { loadEnv } from '@aptura/config';
-import { buildContainer, registerAdapter } from '@aptura/ports';
+import { registerAdapter } from '@aptura/ports';
 import { expect, it, vi } from 'vitest';
-import { assertHostedProviders, createProcessDeps } from './run-process.js';
+import { createDeps } from '../deps.js';
+import { createProcessDeps } from './run-process.js';
 
-it.each(['IDENTITY_PROVIDER', 'ESIGN_PROVIDER'] as const)(
-  'rejects a fake hosted %s while allowing local development',
-  (setting) => {
-    const selected = { IDENTITY_PROVIDER: 'registered-test', ESIGN_PROVIDER: 'registered-test' };
-    selected[setting] = 'fake';
-    expect(() => assertHostedProviders({ ...selected, NODE_ENV: 'production' })).toThrow(setting);
-    expect(() => assertHostedProviders({ ...selected, NODE_ENV: 'development' })).not.toThrow();
-  },
-);
-
-it('allows registered production test adapters through startup validation', () => {
+it('allows registered production test adapters through API and worker startup validation', async () => {
   const identity = {
     createSession: () => Promise.reject(new Error('test only')),
     getResult: () => Promise.resolve({ status: 'pending' as const }),
@@ -40,10 +31,14 @@ it('allows registered production test adapters through startup validation', () =
     SESSION_SECRET: 'unit-test-only-value-000000000000000',
     SEED_PASSWORD: 'unit-testing-only',
   });
-  assertHostedProviders(env);
-  expect(
-    buildContainer(env, { logger: { warn: () => undefined, error: () => undefined } }),
-  ).toMatchObject({ identity, esign });
+  for (const service of ['api', 'worker'] as const) {
+    const deps = createProcessDeps(service, () => createDeps(service, env));
+    try {
+      expect(deps.ports).toMatchObject({ identity, esign });
+    } finally {
+      await deps.db.$client.end();
+    }
+  }
 });
 
 it('omits provider values from dependency startup errors', () => {
@@ -53,11 +48,15 @@ it('omits provider values from dependency startup errors', () => {
   });
   try {
     expect(() =>
-      createProcessDeps(() => {
-        throw new Error('IDENTITY_PROVIDER="private-canary" is not registered');
+      createProcessDeps('worker', () => {
+        const error = new Error('private-canary');
+        error.name = 'IDENTITY_PROVIDER';
+        throw error;
       }),
     ).toThrow('exited');
-    expect(report.mock.calls).toEqual([['Dependency initialization failed for IDENTITY_PROVIDER']]);
+    expect(report.mock.calls).toEqual([
+      ['worker startup failed: Dependency initialization failed for IDENTITY_PROVIDER'],
+    ]);
     expect(exit).toHaveBeenCalledWith(1);
   } finally {
     exit.mockRestore();

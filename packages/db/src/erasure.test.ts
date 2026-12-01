@@ -1,7 +1,8 @@
 import { eq, sql } from 'drizzle-orm';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, expectTypeOf, it } from 'vitest';
 import { createDb, type Db } from './client.js';
 import { eraseExpertPersonalData } from './erasure.js';
+import type { eraseFakeProviderStates } from './erasure-fake-providers.js';
 import {
   contracts,
   events,
@@ -13,6 +14,11 @@ import {
 } from './schema/index.js';
 import { seed } from './seed.js';
 import { createTestDatabase, loadTestEnv, type TestDatabase } from './testing/index.js';
+
+it('requires a transaction for both erasure entry points', () => {
+  expectTypeOf<Db>().not.toExtend<Parameters<typeof eraseExpertPersonalData>[0]>();
+  expectTypeOf<Db>().not.toExtend<Parameters<typeof eraseFakeProviderStates>[0]>();
+});
 
 let database: TestDatabase;
 let db: Db;
