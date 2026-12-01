@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import net from 'node:net';
+import { describe, expect, it, vi } from 'vitest';
 import { MemoryEmail } from './adapters/memory-email.js';
 import { SmtpEmail } from './adapters/smtp-email.js';
 import type { EmailPort } from './email.js';
@@ -55,21 +56,37 @@ const harnesses: [string, () => Harness][] = [
 describe.each(harnesses)('EmailPort contract: %s', (_name, make) => {
   it.each([
     { to: 'person@example.test\r\nBcc: other@example.test' },
+    { to: '' },
+    { to: 'Empty:;' },
+    { to: 'Group: "Last, First" <one@example.test>, two@example.test;' },
+    { to: 'one@example.test, two@example.test' },
+    { to: 'one@example.test;' },
+    { to: 'one@example.test, ' },
+    { to: 'person person@example.test' },
+    { to: 'one@example.test@two.example.test' },
     { subject: 'subject\nBcc: other@example.test' },
     { messageId: '<id@example.test>\r\nBcc: other@example.test' },
     { messageId: 'not-an-id' },
     { messageId: '<id..part@example.test>' },
   ])('rejects invalid headers %#', async (invalid) => {
-    const h = make();
-    await expect(
-      h.email.send({
-        to: 'person@example.test',
-        subject: 'Welcome',
-        text: 'Hello',
-        html: '<p>Hello</p>',
-        ...invalid,
-      }),
-    ).resolves.toEqual({ status: 'not_accepted', retryable: false, reason: 'invalid_message' });
+    const dial = vi.spyOn(net, 'connect').mockImplementation(() => {
+      throw new Error('Invalid messages must be rejected before dialing');
+    });
+    try {
+      const h = make();
+      await expect(
+        h.email.send({
+          to: 'person@example.test',
+          subject: 'Welcome',
+          text: 'Hello',
+          html: '<p>Hello</p>',
+          ...invalid,
+        }),
+      ).resolves.toEqual({ status: 'not_accepted', retryable: false, reason: 'invalid_message' });
+      expect(dial).not.toHaveBeenCalled();
+    } finally {
+      dial.mockRestore();
+    }
   });
 
   it('delivers the message to the recipient', async () => {
@@ -114,4 +131,16 @@ it('lets tests script every memory outcome and records only accepted sends', asy
   ).toEqual([rejected, uncertain, accepted]);
   expect(email.sent).toEqual([message]);
   await expect(email.send(message)).resolves.toEqual(accepted);
+});
+
+it.each([
+  '"Last, First" <ok@example.test>',
+  '"quoted, mailbox"@example.test',
+  'person@jõgeva.ee',
+  'é@jõgeva.ee',
+])('accepts and records a single supported mailbox in memory (%s)', async (to) => {
+  const { email, delivered } = memoryHarness();
+  const message = { to, subject: 'Welcome', text: 'Hello', html: '<p>Hello</p>' };
+  await expect(email.send(message)).resolves.toEqual({ status: 'accepted' });
+  await expect(delivered(to)).resolves.toEqual([message]);
 });

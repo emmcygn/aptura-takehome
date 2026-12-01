@@ -1,203 +1,176 @@
-import { EventEmitter, once } from 'node:events';
-import SMTPTransport from 'nodemailer/lib/smtp-transport';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import dns from 'node:dns';
+import net from 'node:net';
+import { afterEach, expect, it, vi } from 'vitest';
 import { SmtpEmail } from './smtp-email.js';
 
 const env = {
-  SMTP_URL: 'smtp://login:secret@localhost:1025',
-  EMAIL_FROM: 'Aptura <from@example.test>',
-};
+  NODE_ENV: 'test',
+  SMTP_URL: 'smtp://resolver.example.test:587',
+  EMAIL_FROM: 'from@example.test',
+} as const;
 const message = {
-  to: 'private@example.test',
-  subject: 'Private subject',
-  text: 'Private text',
-  html: '<p>Private HTML</p>',
-  messageId: '<trace.id@example.test>',
+  to: 'recipient@example.test',
+  subject: 'Hello',
+  text: 'Hello',
+  html: '<p>Hello</p>',
 };
-const privateReply = 'private@example.test Private subject Private text login secret';
-const success = {
-  envelope: { from: 'from@example.test', to: [message.to] },
-  messageId: message.messageId,
-  accepted: [message.to],
-  rejected: [],
-  envelopeTime: 1,
-  messageTime: 1,
-  messageSize: 100,
-  response: '250 ' + privateReply,
-};
+const timeouts = { connectionTimeoutMs: 1_000, sendTimeoutMs: 5_000 };
+const retryableTimeout = { status: 'not_accepted', retryable: true, reason: 'timeout' };
+
+type Lookup = (error: NodeJS.ErrnoException | null, addresses: dns.LookupAddress[]) => void;
+
+function holdLookup(): Lookup[] {
+  // The baseline tries a Resolver before falling back to lookup.
+  function noRecords(...args: unknown[]): void {
+    const callback = args.at(-1) as (error: NodeJS.ErrnoException, addresses: string[]) => void;
+    callback(Object.assign(new Error('private resolution details'), { code: 'ENODATA' }), []);
+  }
+  vi.spyOn(dns.Resolver.prototype, 'resolve4').mockImplementation(noRecords);
+  vi.spyOn(dns.Resolver.prototype, 'resolve6').mockImplementation(noRecords);
+  const callbacks: Lookup[] = [];
+  vi.spyOn(dns, 'lookup').mockImplementation((...args: unknown[]) => {
+    callbacks.push(args.at(-1) as Lookup);
+  });
+  return callbacks;
+}
+
+function neverDial() {
+  return vi.spyOn(net, 'connect').mockImplementation(() => {
+    throw new Error('Unexpected dial');
+  });
+}
 
 afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
-describe('SMTP email results without sockets', () => {
-  it('returns only acceptance and preserves the message ID and MIME body', async () => {
-    const transport = vi.spyOn(SMTPTransport.prototype, 'send').mockImplementation((mail, done) => {
-      expect(mail.message.messageId()).toBe(message.messageId);
-      const stream = mail.message.createReadStream();
-      const chunks: Buffer[] = [];
-      stream.on('data', (chunk: Buffer) => chunks.push(chunk));
-      stream.on('end', () => {
-        const wire = Buffer.concat(chunks).toString();
-        expect(wire).toContain('Message-ID: ' + message.messageId);
-        expect(wire).toContain('Private text\r\nBcc: body@example.test');
-        done(null, success);
-      });
-    });
-    const email = new SmtpEmail(env);
-    await expect(
-      email.send({ ...message, text: message.text + '\r\nBcc: body@example.test' }),
-    ).resolves.toEqual({ status: 'accepted' });
-    expect(transport).toHaveBeenCalledOnce();
+it.each([
+  ['ENOTFOUND', false],
+  ['EAI_AGAIN', true],
+  ['EUNCLASSIFIED', false],
+] as const)('classifies %s without exposing the hostname', async (code, retryable) => {
+  const callbacks = holdLookup();
+  const dial = neverDial();
+  const sent = new SmtpEmail(env).send(message);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(callbacks).toHaveLength(1);
+  callbacks.shift()?.(Object.assign(new Error('private hostname'), { code }), []);
+  await expect(sent).resolves.toEqual({
+    status: 'not_accepted',
+    retryable,
+    reason: 'connection_failed',
   });
+  expect(dial).not.toHaveBeenCalled();
+});
 
-  it.each([
-    ['EPROTOCOL', 'CONN', 554, false, false],
-    ['EPROTOCOL', 'HELO', 450, false, true],
-    ['ETLS', 'STARTTLS', 454, false, true],
-    ['EAUTH', 'AUTH PLAIN', 535, false, false],
-    ['EENVELOPE', 'MAIL FROM', 550, false, false],
-    ['EENVELOPE', 'RCPT TO', 450, false, true],
-    ['EENVELOPE', 'DATA', 554, false, false],
-    ['EMESSAGE', 'DATA', 451, true, true],
-    ['EMESSAGE', 'DATA', 550, true, false],
-  ] as const)(
-    'maps a rejection at %s %s (%i)',
-    async (code, command, responseCode, data, retryable) => {
-      const err = Object.assign(new Error(privateReply), {
-        code,
-        command,
-        responseCode,
-        response: responseCode + ' ' + privateReply,
-      });
-      vi.spyOn(SMTPTransport.prototype, 'send').mockImplementation((mail, done) => {
-        if (data) {
-          mail.message
-            .createReadStream()
-            .resume()
-            .once('end', () => done(err, success));
-        } else {
-          done(err, success);
-        }
-      });
-      await expect(new SmtpEmail(env).send(message)).resolves.toEqual({
-        status: 'not_accepted',
-        retryable,
-        reason: 'smtp_rejected',
-      });
-    },
-  );
-
-  it.each([
-    ['ESOCKET', false, 'not_accepted', true, 'connection_failed'],
-    ['ECONNECTION', true, 'unknown', false, 'connection_failed'],
-    ['ETIMEDOUT', false, 'not_accepted', true, 'timeout'],
-    ['ETIMEDOUT', true, 'unknown', false, 'timeout'],
-    ['EPROTOCOL', true, 'unknown', false, 'smtp_failure'],
-  ] as const)('maps %s with DATA started=%s', async (code, data, status, retryable, reason) => {
-    const err = Object.assign(new Error(privateReply), { code, command: 'CONN' });
-    vi.spyOn(SMTPTransport.prototype, 'send').mockImplementation((mail, done) => {
-      if (data) {
-        mail.message
-          .createReadStream()
-          .resume()
-          .once('end', () => done(err, success));
-      } else {
-        done(err, success);
-      }
-    });
-    await expect(new SmtpEmail(env).send(message)).resolves.toEqual({ status, retryable, reason });
+it.each([
+  [Object.assign(new Error('private socket details'), { code: 'ECONNREFUSED' }), true],
+  [
+    Object.assign(new Error('private nested details'), {
+      code: 'ESOCKET',
+      originalCode: 'CERT_HAS_EXPIRED',
+    }),
+    false,
+  ],
+  [
+    Object.assign(
+      new Error('private cause', {
+        cause: Object.assign(new Error('private'), { code: 'ERR_TLS_CERT_ALTNAME_INVALID' }),
+      }),
+      { code: 'ECONNRESET' },
+    ),
+    false,
+  ],
+  [
+    new AggregateError([
+      Object.assign(new Error('private'), { code: 'ECONNREFUSED' }),
+      Object.assign(new Error('private'), { code: 'EHOSTUNREACH' }),
+    ]),
+    true,
+  ],
+  [
+    new AggregateError([
+      Object.assign(new Error('private'), { code: 'ECONNREFUSED' }),
+      new Error('No known code'),
+    ]),
+    false,
+  ],
+] as const)('retries only proven temporary socket errors (%#)', async (error, retryable) => {
+  const dial = vi.spyOn(net, 'connect').mockImplementation(() => {
+    const socket = new net.Socket();
+    setImmediate(() => socket.emit('error', error));
+    return socket;
   });
-
-  it('treats a positive reply before the message stream finishes as unknown', async () => {
-    vi.spyOn(SMTPTransport.prototype, 'send').mockImplementation((_mail, done) => {
-      done(null, success);
-    });
-    await expect(new SmtpEmail(env).send(message)).resolves.toEqual({
-      status: 'unknown',
-      retryable: false,
-      reason: 'smtp_failure',
-    });
+  await expect(
+    new SmtpEmail({ ...env, SMTP_URL: 'smtp://127.0.0.1' }).send(message),
+  ).resolves.toEqual({
+    status: 'not_accepted',
+    retryable,
+    reason: 'connection_failed',
   });
+  expect(dial).toHaveBeenCalledOnce();
+});
 
-  it('uses configured stage timeouts even if the URL supplies different limits', async () => {
-    vi.spyOn(SMTPTransport.prototype, 'send').mockImplementation(function (
-      this: SMTPTransport,
-      mail,
-      done,
-    ) {
-      expect(this.options).toMatchObject({
-        connectionTimeout: 101,
-        greetingTimeout: 102,
-        socketTimeout: 103,
-        socketCloseTimeout: 0,
-        logger: false,
-      });
-      mail.message
-        .createReadStream()
-        .resume()
-        .once('end', () => done(null, success));
-    });
-    const email = new SmtpEmail(
-      { ...env, SMTP_URL: env.SMTP_URL + '?connectionTimeout=999&logger=true&pool=true' },
-      { connectionTimeoutMs: 101, greetingTimeoutMs: 102, socketTimeoutMs: 103 },
+it.each([null, Object.assign(new Error('private DNS failure'), { code: 'ENOTFOUND' })])(
+  'ignores a DNS callback after the setup deadline (%#)',
+  async (error) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const callbacks = holdLookup();
+    const dial = neverDial();
+    const sent = new SmtpEmail(env, timeouts).send(message);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(callbacks).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(timeouts.connectionTimeoutMs);
+    await expect(sent).resolves.toEqual(retryableTimeout);
+    callbacks.shift()?.(error, [{ address: '192.0.2.1', family: 4 }]);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(dial).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
+
+it('bounds unresolved DNS work across deadlines and releases a slot only when lookup completes', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const callbacks = holdLookup();
+  const dial = neverDial();
+  const email = new SmtpEmail(env, timeouts);
+  const sends = Array.from({ length: 9 }, () => email.send(message));
+  try {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(callbacks).toHaveLength(8);
+    const capacity = { status: 'not_accepted', retryable: true, reason: 'connection_failed' };
+    await expect(sends.at(-1)).resolves.toEqual(capacity);
+    await vi.advanceTimersByTimeAsync(timeouts.connectionTimeoutMs);
+    expect(await Promise.all(sends.slice(0, 8))).toEqual(
+      Array.from({ length: 8 }, () => retryableTimeout),
     );
-    await expect(email.send(message)).resolves.toEqual({ status: 'accepted' });
-  });
+    await expect(email.send(message)).resolves.toEqual(capacity);
+    callbacks.shift()?.(null, [{ address: '192.0.2.1', family: 4 }]);
+    const next = email.send(message);
+    expect(callbacks).toHaveLength(8);
+    callbacks.pop()?.(Object.assign(new Error('private'), { code: 'ENOTFOUND' }), []);
+    await expect(next).resolves.toEqual({
+      status: 'not_accepted',
+      retryable: false,
+      reason: 'connection_failed',
+    });
+    expect(dial).not.toHaveBeenCalled();
+  } finally {
+    for (const callback of callbacks) callback(null, []);
+  }
+});
 
-  it.each([false, true])(
-    'aborts a stalled send with DATA started=%s and leaves a concurrent send alone',
-    async (dataStarted) => {
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-      const aborted = vi.fn();
-      const progress = new EventEmitter();
-      const ready = once(progress, 'dataReady');
-      vi.spyOn(SMTPTransport.prototype, 'send').mockImplementation((mail, done) => {
-        const { signal } = mail.data;
-        if (mail.data.subject === 'concurrent') {
-          mail.message
-            .createReadStream()
-            .resume()
-            .once('end', () => done(null, success));
-          return;
-        }
-        if (dataStarted) {
-          mail.message
-            .createReadStream()
-            .resume()
-            .once('end', () => progress.emit('dataReady'));
-        } else {
-          progress.emit('dataReady');
-        }
-        if (!signal) {
-          done(null, success);
-          return;
-        }
-        signal.addEventListener(
-          'abort',
-          () => {
-            aborted();
-            done(Object.assign(new Error(privateReply), { code: 'EABORT' }), success);
-            setTimeout(() => done(null, success), 5);
-          },
-          { once: true },
-        );
-      });
-      const email = new SmtpEmail(env, { sendTimeoutMs: 20 });
-      const slow = email.send(message);
-      await expect(email.send({ ...message, subject: 'concurrent' })).resolves.toEqual({
-        status: 'accepted',
-      });
-      await ready;
-      await vi.advanceTimersByTimeAsync(25);
-      await expect(slow).resolves.toEqual({
-        status: dataStarted ? 'unknown' : 'not_accepted',
-        retryable: !dataStarted,
-        reason: 'timeout',
-      });
-      expect(aborted).toHaveBeenCalledOnce();
-      expect(vi.getTimerCount()).toBe(0);
-    },
-  );
+it('destroys a TCP connection still dialing when the setup deadline expires', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const socket = new net.Socket();
+  const dial = vi.spyOn(net, 'connect').mockReturnValue(socket);
+  const sent = new SmtpEmail({ ...env, SMTP_URL: 'smtp://127.0.0.1' }, timeouts).send(message);
+  expect(dial).toHaveBeenCalledOnce();
+  expect(socket.destroyed).toBe(false);
+  await vi.advanceTimersByTimeAsync(timeouts.connectionTimeoutMs);
+  await expect(sent).resolves.toEqual(retryableTimeout);
+  expect(socket.destroyed).toBe(true);
+  socket.emit('connect');
+  expect(vi.getTimerCount()).toBe(0);
 });

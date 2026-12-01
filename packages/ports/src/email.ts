@@ -1,3 +1,6 @@
+import { domainToASCII, domainToUnicode } from 'node:url';
+import parseAddresses from 'nodemailer/lib/addressparser';
+
 export interface EmailMessage {
   to: string;
   subject: string;
@@ -27,12 +30,42 @@ const headerControl = /[\p{Cc}\p{Zl}\p{Zp}]/u;
 const dotAtomPart = /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+$/;
 const domainLiteral = /^\[[!-Z^-~]*\]$/;
 
+// Keep the input grammar narrow enough that both the header and SMTP envelope
+// describe the same mailbox. Nodemailer's parser also accepts groups and repairs
+// malformed input, so its result alone cannot validate the original string.
+const displayAddress = /^((?:"(?:[^"\\<>]|\\["\\])*"|[^"<>(),:;@\\]+)\s*)?<(.+)>$/u;
+const mailbox =
+  /^("(?:[^"\\<>]|\\[ -~])+"|[\p{L}\p{M}\p{N}!#$%&'*+/=?^_`{|}~-]+(?:\.[\p{L}\p{M}\p{N}!#$%&'*+/=?^_`{|}~-]+)*)@([\p{L}\p{M}\p{N}.-]+)$/u;
+const domainLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+
+export function parseEmailMailbox(value: unknown): { name: string; address: string } | undefined {
+  if (typeof value !== 'string' || value.length > 998 || headerControl.test(value)) return;
+  const input = value.trim();
+  const address = displayAddress.exec(input)?.[2] ?? input;
+  const match = mailbox.exec(address);
+  if (!match?.[1] || !match[2] || Buffer.byteLength(match[1]) > 64 || /[<>]/.test(address)) return;
+
+  const [parsed, ...others] = parseAddresses(input);
+  if (!parsed || others.length || !('address' in parsed) || parsed.address !== address) return;
+
+  const asciiDomain = domainToASCII(match[2]);
+  if (
+    asciiDomain.length > 253 ||
+    !asciiDomain.split('.').every((label) => domainLabel.test(label))
+  ) {
+    return;
+  }
+  const domain =
+    Buffer.byteLength(match[1]) === match[1].length ? asciiDomain : domainToUnicode(asciiDomain);
+  const normalized = match[1] + '@' + domain;
+  if (Buffer.byteLength(normalized) > 254) return;
+  return { name: parsed.name, address: normalized };
+}
+
 export function isValidEmailMessage(message: EmailMessage): boolean {
   if (
     !message ||
-    typeof message.to !== 'string' ||
-    !message.to.trim() ||
-    headerControl.test(message.to) ||
+    !parseEmailMailbox(message.to) ||
     typeof message.subject !== 'string' ||
     headerControl.test(message.subject) ||
     typeof message.text !== 'string' ||
