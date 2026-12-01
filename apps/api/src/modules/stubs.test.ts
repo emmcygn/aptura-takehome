@@ -1,5 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { CreateQueueCommand, DeleteQueueCommand, SQSClient } from '@aws-sdk/client-sqs';
+import {
+  CreateQueueCommand,
+  DeleteQueueCommand,
+  GetQueueAttributesCommand,
+  ReceiveMessageCommand,
+  SQSClient,
+} from '@aws-sdk/client-sqs';
 import {
   applications,
   applicationSteps,
@@ -14,12 +20,14 @@ import {
   outboxMessages,
   processedJobs,
   projects,
+  users,
   type ApplicationStepState,
   type Db,
 } from '@aptura/db';
 import { SqsQueue, type JobHandlers, type JobMeta, type JobPayloads } from '@aptura/ports';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { completeStubStep } from '../core/steps.js';
 import { enqueueInTx, type JobInput } from '../core/jobs/outbox.js';
 import { relayOnce } from '../core/jobs/relay.js';
 import { defineHandlers } from '../core/jobs/handler.js';
@@ -64,7 +72,7 @@ describe('job handlers', () => {
     expect(() => buildJobHandlers(target.deps, [one, one])).toThrow(/defined twice/);
   });
 
-  it('refuse a payload that does not match, so the job ends in the dead-letter queue', async () => {
+  it('rejects a malformed payload before the handler runs', async () => {
     const bad = { eventId: 'not-an-id' };
 
     await expect(deliver('notification.dispatch', bad)).rejects.toThrow(
@@ -110,6 +118,10 @@ describe('profile.parse stub', () => {
       sizeBytes: 1,
       uploadedAt: new Date(),
     });
+    await db
+      .update(expertProfiles)
+      .set({ cvFileId: fileId })
+      .where(eq(expertProfiles.userId, expert.id));
     return { expertId: expert.id, fileId };
   }
 
@@ -125,7 +137,7 @@ describe('profile.parse stub', () => {
       .from(events)
       .where(and(eq(events.expertId, expertId), eq(events.type, 'profile.parsed')));
 
-  it('fills an empty profile and records it once, however often it is delivered', async () => {
+  it('writes parser-owned data and records it once, however often it is delivered', async () => {
     const cv = await withCv();
     const jobId = randomUUID();
 
@@ -133,9 +145,9 @@ describe('profile.parse stub', () => {
     await deliver('profile.parse', cv, jobId);
 
     expect(await profileOf(cv.expertId)).toMatchObject({
-      headline: 'Senior data engineer',
-      yearsExperience: 10,
-      skills: ['python', 'sql'],
+      headline: null,
+      yearsExperience: null,
+      skills: [],
       parsedCv: { stub: true },
     });
     expect(await parsedEvents(cv.expertId)).toMatchObject([
@@ -160,7 +172,7 @@ describe('profile.parse stub', () => {
       headline: 'My own headline',
       skills: ['rust'],
       summary: 'My own summary',
-      domains: ['data engineering'],
+      domains: [],
     });
   });
 
@@ -189,6 +201,54 @@ describe('profile.parse stub', () => {
 
     expect(await profileOf(cv.expertId)).toMatchObject({ headline: null, parsedCv: null });
     expect(await parsedEvents(cv.expertId)).toEqual([]);
+  });
+
+  it('ignores a confirmed CV detached before delivery', async () => {
+    const cv = await withCv();
+    await db
+      .update(expertProfiles)
+      .set({ cvFileId: null })
+      .where(eq(expertProfiles.userId, cv.expertId));
+    await deliver('profile.parse', cv);
+    expect((await profileOf(cv.expertId)).parsedCv).toBeNull();
+    expect(await parsedEvents(cv.expertId)).toEqual([]);
+  });
+
+  it('rechecks the attachment after waiting for a concurrent detach', async () => {
+    const cv = await withCv();
+    let delivery: Promise<void> | undefined;
+    await db.transaction(async (tx) => {
+      await tx
+        .update(expertProfiles)
+        .set({ cvFileId: null })
+        .where(eq(expertProfiles.userId, cv.expertId));
+      delivery = deliver('profile.parse', cv);
+      await vi.waitFor(
+        async () => {
+          const waiting = await db.execute(sql`SELECT 1 FROM pg_stat_activity
+          WHERE datname = current_database() AND wait_event_type = 'Lock'`);
+          expect(waiting).toHaveLength(1);
+        },
+        { timeout: 5_000 },
+      );
+    });
+    await delivery;
+    expect((await profileOf(cv.expertId)).parsedCv).toBeNull();
+    expect(await parsedEvents(cv.expertId)).toEqual([]);
+  });
+
+  it('preserves intentionally cleared fields on a fresh delivery', async () => {
+    const cv = await withCv();
+    await db
+      .update(expertProfiles)
+      .set({ cvFileId: cv.fileId, headline: null, skills: [] })
+      .where(eq(expertProfiles.userId, cv.expertId));
+    await deliver('profile.parse', cv);
+    expect(await profileOf(cv.expertId)).toMatchObject({
+      headline: null,
+      skills: [],
+      parsedCv: { stub: true },
+    });
   });
 
   it("ignores an older CV, a file that is not uploaded, and someone else's CV", async () => {
@@ -258,7 +318,7 @@ describe('assessment step stub', () => {
       .from(events)
       .where(and(eq(events.subjectId, stepId), eq(events.type, 'step.completed')));
 
-  it('reports a pass at once, and the step engine stub saves it', async () => {
+  it('saves the pass and notification together and ignores late legacy delivery', async () => {
     const step = await withStep('available');
 
     expect((await start(step)).url).toBe('http://localhost:5173/applications');
@@ -273,22 +333,82 @@ describe('assessment step stub', () => {
         score: 100,
       },
     });
-    // The runner only reports. Changing the step is the engine's job.
-    expect((await stepRow(step.stepId)).status).toBe('available');
+    expect((await stepRow(step.stepId)).status).toBe('passed');
     const queued = await db.select().from(outboxMessages);
-    const job = queued.find(
-      (row) =>
-        row.jobName === 'step.completed' &&
-        (row.payload as { eventId: string }).eventId === event?.id,
-    );
+    expect(
+      queued.filter((row) => (row.payload as { eventId: string }).eventId === event?.id),
+    ).toMatchObject([{ jobName: 'notification.dispatch' }]);
+    if (event === undefined) throw new Error('missing completion');
     const run = (handlers as Record<string, (p: unknown, meta: JobMeta) => Promise<void>>)[
       'step.completed'
     ];
-    const meta = { jobId: job?.id ?? '', messageId: 'm', attempt: 1 };
-    await run?.(job?.payload, meta);
-    await run?.(job?.payload, meta);
+    const meta = { jobId: newId(), messageId: newId(), attempt: 1 };
+    await run?.({ eventId: event.id }, meta);
+    await run?.({ eventId: event.id }, meta);
 
     expect(await stepRow(step.stepId)).toMatchObject({ status: 'passed', score: 100 });
+  });
+
+  it('completes concurrent starts once, with only one notification job', async () => {
+    const step = await withStep('available');
+    let starts: Promise<unknown>[] = [];
+    await db.transaction(async (tx) => {
+      await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.id, step.expertId))
+        .for('update');
+      starts = [start(step), start(step)];
+      // Both requests must reach the database while the parent is still locked.
+      await vi.waitFor(
+        async () => {
+          const waiting = await db.execute(sql`SELECT 1 FROM pg_stat_activity
+          WHERE datname = current_database() AND wait_event_type = 'Lock'`);
+          expect(waiting).toHaveLength(2);
+        },
+        { timeout: 5_000 },
+      );
+    });
+    await Promise.all(starts);
+    expect(await stepRow(step.stepId)).toMatchObject({ status: 'passed', score: 100 });
+    const [event, duplicate] = await completions(step.stepId);
+    expect(event).toBeDefined();
+    expect(duplicate).toBeUndefined();
+    expect(
+      (await db.select().from(outboxMessages)).filter(
+        (row) =>
+          row.jobName === 'notification.dispatch' &&
+          (row.payload as { eventId: string }).eventId === event?.id,
+      ),
+    ).toHaveLength(1);
+  });
+
+  it('rolls the step and event back if notification enqueue fails', async () => {
+    const step = await withStep('available');
+    await expect(
+      db.transaction(async (tx) => {
+        await tx.execute(sql`ALTER TABLE outbox_messages ADD CONSTRAINT test_no_notification
+        CHECK (job_name <> 'notification.dispatch') NOT VALID`);
+        await completeStubStep(tx, {
+          applicationStepId: step.stepId,
+          expertId: step.expertId,
+          kind: 'assessment',
+        });
+      }),
+    ).rejects.toMatchObject({ cause: { constraint_name: 'test_no_notification' } });
+    expect((await stepRow(step.stepId)).status).toBe('available');
+    expect(await completions(step.stepId)).toEqual([]);
+  });
+
+  it('records no completion when a close wins before the start', async () => {
+    const step = await withStep('available');
+    await db
+      .update(applications)
+      .set({ status: 'withdrawn', withdrawnAt: new Date() })
+      .where(eq(applications.id, step.applicationId));
+    await start(step);
+    expect((await stepRow(step.stepId)).status).toBe('available');
+    expect(await completions(step.stepId)).toEqual([]);
   });
 
   it('refuses a locked step, and reports nothing for a finished one', async () => {
@@ -348,6 +468,64 @@ describe('matching stub', () => {
 });
 
 describe('with ElasticMQ', () => {
+  it('redrives an invalid payload to the real queue DLQ', async () => {
+    const sqs = new SQSClient({
+      region: 'us-east-1',
+      endpoint: target.deps.env.SQS_ENDPOINT,
+      credentials: { accessKeyId: 'local', secretAccessKey: 'local' },
+    });
+    const dead = await sqs.send(
+      new CreateQueueCommand({ QueueName: `aptura-invalid-dlq-${randomUUID()}` }),
+    );
+    if (dead.QueueUrl === undefined) throw new Error('no DLQ URL');
+    const deadUrl = dead.QueueUrl;
+    const { Attributes } = await sqs.send(
+      new GetQueueAttributesCommand({ QueueUrl: deadUrl, AttributeNames: ['QueueArn'] }),
+    );
+    const { QueueUrl } = await sqs.send(
+      new CreateQueueCommand({
+        QueueName: `aptura-invalid-${randomUUID()}`,
+        Attributes: {
+          RedrivePolicy: JSON.stringify({
+            deadLetterTargetArn: Attributes?.QueueArn,
+            maxReceiveCount: 2,
+          }),
+          VisibilityTimeout: '1',
+        },
+      }),
+    );
+    if (QueueUrl === undefined) throw new Error('no source queue URL');
+    const queue = new SqsQueue({
+      env: { ...target.deps.env, SQS_QUEUE_URL: QueueUrl },
+      waitTimeSeconds: 1,
+      logger: { warn: () => undefined, error: () => undefined },
+    });
+    const stop = new AbortController();
+    const running = queue.consume(handlers, stop.signal);
+    try {
+      await queue.enqueue('notification.dispatch', { eventId: 'invalid' });
+      let body: string | undefined;
+      await vi.waitFor(
+        async () => {
+          if (body !== undefined) return;
+          const result = await sqs.send(
+            new ReceiveMessageCommand({ QueueUrl: deadUrl, WaitTimeSeconds: 1 }),
+          );
+          body = result.Messages?.[0]?.Body;
+          expect(body).toBeDefined();
+        },
+        { timeout: 15_000 },
+      );
+      expect(body).toContain('"eventId":"invalid"');
+    } finally {
+      stop.abort();
+      await running;
+      await sqs.send(new DeleteQueueCommand({ QueueUrl }));
+      await sqs.send(new DeleteQueueCommand({ QueueUrl: deadUrl }));
+      sqs.destroy();
+    }
+  });
+
   it('a job sent twice by the relay is applied once by the worker', async () => {
     const client = new SQSClient({
       region: 'us-east-1',
@@ -377,6 +555,10 @@ describe('with ElasticMQ', () => {
         sizeBytes: 1,
         uploadedAt: new Date(),
       });
+      await db
+        .update(expertProfiles)
+        .set({ cvFileId: fileId })
+        .where(eq(expertProfiles.userId, expert.id));
       const jobId = await db.transaction((tx) =>
         enqueueInTx(tx, 'profile.parse', { expertId: expert.id, fileId }),
       );
@@ -407,7 +589,12 @@ describe('with ElasticMQ', () => {
       const applied = await db
         .select()
         .from(processedJobs)
-        .where(eq(processedJobs.jobId, jobId ?? ''));
+        .where(
+          and(
+            eq(processedJobs.jobId, jobId),
+            eq(processedJobs.effect, 'profile.parse/profile.write'),
+          ),
+        );
       expect(applied).toHaveLength(1);
       const parsed = await db
         .select()

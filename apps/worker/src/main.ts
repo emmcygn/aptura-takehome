@@ -1,28 +1,55 @@
 import {
   createDeps,
+  createProcessDeps,
   handleProcessEvents,
+  listRecoverableJobs,
   loadEnvOrExit,
+  monitorOutbox,
+  replayJob,
   runCleanup,
   runRelay,
 } from '@aptura/api/worker';
 import { buildJobHandlers } from './handlers.js';
 
-const deps = createDeps('worker', loadEnvOrExit());
-const handlers = buildJobHandlers(deps);
-const stop = new AbortController();
+const env = loadEnvOrExit();
+const deps = createProcessDeps(() => createDeps('worker', env));
+const args = process.argv.slice(2);
 
-// Each one finishes what it is doing after `stop` aborts.
-const running = Promise.all([
-  deps.ports.queue.consume(handlers, stop.signal),
-  runRelay({ db: deps.db, queue: deps.ports.queue, log: deps.log }, stop.signal),
-  runCleanup(deps, stop.signal),
-]);
+if (args.length > 0) {
+  try {
+    const [command, id] = args;
+    if (command === 'list-recoverable' && args.length <= 2) {
+      console.log(JSON.stringify(await listRecoverableJobs(deps.db, id)));
+    } else if (command === 'replay-job' && id !== undefined && args.length === 2) {
+      const queued = await replayJob(deps.db, id);
+      console.log(queued ? 'Job scheduled for redelivery.' : 'Job unavailable for replay.');
+      if (!queued) process.exitCode = 1;
+    } else {
+      console.error('Usage: main.js list-recoverable [after-job-id] | replay-job <job-id>');
+      process.exitCode = 1;
+    }
+  } catch {
+    console.error('Job recovery failed.');
+    process.exitCode = 1;
+  } finally {
+    await deps.db.$client.end({ timeout: 5 });
+  }
+} else {
+  const handlers = buildJobHandlers(deps);
+  const stop = new AbortController();
 
-handleProcessEvents(deps.log, async () => {
-  stop.abort();
-  await running;
-  await deps.db.$client.end();
-});
+  const running = [
+    deps.ports.queue.consume(handlers, stop.signal),
+    runRelay({ db: deps.db, queue: deps.ports.queue, log: deps.log }, stop.signal),
+    runCleanup(deps, stop.signal),
+    monitorOutbox(deps, stop.signal),
+  ];
+  handleProcessEvents(deps.log, async () => {
+    stop.abort();
+    await Promise.all(running);
+    await deps.db.$client.end({ timeout: 5 });
+  });
 
-deps.log.info({ jobs: Object.keys(handlers), env: deps.env.NODE_ENV }, 'worker started');
-await running;
+  deps.log.info({ jobs: Object.keys(handlers), env: deps.env.NODE_ENV }, 'worker started');
+  await Promise.all(running);
+}

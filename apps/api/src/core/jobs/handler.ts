@@ -7,7 +7,7 @@ import type { JobPayload, RegisteredJob } from './outbox.js';
 
 export interface JobContext {
   db: Db;
-  ports: Ports;
+  ports: Omit<Ports, 'queue' | 'dedupe'>;
   env: Env;
   log: AppLogger;
   /** What one strand offers another, as in procedures. */
@@ -17,7 +17,11 @@ export interface JobContext {
   /** 1 for the first delivery of a message. */
   attempt: number;
   /** `applyOnce` for this job. `effect` names the change, e.g. `profile.write`. */
-  applyOnce(effect: string, change: (tx: Tx) => Promise<void>): Promise<boolean>;
+  applyOnce(
+    effect: string,
+    change: (tx: Tx) => Promise<void>,
+    prepare?: (tx: Tx) => Promise<boolean>,
+  ): Promise<boolean>;
 }
 
 /**

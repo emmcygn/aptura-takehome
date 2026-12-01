@@ -286,7 +286,7 @@ One expert's candidacy for one job.
 | `decline_reason`                             | text        |                                                                                                                                                      |
 
 - **UQ `(expert_id, job_id)`**: one application per expert per job, enforced by constraint.
-  Re-applying to the same job after a decline reopens the same row; the earlier pass through
+  Re-applying to the same job after a decline reuses the same application row. The earlier pass through
   the pipeline is in `events`.
 - UQ `(id, job_id)` and UQ `(id, expert_id)`: redundant for uniqueness, they are the targets
   of composite FKs. A child row that repeats `job_id` or `expert_id` (`application_steps`,
@@ -690,21 +690,52 @@ worker sends it to the queue. It has no FKs: job payloads are ids, and the rows 
 | `lease_token` | uuid | New for each claim. Only its holder can mark the row sent or failed. |
 | `attempts` | integer | CK ≥ 0. Counted when claimed, so crashes count too. |
 | `last_error` | text | Error class and code only. Never a message: those can quote data. |
-| `sent_at` | timestamptz | Null until sent. |
+| `sent_at` | timestamptz | When the relay recorded that SQS accepted the send. |
+| `completed_at` | timestamptz | When the handler finished or decided the work was obsolete. |
+| `quarantined_at` | timestamptz | When the relay rejected an invalid or retired payload. |
+| `available_at` | timestamptz | Original scheduled time for this send cycle, also used for the unsent-age alarm. |
+| `created_at` | timestamptz | When the mutation first queued the job. |
+| `mutation_key_hash`, `fingerprint` | text | Optional unique SHA-256 mutation key and digest of the job name, canonical payload and requested delay. |
 
-- **One column is both the due time and the lease.** A relay that crashes needs no cleanup:
-  its rows simply become due again. One partial index `(next_attempt_at, id) WHERE sent_at IS
-  NULL` serves the claim and holds only unsent rows, so it stays tiny.
-- Rows are claimed in one `UPDATE` over `FOR UPDATE SKIP LOCKED`, so several relays never
-  wait for each other, and no transaction is open while a row is being sent.
-- **An unsent row is never deleted and never given up on.** Failures back off from 1 second
-  to 5 minutes. From the fifth attempt they are logged as errors (`outbox: send failed`),
-  which is the line to alarm on.
-- Delivery is at least once. A crash after the send, before `sent_at` is set, sends the job
-  again with the same id, and `processed_jobs` drops the second one. Sends use no dedupe
-  key: a key claimed just before a crash would make the retry look like a duplicate, and the
-  row would be marked sent although nothing was.
-- Partial index `(sent_at) WHERE sent_at IS NOT NULL`: the cleanup.
+- An exact enqueue retry returns the existing ID. Reusing a key for a different job, payload
+  or delay throws while its key is retained. Use a distinct mutation UUID for each change,
+  including each start, submit, timeout, grade, correction and void for the same attempt.
+- Several relays can claim due rows using `FOR UPDATE SKIP LOCKED`. They release the database
+  lock before I/O, send at most ten messages per batch per relay, and check the claim token
+  when writing the result. A timed-out send can already have reached SQS. The relay retries
+  with the same job ID and skips adapter dedupe.
+- Delivery is at least once. Write database effects with `applyOnce`. External effects need
+  a saved operation and outcome, and must follow the provider's reconciliation rules after an
+  ambiguous response.
+- Unresolved rows stay recoverable when a queue message expires. A bad saved payload is
+  quarantined without sending it, and the alert records no payload.
+
+#### Recovering lost or dead-lettered jobs
+
+The source queue and DLQ each have 14-day retention. In these standard queues, retention
+counts from the original send. If the source moved a message after 12 days, the DLQ has
+roughly two days left. The DLQ's oldest-message metric measures time since the move, so use
+the source send time to estimate the real deadline. The source and DLQ age, oldest unsent
+outbox age, quarantine and queue I/O alarms notify operations.
+
+Use the deployed worker image and task environment in an authorized one-off task. Override
+the worker container's command with `["node", "main.js", "list-recoverable"]`, then with
+`["node", "main.js", "replay-job", "<job-id>"]` for the selected ID. The list shows up to
+100 due IDs and their delivery state. Pass the last ID as the next list command's third
+argument after `list-recoverable` to keep paging. Locally the equivalent commands are:
+
+```sh
+pnpm --filter @aptura/worker exec tsx src/main.ts list-recoverable
+pnpm --filter @aptura/worker exec tsx src/main.ts replay-job <job-id>
+```
+
+Use the original outbox ID. Replay validates the stored job, declines completed and actively
+leased jobs, and makes a valid row due again under the same ID. A delivery already in flight
+can still finish. The handler's transaction receipt protects its database effect. Restore a
+compatible handler before replaying a quarantined job. Avoid direct queue redrive or editing
+stored payloads, since those paths bypass the recovery checks. The command outputs IDs and
+states only. Retained receipts support replay through the outbox, including after both queue
+copies have expired.
 
 ### `processed_jobs`
 
@@ -715,17 +746,20 @@ for the first one, and applies the effect itself if that one rolls back.
 | Column | Type | Notes |
 |---|---|---|
 | `job_id`, `effect` | text | PK. `job_id` is text because a job sent without the outbox uses the queue's message id. `effect` is `<job>/<effect>`; one job can have several. |
-| `processed_at` | timestamptz | Indexed for the cleanup. |
+| `processed_at` | timestamptz | Indexed for cleanup. |
+| `fingerprint` | text | Canonical job name and payload digest on the reserved `@delivery` identity row. A different delivery under the same ID is rejected before its handler runs. |
 
 ### `job_dedupe_keys`
 
-The `DedupeStore` of the queue port, and the `dedupeKey` option of `enqueueInTx`, where the
-claim is part of the caller's transaction and is undone if that rolls back.
+The queue adapter's short-lived `DedupeStore`. An unexpired claim only suppresses an
+exact repeat. The relay uses the transactional outbox for mutation keys.
 
 | Column | Type | Notes |
 |---|---|---|
 | `key_hash` | text | PK. SHA-256 of the key, CK 64 hex characters. Callers choose the key, so the key itself is not stored. |
-| `expires_at` | timestamptz | An expired key can be claimed again. Indexed for the cleanup. |
+| `expires_at` | timestamptz | An expired key can be claimed again. Indexed for cleanup. |
+| `created_at` | timestamptz | When the key was first stored. |
+| `token`, `fingerprint` | uuid, text | Per-claim token fences release. The digest covers the job name, payload, delay and explicit ID. |
 
 ### `rate_limits`
 
@@ -740,7 +774,7 @@ Sliding-window limits (sign-in, sign-up, upload requests) that hold across API p
 - Checking and counting are one `INSERT ... ON CONFLICT DO UPDATE ... WHERE`. Postgres locks
   the row, so requests that arrive together cannot get past the limit.
 - An array instead of a counter, because a fixed window allows twice the limit around its
-  edge. Blocked attempts are not added, so the array never grows past the limit.
+  edge. Blocked attempts are not added, so the array never grows past the limit. The intended expiry is the latest accepted hit plus the window.
 - The hash is keyed because emails and IPs are easy to guess from a plain hash.
 
 ### `fake_provider_states`
@@ -852,15 +886,16 @@ the platform team owns, not by the schema):
 | `assessment_attempts.responses`, recordings | 24 months                                       | null the JSON, purge files, keep scores |
 | `events`                                    | 7 years                                         | convert to yearly partitions before the first purge, then drop the oldest (see `events`) |
 | Soft-deleted `files`                        | S3 object purged within 30 days of `deleted_at` | row stays as a tombstone                |
-| `outbox_messages`                           | 30 days after `sent_at`; unsent rows forever    | delete                                  |
-| `processed_jobs`                            | 30 days, and as long as the job's outbox row exists | delete                              |
+| `outbox_messages`                           | Completed and last sent more than 30 days ago | Delete completed rows. Keep unresolved and quarantined jobs for recovery. |
+| `processed_jobs`                            | 30 days and until the job's outbox row is removed | Delete expired receipts after supported replay is over. |
 | `job_dedupe_keys`, `rate_limits`            | until `expires_at`                              | delete                                  |
-| `fake_provider_states`                      | 90 days; with a signed PDF, until erasure       | delete                                  |
+| `fake_provider_states`                      | 90 days for unreferenced state without a signed PDF | Delete unreferenced rows. Erasure handles signed PDFs and other retained provider state. |
 
 The last four rows and `sessions` are enforced today: the worker runs
 `apps/api/src/core/cleanup.ts` when it starts and then every hour, in small batches.
-`processed_jobs` must outlive every possible redelivery. A message can spend 4 days in the
-queue and 14 more in the dead-letter queue, hence 30 days. Raise it if those grow.
+The standard SQS queues retain messages for up to 14 days from the first send. Thirty days
+of terminal retention covers an ambiguous send or repeat delivery. Unresolved jobs and their
+receipts can outlive it.
 
 ## PII map
 
@@ -1028,10 +1063,10 @@ Notes for whoever builds search and runs the database:
 
 ### Running migrations on AWS
 
-The services never migrate when they start. Several tasks start together, a failed migration
-would look like a crash loop, and it would mean giving the running app the right to change
-tables. Instead each deployment runs them once, as its own task, before the new version starts.
-The API image contains the migrations and the runner (`node migrate.js`).
+Run migrations once per deployment in a dedicated task before the services roll out.
+The API image contains the migration runner (`node migrate.js`). Serialize migration and
+rollout together per environment. Until the separate database roles task lands, the API,
+worker and migration task share the master-derived credentials and retain owner authority.
 
 1. Before the first deployment only: run the three `CREATE EXTENSION` statements (above).
 2. Push both images with the new tag.
@@ -1045,14 +1080,30 @@ The API image contains the migrations and the runner (`node migrate.js`).
    back, unless it is marked `aptura:no-transaction`. The logs show the SQLSTATE.
 6. Deploy the services stack with the new `imageTag`.
 
-On the very first deployment there is no `api` task to copy yet. Deploy the services stack,
-run steps 3 to 5 from its task definition, and only then send it users: `/readyz` checks that
-the database answers, not that it has tables.
+For the first release, register the one-off migration task from the synthesized API task
+definition with its own family, run it successfully, and then roll out the services. The API
+must verify the database schema before listening. ALB and ECS use `/healthz` for liveness.
+A nonessential sampler checks DB-only `/readyz` and emits a separate CloudWatch signal. API
+servers stay up during a shared database outage. Requests that require the database return
+503. The circuit breaker rolls back a failed rollout. Design migrations to remain compatible
+with the previous code, since rollback only replaces the tasks. The migration advisory lock
+serializes DDL, while the deployment pipeline must serialize rollouts.
 
-The old version keeps running during and after step 4, and a rollback brings it back without
-undoing the migration. **So every migration must work with both the old and the new code.**
-Add first, and remove in a later deployment, once nothing uses the old shape. Two deployments
-at once are safe: the second waits for the advisory lock and then finds nothing to do.
+Sign-up deliberately reports `email_taken` under the existing limits. This reveals
+whether the address already has an account. Email verification is needed to remove that
+disclosure. Sign-in must give the same response for an unknown account and a wrong password.
+
+Every AWS stage runs with `NODE_ENV=production`. Set the CDK context `identityProvider`
+and `esignProvider` to the registered real adapters for that stage. The synth defaults are
+`unconfigured`, so credential-free synth remains available. The AWS service cannot run
+until both real adapters are registered and their stage-specific credentials are wired.
+Selecting `fake` fails production startup.
+
+WAF metrics are enabled with request sampling disabled. The uploads bucket omits access
+logs, which can contain presigned URLs. PostgreSQL exports operational logs with routine
+SQL errors, statements and bind values suppressed. Performance Insights query capture
+is disabled. VPC reject flow logs contain network metadata. Check these sinks with synthetic
+markers before a hosted rollout.
 
 Still to do in `infra`: a dedicated migration task definition that connects as `aptura_owner`
 (see [Roles and grants](#roles-and-grants)). Until then the task uses the same database user as
@@ -1082,7 +1133,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE aptura_owner IN SCHEMA public
   GRANT SELECT ON TABLES TO aptura_readonly;
 ```
 
-With that in place the append-only guarantee has two independent layers (no privilege, and
+With the proposed role split the append-only guarantee has two independent layers (no privilege, and
 `ENABLE ALWAYS` triggers), and removing either takes owner DDL, which only the deploy
 pipeline can run and which shows up in the migration history.
 
@@ -1097,7 +1148,7 @@ rigid to express in SQL.
 | Steps unlock in order | `@aptura/domain` `resolveSteps` |
 | An attempt's assessment is the one its application step asks for | assessment runner (step, application and expert are tied by FKs; the assessment is not) |
 | Retake cooldown (`retake_cooldown_hours`) | assessment runner |
-| `events.payload` holds no personal data | code review; `recordEvent` callers (size is capped by a CHECK) |
+| `events.payload` holds no personal data | Owner-reviewed static vocabularies and field meanings, registered writer checks and a size CHECK. UUID syntax alone says nothing about provenance. Existing seed shapes require explicit reader handling. |
 | `staffed` application ⇔ an `active` assignment exists | staffing service, in one transaction |
 | `headcount_target` is not exceeded | staffing service; it is a target, not a cap |
 | An offer's `project_id` is the project of the application's job | offer service |
@@ -1178,3 +1229,20 @@ Each fix has a test in `packages/db/src/hardening.test.ts`, `erasure.test.ts` or
 - Soft-deleted `notes` and `files` are not hidden by a view or a partial index; readers
   filter `deleted_at IS NULL`. Ops needs to see deleted notes in the audit view.
 - No `COMMENT ON COLUMN` sensitivity labels in the catalog; the PII map above is the register.
+
+
+## Task 5b delivery handoff
+
+Module registries validate and bind job handlers to their owners. The relay validates saved
+envelopes before transport. Modules still need their schema export slots and scheduler
+contracts. Keep every new event definition with its subject and ownership check. Review the
+meaning of IDs, enum labels, dates and numeric fields before registering them.
+
+Retire the legacy `step.completed` job after draining or explicitly accounting for remaining
+outbox, queue and DLQ work. The compatibility handler acknowledges late deliveries without
+changing steps. Switch writers to `pipeline.reconcile_attempt` and use current saved attempts.
+Apply the same retirement discipline to `profile.parse` when introducing `talent.parse_cv`.
+T5b still owns the immutable final CV copy, byte validation, abandoned upload cleanup and
+durable external deletion. Confirmation currently checks metadata, size and existence.
+An unexpired presigned PUT can replace or recreate the staging object. Version-aware S3
+deletion remains part of the agreed storage work.

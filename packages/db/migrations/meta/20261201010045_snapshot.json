@@ -1,5 +1,5 @@
 {
-  "id": "fdfa11ca-ee1b-4651-9095-f4187563e097",
+  "id": "d7307df5-b4e2-4aff-860b-a1636aa65c13",
   "prevId": "6e3c73f3-099c-4eb8-b06e-f8008517ec98",
   "version": "7",
   "dialect": "postgresql",
@@ -4973,6 +4973,19 @@
           "primaryKey": true,
           "notNull": true
         },
+        "token": {
+          "name": "token",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "fingerprint": {
+          "name": "fingerprint",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "expires_at": {
           "name": "expires_at",
           "type": "timestamp with time zone",
@@ -5012,6 +5025,10 @@
         "job_dedupe_keys_key_hash_check": {
           "name": "job_dedupe_keys_key_hash_check",
           "value": "\"key_hash\" IS NULL OR \"key_hash\" ~ '^[0-9a-f]{64}$'"
+        },
+        "job_dedupe_keys_fingerprint_check": {
+          "name": "job_dedupe_keys_fingerprint_check",
+          "value": "\"fingerprint\" IS NULL OR \"fingerprint\" ~ '^[0-9a-f]{64}$'"
         }
       },
       "isRLSEnabled": false
@@ -5076,6 +5093,37 @@
           "primaryKey": false,
           "notNull": false
         },
+        "completed_at": {
+          "name": "completed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "quarantined_at": {
+          "name": "quarantined_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "available_at": {
+          "name": "available_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "mutation_key_hash": {
+          "name": "mutation_key_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "fingerprint": {
+          "name": "fingerprint",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -5102,23 +5150,55 @@
             }
           ],
           "isUnique": false,
-          "where": "sent_at IS NULL",
+          "where": "sent_at IS NULL AND completed_at IS NULL AND quarantined_at IS NULL",
           "concurrently": false,
           "method": "btree",
           "with": {}
         },
-        "outbox_messages_sent_at_idx": {
-          "name": "outbox_messages_sent_at_idx",
+        "outbox_messages_completed_at_idx": {
+          "name": "outbox_messages_completed_at_idx",
           "columns": [
             {
-              "expression": "sent_at",
+              "expression": "completed_at",
               "isExpression": false,
               "asc": true,
               "nulls": "last"
             }
           ],
           "isUnique": false,
-          "where": "sent_at IS NOT NULL",
+          "where": "completed_at IS NOT NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "outbox_messages_unsent_age_idx": {
+          "name": "outbox_messages_unsent_age_idx",
+          "columns": [
+            {
+              "expression": "available_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "sent_at IS NULL AND completed_at IS NULL AND quarantined_at IS NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "outbox_messages_unresolved_idx": {
+          "name": "outbox_messages_unresolved_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "completed_at IS NULL",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -5126,7 +5206,15 @@
       },
       "foreignKeys": {},
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
+      "uniqueConstraints": {
+        "outbox_messages_mutation_key_unique": {
+          "name": "outbox_messages_mutation_key_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "mutation_key_hash"
+          ]
+        }
+      },
       "policies": {},
       "checkConstraints": {
         "outbox_messages_job_name_check": {
@@ -5140,6 +5228,18 @@
         "outbox_messages_payload_size_check": {
           "name": "outbox_messages_payload_size_check",
           "value": "octet_length(payload::text) <= 8192"
+        },
+        "outbox_messages_mutation_key_hash_check": {
+          "name": "outbox_messages_mutation_key_hash_check",
+          "value": "\"mutation_key_hash\" IS NULL OR \"mutation_key_hash\" ~ '^[0-9a-f]{64}$'"
+        },
+        "outbox_messages_fingerprint_check": {
+          "name": "outbox_messages_fingerprint_check",
+          "value": "\"fingerprint\" IS NULL OR \"fingerprint\" ~ '^[0-9a-f]{64}$'"
+        },
+        "outbox_messages_mutation_key_fingerprint_check": {
+          "name": "outbox_messages_mutation_key_fingerprint_check",
+          "value": "mutation_key_hash IS NULL OR fingerprint IS NOT NULL"
         },
         "outbox_messages_attempts_check": {
           "name": "outbox_messages_attempts_check",
@@ -5163,6 +5263,12 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "fingerprint": {
+          "name": "fingerprint",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "processed_at": {
           "name": "processed_at",
@@ -5201,7 +5307,12 @@
       },
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "processed_jobs_fingerprint_check": {
+          "name": "processed_jobs_fingerprint_check",
+          "value": "\"fingerprint\" IS NULL OR \"fingerprint\" ~ '^[0-9a-f]{64}$'"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.rate_limits": {

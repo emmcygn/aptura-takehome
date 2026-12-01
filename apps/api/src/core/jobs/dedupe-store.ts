@@ -1,43 +1,42 @@
-import { createHash } from 'node:crypto';
-import { jobDedupeKeys, type Db, type Tx } from '@aptura/db';
+import { createHash, randomUUID } from 'node:crypto';
+import { jobDedupeKeys, type Db } from '@aptura/db';
 import type { DedupeStore } from '@aptura/ports';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
+import { retryableTransaction } from '../transaction.js';
 
-const hashKey = (key: string): string => createHash('sha256').update(key).digest('hex');
+export const hashKey = (key: string): string => createHash('sha256').update(key).digest('hex');
 
-/**
- * True if this call claimed the key. The whole claim is one statement, so of
- * any number of concurrent calls exactly one wins. Inside a transaction the
- * claim is only kept if the transaction commits; competing claims wait for it.
- */
-export async function claimDedupeKey(
-  tx: Db | Tx,
-  key: string,
-  ttlSeconds: number,
-): Promise<boolean> {
-  // clock_timestamp(), not now(): this may have waited a while for another claim.
-  const expiresAt = sql`clock_timestamp() + make_interval(secs => ${ttlSeconds})`;
-  const claimed = await tx
-    .insert(jobDedupeKeys)
-    .values({ keyHash: hashKey(key), expiresAt })
-    .onConflictDoUpdate({
-      target: jobDedupeKeys.keyHash,
-      set: { expiresAt },
-      setWhere: sql`${jobDedupeKeys.expiresAt} <= clock_timestamp()`,
-    })
-    .returning({ keyHash: jobDedupeKeys.keyHash });
-  return claimed.length > 0;
-}
-
-/** Dedupe keys shared by every API and worker process. */
+/** Short-lived adapter dedupe. Transactional producers use the outbox's mutation key. */
 export class PgDedupeStore implements DedupeStore {
   constructor(private readonly db: Db) {}
 
-  claim(key: string, ttlSeconds: number): Promise<boolean> {
-    return claimDedupeKey(this.db, key, ttlSeconds);
+  claim(key: string, ttlSeconds: number, fingerprint: string): Promise<string | false> {
+    return retryableTransaction(this.db, async (tx) => {
+      const keyHash = hashKey(key);
+      const token = randomUUID();
+      const expiresAt = sql`clock_timestamp() + make_interval(secs => ${ttlSeconds})`;
+      const [claimed] = await tx
+        .insert(jobDedupeKeys)
+        .values({ keyHash, expiresAt, token, fingerprint })
+        .onConflictDoUpdate({
+          target: jobDedupeKeys.keyHash,
+          set: { expiresAt, token, fingerprint },
+          setWhere: sql`${jobDedupeKeys.expiresAt} <= clock_timestamp()`,
+        })
+        .returning({ token: jobDedupeKeys.token });
+      if (claimed !== undefined) return claimed.token;
+      const [current] = await tx
+        .select({ fingerprint: jobDedupeKeys.fingerprint })
+        .from(jobDedupeKeys)
+        .where(eq(jobDedupeKeys.keyHash, keyHash));
+      if (current?.fingerprint !== fingerprint) throw new Error('conflicting job key');
+      return false;
+    });
   }
 
-  async release(key: string): Promise<void> {
-    await this.db.delete(jobDedupeKeys).where(eq(jobDedupeKeys.keyHash, hashKey(key)));
+  async release(key: string, token: string): Promise<void> {
+    await this.db
+      .delete(jobDedupeKeys)
+      .where(and(eq(jobDedupeKeys.keyHash, hashKey(key)), eq(jobDedupeKeys.token, token)));
   }
 }

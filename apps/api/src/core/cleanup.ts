@@ -4,6 +4,7 @@ import { sql, type SQL } from 'drizzle-orm';
 import type { AppLogger } from './logger.js';
 
 const BATCH_SIZE = 1_000;
+const MAX_BATCHES_PER_TABLE = 10;
 const HOUR_MS = 60 * 60 * 1000;
 
 /**
@@ -12,20 +13,30 @@ const HOUR_MS = 60 * 60 * 1000;
  */
 const RULES: readonly { table: string; where: SQL }[] = [
   {
-    // Longer than a message can live in the queue (4 days) plus the
-    // dead-letter queue (14 days), and not while the job could be sent again.
+    // Preserve receipts while replay can find the job. UUID lookup uses the
+    // outbox primary key. Historical direct deliveries can have text IDs.
     table: 'processed_jobs',
     where: sql`old.processed_at < now() - interval '30 days'
-      AND NOT EXISTS (SELECT 1 FROM outbox_messages o WHERE o.id::text = old.job_id)`,
+      AND NOT EXISTS (
+        SELECT 1 FROM outbox_messages o
+        WHERE o.id = CASE WHEN old.job_id ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+          THEN old.job_id::uuid END
+      )`,
   },
-  // After processed_jobs, so a job's record outlives its outbox row.
-  { table: 'outbox_messages', where: sql`old.sent_at < now() - interval '30 days'` },
+  {
+    // Keep unresolved jobs, even when the queue no longer has the message.
+    table: 'outbox_messages',
+    where: sql`old.completed_at < now() - interval '30 days'
+      AND coalesce(old.sent_at, old.completed_at) < now() - interval '30 days'`,
+  },
   { table: 'job_dedupe_keys', where: sql`old.expires_at < now()` },
   { table: 'rate_limits', where: sql`old.expires_at < now()` },
   {
     // Entries with a signed PDF stay until erasure, which needs to find the PDF.
     table: 'fake_provider_states',
-    where: sql`old.created_at < now() - interval '90 days' AND NOT old.value ? 'signedPdfKey'`,
+    where: sql`old.created_at < now() - interval '90 days' AND NOT old.value ? 'signedPdfKey'
+      AND NOT EXISTS (SELECT 1 FROM contracts c WHERE c.esign_provider = 'fake' AND c.esign_reference = old.ref)
+      AND NOT EXISTS (SELECT 1 FROM identity_verifications v WHERE v.provider = 'fake' AND v.provider_reference = old.ref)`,
   },
   { table: 'sessions', where: sql`old.expires_at < now() - interval '30 days'` },
 ];
@@ -42,7 +53,7 @@ export async function cleanUp(db: Db, signal?: AbortSignal): Promise<Record<stri
     const table = sql.identifier(rule.table);
     let total = 0;
     let batch: number;
-    do {
+    for (let batches = 0; batches < MAX_BATCHES_PER_TABLE && !signal?.aborted; batches += 1) {
       const rows = await db.execute(sql`
         DELETE FROM ${table} WHERE ctid = ANY(ARRAY(
           SELECT old.ctid FROM ${table} AS old
@@ -54,8 +65,10 @@ export async function cleanUp(db: Db, signal?: AbortSignal): Promise<Record<stri
       `);
       batch = rows.length;
       total += batch;
-    } while (batch === BATCH_SIZE && signal?.aborted !== true);
+      if (batch < BATCH_SIZE) break;
+    }
     if (total > 0) deleted[rule.table] = total;
+    if (signal?.aborted) return deleted;
   }
   return deleted;
 }

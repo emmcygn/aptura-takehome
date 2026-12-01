@@ -1,40 +1,85 @@
+import { applicationSteps, applications, jobSteps, users } from '@aptura/db';
 import type { StepKind, Tx } from '@aptura/db';
+import { and, eq, inArray, sql } from 'drizzle-orm';
+import { AppError } from './errors/app-error.js';
 import { recordEvent } from './events/record-event.js';
-import { enqueueInTx } from './jobs/outbox.js';
 
-/**
- * How every step runner reports its result. Records `step.completed` and, in
- * the same transaction, queues the job that tells the step engine (strand 1,
- * `modules/applications/handlers.ts`). The engine updates the application
- * step; runners never do. Returns the event id.
- */
-export async function reportStepCompleted(
+/** Temporary assessment writer. T5b replaces it with saved-attempt reconciliation. */
+export async function completeStubStep(
   tx: Tx,
-  result: {
-    /** Who finished the step; null for automatic grading. */
-    actor: Parameters<typeof recordEvent>[1]['actor'];
-    applicationStepId: string;
-    applicationId: string;
-    expertId: string;
-    kind: StepKind;
-    passed: boolean;
-    /** 0 to 100, or null when the step has no score. */
-    score: number | null;
-  },
-): Promise<string> {
-  const eventId = await recordEvent(tx, {
-    actor: result.actor,
+  step: { applicationStepId: string; expertId: string; kind: StepKind },
+): Promise<void> {
+  const [owner] = await tx
+    .select({ id: users.id })
+    .from(users)
+    .where(and(eq(users.id, step.expertId), eq(users.role, 'expert'), eq(users.status, 'active')))
+    .for('update');
+  const [application] =
+    owner === undefined
+      ? []
+      : await tx
+          .select({ id: applications.id, status: applications.status })
+          .from(applications)
+          .innerJoin(applicationSteps, eq(applicationSteps.applicationId, applications.id))
+          .where(
+            and(
+              eq(applicationSteps.id, step.applicationStepId),
+              eq(applications.expertId, owner.id),
+            ),
+          )
+          .for('update', { of: applications });
+  const [found] =
+    application === undefined
+      ? []
+      : await tx
+          .select({ id: applicationSteps.id, status: applicationSteps.status })
+          .from(applicationSteps)
+          .innerJoin(jobSteps, eq(jobSteps.id, applicationSteps.jobStepId))
+          .where(
+            and(
+              eq(applicationSteps.id, step.applicationStepId),
+              eq(applicationSteps.applicationId, application.id),
+              eq(jobSteps.kind, step.kind),
+            ),
+          )
+          .for('update', { of: applicationSteps });
+  if (application === undefined || found === undefined) {
+    throw new AppError({
+      code: 'NOT_FOUND',
+      reason: 'step_not_found',
+      message: 'This step does not exist.',
+    });
+  }
+  if (
+    application.status === 'withdrawn' ||
+    application.status === 'declined' ||
+    application.status === 'staffed'
+  )
+    return;
+  if (found.status === 'locked') {
+    throw new AppError({
+      code: 'PRECONDITION_FAILED',
+      reason: 'step_locked',
+      message: 'Finish the steps before this one first.',
+    });
+  }
+  const [updated] = await tx
+    .update(applicationSteps)
+    .set({ status: 'passed', score: 100, completedAt: sql`now()` })
+    .where(
+      and(
+        eq(applicationSteps.id, found.id),
+        inArray(applicationSteps.status, ['available', 'in_progress']),
+      ),
+    )
+    .returning({ id: applicationSteps.id });
+  if (updated === undefined) return;
+  await recordEvent(tx, {
+    actor: null,
     type: 'step.completed',
     subjectType: 'application_step',
-    subjectId: result.applicationStepId,
-    expertId: result.expertId,
-    payload: {
-      applicationId: result.applicationId,
-      kind: result.kind,
-      passed: result.passed,
-      score: result.score,
-    },
+    subjectId: updated.id,
+    expertId: step.expertId,
+    payload: { applicationId: application.id, kind: step.kind, passed: true, score: 100 },
   });
-  await enqueueInTx(tx, 'step.completed', { eventId });
-  return eventId;
 }

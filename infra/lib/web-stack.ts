@@ -138,7 +138,7 @@ export class WebStack extends Stack {
       visibilityConfig: {
         cloudWatchMetricsEnabled: true,
         metricName: `aptura-${config.stage}-ops`,
-        sampledRequestsEnabled: true,
+        sampledRequestsEnabled: false,
       },
       rules: [
         {
@@ -149,7 +149,7 @@ export class WebStack extends Stack {
           visibilityConfig: {
             cloudWatchMetricsEnabled: true,
             metricName: `aptura-${config.stage}-ops-allowed`,
-            sampledRequestsEnabled: true,
+            sampledRequestsEnabled: false,
           },
         },
       ],
@@ -165,7 +165,7 @@ export class WebStack extends Stack {
       visibilityConfig: {
         cloudWatchMetricsEnabled: true,
         metricName: `aptura-${config.stage}-expert`,
-        sampledRequestsEnabled: true,
+        sampledRequestsEnabled: false,
       },
       rules: [
         {
@@ -176,7 +176,7 @@ export class WebStack extends Stack {
           visibilityConfig: {
             cloudWatchMetricsEnabled: true,
             metricName: `aptura-${config.stage}-expert-rate`,
-            sampledRequestsEnabled: true,
+            sampledRequestsEnabled: false,
           },
         },
         {
@@ -189,7 +189,7 @@ export class WebStack extends Stack {
           visibilityConfig: {
             cloudWatchMetricsEnabled: true,
             metricName: `aptura-${config.stage}-expert-common`,
-            sampledRequestsEnabled: true,
+            sampledRequestsEnabled: false,
           },
         },
       ],

@@ -1,5 +1,6 @@
-import type { JobHandlers, JobMeta } from '@aptura/ports';
+import { validJobId, type JobHandlers, type JobMeta } from '@aptura/ports';
 import { errorLabel } from './core/errors/describe-error.js';
+import { checkDelivery, finishDelivery } from './core/jobs/delivery.js';
 import { applyOnce } from './core/jobs/apply-once.js';
 import type { Handlers, JobContext } from './core/jobs/handler.js';
 import { mergeUnique } from './core/registry/merge.js';
@@ -18,10 +19,10 @@ import { handlers as profiles } from './modules/profiles/handlers.js';
 import { handlers as projects } from './modules/projects/handlers.js';
 import { handlers as search } from './modules/search/handlers.js';
 import { handlers as staffing } from './modules/staffing/handlers.js';
-import { jobRegistry } from './registry.js';
+import { jobRegistry, moduleJobs } from './registry.js';
 
 /** Every module is already here: add handlers in the module's own `handlers.ts`. */
-const moduleHandlers: readonly Handlers[] = [
+const moduleHandlers = {
   applications,
   assessments,
   experts,
@@ -34,7 +35,17 @@ const moduleHandlers: readonly Handlers[] = [
   projects,
   search,
   staffing,
-];
+} satisfies Record<keyof typeof moduleJobs, Handlers>;
+
+function ownedHandlers(): Handlers[] {
+  return (Object.keys(moduleHandlers) as (keyof typeof moduleJobs)[]).map((owner) => {
+    const owned = moduleHandlers[owner];
+    if (Object.keys(owned).some((name) => !Object.hasOwn(moduleJobs[owner], name))) {
+      throw new Error(`unexpected job handler in module ${owner}`);
+    }
+    return owned;
+  });
+}
 
 /** A handler whose payload type was erased; `buildJobHandlers` checks the payload first. */
 type AnyHandler = (payload: Record<string, unknown>, ctx: JobContext) => Promise<void>;
@@ -45,7 +56,7 @@ type AnyHandler = (payload: Record<string, unknown>, ctx: JobContext) => Promise
  */
 export function buildJobHandlers(
   deps: AppDeps,
-  parts: readonly Handlers[] = moduleHandlers,
+  parts: readonly Handlers[] = ownedHandlers(),
 ): JobHandlers {
   const handlers = mergeUnique('handler for job', parts as readonly Record<string, AnyHandler>[]);
   const wrapped: Record<string, (payload: unknown, meta: JobMeta) => Promise<void>> = {};
@@ -54,29 +65,44 @@ export function buildJobHandlers(
     const handler = handlers.get(name);
     if (handler === undefined) throw new Error(`job "${name}" has no handler`);
 
-    wrapped[name] = (payload, meta) =>
-      runWithRequestId(`job:${meta.jobId}`, async () => {
+    wrapped[name] = async (payload, meta) => {
+      if (!validJobId(meta.jobId)) throw new Error('job failed: InvalidPayloadError');
+      return runWithRequestId(`job:${meta.jobId}`, async () => {
         const started = performance.now();
         const log = deps.log.child({ job: name, jobId: meta.jobId, attempt: meta.attempt });
         const durationMs = () => Math.round(performance.now() - started);
         try {
-          await handler(parsePayload(name, definition.schema, payload), {
-            ...deps,
+          const parsed = parsePayload(name, definition.schema, payload);
+          if (!(await checkDelivery(deps.db, meta.jobId, name, parsed))) return;
+          const { blob, llm, embedding, identity, esign, transcription, email } = deps.ports;
+          await handler(parsed, {
+            env: deps.env,
+            db: deps.db,
+            seams: deps.seams,
+            ports: { blob, llm, embedding, identity, esign, transcription, email },
             log,
             jobId: meta.jobId,
             attempt: meta.attempt,
-            applyOnce: (effect, change) =>
-              applyOnce(deps.db, { jobId: meta.jobId, effect: `${name}/${effect}` }, change),
+            applyOnce: (effect, change, prepare) =>
+              applyOnce(
+                deps.db,
+                { jobId: meta.jobId, effect: `${name}/${effect}` },
+                change,
+                prepare,
+              ),
           });
+          await finishDelivery(deps.db, meta.jobId);
           log.info({ durationMs: durationMs() }, 'job done');
         } catch (error) {
           log.error({ err: error, durationMs: durationMs() }, 'job failed');
-          // Throwing makes the queue deliver the job again. The queue logs the
-          // message of what it catches (never the cause), and the original
-          // message may quote data.
+          // Reject so the queue redelivers and eventually applies its redrive policy.
           throw new Error(`job failed: ${errorLabel(error)}`, { cause: error });
         }
       });
+    };
+  }
+  for (const name of handlers.keys()) {
+    if (!jobRegistry.has(name)) throw new Error('handler for unregistered job');
   }
   return wrapped as JobHandlers;
 }

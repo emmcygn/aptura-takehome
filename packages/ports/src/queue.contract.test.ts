@@ -274,7 +274,7 @@ describe.each(harnesses)('Queue contract: %s', (_name, make) => {
     await consumer.stop();
   });
 
-  it('drops a second enqueue with the same dedupeKey', async () => {
+  it('drops exact repeats and rejects different payloads with the same dedupeKey', async () => {
     const { queue } = await setup();
     const seen: number[] = [];
     const consumer = await runConsumer(queue, {
@@ -285,7 +285,10 @@ describe.each(harnesses)('Queue contract: %s', (_name, make) => {
     });
     const key = `k-${randomUUID()}`;
     await queue.enqueue('test.ping', { n: 1 }, { dedupeKey: key });
-    await queue.enqueue('test.ping', { n: 2 }, { dedupeKey: key });
+    await queue.enqueue('test.ping', { n: 1 }, { dedupeKey: key });
+    await expect(queue.enqueue('test.ping', { n: 2 }, { dedupeKey: key })).rejects.toThrow(
+      /conflicting job key/,
+    );
     await queue.enqueue('test.ping', { n: 3 }, { dedupeKey: `other-${key}` });
     await waitFor(() => seen.length >= 2);
     await new Promise((r) => setTimeout(r, 300));
@@ -364,18 +367,19 @@ describe.skipIf(AWS_TARGET)('MemoryDedupeStore', () => {
   it('claims a key once until its ttl expires', async () => {
     let now = 1_000_000;
     const store = new MemoryDedupeStore(() => now);
-    expect(await store.claim('a', 60)).toBe(true);
-    expect(await store.claim('a', 60)).toBe(false);
-    expect(await store.claim('b', 60)).toBe(true);
+    expect(await store.claim('a', 60, 'test')).toEqual(expect.any(String));
+    expect(await store.claim('a', 60, 'test')).toBe(false);
+    expect(await store.claim('b', 60, 'test')).toEqual(expect.any(String));
     now += 61_000;
-    expect(await store.claim('a', 60)).toBe(true);
+    expect(await store.claim('a', 60, 'test')).toEqual(expect.any(String));
   });
 
   it('lets a key be claimed again after release', async () => {
     const store = new MemoryDedupeStore();
-    await store.claim('a', 60);
-    await store.release('a');
-    expect(await store.claim('a', 60)).toBe(true);
+    const token = await store.claim('a', 60, 'test');
+    if (!token) throw new Error('missing claim');
+    await store.release('a', token);
+    expect(await store.claim('a', 60, 'test')).toEqual(expect.any(String));
   });
 });
 
@@ -383,14 +387,14 @@ class RecordingDedupeStore extends MemoryDedupeStore {
   readonly claimed: { key: string; ttlSeconds: number }[] = [];
   readonly releases: string[] = [];
 
-  override claim(key: string, ttlSeconds: number): Promise<boolean> {
+  override claim(key: string, ttlSeconds: number, fingerprint: string): Promise<string | false> {
     this.claimed.push({ key, ttlSeconds });
-    return super.claim(key, ttlSeconds);
+    return super.claim(key, ttlSeconds, fingerprint);
   }
 
-  override release(key: string): Promise<void> {
+  override release(key: string, token: string): Promise<void> {
     this.releases.push(key);
-    return super.release(key);
+    return super.release(key, token);
   }
 }
 

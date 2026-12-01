@@ -1,3 +1,4 @@
+import type { Tx, UserRole } from '@aptura/db';
 import {
   payloadSchema,
   type PayloadFields,
@@ -6,6 +7,19 @@ import {
   type PayloadSchema,
 } from './fields.js';
 import { DOTTED_NAME } from './merge.js';
+
+export interface VerifiedEventSubject {
+  type: string;
+  subjectId: string;
+  expertId?: string;
+  actor: { id: string; role: UserRole } | null;
+}
+
+export type EventSubjectCheck<Payload = Record<string, unknown>> = (
+  tx: Tx,
+  event: VerifiedEventSubject,
+  payload: Payload,
+) => Promise<boolean>;
 
 export interface EventSpec {
   /** What the event is about, e.g. `application`. */
@@ -16,6 +30,7 @@ export interface EventSpec {
 export interface EventDefinition<Spec extends EventSpec = EventSpec> {
   readonly subjectType: Spec['subjectType'];
   readonly schema: PayloadSchema;
+  readonly check?: EventSubjectCheck;
   /** Type-only: carries the payload's type to `recordEvent`. */
   readonly input?: PayloadInput<Spec['payload']>;
   /** Type-only: what `readEvent` returns. */
@@ -46,4 +61,19 @@ export function defineEvents<const Specs extends Record<string, EventSpec>>(
     };
   }
   return definitions as { [Type in keyof Specs]: EventDefinition<Specs[Type]> };
+}
+
+/** Each owner checks its own saved subject using a typed, DB-only callback. */
+export function withEventChecks<const Definitions extends Record<string, EventDefinition>>(
+  definitions: Definitions,
+  checks: {
+    [Name in keyof Definitions]: EventSubjectCheck<NonNullable<Definitions[Name]['output']>>;
+  },
+): Definitions {
+  return Object.fromEntries(
+    Object.entries(definitions).map(([name, definition]) => [
+      name,
+      Object.freeze({ ...definition, check: checks[name] }),
+    ]),
+  ) as Definitions;
 }
