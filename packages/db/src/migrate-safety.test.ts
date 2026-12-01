@@ -13,8 +13,7 @@ import {
   files,
   users,
 } from './schema/index.js';
-import { seed } from './seed.js';
-import { makeAssessment, makeUser } from './testing/fixtures.js';
+import { makeAssessment, makeContractTemplate, makeUser } from './testing/fixtures.js';
 import { loadTestEnv } from './testing/index.js';
 import {
   CA6DF7F_LAST_TAG,
@@ -317,10 +316,64 @@ ${marker === '' ? '' : 'BEGIN;\n--> statement-breakpoint\n'}SELECT 1 / 0;`,
 });
 
 describe('upgrading a database from ca6df7f', () => {
+  const fileKeysMigration = '20261201010821_drop_replaced_file_keys';
+  const upgradeFileKeys = (db: Db) =>
+    runMigrations(db, { migrationsFolder: migrationsUpTo(fileKeysMigration) });
+
   async function seededAtCa6df7f(): Promise<Db> {
     const db = await emptyDatabase(2);
     await runMigrations(db, { migrationsFolder: migrationsUpTo(CA6DF7F_LAST_TAG) });
-    await seed(db, { password: 'upgrade-test-password' });
+    // Keep this fixture compatible with the historical schema, independent of the demo seed.
+    const ops = await makeUser(db, 'ops');
+    const expert = await makeUser(db, 'expert');
+    const jobId = newId();
+    await db.execute(sql`
+      INSERT INTO public.jobs (id, title, description, created_by)
+      VALUES (${jobId}, 'Historical listing', 'Historical listing', ${ops.id})
+    `);
+    await db.insert(applications).values({ jobId, expertId: expert.id });
+
+    const { template, version } = await makeContractTemplate(db, ops.id);
+    const cvId = newId();
+    const contractFileId = newId();
+    await db.insert(files).values([
+      {
+        id: cvId,
+        ownerUserId: expert.id,
+        kind: 'cv',
+        storageKey: cvId,
+        contentType: 'application/pdf',
+        sizeBytes: 1,
+      },
+      {
+        id: contractFileId,
+        ownerUserId: expert.id,
+        kind: 'contract',
+        storageKey: contractFileId,
+        contentType: 'application/pdf',
+        sizeBytes: 1,
+      },
+    ]);
+    await db
+      .update(expertProfiles)
+      .set({ cvFileId: cvId })
+      .where(eq(expertProfiles.userId, expert.id));
+    await db.insert(contracts).values({
+      expertId: expert.id,
+      templateId: template.id,
+      templateVersionId: version.id,
+      status: 'signed',
+      signedAt: new Date(),
+      signedFileId: contractFileId,
+    });
+    const assessment = await makeAssessment(db, ops.id);
+    await db.insert(assessmentAttempts).values({
+      expertId: expert.id,
+      assessmentId: assessment.assessment.id,
+      assessmentVersionId: assessment.version.id,
+      attemptNumber: 1,
+      status: 'expired',
+    });
     return db;
   }
 
@@ -344,7 +397,7 @@ describe('upgrading a database from ca6df7f', () => {
     const db = await seededAtCa6df7f();
     const before = await contents(db);
 
-    const applied = await runMigrations(db);
+    const applied = await upgradeFileKeys(db);
 
     const keys = await db.execute<{ name: string; valid: boolean; definition: string }>(sql`
       SELECT conname::text AS name, convalidated AS valid, pg_get_constraintdef(oid) AS definition
@@ -488,7 +541,7 @@ describe('upgrading a database from ca6df7f', () => {
       const id = await create(db);
       const before = await contents(db);
 
-      const message = await messageOf(runMigrations(db));
+      const message = await messageOf(upgradeFileKeys(db));
 
       const [state] = await db.execute<{ applied: number; added: number }>(sql`
         SELECT
@@ -529,6 +582,6 @@ describe('upgrading a database from ca6df7f', () => {
       });
     }
 
-    expect(await runMigrations(db)).toHaveLength(5);
+    expect(await upgradeFileKeys(db)).toHaveLength(5);
   });
 });

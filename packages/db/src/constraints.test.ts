@@ -202,6 +202,7 @@ describe('jobs', () => {
         createdBy: ops.id,
         rateMinMinor: 5000,
         rateMaxMinor: 9000,
+        rateUnit: 'hour',
       }),
     );
 

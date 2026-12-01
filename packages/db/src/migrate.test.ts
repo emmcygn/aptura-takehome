@@ -1,27 +1,16 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readFileSync, readdirSync } from 'node:fs';
 import { sql } from 'drizzle-orm';
 import { generateDrizzleJson, generateMigration } from 'drizzle-kit/api';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
 import { createDb, type Db } from './client.js';
+import { newId } from './ids.js';
 import { MIGRATIONS_FOLDER, NO_TRANSACTION_MARKER, runMigrations } from './migrate.js';
 import * as schema from './schema/index.js';
+import { makeUser } from './testing/fixtures.js';
 import { createTestDatabase, loadTestEnv, type TestDatabase } from './testing/index.js';
-
-let database: TestDatabase;
-let db: Db;
-
-beforeAll(async () => {
-  database = await createTestDatabase(loadTestEnv().DATABASE_URL);
-  db = createDb(database.url, { max: 3 });
-});
-
-afterAll(async () => {
-  await db.$client.end();
-  await database.drop();
-});
+import { createScratchDatabase, migrationsUpTo } from './testing/scratch.js';
 
 interface FakeMigration {
   when: number;
@@ -65,6 +54,19 @@ const concurrentIndex: FakeMigration = {
 };
 
 describe('runMigrations', () => {
+  let database: TestDatabase;
+  let db: Db;
+
+  beforeAll(async () => {
+    database = await createTestDatabase(loadTestEnv().DATABASE_URL);
+    db = createDb(database.url, { max: 3 });
+  });
+
+  afterAll(async () => {
+    await db?.$client.end();
+    await database?.drop();
+  });
+
   it('is a no-op on a database that is already up to date', async () => {
     expect(await runMigrations(db)).toEqual([]);
   });
@@ -140,6 +142,128 @@ describe('runMigrations', () => {
     );
 
     expect(runs.map((run) => run.length).sort()).toEqual([0, 0, 1]);
+  });
+});
+
+describe('upgrading listing and offer pay', () => {
+  const previousMigration = '20261201010821_drop_replaced_file_keys';
+
+  async function jobRows(db: Db) {
+    return db.execute<{ job: Record<string, unknown> }>(sql`
+      SELECT to_jsonb(j) AS job FROM public.jobs j ORDER BY id
+    `);
+  }
+
+  async function offerRows(db: Db) {
+    return db.execute<{ offer: Record<string, unknown> }>(sql`
+      SELECT to_jsonb(o) AS offer FROM public.offers o ORDER BY id
+    `);
+  }
+
+  // Compare application table DDL independently of data and migration bookkeeping.
+  async function tableSchema(db: Db) {
+    return db.execute(sql`
+      WITH tables AS (
+        SELECT c.oid AS id
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relkind = 'r'
+      )
+      SELECT 'column' AS kind, c.table_name::text AS table_name, c.column_name::text AS name,
+             jsonb_build_array(c.ordinal_position, c.udt_name, c.is_nullable,
+                               c.character_maximum_length, c.column_default, c.generation_expression) AS definition
+      FROM information_schema.columns c
+      WHERE c.table_schema = 'public'
+      UNION ALL
+      SELECT 'constraint', conrelid::regclass::text, conname::text,
+             jsonb_build_array(pg_get_constraintdef(oid), convalidated)
+      FROM pg_constraint WHERE conrelid IN (SELECT id FROM tables)
+      UNION ALL
+      SELECT 'index', indrelid::regclass::text, indexrelid::regclass::text,
+             jsonb_build_array(pg_get_indexdef(indexrelid), indisvalid)
+      FROM pg_index WHERE indrelid IN (SELECT id FROM tables)
+      UNION ALL
+      SELECT 'trigger', tgrelid::regclass::text, tgname::text,
+             jsonb_build_array(pg_get_triggerdef(oid), tgenabled)
+      FROM pg_trigger WHERE tgrelid IN (SELECT id FROM tables) AND NOT tgisinternal
+      ORDER BY 1, 2, 3
+    `);
+  }
+
+  it('preserves existing rows and ends with the same pay schema as a fresh database', async () => {
+    const scratch = await createScratchDatabase(loadTestEnv().DATABASE_URL);
+    const upgraded = createDb(scratch.url, { max: 1 });
+    const fresh = createDb(inject('databaseUrl'), { max: 1 });
+    try {
+      await runMigrations(upgraded, { migrationsFolder: migrationsUpTo(previousMigration) });
+      const ops = await makeUser(upgraded, 'ops');
+      const expert = await makeUser(upgraded, 'expert');
+      const bounds = [
+        [5000, 8000, 'USD'],
+        [4000, null, 'GBP'],
+        [null, 9000, 'EUR'],
+        [null, null, null],
+      ] as const;
+      const oldUnits = ['hour', 'day', 'fixed'] as const;
+      for (const [index, [min, max, currency]] of bounds.entries()) {
+        const jobId = newId();
+        await upgraded.execute(sql`
+          INSERT INTO public.jobs
+            (id, title, description, created_by, rate_min_minor, rate_max_minor, rate_currency, updated_at)
+          VALUES (${jobId}, 'Existing listing', 'Existing listing', ${ops.id},
+                  ${min}, ${max}, ${currency}, '2026-01-01 12:00:00.123456+00')
+        `);
+        const unit = oldUnits[index];
+        if (unit === undefined) continue;
+        const applicationId = newId();
+        await upgraded.execute(sql`
+          INSERT INTO public.applications (id, expert_id, job_id)
+          VALUES (${applicationId}, ${expert.id}, ${jobId})
+        `);
+        await upgraded.execute(sql`
+          INSERT INTO public.offers
+            (id, application_id, rate_minor, currency, rate_unit, created_by, updated_at)
+          VALUES (${newId()}, ${applicationId}, ${1000 + index}, ${currency}, ${unit},
+                  ${ops.id}, '2026-01-02 12:00:00.654321+00')
+        `);
+      }
+
+      const jobsBefore = await jobRows(upgraded);
+      const offersBefore = await offerRows(upgraded);
+      expect(jobsBefore).toHaveLength(4);
+      expect(offersBefore).toHaveLength(3);
+
+      expect(await runMigrations(upgraded)).toHaveLength(1);
+
+      expect(await jobRows(upgraded)).toEqual(
+        jobsBefore.map(({ job }) => ({
+          job: { ...job, rate_unit: job.rate_currency === null ? null : 'hour' },
+        })),
+      );
+      expect(await offerRows(upgraded)).toEqual(offersBefore);
+      const freshSchema = await tableSchema(fresh);
+      expect(await tableSchema(upgraded)).toEqual(freshSchema);
+      expect(freshSchema).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ kind: 'column', table_name: 'jobs', name: 'rate_unit' }),
+          ...['jobs_rate_unit_check', 'jobs_rate_unit_pair_check', 'offers_rate_unit_check'].map(
+            (name) =>
+              expect.objectContaining({
+                kind: 'constraint',
+                name,
+                definition: [expect.any(String), true],
+              }),
+          ),
+          expect.objectContaining({
+            kind: 'trigger',
+            name: 'jobs_set_updated_at',
+            definition: [expect.any(String), 'O'],
+          }),
+        ]),
+      );
+    } finally {
+      await Promise.all([fresh.$client.end(), upgraded.$client.end()]);
+      await scratch.drop();
+    }
   });
 });
 

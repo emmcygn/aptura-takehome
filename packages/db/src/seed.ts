@@ -1,7 +1,13 @@
 import { hash } from '@node-rs/argon2';
 import { eq } from 'drizzle-orm';
 import type { Db, Tx } from './client.js';
-import type { ApplicationStatus, ApplicationStepState, AssessmentKind, StepKind } from './enums.js';
+import type {
+  ApplicationStatus,
+  ApplicationStepState,
+  AssessmentKind,
+  JobRateUnit,
+  StepKind,
+} from './enums.js';
 import { newId } from './ids.js';
 import {
   applicationSteps,
@@ -567,7 +573,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         status: 'draft' | 'published' | 'closed';
         skills: string[];
         domains: string[];
-        rate: [number, number];
+        rate: { minMinor: number; maxMinor: number; currency: string; unit: JobRateUnit };
         steps: { kind: StepKind; assessmentId?: string }[];
       }
     > = {
@@ -578,7 +584,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         status: 'published',
         skills: ['clinical trials', 'protocol review'],
         domains: ['healthcare', 'oncology'],
-        rate: [8000, 16000],
+        rate: { minMinor: 35000, maxMinor: 65000, currency: 'USD', unit: 'case' },
         steps: [
           { kind: 'cv' },
           { kind: 'details' },
@@ -595,7 +601,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         status: 'published',
         skills: ['financial modelling', 'valuation'],
         domains: ['finance'],
-        rate: [9000, 17000],
+        rate: { minMinor: 22000, maxMinor: 40000, currency: 'USD', unit: 'task' },
         steps: [
           { kind: 'cv' },
           { kind: 'details' },
@@ -611,7 +617,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         status: 'draft',
         skills: ['contract review'],
         domains: ['legal'],
-        rate: [7000, 14000],
+        rate: { minMinor: 7000, maxMinor: 14000, currency: 'USD', unit: 'hour' },
         steps: [
           { kind: 'cv' },
           { kind: 'details' },
@@ -625,7 +631,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         status: 'published',
         skills: [],
         domains: [],
-        rate: [6000, 20000],
+        rate: { minMinor: 6000, maxMinor: 20000, currency: 'USD', unit: 'hour' },
         steps: [
           { kind: 'cv' },
           { kind: 'details' },
@@ -641,7 +647,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         status: 'published',
         skills: ['clinical trials', 'protocol review', 'oncology'],
         domains: ['healthcare', 'oncology'],
-        rate: [14000, 22000],
+        rate: { minMinor: 14000, maxMinor: 22000, currency: 'USD', unit: 'hour' },
         steps: [
           { kind: 'cv' },
           { kind: 'details' },
@@ -670,9 +676,10 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         status: item.status,
         skills: item.skills,
         domains: item.domains,
-        rateMinMinor: item.rate[0],
-        rateMaxMinor: item.rate[1],
-        rateCurrency: 'USD',
+        rateMinMinor: item.rate.minMinor,
+        rateMaxMinor: item.rate.maxMinor,
+        rateCurrency: item.rate.currency,
+        rateUnit: item.rate.unit,
         publishedAt: item.status === 'published' ? daysAgo(62) : null,
         createdBy: olivia,
         createdAt: daysAgo(63),
@@ -808,15 +815,14 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
             const accepted = reached(REACHED_ONBOARDING);
             const sentAt = clock.tick();
             offerId = newId();
-            const projectKey = jobSeeds[expert.job].project;
+            const { project: projectKey, rate } = jobSeeds[expert.job];
+            const pay = { rateMinor: rate.minMinor, currency: rate.currency, rateUnit: rate.unit };
             await tx.insert(offers).values({
               id: offerId,
               applicationId,
               projectId: projectKey === null ? null : projectIds[projectKey],
               status: accepted ? 'accepted' : 'sent',
-              rateMinor: expert.hourlyRateMinor,
-              currency: 'USD',
-              rateUnit: 'hour',
+              ...pay,
               hoursPerWeek: 20,
               startsOn: isoDate(new Date(sentAt.getTime() + 14 * DAY_MS)),
               message: 'We would like to bring you onto the project at the rate below.',
@@ -833,7 +839,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
               type: 'offer.sent',
               subjectType: 'offer',
               subjectId: offerId,
-              payload: { applicationId, rateMinor: expert.hourlyRateMinor, currency: 'USD' },
+              payload: { applicationId, ...pay },
             });
             await tx.insert(notifications).values([
               {

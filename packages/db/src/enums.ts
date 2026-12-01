@@ -84,8 +84,11 @@ export const OFFER_STATUSES = [
 ] as const;
 export type OfferStatus = (typeof OFFER_STATUSES)[number];
 
-export const RATE_UNITS = ['hour', 'day', 'fixed'] as const;
+export const RATE_UNITS = ['hour', 'day', 'task', 'case', 'fixed'] as const;
 export type RateUnit = (typeof RATE_UNITS)[number];
+
+export const JOB_RATE_UNITS = ['hour', 'task', 'case'] as const satisfies readonly RateUnit[];
+export type JobRateUnit = (typeof JOB_RATE_UNITS)[number];
 
 export const CONTRACT_STATUSES = ['draft', 'sent', 'signed', 'declined', 'voided'] as const;
 export type ContractStatus = (typeof CONTRACT_STATUSES)[number];

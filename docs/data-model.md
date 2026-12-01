@@ -151,7 +151,7 @@ runs on. PK is `user_id` (1:1 with `users`, shared key).
 | `linkedin_url`, `headline`, `summary` | text              |                                                                                                           |
 | `years_experience`                    | smallint          | CK 0–80.                                                                                                  |
 | `skills`, `domains`                   | text[]            | Tags, default `{}`. GIN index each. CK `tags_are_normalized`: lower-case, trimmed, not empty, no duplicates. |
-| `hourly_rate_minor`, `rate_currency`  | integer, char(3)  | Expected rate. CK both-or-neither.                                                                        |
+| `hourly_rate_minor`, `rate_currency`  | integer, char(3)  | Expected hourly rate. CK both-or-neither.                                                                 |
 | `weekly_hours_available`              | smallint          | CK 0–168.                                                                                                 |
 | `pool_status`                         | text              | CK in `active`, `paused`, `blocked`. Ops-controlled availability for staffing.                            |
 | `details_completed_at`                | timestamptz       | When the "details" step was first completed.                                                              |
@@ -239,7 +239,8 @@ A public listing experts apply to.
 | `title`, `description`                              | text                      |                                                                                                |
 | `status`                                            | text                      | CK in `draft`, `published`, `closed`.                                                          |
 | `skills`, `domains`                                 | text[]                    | Listing tags. CK `tags_are_normalized`.                                                        |
-| `rate_min_minor`, `rate_max_minor`, `rate_currency` | integer, integer, char(3) | Advertised hourly range. CK min ≤ max, currency present iff a rate is.                         |
+| `rate_min_minor`, `rate_max_minor`, `rate_currency` | integer, integer, char(3) | Advertised pay in minor units. Either bound may be omitted. CK nonnegative, min ≤ max, and uppercase currency present iff either bound is set. |
+| `rate_unit`                                         | text                      | **Nullable.** CK in `JOB_RATE_UNITS` (`hour`, `task`, `case`), present iff either bound is set. The same unit applies to both bounds. |
 | `published_at`, `closed_at`                         | timestamptz               | CK `published` requires `published_at`; `closed` requires `closed_at`.                         |
 | `created_by`                                        | uuid                      | FK `users` **RESTRICT**. Indexed.                                                              |
 
@@ -289,8 +290,8 @@ One expert's candidacy for one job.
 | `decline_reason`                             | text        |                                                                                                                                                      |
 
 - **UQ `(expert_id, job_id)`**: one application per expert per job, enforced by constraint.
-  Re-applying to the same job after a decline reopens the same row; the earlier pass through
-  the pipeline is in `events`.
+  `declined` and `withdrawn` are final under the domain transition rules. A returning expert
+  can apply to a different job and carry over eligible steps.
 - UQ `(id, job_id)` and UQ `(id, expert_id)`: redundant for uniqueness, they are the targets
   of composite FKs. A child row that repeats `job_id` or `expert_id` (`application_steps`,
   `assessment_attempts`, `contracts`, `project_assignments`) is forced to agree with the
@@ -459,7 +460,7 @@ Terms proposed to an expert after they pass.
 | `project_id`                            | uuid             | FK `projects` **RESTRICT**. Partial index.                             |
 | `status`                                | text             | CK in `draft`, `sent`, `accepted`, `declined`, `expired`, `withdrawn`. |
 | `rate_minor`, `currency`                | integer, char(3) | Both required. CK ≥ 0, upper-case code.                                |
-| `rate_unit`                             | text             | CK in `hour`, `day`, `fixed`.                                          |
+| `rate_unit`                             | text             | Required. CK in `RATE_UNITS` (`hour`, `day`, `task`, `case`, `fixed`).   |
 | `hours_per_week`                        | smallint         | CK 1–168.                                                              |
 | `starts_on`                             | date             |                                                                        |
 | `message`                               | text             |                                                                        |
@@ -468,6 +469,10 @@ Terms proposed to an expert after they pass.
 
 Partial UQ `(application_id) WHERE status IN ('draft', 'sent', 'accepted')`: one live
 offer per application; superseded offers stay as history.
+
+Keep amount, currency and unit together when recording offer terms or including pay in an
+event payload. Historical events may omit the unit. Hours per week is an optional time
+estimate. A per-task or per-case rate carries no guarantee of work volume.
 
 ### `contract_templates` and `contract_template_versions`
 
@@ -1116,11 +1121,38 @@ Notes for whoever builds search and runs the database:
     during the check). drizzle-kit emits a plain `ADD CONSTRAINT`; edit it. The
     `file_owner` files are an example.
   - New value in a value list (a `text` + `CHECK` column): `DROP CONSTRAINT`, then
-    `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE`, in one file. No table rewrite; the
-    exclusive lock is held for milliseconds. Removing a value is the same, after a backfill.
+    `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE`, in one file. There is no table rewrite.
+    An exclusive lock is held through validation and commit, so its duration includes the
+    validation scan. Follow the same steps after a backfill to remove a value.
   - New `NOT NULL` column: add nullable, backfill in batches, add a `CHECK (col IS NOT NULL)
     NOT VALID`, validate, then `SET NOT NULL` (Postgres uses the check to skip the scan).
   - Never edit an applied migration; the runner refuses to continue.
+
+### Pay-unit migration
+
+`20261201013259_pay_units.sql` uses the runner's transaction, five-second lock acquisition
+timeout and fixed migration search path. It schema-qualifies both tables. The nullable
+column addition takes `ACCESS EXCLUSIVE` on `jobs`. Under that lock the table owner briefly
+disables only `jobs_set_updated_at`, the trigger that maintains the modification timestamp,
+and re-enables it before adding the checks. This needs no superuser privilege. No other
+session can write to the table in that interval, and rollback restores the original trigger
+state. The update assigns `hour` only where either bound was already set.
+
+This release uses one migration file. The new listing checks are added as `NOT VALID` and
+validated in the same transaction, an exception to the separate-file rule for new checks.
+Replacing the offer check also takes `ACCESS EXCLUSIVE` on `offers`. Both locks block reads
+and writes on their tables until commit. Adding the column needs no table rewrite. The
+backfill scans `jobs`, creates new row versions for paid listings and produces WAL.
+Validation scans both tables. On large tables, size the maintenance window for those
+scans, the backfill and any replica lag. The lock timeout limits the wait to acquire a
+lock and does not limit how long the migration holds it.
+
+Pause traffic and background consumers that read or write listings or offers, and drain
+their in-flight transactions before running `pnpm db:migrate`. An old writer that inserts
+a paid listing without a unit or clears its last rate while leaving a unit will fail.
+An old reader may report new units as hourly or reject them, and new code requires the new
+column and constraints. Once migration succeeds, deploy or enable the unit-aware ops,
+expert and backend versions together, then resume traffic and consumers.
 
 ## Roles and grants
 
@@ -1215,7 +1247,9 @@ be run any number of times. Neither runs when `NODE_ENV=production`. The seed cr
 
 - 2 ops users and 12 experts, with at least one expert at each of the ten application
   statuses;
-- 3 projects, 5 jobs (1 evergreen, 1 draft, 1 with a `project_test` step);
+- 3 projects, 5 jobs (1 evergreen, 1 draft, 1 with a `project_test` step), including
+  published hourly, per-task and per-case listings. Seed offers use the listing's minimum,
+  currency and unit;
 - 3 assessments, one of each kind, each with a published version 1;
 - the MSA contract template with a published version 1;
 - the rows that make the pipeline stages real: CV files, attempts, step results, offers,

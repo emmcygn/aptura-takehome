@@ -11,10 +11,13 @@ import {
   assessments,
   contractTemplateVersions,
   contractTemplates,
+  contracts,
   events,
   expertProfiles,
   integritySignals,
   jobs,
+  offers,
+  projectAssignments,
   projects,
   users,
 } from './schema/index.js';
@@ -47,6 +50,42 @@ async function countRows(table: PgTable): Promise<number> {
 }
 
 describe('seed', () => {
+  it('publishes paid listings for every job unit and records the terms of each seeded offer', async () => {
+    const published = await db.execute<{ rate_unit: string | null }>(sql`
+      SELECT DISTINCT rate_unit FROM jobs WHERE status = 'published' ORDER BY rate_unit
+    `);
+    const sent = await db
+      .select({
+        payload: events.payload,
+        applicationId: offers.applicationId,
+        rateMinor: offers.rateMinor,
+        currency: offers.currency,
+        rateUnit: offers.rateUnit,
+      })
+      .from(events)
+      .innerJoin(offers, eq(events.subjectId, offers.id))
+      .where(eq(events.type, 'offer.sent'));
+
+    expect(published.map((row) => row.rate_unit)).toEqual(['case', 'hour', 'task']);
+    expect(sent).toHaveLength(await countRows(offers));
+    expect(new Set(sent.map((row) => row.rateUnit))).toEqual(new Set(['case', 'hour', 'task']));
+    for (const { payload, ...terms } of sent) {
+      expect(payload).toMatchObject(terms);
+    }
+
+    const staffed = await db
+      .select({ unit: offers.rateUnit })
+      .from(offers)
+      .innerJoin(contracts, eq(contracts.offerId, offers.id))
+      .innerJoin(projectAssignments, eq(projectAssignments.offerId, offers.id))
+      .where(
+        sql`${offers.status} = 'accepted' AND ${contracts.status} = 'signed'
+        AND ${projectAssignments.status} = 'active'`,
+      )
+      .orderBy(offers.rateUnit);
+    expect(staffed).toEqual([{ unit: 'case' }, { unit: 'task' }]);
+  });
+
   it('creates the required minimum of every entity', async () => {
     const byRole = await db
       .select({ role: users.role, value: count() })
