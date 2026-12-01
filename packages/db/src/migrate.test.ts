@@ -333,23 +333,23 @@ USING CASE WHEN type = 'offer.sent' THEN payload || '{"rateUnit":"task"}'::jsonb
 });
 
 describe('migrations folder', () => {
-  it('ships results, CV attachments and fake operations in that order', () => {
+  it('ships results, CV attachments, fake operations and recovery leases in that order', () => {
     const meta = join(MIGRATIONS_FOLDER, 'meta');
     const journal = JSON.parse(readFileSync(join(meta, '_journal.json'), 'utf8')) as {
       entries: { idx: number; tag: string; when: number }[];
     };
-    expect(journal.entries.slice(-3).map(({ tag }) => tag)).toEqual([
-      '20261201045045_assessment_results',
-      '20261201060106_cv_attachments',
-      '20261201060107_fake_operations',
-    ]);
+    const required = ['assessment_results', 'cv_attachments', 'fake_operations', 'recovery_leases'];
+    const relevant = journal.entries.filter(({ tag }) =>
+      required.includes(tag.replace(/^\d{14}_/, '')),
+    );
+    expect(relevant.map(({ tag }) => tag.replace(/^\d{14}_/, ''))).toEqual(required);
     expect(journal.entries.map(({ idx }) => idx)).toEqual(journal.entries.map((_, idx) => idx));
     expect(journal.entries.map(({ tag }) => `${tag}.sql`).sort()).toEqual(
       readdirSync(MIGRATIONS_FOLDER)
         .filter((name) => name.endsWith('.sql'))
         .sort(),
     );
-    for (const { tag } of journal.entries.slice(-3)) {
+    for (const { tag } of relevant) {
       expect(readdirSync(meta)).toContain(`${tag.split('_')[0]}_snapshot.json`);
     }
   });

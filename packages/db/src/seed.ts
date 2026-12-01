@@ -604,7 +604,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         project: 'models',
         title: 'Financial model auditor',
         description: 'Find and document errors in valuation models.',
-        status: 'published',
+        status: 'draft',
         skills: ['financial modelling', 'valuation'],
         domains: ['finance'],
         rate: { minMinor: 32000, maxMinor: 58000, currency: 'JPY', unit: 'task' },

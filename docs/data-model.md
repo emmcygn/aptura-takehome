@@ -1098,7 +1098,7 @@ checks every function in `public`; add
    `expert_step_results` → `identity_verifications` → `integrity_signals` →
    `project_assignments` → `sessions` → `fake_operations` → `fake_provider_states` →
    `fake_pdf_artifacts` → `events` → `notifications`. Erasure locks shared integrity signals
-   by ID and records the event after the CV and fake-provider retirement writes.
+   by ID and records the event after the CV, fake-provider retirement and module erasure writes.
 
 Grant and limited Start serialize on the expert's `FOR NO KEY UPDATE` lock.
 Grant takes `FOR SHARE` on the active ops actor in ascending user-ID order so the
@@ -1197,14 +1197,16 @@ file, an event) blocks the delete with a foreign-key error. This is the document
 tested in `constraints.test.ts`.
 
 **Erasure request (GDPR Art. 17 and similar).** History rows are kept; personal data is
-removed. The procedure is code, not prose: `eraseExpertPersonalData(tx, expertId, options)`
-in `packages/db/src/erasure.ts`, exported from `@aptura/db`. Its test seeds the database,
+removed. Application code calls `eraseExpert(db, expertId, options)` in
+`apps/api/src/core/erasure-hooks.ts` with the eraser connection. It owns the READ COMMITTED transaction and calls
+the database primitive once inside it. The worker boundary test checks ownership of
+that primitive. The database test seeds the database,
 erases an expert and then searches **every column of every table** for the expert's name,
 email and phone. It finds nothing in the seeded data. That includes `events` only because
 the seed keeps to the payload rule; a second test shows that the database does not clean
 event payloads.
 
-It takes a transaction (`Tx`). A plain `Db` is a type error, and also throws at run time,
+The database primitive takes a transaction (`Tx`). A plain `Db` is a type error, and also throws at run time,
 because a failure half-way would leave a partial erasure with no list of files to delete.
 A `Tx` whose callback has already returned cannot be detected. The transaction must be READ
 COMMITTED: with an older snapshot, erasure would miss rows committed while it waited for the
@@ -1241,12 +1243,22 @@ lock, so it throws. The function performs these steps in one transaction.
 11. `sessions` deletes the expert's sessions.
 12. `fake_provider_states` deletes provider data and fences unfiled PDF reservations. Its
     operation records remain opaque, and filed PDFs follow the hold and tombstone rules.
-13. `events` appends one `user.erased` event on the first erasure. Retries and later hold
+13. Registered module hooks scrub module rows with the supplied transaction.
+14. `events` appends one `user.erased` event on the first erasure. Retries and later hold
     releases keep the original event.
-14. `notifications` deletes the expert's notifications.
+15. `notifications` deletes the expert's notifications. The erasure entry point flushes
+    the modules' ID-only cleanup requests into the outbox before committing.
 
-A feature team whose tables hold personal data erases it in the same transaction after
-calling the function. Plan any additional user locks as part of the initial ordered set.
+Declare extra user locks with the hook's read-only `discoverUsers` callback. Declare the
+strongest required mode for each user, including users reached by a guard or foreign key.
+The core merges those requirements with the expert and actor and locks them in UUID order.
+The hook rechecks mutable relationships with its parent rows locked before changing module
+data. Outside work runs in the job handler. Queue stable, lowercase UUIDs through
+`enqueueCleanup`; the handler rereads committed state and rechecks deletion eligibility.
+An exception aborts core changes, module changes, the event and outbox inserts. The
+entry point retries only deadlocks and serialization failures that rolled back, with the
+same approved signed-contract IDs. Hooks must be safe to repeat for later hold releases.
+
 Recordings and other large objects are covered by the file retirement step. Fake provider
 state is deleted in the same transaction, and unfiled PDFs retain key-only cleanup records.
 Erasure reports these separately as `fakePdfKeys`. The fake PDF worker owns those deletions
@@ -1367,10 +1379,10 @@ still-ambiguous final-prefix or legacy PUT that first becomes visible after the
 last check can remain current, as can keys from an unmanaged writer with unknown
 grant history. Existing noncurrent final versions use the 90-day lifecycle.
 
-One healthy worker can start up to 64 upload visits per 10-second cycle plus batch
-execution time, around 384/minute for short batches. Work is limited to eight
-concurrent keys. With both sequential batch budgets fully used, a 50-second cycle
-that completes all 64 visits still handles about 77/minute. The documented
+One healthy worker can start up to 64 upload visits per 10- to 12-second pause plus
+batch execution time, up to 384/minute for short batches. Work is limited to eight
+concurrent keys. With both sequential batch budgets fully used, a 50- to 52-second cycle
+that completes all 64 visits still handles about 74 to 77/minute. The documented
 per-actor limits are 30 grants and 60 confirmations per 15 minutes. Allowing
 five visits per grant and six per confirmation, including a concurrent definite reply,
 gives 34 visits/minute per continuously rate-limited actor, before retirement,
@@ -2037,9 +2049,10 @@ or DDL rights. The seed creates:
 
 - 2 ops users and 12 experts, with at least one expert at each of the ten application
   statuses;
-- 3 projects, 5 jobs (1 evergreen, 1 draft, 1 with a `project_test` step), including
-  published hourly, per-task and per-case listings. The financial listing pays in JPY
-  and the others use USD. Seed offers use the listing's minimum, currency and unit.
+- 3 projects, 5 jobs (1 evergreen, 2 draft, 1 with a `project_test` step), covering hourly,
+  per-task and per-case rates. Financial model auditor pays in JPY per task and stays in
+  draft until the written test is available. The other listings use USD. Seed offers use
+  the listing's minimum, currency and unit.
   The offer-sent event and the linked signed contract carry those same terms;
 - 3 assessments, one of each kind, each with a published version 1;
 - the MSA contract template with a published version 1;
@@ -2151,13 +2164,52 @@ meaning of IDs, enum labels, dates and numeric fields before registering them.
 Switch writers to `pipeline.reconcile_attempt` and use current saved attempts. Deploy
 compatible workers before enabling that producer. This foundation has no deployed legacy
 step backlog. Use the outbox recovery command for saved jobs once the platform is deployed.
-The existing worker object-cleanup loop runs one fake-PDF batch and one upload batch on
-startup and then after each bounded cycle and a ten-second pause. The upload batch is also exposed as a recovery hook for the
-future Postgres lease. Fake PDF and upload claims already use durable per-key leases. Drain
-workers that still write placeholder profile facts before deploying this build. The
-compatibility `profile.parse` handler acknowledges deliveries without writing facts.
+The worker runs `objects.cleanup` through the Postgres recovery scheduler. A pass
+checks up to eight fake PDFs and then up to 64 uploads. The batched operations retain
+their cancellation and per-key fencing. The scheduled fake PDF path validates recovery
+ownership before committing each claim, extension and acknowledgement. Workers jitter startup
+and the ten-second pause between passes by up to two seconds. They sample each hook's last success
+(Unix milliseconds), failed pass count and stuck state using worker JSON log metrics.
+Drain workers that still write placeholder profile facts before deploying this build.
+The compatibility `profile.parse` handler acknowledges deliveries without writing facts.
 The erasure owner must persist exact approved signed contract IDs when granting release and
 reuse the saved list for any retry. A later approval needs a new decision and list.
+
+### Recovery hooks and reset
+
+Add a module's registration in its own `hooks.ts`. Startup validates names and schedules
+in the static module catalog. Each hook gets one `recovery_leases` row with a fresh token
+and a 15-second expiry based on `clock_timestamp()`. The worker renews every five seconds
+and releases only the matching live token. A crash leaves the row reclaimable at expiry.
+The runner holds no database transaction or connection across the hook. It signals
+cancellation on loss, timeout or shutdown and waits at most ten seconds for a hook to
+settle during shutdown, alongside job drain. It records success only for an uncancelled
+pass whose release confirms it still owned the lease.
+
+Recovery hooks persist progress in their own durable rows using keyset order. Write
+progress with the same short transaction as its database effects. Prepare expensive
+work outside that transaction. Use `recoveryPassFence` from
+`apps/api/src/core/recovery/fence.ts` with the original hook signal.
+
+```ts
+const fence = recoveryPassFence(signal);
+await fence.write(async (tx) => {
+  await lockExpertForPersonalData(tx, expertId);
+  await publishBatchAndAdvanceCursor(tx, batch);
+});
+```
+
+The final statement locks the lease row and checks the token and expiry against the
+database clock, after domain locks. A stale pass rolls back the entire write. Keep the
+callback database-only and take user locks before domain rows. External calls need their
+own durable operation IDs, resource claims and repeat-safe reconciliation, since a late
+response can arrive after cancellation. A lease only governs work in a pass, and its token
+must never be copied into a queue payload.
+
+Local reset gathers all module CV byte fixtures before publishing any final CV. It then
+runs module `afterCoreSeed` hooks in catalog order. Hooks own repeat-safe writes and use
+synthetic data. Any failed stage fails the reset. The command checks production before
+creating a database or blob connection.
 
 The notification module has an ordered writer for live recipients. T5b still owns
 recipient selection, connecting the dispatch job, and SMTP outcome handling. Treat an

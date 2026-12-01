@@ -330,3 +330,83 @@ it('closes a silent claim connection, keeps the monitor live and reclaims the jo
     await database.drop();
   }
 });
+
+it('starts another worker on the same database and takes over after a crashed lease expires', async () => {
+  const env = loadTestEnv();
+  const database = await createTestDatabase(env.DATABASE_URL);
+  const db = createDb(database.url, { max: 2 });
+  const sqs = new SQSClient({
+    region: 'us-east-1',
+    endpoint: env.SQS_ENDPOINT,
+    credentials: { accessKeyId: 'local', secretAccessKey: 'local' },
+  });
+  const { QueueUrl = '' } = await sqs.send(
+    new CreateQueueCommand({ QueueName: `aptura-lease-${randomUUID()}` }),
+  );
+  const start = () =>
+    startWorker(env, { NODE_ENV: 'test', DATABASE_URL: database.url, SQS_QUEUE_URL: QueueUrl });
+  let first: ReturnType<typeof start> | undefined;
+  let replacement: ReturnType<typeof start> | undefined;
+  const readLease = async () =>
+    (
+      await db.execute<{ token: string; live: boolean }>(sql`
+    SELECT token, expires_at > clock_timestamp() AS live FROM recovery_leases WHERE name = 'objects.cleanup'
+  `)
+    )[0];
+  try {
+    const original = await db.transaction(async (tx) => {
+      // Keep the first pass between acquisition and its first committed claim.
+      await tx.execute(sql`LOCK TABLE fake_pdf_artifacts IN ACCESS EXCLUSIVE MODE`);
+      first = start();
+      await vi.waitFor(
+        async () => {
+          expect(await readLease()).toMatchObject({ token: expect.any(String), live: true });
+        },
+        { interval: 25, timeout: 7_000 },
+      );
+      const held = await readLease();
+      if (held === undefined) throw new Error('Worker lease disappeared before crash');
+      first.child.kill('SIGKILL');
+      await first.exited;
+      return held.token;
+    });
+
+    replacement = start();
+    const worker = replacement;
+    await vi.waitFor(
+      () => {
+        expect(worker.output()).toMatch(
+          /"hook":"objects\.cleanup","lastSuccess":null,"failures":0,"stuck":0/,
+        );
+      },
+      { timeout: 7_000 },
+    );
+    expect(await readLease()).toEqual({ token: original, live: true });
+    await db.execute(sql`UPDATE recovery_leases SET expires_at = clock_timestamp() - interval '1 second'
+      WHERE name = 'objects.cleanup' AND token = ${original}::uuid`);
+    await vi.waitFor(
+      () => {
+        expect(worker.output()).toMatch(
+          /"hook":"objects\.cleanup","lastSuccess":[0-9]+,"failures":0,"stuck":0/,
+        );
+      },
+      { timeout: 15_000 },
+    );
+    expect(await readLease()).toBeUndefined();
+    worker.child.kill('SIGTERM');
+    expect(await worker.exited).toBe(0);
+  } finally {
+    for (const worker of [first, replacement]) {
+      if (worker === undefined) continue;
+      worker.child.kill('SIGKILL');
+      await worker.exited;
+    }
+    try {
+      await sqs.send(new DeleteQueueCommand({ QueueUrl }));
+    } finally {
+      sqs.destroy();
+      await db.$client.end();
+      await database.drop();
+    }
+  }
+});

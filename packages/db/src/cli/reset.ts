@@ -22,6 +22,25 @@ export async function runLocalReset(
 }
 
 /** Run the local reset and its application-owned materialization before reporting success. */
-export function runReset(afterCoreSeed: (db: Db, env: Env) => Promise<void>): Promise<void> {
-  return runDbCommand('reset', (db, env) => runLocalReset(db, env, afterCoreSeed));
+export async function runReset(
+  afterCoreSeed: (db: Db, env: Env) => Promise<void>,
+  validateHooks?: () => void,
+): Promise<void> {
+  try {
+    validateHooks?.();
+  } catch {
+    console.error('db:reset: invalid module hook configuration');
+    process.exitCode = 1;
+    return;
+  }
+  return runDbCommand('reset', (db, env) =>
+    runLocalReset(db, env, async () => {
+      try {
+        await afterCoreSeed(db, env);
+      } catch {
+        console.error('db:reset: demo materialization or a module seed hook failed');
+        throw new Error('Demo reset failed');
+      }
+    }),
+  );
 }

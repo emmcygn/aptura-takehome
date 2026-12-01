@@ -1,9 +1,10 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import type { Db } from '@aptura/db';
+import { RecoveryLeaseLostError, type Db, type Tx } from '@aptura/db';
 import type { BlobStore } from '@aptura/ports';
 import { sql, type SQL } from 'drizzle-orm';
 import { withWorkerDeadline, WorkerDeadlineError } from './jobs/worker-deadline.js';
 import type { RecoveryHook } from './hooks.js';
+import { recoveryPassFence, type RecoveryFence } from './recovery/fence.js';
 import type { AppLogger } from './logger.js';
 import { extendPdfArtifactClaim, finishPdfArtifactClaim } from './fake-providers/store.js';
 import { cleanUpUploads } from './upload-cleanup.js';
@@ -92,13 +93,17 @@ export async function cleanUpFakePdfs(
   db: Db,
   blob: Pick<BlobStore, 'delete' | 'head'>,
   signal: AbortSignal,
+  fence?: RecoveryFence,
 ): Promise<number> {
   signal.throwIfAborted();
-  const rows = await db.execute<{
-    storage_key: string;
-    retry_delete: boolean;
-    cleanup_token: string;
-  }>(sql`
+  const write = <T>(work: (database: Db | Tx) => Promise<T>) =>
+    fence === undefined ? work(db) : fence.write(work);
+  const claimDue = (database: Pick<Db, 'execute'>) =>
+    database.execute<{
+      storage_key: string;
+      retry_delete: boolean;
+      cleanup_token: string;
+    }>(sql`
     WITH due AS MATERIALIZED (
       SELECT artifact.storage_key FROM fake_pdf_artifacts AS artifact
       WHERE artifact.next_cleanup_at <= now()
@@ -113,22 +118,25 @@ export async function cleanUpFakePdfs(
     FROM due WHERE artifact.storage_key = due.storage_key
     RETURNING artifact.storage_key, artifact.retry_delete, artifact.cleanup_token
   `);
+  const rows = await write(claimDue);
   const results = await Promise.allSettled(
     rows.map(async ({ storage_key: key, retry_delete: unknownPut, cleanup_token: token }) => {
       const claim = { key, token, unknownPut };
       try {
         signal.throwIfAborted();
         if ((await blob.head(key, signal)) !== undefined) {
-          if (!(await extendPdfArtifactClaim(db, claim))) return;
+          if (!(await write((database) => extendPdfArtifactClaim(database, claim)))) return;
           signal.throwIfAborted();
           await blob.delete(key, signal);
         }
       } catch (error) {
-        if (!signal.aborted) await finishPdfArtifactClaim(db, claim, false);
+        if (!signal.aborted && !(error instanceof RecoveryLeaseLostError)) {
+          await write((database) => finishPdfArtifactClaim(database, claim, false));
+        }
         throw error;
       }
       signal.throwIfAborted();
-      await finishPdfArtifactClaim(db, claim, true);
+      await write((database) => finishPdfArtifactClaim(database, claim, true));
     }),
   );
   const failed = results.find((result) => result.status === 'rejected');
@@ -136,39 +144,28 @@ export async function cleanUpFakePdfs(
   return rows.length;
 }
 
-export function uploadCleanupHook(blob: Pick<BlobStore, 'delete' | 'head'>): RecoveryHook {
-  return {
-    name: 'uploads.cleanup',
-    intervalMs: 10_000,
-    batchSize: 64,
-    run: ({ db, limit, signal }) => cleanUpUploads(db, blob, { limit, signal }),
-  };
-}
+export const OBJECT_CLEANUP_SCHEDULE = {
+  name: 'objects.cleanup',
+  intervalMs: 10_000,
+  batchSize: 64,
+};
 
-/** Use the existing object cleanup loop until a database lease can back the recovery runner. */
-export async function runObjectCleanup(
-  deps: { db: Db; blob: Pick<BlobStore, 'delete' | 'head'>; log: AppLogger },
-  signal: AbortSignal,
-): Promise<void> {
-  const uploads = uploadCleanupHook(deps.blob);
-  while (!signal.aborted) {
-    const runBatch = async (name: string, run: (signal: AbortSignal) => Promise<unknown>) => {
-      try {
-        await withWorkerDeadline(35_000, (deadline) =>
-          run(AbortSignal.any([signal, deadline, AbortSignal.timeout(20_000)])),
-        );
-      } catch (error) {
-        if (error instanceof WorkerDeadlineError) throw error;
-        if (!signal.aborted) deps.log.warn({ cleanup: name }, 'object cleanup failed; will retry');
-      }
-    };
-    await runBatch('fake PDFs', (batchSignal) => cleanUpFakePdfs(deps.db, deps.blob, batchSignal));
-    if (signal.aborted) return;
-    await runBatch(uploads.name, (batchSignal) =>
-      uploads.run({ db: deps.db, limit: uploads.batchSize, signal: batchSignal }),
-    );
-    await sleep(uploads.intervalMs, undefined, { signal }).catch(() => undefined);
-  }
+export function objectCleanupRun(blob: Pick<BlobStore, 'delete' | 'head'>): RecoveryHook['run'] {
+  return async ({ db, limit, signal }) => {
+    const fence = recoveryPassFence(signal);
+    const batchSignal = () => AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
+    // Per-key claims govern storage side effects and retries. Every claim
+    // change also requires a live recovery pass.
+    let pdfFailed = false;
+    try {
+      await cleanUpFakePdfs(db, blob, batchSignal(), fence);
+    } catch {
+      pdfFailed = true;
+    }
+    signal.throwIfAborted();
+    await cleanUpUploads(db, blob, { limit, signal: batchSignal(), fence });
+    if (pdfFailed) throw new Error('Fake PDF cleanup did not finish its batch');
+  };
 }
 
 /** Cleans up now and then every hour, until `signal` aborts. */

@@ -249,3 +249,76 @@ describe('recovery runner', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 });
+
+it('never reports a successful pass after shutdown cancels the hook', async () => {
+  vi.useFakeTimers();
+  try {
+    const task = hook();
+    const batch = deferred<void>();
+    task.run.mockReturnValueOnce(batch.promise);
+    const held = lease();
+    const info = vi.fn();
+    const runner = createRecoveryRunner({
+      db,
+      hooks: [task],
+      leases: { tryAcquire: async () => held },
+      log: { ...silentLogger, info },
+    });
+    runner.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const stopping = runner.stop();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await stopping).toEqual({ unfinished: [task.name] });
+    expect(info).toHaveBeenCalledExactlyOnceWith(
+      { hook: task.name, lastSuccess: null, failures: 0, stuck: 1 },
+      'recovery: state sampled',
+    );
+    batch.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(info).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('cancels a stalled pass and counts the failure without crediting a late return', async () => {
+  vi.useFakeTimers();
+  try {
+    const task = hook('recover.deadline', 100);
+    const batch = deferred<void>();
+    task.run.mockReturnValueOnce(batch.promise);
+    const held = lease();
+    const info = vi.fn();
+    const runner = createRecoveryRunner({
+      db,
+      hooks: [task],
+      leases: { tryAcquire: async () => held },
+      log: { ...silentLogger, info },
+      passTimeoutMs: 25,
+      jitter: () => 0,
+    });
+    runner.start();
+    await vi.advanceTimersByTimeAsync(1);
+    const signal = task.run.mock.calls[0]?.[0].signal;
+    expect(signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(25);
+    expect(signal?.aborted).toBe(true);
+    expect(info.mock.calls[0]?.[0]).toEqual({
+      hook: task.name,
+      lastSuccess: null,
+      failures: 1,
+      stuck: 1,
+    });
+    batch.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(info.mock.calls[1]?.[0]).toEqual({
+      hook: task.name,
+      lastSuccess: null,
+      failures: 1,
+      stuck: 0,
+    });
+    expect(await runner.stop()).toEqual({ unfinished: [] });
+  } finally {
+    vi.useRealTimers();
+  }
+});

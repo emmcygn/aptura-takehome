@@ -477,6 +477,23 @@ export class ServicesStack extends Stack {
         metricValue,
       }).metric({ statistic: 'Maximum', period: Duration.minutes(1) });
 
+    for (const [metricName, metricValue] of [
+      ['RecoveryLastSuccess', '$.lastSuccess'],
+      ['RecoveryFailures', '$.failures'],
+      ['RecoveryStuck', '$.stuck'],
+    ] as const) {
+      new logs.MetricFilter(this, `${metricName}Filter`, {
+        logGroup: workerLogs,
+        filterPattern: logs.FilterPattern.literal(
+          `{ $.msg = "recovery: state sampled" && ${metricValue} >= 0 }`,
+        ),
+        metricNamespace: `Aptura/${config.stage}`,
+        metricName,
+        metricValue,
+        dimensions: { Hook: '$.hook' },
+      });
+    }
+
     new cloudwatch.Alarm(this, 'OutboxMonitorMissingAlarm', {
       alarmName: `aptura-${config.stage}-outbox-monitor-missing`,
       metric: workerMetric('OutboxMonitorHeartbeat', '$.heartbeat'),
