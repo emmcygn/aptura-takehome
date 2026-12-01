@@ -5,6 +5,7 @@ import { cp, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/pr
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { build } from 'vite';
+import { buildRelease } from './release-check';
 import { expect, it } from 'vitest';
 import { isAllowedOrigin, siteOf } from '../api/src/core/http/site';
 import config, { appProxy, appPort } from './vite.config';
@@ -37,12 +38,48 @@ it('fixes the dev port and app identity while preserving Origin', () => {
   expect(isAllowedOrigin(undefined, site, env)).toBe(false);
 });
 
+function runBuild(...args: string[]) {
+  const { scripts } = createRequire(import.meta.url)('./package.json') as {
+    scripts: { build: string };
+  };
+  return promisify(execFile)('/bin/sh', ['-c', `exec ${scripts.build} "$@"`, 'build', ...args], {
+    env: {
+      PATH: dirname(process.execPath) + ':' + resolve('node_modules/.bin') + ':/usr/bin:/bin',
+    },
+  });
+}
+
+it('fails the package build when the last post hook writes a hidden file', async () => {
+  await fixture(async (root) => {
+    const outDir = resolve(root, 'dist');
+    const configFile = resolve(root, 'vite.config.mts');
+    await writeFile(
+      configFile,
+      `import { writeFile } from 'node:fs/promises';
+import config from ${JSON.stringify(resolve('vite.config.ts'))};
+export default {
+  ...config,
+  plugins: [...config.plugins, {
+    name: 'last-release-writer',
+    enforce: 'post',
+    closeBundle: {
+      order: 'post',
+      sequential: true,
+      handler: () => writeFile(${JSON.stringify(resolve(outDir, '.unexpected'))}, 'late fixture'),
+    },
+  }],
+};`,
+    );
+    const command = runBuild('--config', configFile, '--outDir', outDir);
+    await expect(command).rejects.toThrow('Unexpected release path: .unexpected');
+    expect(await readFile(resolve(outDir, '.unexpected'), 'utf8')).toBe('late fixture');
+  });
+});
+
 it('writes a release with a same-origin tRPC endpoint and zero source maps', async () => {
   await fixture(async (root) => {
     const outDir = resolve(root, 'dist');
-    const require = createRequire(import.meta.url);
-    const cli = resolve(dirname(require.resolve('vite/package.json')), 'bin/vite.js');
-    await promisify(execFile)(process.execPath, [cli, 'build', '--outDir', outDir], { env: {} });
+    await runBuild('--outDir', outDir);
     const html = await readFile(resolve(outDir, 'index.html'), 'utf8');
     const entry = /<script[^>]+src="\/(assets\/[^"]+\.js)"/.exec(html)?.[1];
     if (!entry) throw new Error('Missing app entry');
@@ -87,7 +124,7 @@ it.each([
     await mkdir(publicDir);
     await writeFile(resolve(publicDir, name), contents);
     await expect(
-      build({ publicDir, build: { outDir: resolve(root, 'dist'), emptyOutDir: true } }),
+      buildRelease({ publicDir, build: { outDir: resolve(root, 'dist'), emptyOutDir: true } }),
     ).rejects.toThrow(message);
   });
 });
@@ -97,7 +134,7 @@ it.each(['extra.html', '.hidden', 'nested/index.html', 'assets-extra/file.js'])(
   async (fileName) => {
     await fixture(async (root) => {
       await expect(
-        build({
+        buildRelease({
           plugins: [
             {
               name: 'test-emitted-file',
@@ -122,7 +159,7 @@ it.each(['public', 'writeBundle', 'closeBundle'] as const)(
       await mkdir(publicDir);
       if (source === 'public') await writeFile(resolve(publicDir, '.hidden'), 'Synthetic fixture');
       await expect(
-        build({
+        buildRelease({
           publicDir,
           plugins: [
             {

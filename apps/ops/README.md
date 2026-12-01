@@ -6,6 +6,12 @@ browser's Origin unchanged. Match the browser origin in `OPS_APP_URL`.
 `pnpm --filter @aptura/ops test` exercises the real router and checks the files written by a
 production build.
 
+## Production build
+
+Run `pnpm --filter @aptura/ops run build` and publish the resulting
+`apps/ops/dist` only after it succeeds. CI's root `pnpm build` runs the same
+package script. It audits the written files after all Vite build hooks finish.
+
 ## Adding pages
 
 Place the route and its view in the owning folder under `src/strands/`. For

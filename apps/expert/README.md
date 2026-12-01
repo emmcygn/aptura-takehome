@@ -6,6 +6,12 @@ browser's Origin unchanged. Match the browser origin in `EXPERT_APP_URL`.
 `pnpm --filter @aptura/expert test` exercises the real router and checks the files written by a
 production build.
 
+## Production build
+
+Run `pnpm --filter @aptura/expert run build` and publish the resulting
+`apps/expert/dist` only after it succeeds. CI's root `pnpm build` runs the same
+package script. It audits the written files after all Vite build hooks finish.
+
 ## Adding pages
 
 Place the route and its view in the owning folder under `src/strands/`. For
@@ -101,16 +107,21 @@ inspect the JSON sent to the identity and contract answer procedures.
    a second POST. Reload the finished page and verify the result remains.
 3. Open a fresh identity link in two tabs. Delay the second tab’s answer
    storage notices with a DevTools override so its initial choices stay
-   visible. Hold the response to Approve in the first tab, then select Fail
-   in the second tab. Confirm the second tab makes no conflicting POST. When it checks
-   status and sees an approval, it should say that a different answer was
-   already saved. Open the link as another expert and verify it is unavailable,
-   with no retry. Return to the owner to confirm the saved outcome.
+   visible. Approve in the first tab and wait for the saved result and marker
+   removal. Before delivering either storage notice, select Fail in the second
+   tab. It should check status and say a different answer was already saved,
+   with zero second POSTs. Deliver the notices and confirm the approval remains.
+   An unrelated storage key change should leave the choices alone. Repeat
+   with the second tab's status GET failing before it can reserve a choice.
+   It should show the connection problem and send zero POSTs. Open the link
+   as another expert and verify it is unavailable, with no retry. Return to
+   the owner to confirm the saved outcome.
 4. Repeat the lost-reply check on a decline and compare the two UUIDs.
    For a signature, drop the POST before it reaches the API and verify that
    a reload or another tab asks for the name again with only the signing
-   choice available. Verify the previous text is absent, the page explains
-   why the choice is fixed, and browser storage contains no signature.
+   choice available. The hint should show the contract's signer name. Verify
+   the previous text is absent, the page explains why the choice is fixed,
+   and browser storage contains no signature.
    Submit a wrong name, then correct it using different case and outer
    spaces. The POSTs should use the first UUID. Repeat with the original
    POST reaching the API before and after the retry, and reload again after
@@ -128,6 +139,22 @@ inspect the JSON sent to the identity and contract answer procedures.
    unused reservation before checking the result and restore both choices.
    Confirm the network log shows zero answer POSTs. If another tab replaced
    the reservation, verify the newer answer choice stays in effect.
+
+7. Hold an answer POST beyond 15 seconds. Confirm **Check status again** and
+   the original choice are available, and retry with the same ID. Hold a
+   status GET beyond 10 seconds. Confirm the same button keeps keyboard focus,
+   announces progress and can be activated again after the time limit. Check
+   that Enter during the hold starts no duplicate GET. Return an old reply
+   after a successful retry, after opening a different link and after a
+   different expert signs in. The old reply should leave the current page
+   intact. Repeat with dispatch blocked until after the answer deadline.
+   The marker should clear, there should be zero answer POSTs, and both
+   choices should be usable again.
+8. Make the answer marker write fail with `QuotaExceededError` using a
+   DevTools override. Verify the choice and typed name stay visible, the
+   page explains the site storage problem, and zero answer POSTs are sent.
+   Trigger a status refresh on the same key and confirm a pending result
+   leaves the storage message visible.
 
 ### Session recovery in both apps
 
@@ -148,6 +175,10 @@ the network log. Use two tabs on the same app origin. Repeat for the other app.
    in succession and verify one polite **Connection problem** message appears
    without shifting the page or moving focus. Restore connectivity with the
    same tab visible and focused. Verify the immediate successful check clears it.
+   Repeat with an offline check still held when the tab goes online. Fail
+   the held check and verify exactly one follow-up. If that fails, wait for
+   the next normal check trigger. Repeat with the tab hidden when the held
+   check fails and verify there is no immediate follow-up.
 3. Navigate away and go Back to a page restored from the Back cache. Verify
    private content is covered until verification finishes. With a check held
    and notifications delayed, change the stored session marker and trigger

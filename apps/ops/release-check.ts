@@ -1,6 +1,6 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { runnerImport, type Plugin } from 'vite';
+import { build, runnerImport, type InlineConfig, type Plugin } from 'vite';
 import type { pageRegistry } from './src/pages';
 
 const serverModule =
@@ -14,7 +14,6 @@ const rootFiles = new Set(['index.html', 'favicon.ico', 'robots.txt']);
 
 export function releaseCheck(): Plugin {
   let root: string;
-  const outputs = new Map<string, Set<string>>();
   return {
     name: 'aptura-release-check',
     apply: 'build',
@@ -23,7 +22,6 @@ export function releaseCheck(): Plugin {
       root = config.root;
     },
     async buildStart() {
-      outputs.clear();
       const { module } = await runnerImport<{ pageRegistry: typeof pageRegistry }>(
         resolve(root, 'src/pages.ts'),
         { root, envDir: false },
@@ -41,44 +39,57 @@ export function releaseCheck(): Plugin {
           this.error(`Server code in browser bundle: ${asset.fileName}`);
       }
     },
-    writeBundle(options, bundle) {
-      if (!options.dir) this.error('Expected a release directory');
-      const dir = resolve(root, options.dir);
-      const expected = outputs.get(dir) ?? new Set<string>();
-      for (const name of Object.keys(bundle)) expected.add(name);
-      outputs.set(dir, expected);
-    },
-    closeBundle: {
-      order: 'post',
-      sequential: true,
-      async handler() {
-        // Audit the final tree after plugins have finished writing files.
-        for (const [dir, expected] of outputs) {
-          const checkDirectory = async (directory: string, prefix = '') => {
-            for (const entry of await readdir(directory, { withFileTypes: true })) {
-              const name = prefix + entry.name;
-              const file = resolve(directory, entry.name);
-              if (entry.isDirectory()) {
-                await checkDirectory(file, name + '/');
-                continue;
-              }
-              if (!entry.isFile() || /\.map$/i.test(name)) {
-                this.error(`Unexpected release file: ${name}`);
-              }
-              const contents = await readFile(file, 'latin1');
-              if (secret.test(contents)) this.error(`Possible secret in release file: ${name}`);
-              if (serverCode.test(contents)) this.error(`Server code in release file: ${name}`);
-              if (/sourceMappingURL/i.test(contents)) this.error(`Public source map in: ${name}`);
-              if (!name.startsWith('assets/') && !rootFiles.has(name)) {
-                this.error(`Unexpected release path: ${name}`);
-              }
-              if (!expected.delete(name)) this.error(`Unexpected release file: ${name}`);
-            }
-          };
-          await checkDirectory(dir);
-          if (expected.size) this.error(`Missing release files: ${[...expected].join(', ')}`);
-        }
-      },
-    },
   };
+}
+
+export async function buildRelease(config: InlineConfig = {}) {
+  const outputs = new Map<string, Set<string>>();
+  let root: string;
+  await build({
+    ...config,
+    build: { ...config.build, write: true },
+    plugins: [
+      ...(config.plugins ?? []),
+      {
+        name: 'aptura-release-outputs',
+        configResolved(config) {
+          root = config.root;
+        },
+        writeBundle(options, bundle) {
+          if (!options.dir) this.error('Expected a release directory');
+          const dir = resolve(root, options.dir);
+          const expected = outputs.get(dir) ?? new Set<string>();
+          for (const name of Object.keys(bundle)) expected.add(name);
+          outputs.set(dir, expected);
+        },
+      },
+    ],
+  });
+  if (!outputs.size) throw new Error('Expected a release directory');
+  for (const [dir, expected] of outputs) {
+    await checkDirectory(dir, expected);
+    if (expected.size) throw new Error(`Missing release files: ${[...expected].join(', ')}`);
+  }
+}
+
+async function checkDirectory(directory: string, expected: Set<string>, prefix = '') {
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const name = prefix + entry.name;
+    const file = resolve(directory, entry.name);
+    if (entry.isDirectory()) {
+      await checkDirectory(file, expected, name + '/');
+      continue;
+    }
+    if (!entry.isFile() || /\.map$/i.test(name)) {
+      throw new Error(`Unexpected release file: ${name}`);
+    }
+    const contents = await readFile(file, 'latin1');
+    if (secret.test(contents)) throw new Error(`Possible secret in release file: ${name}`);
+    if (serverCode.test(contents)) throw new Error(`Server code in release file: ${name}`);
+    if (/sourceMappingURL/i.test(contents)) throw new Error(`Public source map in: ${name}`);
+    if (!name.startsWith('assets/') && !rootFiles.has(name)) {
+      throw new Error(`Unexpected release path: ${name}`);
+    }
+    if (!expected.delete(name)) throw new Error(`Unexpected release file: ${name}`);
+  }
 }

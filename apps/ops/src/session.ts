@@ -585,10 +585,21 @@ export function createSession() {
         if (documentLifetime.signal.aborted) documentLifetime = new AbortController();
         void check();
       };
+      let reconnectCheck: typeof checkResult;
       const onOnline = () => {
-        if (document.visibilityState !== 'hidden') void check();
+        if (document.visibilityState === 'hidden') return;
+        const inFlight = checkResult;
+        const joined = check();
+        if (!joined || joined !== inFlight || reconnectCheck === joined) return;
+        reconnectCheck = joined;
+        void joined.then((success) => {
+          if (reconnectCheck !== joined) return;
+          reconnectCheck = undefined;
+          if (!success && !checkResult && document.visibilityState !== 'hidden') void check();
+        });
       };
       const onPageHide = () => {
+        reconnectCheck = undefined;
         writing?.abort();
         documentLifetime.abort();
         window.clearTimeout(retry);

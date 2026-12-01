@@ -941,6 +941,42 @@ it('offers to finish an interrupted sign-out and retries until auth.me confirms 
   expect(localStorage.getItem(key)).toMatch(/:settled$/);
 });
 
+it.each(['visible', 'hidden', 'success', 'second failure'] as const)(
+  'handles online during a held check (%s)',
+  async (scenario) => {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    const held = deferred();
+    let checks = 0;
+    const failure = { status: 503, reason: 'database_unavailable' } as const;
+    network(() => {
+      checks++;
+      if (checks === 3) return held.promise;
+      if (checks === 2 || (checks === 4 && scenario === 'second failure')) return failure;
+      return { data: { user: account } };
+    });
+    const session = open(home).options.context.session;
+    const navigation = await screen.findByRole('navigation');
+    const button = screen.getByRole('button', { name: account.fullName });
+    button.focus();
+    await act(() => session.check());
+    fireEvent(window, new Event('focus'));
+    await waitFor(() => expect(checks).toBe(3));
+    fireEvent(window, new Event('online'));
+    fireEvent(window, new Event('online'));
+    if (scenario === 'hidden') visibility.mockReturnValue('hidden');
+    await act(async () =>
+      held.resolve(scenario === 'success' ? { data: { user: account } } : failure),
+    );
+    const followsUp = scenario === 'visible' || scenario === 'second failure';
+    await waitFor(() => expect(checks).toBe(followsUp ? 4 : 3));
+    expect(screen.getByRole('navigation')).toBe(navigation);
+    expect(button).toHaveFocus();
+    if (scenario === 'hidden' || scenario === 'second failure')
+      expect(screen.getByText('Connection problem')).toBeVisible();
+    else expect(screen.queryByText('Connection problem')).toBeNull();
+  },
+);
+
 it.each(['same', 'changed'] as const)(
   'covers rendered private content synchronously when the other tab’s message arrives (%s marker)',
   async (marker) => {
