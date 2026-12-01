@@ -1,4 +1,4 @@
-import { appendFileSync, readdirSync, rmSync } from 'node:fs';
+import { appendFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { sql } from 'drizzle-orm';
 import { expect, inject, it } from 'vitest';
@@ -22,6 +22,7 @@ import {
   makeUser,
   rejectionOf,
 } from './testing/fixtures.js';
+import { settledOrBlocked, untilBlocked } from './testing/concurrency.js';
 import { createScratchDatabase, migrationsUpTo } from './testing/scratch.js';
 
 const rejectedDates = [
@@ -465,3 +466,43 @@ it('upgrades real pre-results rows and rolls the entire migration back on failur
       rmSync(folder, { recursive: true, force: true });
   }
 }, 45_000);
+
+it('locks tables in the same order as the rest of the upgrade, so it cannot deadlock a reader', async () => {
+  const file = readdirSync(MIGRATIONS_FOLDER).find((name) =>
+    name.endsWith('_assessment_results.sql'),
+  );
+  if (file === undefined) throw new Error('Missing assessment results migration');
+  const lock = /^LOCK TABLE [^;]+;/m.exec(readFileSync(join(MIGRATIONS_FOLDER, file), 'utf8'))?.[0];
+  if (lock === undefined) throw new Error('Missing upgrade lock');
+  const scratch = await createScratchDatabase(inject('databaseUrl'));
+  const observer = createDb(scratch.url, { max: 1 });
+  const reader = createDb(scratch.url, { max: 1 });
+  const upgrade = createDb(scratch.url, { max: 1 });
+  try {
+    await runMigrations(observer);
+    const [readerPid, upgradePid] = await Promise.all(
+      [reader, upgrade].map(async (db) => {
+        const [row] = await db.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
+        if (row === undefined) throw new Error('Missing backend PID');
+        return row.pid;
+      }),
+    );
+    if (readerPid === undefined || upgradePid === undefined) throw new Error('Missing PID');
+    await reader.execute(sql`BEGIN`);
+    await reader.execute(sql`SELECT 1 FROM public.expert_step_results LIMIT 1`);
+    const locked = upgrade.transaction((tx) => tx.execute(sql.raw(lock)));
+    void locked.catch(() => {});
+    await untilBlocked(observer, upgradePid, readerPid);
+
+    const read = reader
+      .execute(sql`SELECT 1 FROM public.assessment_attempts LIMIT 1`)
+      .then(() => 'read' as const);
+    expect(await settledOrBlocked(read, observer, readerPid, upgradePid)).toBe('settled');
+    expect(await read).toBe('read');
+    await reader.execute(sql`COMMIT`);
+    await locked;
+  } finally {
+    await Promise.all([observer, reader, upgrade].map((db) => db.$client.end({ timeout: 1 })));
+    await scratch.drop();
+  }
+});

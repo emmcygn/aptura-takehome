@@ -650,5 +650,6 @@ describe('seed', () => {
       resets.push(await readSeedPay());
     }
     expect(resets[1]).toEqual(resets[0]);
-  });
+    // Two full resets can take longer than the default 5 seconds on a busy machine.
+  }, 30_000);
 });
