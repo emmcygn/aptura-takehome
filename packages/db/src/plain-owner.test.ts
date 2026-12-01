@@ -5,7 +5,7 @@ import { createDb, type Db } from './client.js';
 import { eraseExpertPersonalData } from './erasure.js';
 import { newId } from './ids.js';
 import { runMigrations } from './migrate.js';
-import { contracts, events, notes } from './schema/index.js';
+import { contracts, events, notes, users } from './schema/index.js';
 import { seed } from './seed.js';
 import {
   SQLSTATE,
@@ -95,9 +95,22 @@ beforeAll(async () => {
     cleanups.push(() => database.drop());
 
     admin = connect(database.url);
+    const extensions = sql.identifier('extension tools');
+    await admin.execute(sql`CREATE SCHEMA ${extensions}`);
     for (const name of ['vector', 'citext', 'pg_trgm']) {
-      await admin.execute(sql`CREATE EXTENSION ${sql.identifier(name)}`);
+      await admin.execute(sql`CREATE EXTENSION ${sql.identifier(name)} WITH SCHEMA ${extensions}`);
     }
+    owner = connect(database.url, ownerLogin);
+    expect(await rejectionOf(runMigrations(owner))).toEqual({ code: '42704', constraint: null });
+    for (const { role } of [ownerLogin, appLogin, eraserLogin]) {
+      const name = sql.identifier(role);
+      await admin.execute(sql`GRANT USAGE ON SCHEMA ${extensions} TO ${name}`);
+      await admin.execute(sql`
+        ALTER ROLE ${name} IN DATABASE ${sql.identifier(database.name)}
+        SET search_path = public, ${extensions}
+      `);
+    }
+    // LOGIN settings only apply to newly opened connections.
     owner = connect(database.url, ownerLogin);
     await runMigrations(owner);
     await seed(owner, { password: 'plain-owner-test-password' });
@@ -186,6 +199,8 @@ describe('once the application no longer connects as the owner', () => {
     const expert = await makeUser(app, 'expert');
     const { assessment, version } = await makeAssessment(app, ops.id);
 
+    expect(await app.$count(users, eq(users.email, expert.email.toUpperCase()))).toBe(1);
+
     // Both triggers lock the users row, which needs UPDATE on one column of it.
     await app.execute(sql`
       INSERT INTO assessment_attempts
@@ -195,6 +210,25 @@ describe('once the application no longer connects as the owner', () => {
     await app.insert(notes).values({ expertId: expert.id, authorUserId: ops.id, body: 'Note' });
 
     expect(await app.$count(notes, eq(notes.expertId, expert.id))).toBe(1);
+  });
+
+  it('rejects an account created with an erasure marker as app and as owner', async () => {
+    for (const connection of [app, owner]) {
+      const id = newId();
+      expect(
+        await rejectionOf(
+          connection.insert(users).values({
+            id,
+            email: `test-${id}@example.test`,
+            role: 'expert',
+            fullName: 'Test Person',
+            passwordHash: 'test-hash',
+            anonymizedAt: new Date(),
+          }),
+        ),
+      ).toEqual({ code: '23001', constraint: 'users_anonymized_at_on_insert' });
+      expect(await owner.$count(users, eq(users.id, id))).toBe(0);
+    }
   });
 
   it('the app role cannot pose as erasure: no flag, no function call, no marker gets past', async () => {
