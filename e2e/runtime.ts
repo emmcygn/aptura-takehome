@@ -1,4 +1,8 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { mkdir, realpath } from 'node:fs/promises';
+import { join } from 'node:path';
+
+export class RunnerError extends Error {}
 
 export const maintenanceUrl = 'postgres://aptura:aptura@localhost:5433/postgres';
 export const queueEndpoint = 'http://localhost:9324';
@@ -11,15 +15,35 @@ export const ports = { api: 4000, expert: 5173, ops: 5174 } as const;
 export type App = 'expert' | 'ops';
 export const origin = (app: keyof typeof ports) => `http://localhost:${ports[app]}`;
 
-export function runSettings(id = randomUUID().replaceAll('-', '')) {
-  if (!/^[0-9a-f]{32}$/.test(id)) throw new Error('Invalid browser test run identifier');
+function assertRunId(id: string) {
+  if (!/^[0-9a-f]{32}$/.test(id)) throw new RunnerError('Invalid browser test run identifier');
+}
+
+export function runSettings(id = randomBytes(16).toString('hex')) {
+  assertRunId(id);
   return {
+    id,
+    outputDir: `e2e/test-results/${id}`,
+    databaseName: `aptura_test_${id}`,
+    databaseUrl: new URL(`/aptura_test_${id}`, maintenanceUrl).href,
     resourceName: `aptura-e2e-${id}`,
     emailFrom: `Aptura E2E <no-reply+${id}@aptura.test>`,
     sessionSecret: randomUUID() + randomUUID(),
   };
 }
 export type RunSettings = ReturnType<typeof runSettings>;
+
+export async function reserveArtifacts(suiteDir: string, id: string) {
+  assertRunId(id);
+  const parent = join(suiteDir, 'test-results');
+  await mkdir(parent, { recursive: true });
+  if ((await realpath(parent)) !== parent) {
+    throw new RunnerError('E2E artifact directory must be inside e2e/');
+  }
+  const output = join(parent, id);
+  await mkdir(output);
+  return output;
+}
 
 export function assertDatabaseUrl(value: string) {
   const url = URL.parse(value);
@@ -28,20 +52,20 @@ export function assertDatabaseUrl(value: string) {
     !/^\/aptura_test_[0-9a-f]{32}$/.test(url.pathname) ||
     new URL(url.pathname, maintenanceUrl).href !== url.href
   ) {
-    throw new Error('Refusing to use a non-test database');
+    throw new RunnerError('Refusing to use a non-test database');
   }
 }
 
 export function assertResourceName(name: string) {
   if (!/^aptura-e2e-[0-9a-f]{32}$/.test(name)) {
-    throw new Error('Refusing to use a resource name outside browser tests');
+    throw new RunnerError('Refusing to use a resource name outside browser tests');
   }
 }
 
 export function assertQueueUrl(value: string, name: string) {
   assertResourceName(name);
   if (value !== `${queueEndpoint}/000000000000/${name}`) {
-    throw new Error('Refusing to use a queue outside this run');
+    throw new RunnerError('Refusing to use a queue outside this run');
   }
 }
 
@@ -76,7 +100,46 @@ export function serviceEnv(settings: RunSettings, databaseUrl: string, queueUrl:
 
 export const appEnv = { NODE_ENV: 'production' } as const;
 
+export function awsFileEnv(emptyFile: string) {
+  return { AWS_CONFIG_FILE: emptyFile, AWS_SHARED_CREDENTIALS_FILE: emptyFile };
+}
+
+export async function within<T>(
+  label: string,
+  timeout: number,
+  action: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  signal?.throwIfAborted();
+  const { promise, reject } = Promise.withResolvers<never>();
+  const timer = setTimeout(() => reject(new RunnerError(`${label} timed out`)), timeout);
+  const abort = () => reject(signal?.reason);
+  signal?.addEventListener('abort', abort, { once: true });
+  try {
+    return await Promise.race([promise, action()]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
+  }
+}
+
+export async function provisionResource(
+  cleanup: Cleanup,
+  label: string,
+  name: string,
+  create: (name: string) => Promise<void>,
+  remove: (name: string) => Promise<void>,
+  preflight?: () => Promise<void>,
+) {
+  if (preflight) await preflight();
+  // Creation may succeed remotely even when its response never reaches us.
+  cleanup.add(label, () => remove(name));
+  return create(name);
+}
+
 export class Cleanup {
+  constructor(private readonly timeout = 45_000) {}
+
   private readonly steps: { name: string; action: () => Promise<void> }[] = [];
   private result: Promise<void> | undefined;
 
@@ -93,11 +156,11 @@ export class Cleanup {
     const failures: string[] = [];
     for (const { name, action } of this.steps.reverse()) {
       try {
-        await action();
+        await within(name, this.timeout, action);
       } catch {
         failures.push(name);
       }
     }
-    if (failures.length) throw new Error(`Cleanup failed for ${failures.join(', ')}`);
+    if (failures.length) throw new RunnerError(`Cleanup failed for ${failures.join(', ')}`);
   }
 }

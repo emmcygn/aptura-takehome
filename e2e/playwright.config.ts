@@ -1,9 +1,10 @@
 import { defineConfig } from '@playwright/test';
+import { runSettings } from './runtime.js';
 
 export default defineConfig({
   testDir: '.',
   testMatch: '**/*.spec.ts',
-  outputDir: 'test-results',
+  outputDir: 'test-results/' + runSettings().id,
   reporter: 'list',
   captureGitInfo: { commit: false, diff: false },
   workers: 1,
@@ -19,6 +20,4 @@ export default defineConfig({
     screenshot: 'only-on-failure',
     launchOptions: { ignoreDefaultArgs: ['--disable-back-forward-cache'] },
   },
-  globalSetup: './serve.ts',
-  globalTeardown: './teardown.ts',
 });

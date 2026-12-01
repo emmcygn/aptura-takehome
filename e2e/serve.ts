@@ -1,163 +1,258 @@
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { provision } from './resources.js';
-import { appEnv, Cleanup, origin, ports, runSettings, type App } from './runtime.js';
+import {
+  RunnerError,
+  appEnv,
+  awsFileEnv,
+  origin,
+  ports,
+  provisionResource,
+  queueEndpoint,
+  serviceEnv,
+  within,
+  type App,
+  type Cleanup,
+  type RunSettings,
+} from './runtime.js';
+import type { Interrupts, ProcessGroups } from './teardown.js';
 
-const stop = new AbortController();
-const cleanup = new Cleanup();
-const services = new Cleanup();
+export const root = fileURLToPath(new URL('../', import.meta.url));
 const tsx = import.meta.resolve('tsx');
 const apps = ['expert', 'ops'] as const;
-let setupWork: Promise<void> | undefined;
-let unexpectedExit: Error | undefined;
-
-const cwdFor = (app: App | 'api' | 'worker') =>
-  fileURLToPath(new URL(`../apps/${app}/`, import.meta.url));
 
 async function ensureFreePort(port: number) {
   const server = createServer();
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', () =>
-      reject(new Error(`E2E needs port ${port}. Stop pnpm dev or the process using that port.`)),
-    );
-    server.listen(port, () => server.close((error) => (error ? reject(error) : resolve())));
-  });
+  await within(
+    `Port ${port} check`,
+    5_000,
+    () =>
+      new Promise<void>((resolve, reject) => {
+        server.once('error', () =>
+          reject(
+            new RunnerError(
+              `E2E needs port ${port}. Stop pnpm dev or the process using that port.`,
+            ),
+          ),
+        );
+        server.listen(port, () => server.close((error) => (error ? reject(error) : resolve())));
+      }),
+  ).finally(() => server.close());
 }
 
-function start(
+export function startProcess(
+  groups: ProcessGroups,
   label: string,
   cwd: string,
   args: string[],
   env: Readonly<Record<string, string>>,
-  readyPattern?: RegExp,
+  emptyAwsFile: string,
+  options: { ready?: RegExp; stopped?: () => void; inheritOutput?: boolean } = {},
 ) {
-  stop.signal.throwIfAborted();
-  const isolatedGroup = process.platform !== 'win32';
   const child = spawn(process.execPath, args, {
     cwd,
-    env,
-    detached: isolatedGroup,
-    // App output can contain request details. Only fixed readiness lines are consumed here.
-    stdio: ['ignore', 'pipe', 'ignore'],
+    env: { ...env, ...awsFileEnv(emptyAwsFile) },
+    detached: true,
+    stdio: options.inheritOutput
+      ? 'inherit'
+      : ['ignore', options.ready ? 'pipe' : 'ignore', 'ignore'],
   });
-  const exit = new Promise<number | null>((resolve) => {
-    child.once('error', () => resolve(null));
-    child.once('close', resolve);
-  });
-  const lines = createInterface({ input: child.stdout });
-  const signalChild = (signal: NodeJS.Signals) => {
-    if (!isolatedGroup || child.pid === undefined) {
-      child.kill(signal);
-      return;
-    }
-    try {
-      // Include descendants of the build tool or runtime process.
-      process.kill(-child.pid, signal);
-    } catch (error) {
-      if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) throw error;
-    }
-  };
-  services.add(label, async () => {
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    signalChild('SIGTERM');
-    const force = setTimeout(() => signalChild('SIGKILL'), 12_000);
-    try {
-      await exit;
-    } finally {
-      clearTimeout(force);
-    }
-  });
-  const failed = () => new Error(`${label} stopped before it was ready`);
-  if (readyPattern !== undefined) {
-    void exit.then(() => {
-      if (!stop.signal.aborted) {
-        unexpectedExit = new Error(`${label} stopped before E2E teardown`);
-        stop.abort(unexpectedExit);
-      }
+  const { pid } = child;
+  if (pid !== undefined) {
+    groups.add(pid, label, () => {
+      child.stdout?.destroy();
+      child.unref();
     });
+    console.log(`E2E ${label} process group ${pid}`);
   }
-
+  const exit = new Promise<number>((resolve) => {
+    child.once('error', () => {
+      options.stopped?.();
+      resolve(1);
+    });
+    child.once('exit', (code) => {
+      options.stopped?.();
+      if (pid !== undefined) groups.recordExit(pid);
+      resolve(code ?? 1);
+    });
+  });
+  const { ready: pattern } = options;
+  const stdout = child.stdout;
   const ready =
-    readyPattern === undefined
-      ? exit.then((code) => {
-          if (code !== 0) throw failed();
-        })
-      : Promise.race([
+    pattern && stdout
+      ? Promise.race([
           new Promise<void>((resolve) => {
+            const lines = createInterface({ input: stdout });
             lines.on('line', (line) => {
-              if (readyPattern.test(line)) resolve();
+              if (pattern.test(line)) resolve();
             });
           }),
           exit.then(() => {
-            throw failed();
+            throw new RunnerError(`${label} stopped before readiness`);
           }),
-        ]);
-  return ready;
+        ])
+      : undefined;
+  return { pid, exit, ready };
 }
 
-async function probe(url: string, contentType: string) {
-  const response = await fetch(url, {
-    redirect: 'error',
-    signal: AbortSignal.any([stop.signal, AbortSignal.timeout(5_000)]),
-  });
-  await response.body?.cancel();
-  if (!response.ok || !response.headers.get('content-type')?.includes(contentType)) {
-    throw new Error('Readiness response had an unexpected status or content type');
-  }
+async function probe(url: string, contentType: string, signal: AbortSignal) {
+  await within(
+    'Readiness probe',
+    5_000,
+    async () => {
+      const response = await fetch(url, {
+        redirect: 'error',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
+      });
+      await response.body?.cancel();
+      if (!response.ok || !response.headers.get('content-type')?.includes(contentType)) {
+        throw new RunnerError('E2E readiness probe failed');
+      }
+    },
+    signal,
+  );
 }
 
-async function startStack() {
-  // Check all interfaces before creating anything, including when an occupied
-  // port is serving something other than HTTP.
-  await Promise.all(Object.values(ports).map(ensureFreePort));
-  stop.signal.throwIfAborted();
-  let stage = 'temporary build directory';
-  try {
-    const buildRoot = await mkdtemp(join(tmpdir(), 'aptura-e2e-'));
-    cleanup.add('browser build directory', () => rm(buildRoot, { recursive: true, force: true }));
-    const frontends = apps.map((app) => {
-      const cwd = cwdFor(app);
-      const require = createRequire(join(cwd, 'package.json'));
-      const cli = join(dirname(require.resolve('vite/package.json')), 'bin/vite.js');
-      const outDir = join(buildRoot, app);
-      return { app, cwd, cli, outDir };
-    });
+export async function startStack(
+  settings: RunSettings,
+  buildRoot: string,
+  emptyAwsFile: string,
+  cleanup: Cleanup,
+  groups: ProcessGroups,
+  interrupts: Interrupts,
+  browserPid: () => number | undefined,
+) {
+  const { signal } = interrupts;
+  const cwdFor = (app: App | 'api' | 'worker') => join(root, 'apps', app);
 
-    for (const { app, cwd, cli, outDir } of frontends) {
-      stage = `${app} production build`;
-      await start(stage, cwd, [cli, 'build', '--outDir', outDir], appEnv);
+  async function runStep(
+    label: string,
+    cwd: string,
+    args: string[],
+    env: Readonly<Record<string, string>>,
+    timeout: number,
+    stepSignal?: AbortSignal,
+  ) {
+    stepSignal?.throwIfAborted();
+    const child = startProcess(groups, label, cwd, args, env, emptyAwsFile);
+    try {
+      const code = await within(label, timeout, () => child.exit, stepSignal);
+      if (code !== 0) throw new RunnerError(`E2E ${label} failed`);
+    } finally {
+      if (child.pid !== undefined) await groups.stop(child.pid);
     }
-    stop.signal.throwIfAborted();
-    stage = 'local Postgres, ElasticMQ and MinIO setup';
-    const env = await provision(runSettings(), cleanup, stop.signal);
+  }
 
-    stage = 'API and worker readiness';
-    const api = start(
+  await within(
+    'Port checks',
+    5_000,
+    () => Promise.all(Object.values(ports).map(ensureFreePort)),
+    signal,
+  );
+  const frontends = apps.map((app) => {
+    const cwd = cwdFor(app);
+    const require = createRequire(join(cwd, 'package.json'));
+    const cli = join(dirname(require.resolve('vite/package.json')), 'bin/vite.js');
+    return { app, cwd, cli, outDir: join(buildRoot, app) };
+  });
+
+  for (const { app, cwd, cli, outDir } of frontends) {
+    await runStep(
+      `${app} production build`,
+      cwd,
+      [cli, 'build', '--outDir', outDir],
+      appEnv,
+      60_000,
+      signal,
+    );
+  }
+
+  const resource = (verb: string, id: string, timeout: number, stepSignal?: AbortSignal) => {
+    if (id !== settings.id) throw new RunnerError('Refusing to operate on another E2E run');
+    return runStep(
+      verb,
+      root,
+      ['--import', tsx, 'e2e/resources.ts', verb, id],
+      {},
+      timeout,
+      stepSignal,
+    );
+  };
+  const provision = (
+    label: string,
+    create: string,
+    remove: string,
+    preflight?: () => Promise<void>,
+  ) => {
+    signal.throwIfAborted();
+    return provisionResource(
+      cleanup,
+      label,
+      settings.id,
+      (id) => resource(create, id, 10_000, signal),
+      (id) => resource(remove, id, 25_000),
+      preflight,
+    );
+  };
+  await provision('Postgres test database', 'create-database', 'drop-database');
+  await resource('migrate-database', settings.id, 60_000, signal);
+  await resource('seed-database', settings.id, 30_000, signal);
+  await provision('ElasticMQ test queue', 'create-queue', 'delete-queue', () =>
+    resource('check-queue', settings.id, 10_000, signal),
+  );
+  await resource('ping-queue', settings.id, 10_000, signal);
+  await provision('MinIO test bucket', 'create-bucket', 'delete-bucket');
+
+  const env = serviceEnv(
+    settings,
+    settings.databaseUrl,
+    `${queueEndpoint}/000000000000/${settings.resourceName}`,
+  );
+  const service = (
+    label: string,
+    cwd: string,
+    args: string[],
+    env: Readonly<Record<string, string>>,
+    ready: RegExp,
+  ) => {
+    signal.throwIfAborted();
+    const child = startProcess(groups, label, cwd, args, env, emptyAwsFile, {
+      ready,
+      stopped: () => interrupts.serviceStopped(label, browserPid()),
+    });
+    return within(
+      `${label} readiness`,
+      25_000,
+      async () => {
+        if (!child.ready) throw new RunnerError(`Could not start ${label}`);
+        await child.ready;
+      },
+      signal,
+    );
+  };
+  await Promise.all([
+    service(
       'API (port 4000)',
       cwdFor('api'),
       ['--import', tsx, 'src/main.ts'],
       env,
       /"msg":"api listening"/,
-    );
-    const worker = start(
+    ),
+    service(
       'worker',
       cwdFor('worker'),
       ['--import', tsx, 'src/main.ts'],
       env,
       /"msg":"worker started"/,
-    );
-    await Promise.all([api, worker]);
-    await probe(origin('api') + '/readyz', 'application/json');
-
-    stage = 'Vite preview and API proxy readiness';
-    const previews = frontends.map(({ app, cwd, cli, outDir }) =>
-      start(
+    ),
+  ]);
+  await probe(origin('api') + '/readyz', 'application/json', signal);
+  await Promise.all(
+    frontends.map(({ app, cwd, cli, outDir }) =>
+      service(
         `${app} preview (port ${ports[app]})`,
         cwd,
         [
@@ -174,47 +269,12 @@ async function startStack() {
         appEnv,
         /Local:.*http:\/\/localhost:/,
       ),
-    );
-    await Promise.all(previews);
-    await Promise.all(
-      apps.flatMap((app) => [
-        probe(origin(app) + '/', 'text/html'),
-        probe(origin(app) + '/api/trpc/auth.me', 'application/json'),
-      ]),
-    );
-    stop.signal.throwIfAborted();
-  } catch {
-    stop.signal.throwIfAborted();
-    throw new Error(`Aptura E2E failed during ${stage}`);
-  }
-}
-
-export default async function setup() {
-  stop.signal.throwIfAborted();
-  const deadline = setTimeout(() => stop.abort(new Error('Aptura E2E startup timed out')), 180_000);
-  // Global teardown is registered before setup so it can join setup and clean
-  // up even when Playwright is interrupted before setup has returned.
-  setupWork = startStack();
-  const { promise: cancelled, reject } = Promise.withResolvers<never>();
-  const onAbort = () => reject(stop.signal.reason);
-  stop.signal.addEventListener('abort', onAbort, { once: true });
-  try {
-    await Promise.race([setupWork, cancelled]);
-  } finally {
-    clearTimeout(deadline);
-    stop.signal.removeEventListener('abort', onAbort);
-  }
-}
-
-export async function stopStack() {
-  stop.abort(new Error('Aptura E2E setup interrupted'));
-  try {
-    await services.run();
-  } finally {
-    // An in-flight provisioning call may have created a resource. Wait until
-    // it has registered its cleanup before attempting to delete anything.
-    await setupWork?.catch(() => undefined);
-    await cleanup.run();
-  }
-  if (unexpectedExit) throw unexpectedExit;
+    ),
+  );
+  await Promise.all(
+    apps.flatMap((app) => [
+      probe(origin(app) + '/', 'text/html', signal),
+      probe(origin(app) + '/api/trpc/auth.me', 'application/json', signal),
+    ]),
+  );
 }

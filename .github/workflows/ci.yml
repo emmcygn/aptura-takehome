@@ -44,13 +44,22 @@ jobs:
       - name: Browser tests
         id: browser
         timeout-minutes: 12
-        run: pnpm test:e2e --retries=1
+        shell: bash
+        run: |
+          log="$(mktemp)"
+          status=0
+          pnpm test:e2e --retries=1 | tee "$log" || status=$?
+          if IFS= read -r artifact < <(sed -nE 's|^E2E artifact directory: (e2e/test-results/[0-9a-f]{32})$|\1|p' "$log"); then
+            echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+          fi
+          rm -f "$log"
+          exit "$status"
       - name: Upload browser failure artifacts
-        if: ${{ always() && steps.browser.outcome == 'failure' }}
+        if: ${{ always() && steps.browser.outcome == 'failure' && steps.browser.outputs.artifact != '' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: playwright-failures
-          path: e2e/test-results/
+          path: ${{ steps.browser.outputs.artifact }}
           if-no-files-found: ignore
           retention-days: 3
       - name: Show service logs

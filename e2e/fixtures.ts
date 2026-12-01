@@ -1,4 +1,4 @@
-import { expect, test as base, type Page } from '@playwright/test';
+import { expect, test as base, type Page, type Request } from '@playwright/test';
 import { SEED_EMAILS } from '../packages/db/src/seed.js';
 import { origin, seedPassword, type App } from './runtime.js';
 
@@ -42,7 +42,7 @@ export async function signOut(page: Page, accountName: string) {
 
 export interface BrowserHealth {
   allowResponse(app: App, path: `/${string}`, status: number): void;
-  allowAbort(app: App, path: `/${string}`, error: `net::ERR_${string}`): void;
+  allowAbort(request: Request, error: `net::ERR_${string}`): void;
   assertClean(): void;
 }
 
@@ -59,34 +59,44 @@ export const test = base.extend<{ health: BrowserHealth }>({
       const expectedResponses = new Set<string>(
         (['expert', 'ops'] as const).map((app) => `${origin(app)}/favicon.ico 404`),
       );
-      const expectedAborts = new Set<string>([
-        // Both apps cancel auth.me on visibility loss and pagehide.
-        ...(['expert', 'ops'] as const).map(
-          (app) => `${origin(app)}/api/trpc/auth.me net::ERR_ABORTED`,
-        ),
-      ]);
+      const expectedAborts = new WeakMap<Request, string>();
+      const permittedConsole = new Map<string, number>();
+      const networkConsole: string[] = [];
+      const pageIds = new WeakMap<Page, number>();
+      let nextPageId = 0;
+      const consoleKey = (page: Page, url: string, error: string) =>
+        `${pageIds.get(page)} ${url} ${error}`;
+
       const watch = (page: Page) => {
+        pageIds.set(page, ++nextPageId);
         page.on('pageerror', () => errors.push('Uncaught page exception'));
         page.on('console', (message) => {
           if (message.type() !== 'error') return;
-          const resource = resourceKey(message.location().url);
+          const url = message.location().url;
           const match =
             /^Failed to load resource: (?:the server responded with a status of (\d{3})\b|(net::ERR_[A-Z_]+)$)/.exec(
               message.text(),
             );
-          if (
-            (match?.[1] && expectedResponses.has(`${resource} ${match[1]}`)) ||
-            (match?.[2] && expectedAborts.has(`${resource} ${match[2]}`))
-          )
-            return;
-          errors.push('Unexpected browser console error');
+          if (match?.[1] && expectedResponses.has(`${resourceKey(url)} ${match[1]}`)) return;
+          if (match?.[2]) {
+            // Chromium may log the failure before Playwright emits requestfailed.
+            networkConsole.push(consoleKey(page, url, match[2]));
+          } else {
+            errors.push('Unexpected browser console error');
+          }
         });
       };
       context.on('page', watch);
       for (const page of context.pages()) watch(page);
+      context.on('requestfinished', (request) => expectedAborts.delete(request));
       context.on('requestfailed', (request) => {
         const error = request.failure()?.errorText;
-        if (!expectedAborts.has(`${resourceKey(request.url())} ${error}`)) {
+        const allowed = expectedAborts.get(request);
+        expectedAborts.delete(request);
+        if (error && error === allowed) {
+          const key = consoleKey(request.frame().page(), request.url(), error);
+          permittedConsole.set(key, (permittedConsole.get(key) ?? 0) + 1);
+        } else {
           errors.push(`Unexpected failed ${request.resourceType()} request`);
         }
       });
@@ -98,11 +108,22 @@ export const test = base.extend<{ health: BrowserHealth }>({
           );
         }
       });
-      const assertClean = () => expect(errors, 'Browser health').toEqual([]);
+      const assertClean = () => {
+        const allowance = new Map(permittedConsole);
+        const unexpected = networkConsole.filter((key) => {
+          const count = allowance.get(key) ?? 0;
+          allowance.set(key, count - 1);
+          return count <= 0;
+        });
+        expect(
+          [...errors, ...unexpected.map(() => 'Unexpected browser console error')],
+          'Browser health',
+        ).toEqual([]);
+      };
       await use({
         allowResponse: (app, path, status) =>
           expectedResponses.add(`${origin(app)}${path} ${status}`),
-        allowAbort: (app, path, error) => expectedAborts.add(`${origin(app)}${path} ${error}`),
+        allowAbort: (request, error) => expectedAborts.set(request, error),
         assertClean,
       });
       assertClean();
