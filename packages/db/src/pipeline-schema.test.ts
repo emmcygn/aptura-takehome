@@ -5,20 +5,25 @@ import { RATE_UNITS } from './enums.js';
 import { eraseExpertPersonalData } from './erasure.js';
 import {
   agreementAddenda,
+  applications,
   contracts,
   headcountChallenges,
   identityVerifications,
   offers,
+  offerSupersessions,
   projectAssignments,
   projectAssignmentTerms,
   projectConsents,
   projectInvitations,
   providerOperations,
+  stepWaivers,
 } from './schema/index.js';
 import {
   makeApplication,
+  makeApplicationStep,
   makeContractTemplate,
   makeJob,
+  makeJobStep,
   makeProject,
   makeUser,
   SQLSTATE,
@@ -73,7 +78,7 @@ const invite = (values: Partial<typeof projectInvitations.$inferInsert> = {}) =>
     })
     .returning();
 
-async function makeOffer() {
+async function makeOffer(values: Partial<typeof offers.$inferInsert> = {}) {
   const now = new Date();
   return only(
     await db
@@ -87,9 +92,17 @@ async function makeOffer() {
         respondedAt: now,
         expiresAt: soon(),
         createdBy: ops,
+        ...values,
       })
       .returning(),
   );
+}
+
+/** Another expert, with their own application to this project. */
+async function makeStranger() {
+  const id = (await makeUser(db, 'expert')).id;
+  const job = await makeJob(db, ops, project);
+  return { id, application: (await makeApplication(db, id, job.id)).id };
 }
 
 const consent = (values: Partial<typeof projectConsents.$inferInsert>) =>
@@ -266,18 +279,270 @@ describe('provider operations', () => {
   });
 });
 
+describe('links to other records', () => {
+  const changes = [
+    { rateMinor: 4551 },
+    { currency: 'EUR' },
+    { rateUnit: 'case' },
+    { hoursPerWeek: 10 },
+    { startsOn: '2027-01-04' },
+  ] as const;
+
+  const addendum = (values: Partial<typeof agreementAddenda.$inferInsert>) =>
+    db
+      .insert(agreementAddenda)
+      .values({ expertId: expert, termsText: 'Terms', acceptedAt: new Date(), ...values })
+      .returning();
+
+  it('only accepts consent to this expert’s own offer, for this project, once it is sent', async () => {
+    const stranger = await makeStranger();
+    const theirs = await makeOffer({ applicationId: stranger.application });
+    const otherProject = (await makeProject(db, ops)).id;
+    const mine = await makeOffer();
+    for (const values of [{ offerId: theirs.id }, { offerId: mine.id, projectId: otherProject }]) {
+      expect(await sqlStateOf(consent(values))).toBe(SQLSTATE.checkViolation);
+    }
+    await db.update(offers).set({ status: 'withdrawn' }).where(eq(offers.id, mine.id));
+    const draft = await makeOffer({ status: 'draft', sentAt: null, respondedAt: null });
+    expect(await sqlStateOf(consent({ offerId: draft.id }))).toBe(SQLSTATE.checkViolation);
+  });
+
+  it.each(changes)(
+    'rejects consent that differs from its offer or invitation by %o',
+    async (change) => {
+      const offer = await makeOffer();
+      const invitation = only(await invite());
+      expect(await sqlStateOf(consent({ offerId: offer.id, ...change }))).toBe(
+        SQLSTATE.checkViolation,
+      );
+      expect(await sqlStateOf(consent({ invitationId: invitation.id, ...change }))).toBe(
+        SQLSTATE.checkViolation,
+      );
+      expect(await consent({ invitationId: invitation.id })).toHaveLength(1);
+    },
+  );
+
+  it('only accepts agreement text for this expert’s own offer, consent and counters', async () => {
+    const stranger = await makeStranger();
+    const theirs = await makeOffer({ applicationId: stranger.application });
+    const offer = await makeOffer();
+    const saved = only(await consent({ offerId: offer.id }));
+    const project_ = {
+      offerId: offer.id,
+      projectId: project,
+      consentId: saved.id,
+      consentGeneration: 1,
+      requirementsRevision: 1,
+    };
+    for (const values of [
+      { offerId: theirs.id },
+      // A project offer always needs its project details.
+      { offerId: offer.id },
+      { ...project_, requirementsRevision: 2 },
+      { ...project_, consentGeneration: 2 },
+    ]) {
+      expect(await sqlStateOf(addendum(values))).toBe(SQLSTATE.checkViolation);
+    }
+    expect(await addendum(project_)).toHaveLength(1);
+  });
+
+  it('accepts text with no project once, for an offer accepted before consent was saved', async () => {
+    const old = await makeOffer();
+    expect(await addendum({ offerId: old.id })).toHaveLength(1);
+    expect(await sqlStateOf(addendum({ offerId: old.id }))).toBe(SQLSTATE.checkViolation);
+    await db.update(offers).set({ status: 'withdrawn' }).where(eq(offers.id, old.id));
+
+    const open = await makeOffer({ status: 'sent', respondedAt: null });
+    expect(await sqlStateOf(addendum({ offerId: open.id }))).toBe(SQLSTATE.checkViolation);
+  });
+
+  it('accepts agreement text with no consent for an offer with no project', async () => {
+    const offer = await makeOffer({ projectId: null });
+    expect(await addendum({ offerId: offer.id })).toHaveLength(1);
+    expect(await sqlStateOf(consent({ offerId: offer.id }))).toBe(SQLSTATE.checkViolation);
+  });
+
+  it('only replaces an offer with another sent offer on the same application', async () => {
+    const stranger = await makeStranger();
+    const old = await makeOffer({ status: 'withdrawn' });
+    const next = await makeOffer({ status: 'sent', respondedAt: null });
+    const theirs = await makeOffer({ applicationId: stranger.application });
+    const replace = (newOfferId: string) =>
+      db
+        .insert(offerSupersessions)
+        .values({ oldOfferId: old.id, newOfferId, createdBy: ops })
+        .returning();
+    expect(await sqlStateOf(replace(theirs.id))).toBe(SQLSTATE.checkViolation);
+    expect(await replace(next.id)).toHaveLength(1);
+  });
+
+  it('only links provider work to this expert’s own records, and keeps their owner', async () => {
+    const stranger = await makeStranger();
+    const { template, version } = await makeContractTemplate(db, ops);
+    const makeContract = async (expertId: string) =>
+      only(
+        await db
+          .insert(contracts)
+          .values({ expertId, templateId: template.id, templateVersionId: version.id })
+          .returning(),
+      ).id;
+    const makeCheck = async (expertId: string) =>
+      only(
+        await db
+          .insert(identityVerifications)
+          .values({ expertId, provider: 'fake', providerReference: crypto.randomUUID() })
+          .returning(),
+      ).id;
+    const work = (values: Partial<typeof providerOperations.$inferInsert>) =>
+      db
+        .insert(providerOperations)
+        .values({ expertId: expert, kind: 'identity', provider: 'fake', ...values })
+        .returning();
+    const open = { state: 'open', url: 'https://provider.example/check' } as const;
+
+    expect(
+      await sqlStateOf(work({ kind: 'contract', contractId: await makeContract(stranger.id) })),
+    ).toBe(SQLSTATE.checkViolation);
+    expect(
+      await sqlStateOf(work({ ...open, identityVerificationId: await makeCheck(stranger.id) })),
+    ).toBe(SQLSTATE.checkViolation);
+
+    const contractId = await makeContract(expert);
+    const identityVerificationId = await makeCheck(expert);
+    await work({ kind: 'contract', contractId });
+    await work({ ...open, identityVerificationId });
+    for (const move of [
+      () => db.update(contracts).set({ expertId: stranger.id }).where(eq(contracts.id, contractId)),
+      () =>
+        db
+          .update(identityVerifications)
+          .set({ expertId: stranger.id })
+          .where(eq(identityVerifications.id, identityVerificationId)),
+    ]) {
+      expect(await sqlStateOf(move().execute())).toBe(SQLSTATE.restrictViolation);
+    }
+  });
+
+  it.each(changes)(
+    'rejects assignment terms that differ from the consent by %o',
+    async (change) => {
+      const saved = only(await consent({ offerId: (await makeOffer()).id }));
+      const assignment = only(
+        await db
+          .insert(projectAssignments)
+          .values({ projectId: project, expertId: expert, assignedBy: ops })
+          .returning(),
+      );
+      const terms = { assignmentId: assignment.id, consentId: saved.id, ...pay };
+      expect(
+        await sqlStateOf(db.insert(projectAssignmentTerms).values({ ...terms, ...change })),
+      ).toBe(SQLSTATE.checkViolation);
+      expect(await db.insert(projectAssignmentTerms).values(terms).returning()).toHaveLength(1);
+    },
+  );
+
+  it('only accepts assignment terms for the same expert and project, and keeps both', async () => {
+    const stranger = await makeStranger();
+    const saved = only(await consent({ offerId: (await makeOffer()).id }));
+    const otherProject = (await makeProject(db, ops)).id;
+    const assign = async (projectId: string, expertId: string) =>
+      only(
+        await db
+          .insert(projectAssignments)
+          .values({ projectId, expertId, assignedBy: ops })
+          .returning(),
+      ).id;
+    const terms = (assignmentId: string) =>
+      db
+        .insert(projectAssignmentTerms)
+        .values({ assignmentId, consentId: saved.id, ...pay })
+        .returning();
+    expect(await sqlStateOf(terms(await assign(project, stranger.id)))).toBe(
+      SQLSTATE.checkViolation,
+    );
+    expect(await sqlStateOf(terms(await assign(otherProject, expert)))).toBe(
+      SQLSTATE.checkViolation,
+    );
+    const mine = await assign(project, expert);
+    expect(await terms(mine)).toHaveLength(1);
+    expect(
+      await sqlStateOf(
+        db
+          .update(projectAssignments)
+          .set({ projectId: otherProject })
+          .where(eq(projectAssignments.id, mine))
+          .execute(),
+      ),
+    ).toBe(SQLSTATE.restrictViolation);
+  });
+});
+
+describe('sent offers and finished invitations', () => {
+  it.each([
+    { rateMinor: 4551 },
+    { currency: 'EUR' },
+    { rateUnit: 'case' as const },
+    { hoursPerWeek: 10 },
+    { startsOn: '2027-01-04' },
+    { projectId: null },
+    { expiresAt: new Date('2030-01-01T00:00:00Z') },
+    { sentAt: new Date('2026-01-01T00:00:00Z') },
+    { status: 'draft' as const },
+  ])('cannot change a sent offer to %o', async (change) => {
+    const offer = await makeOffer({ status: 'sent', respondedAt: null });
+    expect(
+      await sqlStateOf(db.update(offers).set(change).where(eq(offers.id, offer.id)).execute()),
+    ).toBe(SQLSTATE.restrictViolation);
+  });
+
+  it('can still edit and send a draft, then answer, withdraw and clear the message', async () => {
+    const offer = await makeOffer({
+      status: 'draft',
+      sentAt: null,
+      respondedAt: null,
+      message: 'Hello',
+    });
+    for (const change of [
+      { rateMinor: 5000 },
+      { status: 'sent' as const, sentAt: new Date() },
+      { status: 'accepted' as const, respondedAt: new Date() },
+      { status: 'withdrawn' as const, message: null },
+    ]) {
+      await db.update(offers).set(change).where(eq(offers.id, offer.id));
+    }
+    const [saved] = await db.select().from(offers).where(eq(offers.id, offer.id));
+    expect(saved).toMatchObject({ rateMinor: 5000, status: 'withdrawn', message: null });
+  });
+
+  it('cannot reopen an invitation', async () => {
+    const invitation = only(await invite());
+    const update = (values: Partial<typeof projectInvitations.$inferInsert>) =>
+      db
+        .update(projectInvitations)
+        .set(values)
+        .where(eq(projectInvitations.id, invitation.id))
+        .execute();
+    await update({ status: 'declined', respondedAt: new Date() });
+    expect(await sqlStateOf(update({ status: 'pending', respondedAt: null }))).toBe(
+      SQLSTATE.restrictViolation,
+    );
+  });
+});
+
 describe('staffing records', () => {
   it('uses each consent for one assignment and freezes its terms', async () => {
     const saved = only(await consent({ offerId: (await makeOffer()).id }));
     const assignments = await db
       .insert(projectAssignments)
       .values([
-        { projectId: project, expertId: expert, assignedBy: ops },
         {
-          projectId: (await makeProject(db, ops)).id,
+          projectId: project,
           expertId: expert,
           assignedBy: ops,
+          status: 'completed',
+          endedAt: new Date(Date.now() + day),
         },
+        { projectId: project, expertId: expert, assignedBy: ops },
       ])
       .returning();
     const terms = (assignmentId: string) =>
@@ -329,8 +594,24 @@ it('refuses new personal text and provider work after erasure', async () => {
     .set({ message: null, status: 'withdrawn' })
     .where(eq(projectInvitations.id, pending.id));
   const offer = await makeOffer();
+  const saved = only(await consent({ offerId: offer.id }));
+  const assignment = only(
+    await db
+      .insert(projectAssignments)
+      .values({ projectId: project, expertId: expert, assignedBy: ops })
+      .returning(),
+  );
+  const { jobId } = only(
+    await db.select().from(applications).where(eq(applications.id, application)),
+  );
+  const jobStep = await makeJobStep(db, jobId, 1, 'cv');
+  const step = await makeApplicationStep(db, { id: application, jobId }, jobStep.id);
   await db.transaction((tx) => eraseExpertPersonalData(tx, expert, { actorUserId: ops }));
+  const reason = 'A private reason about this person';
+  const terms = { assignmentId: assignment.id, consentId: saved.id, ...pay };
   for (const write of [
+    () => db.insert(stepWaivers).values({ applicationStepId: step.id, reason, waivedBy: ops }),
+    () => db.insert(projectAssignmentTerms).values({ ...terms, overTargetReason: reason }),
     () => invite({ message: 'Please join us.' }),
     () =>
       db.insert(agreementAddenda).values({
@@ -348,4 +629,6 @@ it('refuses new personal text and provider work after erasure', async () => {
   ]) {
     expect(await sqlStateOf(write())).toBe(SQLSTATE.restrictViolation);
   }
+  // History without a private reason can still be saved.
+  expect(await db.insert(projectAssignmentTerms).values(terms).returning()).toHaveLength(1);
 });

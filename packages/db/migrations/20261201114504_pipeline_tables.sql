@@ -347,6 +347,25 @@ WHEN (
   IS DISTINCT FROM
   (NEW.id, NEW.project_id, NEW.expert_id, NEW.rate_minor, NEW.currency, NEW.rate_unit,
    NEW.hours_per_week, NEW.starts_on, NEW.expires_at)
+  OR (OLD.status <> 'pending' AND NEW.status <> OLD.status)
+)
+EXECUTE FUNCTION public.freeze_agreed_terms();
+--> statement-breakpoint
+-- An offer can be edited until it is sent. Its status, response time and
+-- message can change after that, but it never goes back to being a draft.
+CREATE TRIGGER offers_freeze_sent_terms
+BEFORE UPDATE ON public.offers
+FOR EACH ROW
+WHEN (
+  OLD.status <> 'draft'
+  AND (
+    (OLD.id, OLD.application_id, OLD.project_id, OLD.rate_minor, OLD.currency, OLD.rate_unit,
+     OLD.hours_per_week, OLD.starts_on, OLD.sent_at, OLD.expires_at)
+    IS DISTINCT FROM
+    (NEW.id, NEW.application_id, NEW.project_id, NEW.rate_minor, NEW.currency, NEW.rate_unit,
+     NEW.hours_per_week, NEW.starts_on, NEW.sent_at, NEW.expires_at)
+    OR NEW.status = 'draft'
+  )
 )
 EXECUTE FUNCTION public.freeze_agreed_terms();
 --> statement-breakpoint
@@ -384,3 +403,274 @@ WHEN (
       AND NEW.over_target_reason IS DISTINCT FROM OLD.over_target_reason)
 )
 EXECUTE FUNCTION public.freeze_agreed_terms();
+--> statement-breakpoint
+
+-- Private reasons have no expert_id column, so find the person through the
+-- step's application or the assignment. The lock works as it does in
+-- refuse_personal_data_after_erasure. Callers still lock the user first.
+CREATE FUNCTION public.refuse_private_reason_after_erasure() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  person uuid;
+  erased_at timestamptz;
+BEGIN
+  IF TG_TABLE_NAME = 'step_waivers' THEN
+    SELECT a.expert_id INTO person
+    FROM public.application_steps s
+    JOIN public.applications a ON a.id = s.application_id
+    WHERE s.id = NEW.application_step_id;
+  ELSE
+    SELECT expert_id INTO person
+    FROM public.project_assignments WHERE id = NEW.assignment_id;
+  END IF;
+  IF person IS NULL THEN
+    RETURN NEW; -- the foreign key reports the missing record
+  END IF;
+  SELECT anonymized_at INTO erased_at FROM public.users WHERE id = person FOR KEY SHARE;
+  IF erased_at IS NOT NULL THEN
+    RAISE EXCEPTION 'the personal data of expert % has been erased', person
+      USING ERRCODE = 'restrict_violation',
+            CONSTRAINT = 'expert_personal_data_erased',
+            TABLE = TG_TABLE_NAME,
+            HINT = 'Drop this write. Retrying cannot succeed.';
+  END IF;
+  RETURN NEW;
+END
+$$;
+--> statement-breakpoint
+CREATE TRIGGER step_waivers_refuse_after_erasure
+BEFORE INSERT OR UPDATE OF application_step_id, reason ON public.step_waivers
+FOR EACH ROW
+WHEN (NEW.reason IS NOT NULL)
+EXECUTE FUNCTION public.refuse_private_reason_after_erasure();
+--> statement-breakpoint
+CREATE TRIGGER project_assignment_terms_refuse_after_erasure
+BEFORE INSERT OR UPDATE OF assignment_id, over_target_reason ON public.project_assignment_terms
+FOR EACH ROW
+WHEN (NEW.over_target_reason IS NOT NULL)
+EXECUTE FUNCTION public.refuse_private_reason_after_erasure();
+--> statement-breakpoint
+
+-- Linked records must be about the same person, project and application, and
+-- copied terms must match their source exactly. Foreign keys cannot check all
+-- of this: an offer only names its expert through its application.
+--
+-- Each parent is locked FOR SHARE until the transaction ends, so its owner
+-- cannot change in the meantime (a plain foreign key would allow that). These
+-- triggers are named to run after the erasure guards, which lock the user, and
+-- they follow the lock order in docs/data-model.md. A missing parent is left
+-- for its foreign key to report.
+CREATE FUNCTION public.verify_pipeline_links() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  linked_application uuid;
+  owner uuid;
+  source record;
+  other record;
+  problem text;
+BEGIN
+  IF TG_TABLE_NAME IN ('project_consents', 'agreement_addenda') THEN
+    IF NEW.offer_id IS NOT NULL THEN
+      SELECT application_id INTO linked_application FROM public.offers WHERE id = NEW.offer_id;
+      IF NOT FOUND THEN
+        RETURN NEW;
+      END IF;
+      SELECT expert_id INTO owner
+      FROM public.applications WHERE id = linked_application FOR SHARE;
+      SELECT * INTO source FROM public.offers WHERE id = NEW.offer_id FOR SHARE;
+      IF source.application_id IS DISTINCT FROM linked_application THEN
+        RAISE EXCEPTION 'the offer moved while it was being checked'
+          USING ERRCODE = 'serialization_failure';
+      END IF;
+      IF owner IS DISTINCT FROM NEW.expert_id OR source.status = 'draft' THEN
+        problem := 'is not for this expert''s sent offer and project';
+      ELSIF source.project_id IS DISTINCT FROM NEW.project_id THEN
+        -- Text with no project is also allowed for an offer accepted before
+        -- consent was saved. Nothing records which tests that expert saw. The
+        -- checks run only for a project offer, and stop once there is consent.
+        IF TG_TABLE_NAME = 'project_consents'
+           OR NEW.project_id IS NOT NULL
+           OR source.status <> 'accepted'
+           OR EXISTS (SELECT 1 FROM public.project_consents WHERE offer_id = NEW.offer_id)
+           OR EXISTS (SELECT 1 FROM public.agreement_addenda WHERE offer_id = NEW.offer_id)
+        THEN
+          problem := 'is not for this expert''s sent offer and project';
+        END IF;
+      END IF;
+    ELSIF NEW.invitation_id IS NOT NULL THEN
+      -- The composite foreign key checks the expert and project.
+      SELECT * INTO source
+      FROM public.project_invitations WHERE id = NEW.invitation_id FOR SHARE;
+      IF NOT FOUND THEN
+        RETURN NEW;
+      END IF;
+    ELSE
+      RETURN NEW; -- the source check reports this
+    END IF;
+
+    IF TG_TABLE_NAME = 'project_consents' THEN
+      IF (NEW.rate_minor, NEW.currency, NEW.rate_unit, NEW.hours_per_week, NEW.starts_on)
+         IS DISTINCT FROM
+         (source.rate_minor, source.currency, source.rate_unit, source.hours_per_week,
+          source.starts_on)
+      THEN
+        problem := coalesce(problem, 'does not have the terms that were sent');
+      END IF;
+    ELSIF NEW.consent_id IS NOT NULL THEN
+      SELECT * INTO other FROM public.project_consents WHERE id = NEW.consent_id FOR SHARE;
+      IF FOUND AND (
+        (NEW.offer_id, NEW.invitation_id, NEW.consent_generation, NEW.requirements_revision)
+        IS DISTINCT FROM
+        (other.offer_id, other.invitation_id, other.consent_generation,
+         other.requirements_revision)
+      ) THEN
+        problem := coalesce(problem, 'does not match its consent');
+      END IF;
+    END IF;
+
+  ELSIF TG_TABLE_NAME = 'offer_supersessions' THEN
+    PERFORM 1 FROM public.offers
+    WHERE id IN (NEW.old_offer_id, NEW.new_offer_id) ORDER BY id FOR SHARE;
+    SELECT application_id, project_id, status INTO source
+    FROM public.offers WHERE id = NEW.old_offer_id;
+    SELECT application_id, project_id, status INTO other
+    FROM public.offers WHERE id = NEW.new_offer_id;
+    IF (source.application_id, source.project_id)
+       IS DISTINCT FROM (other.application_id, other.project_id)
+       OR source.status = 'draft' OR other.status = 'draft'
+    THEN
+      problem := 'must link two sent offers on one application';
+    END IF;
+
+  ELSIF TG_TABLE_NAME = 'provider_operations' THEN
+    IF NEW.contract_id IS NOT NULL THEN
+      SELECT expert_id INTO owner FROM public.contracts WHERE id = NEW.contract_id FOR SHARE;
+      IF FOUND AND owner <> NEW.expert_id THEN
+        problem := 'must use this expert''s contract';
+      END IF;
+    END IF;
+    IF NEW.identity_verification_id IS NOT NULL THEN
+      SELECT expert_id INTO owner
+      FROM public.identity_verifications WHERE id = NEW.identity_verification_id FOR SHARE;
+      IF FOUND AND owner <> NEW.expert_id THEN
+        problem := coalesce(problem, 'must use this expert''s identity check');
+      END IF;
+    END IF;
+
+  ELSIF TG_TABLE_NAME = 'project_assignment_terms' THEN
+    SELECT * INTO source FROM public.project_consents WHERE id = NEW.consent_id FOR SHARE;
+    IF NOT FOUND THEN
+      RETURN NEW;
+    END IF;
+    SELECT expert_id, project_id INTO other
+    FROM public.project_assignments WHERE id = NEW.assignment_id FOR SHARE;
+    IF NOT FOUND THEN
+      RETURN NEW;
+    END IF;
+    IF (source.expert_id, source.project_id) IS DISTINCT FROM (other.expert_id, other.project_id)
+    THEN
+      problem := 'must use consent from the same expert and project';
+    ELSIF (NEW.rate_minor, NEW.currency, NEW.rate_unit, NEW.hours_per_week, NEW.starts_on)
+          IS DISTINCT FROM
+          (source.rate_minor, source.currency, source.rate_unit, source.hours_per_week,
+           source.starts_on)
+    THEN
+      problem := 'must have the terms the expert agreed to';
+    END IF;
+  END IF;
+
+  IF problem IS NOT NULL THEN
+    RAISE EXCEPTION '% %', TG_TABLE_NAME, problem
+      USING ERRCODE = 'check_violation',
+            CONSTRAINT = 'pipeline_links_match',
+            TABLE = TG_TABLE_NAME;
+  END IF;
+  RETURN NEW;
+END
+$$;
+--> statement-breakpoint
+CREATE TRIGGER project_consents_verify_links
+BEFORE INSERT ON public.project_consents
+FOR EACH ROW EXECUTE FUNCTION public.verify_pipeline_links();
+--> statement-breakpoint
+CREATE TRIGGER agreement_addenda_verify_links
+BEFORE INSERT ON public.agreement_addenda
+FOR EACH ROW EXECUTE FUNCTION public.verify_pipeline_links();
+--> statement-breakpoint
+CREATE TRIGGER offer_supersessions_verify_links
+BEFORE INSERT OR UPDATE ON public.offer_supersessions
+FOR EACH ROW EXECUTE FUNCTION public.verify_pipeline_links();
+--> statement-breakpoint
+CREATE TRIGGER provider_operations_verify_links
+BEFORE INSERT OR UPDATE OF expert_id, contract_id, identity_verification_id
+ON public.provider_operations
+FOR EACH ROW EXECUTE FUNCTION public.verify_pipeline_links();
+--> statement-breakpoint
+CREATE TRIGGER project_assignment_terms_verify_links
+BEFORE INSERT ON public.project_assignment_terms
+FOR EACH ROW EXECUTE FUNCTION public.verify_pipeline_links();
+--> statement-breakpoint
+
+-- The other half of the same rule: a linked record cannot move to another
+-- person or project. The update waits for any link that is being saved, and
+-- then sees it.
+CREATE FUNCTION public.keep_linked_owner() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  linked boolean;
+BEGIN
+  CASE TG_TABLE_NAME
+    WHEN 'contracts' THEN
+      linked := EXISTS (SELECT 1 FROM public.provider_operations WHERE contract_id = OLD.id);
+    WHEN 'identity_verifications' THEN
+      linked := EXISTS (
+        SELECT 1 FROM public.provider_operations WHERE identity_verification_id = OLD.id
+      );
+    WHEN 'project_assignments' THEN
+      linked := EXISTS (
+        SELECT 1 FROM public.project_assignment_terms WHERE assignment_id = OLD.id
+      );
+    ELSE
+      linked := EXISTS (
+        SELECT 1 FROM public.offers o
+        WHERE o.application_id = OLD.id
+          AND (EXISTS (SELECT 1 FROM public.project_consents c WHERE c.offer_id = o.id)
+            OR EXISTS (SELECT 1 FROM public.agreement_addenda d WHERE d.offer_id = o.id))
+      );
+  END CASE;
+  IF linked THEN
+    RAISE EXCEPTION '% % has linked agreements or provider work', TG_TABLE_NAME, OLD.id
+      USING ERRCODE = 'restrict_violation',
+            CONSTRAINT = 'pipeline_linked_owner_frozen',
+            TABLE = TG_TABLE_NAME;
+  END IF;
+  RETURN NEW;
+END
+$$;
+--> statement-breakpoint
+CREATE TRIGGER applications_keep_linked_owner
+BEFORE UPDATE OF expert_id ON public.applications
+FOR EACH ROW WHEN (NEW.expert_id <> OLD.expert_id)
+EXECUTE FUNCTION public.keep_linked_owner();
+--> statement-breakpoint
+CREATE TRIGGER contracts_keep_linked_owner
+BEFORE UPDATE OF expert_id ON public.contracts
+FOR EACH ROW WHEN (NEW.expert_id <> OLD.expert_id)
+EXECUTE FUNCTION public.keep_linked_owner();
+--> statement-breakpoint
+CREATE TRIGGER identity_verifications_keep_linked_owner
+BEFORE UPDATE OF expert_id ON public.identity_verifications
+FOR EACH ROW WHEN (NEW.expert_id <> OLD.expert_id)
+EXECUTE FUNCTION public.keep_linked_owner();
+--> statement-breakpoint
+CREATE TRIGGER project_assignments_keep_linked_owner
+BEFORE UPDATE OF expert_id, project_id ON public.project_assignments
+FOR EACH ROW
+WHEN ((NEW.expert_id, NEW.project_id) IS DISTINCT FROM (OLD.expert_id, OLD.project_id))
+EXECUTE FUNCTION public.keep_linked_owner();
