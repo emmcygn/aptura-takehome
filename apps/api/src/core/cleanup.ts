@@ -39,6 +39,7 @@ const RULES: readonly { table: string; where: SQL }[] = [
     // Keep promoted keys discoverable for erasure and signed evidence.
     table: 'fake_provider_states',
     where: sql`old.created_at < now() - interval '90 days' AND NOT old.value ? 'signedPdfKey'
+      AND NOT EXISTS (SELECT 1 FROM fake_pdf_artifacts a WHERE a.envelope_ref = old.ref)
       AND NOT EXISTS (SELECT 1 FROM contracts c WHERE c.esign_provider = 'fake' AND c.esign_reference = old.ref)
       AND NOT EXISTS (SELECT 1 FROM identity_verifications v WHERE v.provider = 'fake' AND v.provider_reference = old.ref)`,
   },
@@ -102,7 +103,8 @@ export async function cleanUpFakePdfs(
       LIMIT 8 FOR UPDATE OF artifact SKIP LOCKED
     )
     UPDATE fake_pdf_artifacts AS artifact
-    SET envelope_ref = NULL, can_promote = false,
+    SET cleanup_ref = coalesce(artifact.cleanup_ref, artifact.envelope_ref),
+        envelope_ref = NULL, can_promote = false,
         next_cleanup_at = now() + interval '5 minutes'
     FROM due WHERE artifact.storage_key = due.storage_key
     RETURNING artifact.storage_key, artifact.retry_delete, artifact.next_cleanup_at::text AS lease_until

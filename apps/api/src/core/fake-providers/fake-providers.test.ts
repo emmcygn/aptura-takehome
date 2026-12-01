@@ -5,6 +5,8 @@ import {
   contractTemplateVersions,
   eraseExpertPersonalData,
   fakePdfArtifacts,
+  fakeOperations,
+  files,
   fakeProviderStates,
   identityVerifications,
   rateLimits,
@@ -81,7 +83,11 @@ async function makeContract(expertId: string): Promise<string> {
 }
 
 async function startIdentity(expertId: string, on: TestApp = target): Promise<string> {
-  const session = await on.deps.ports.identity.createSession({ expertId, returnUrl: RETURN_URL });
+  const session = await on.deps.ports.identity.createSession({
+    operationId: newId(),
+    expertId,
+    returnUrl: RETURN_URL,
+  });
   await database.db.insert(identityVerifications).values({
     expertId,
     provider: 'fake',
@@ -93,6 +99,7 @@ async function startIdentity(expertId: string, on: TestApp = target): Promise<st
 async function startContract(expertId: string, on: TestApp = target): Promise<string> {
   const contractId = await makeContract(expertId);
   const envelope = await on.deps.ports.esign.createEnvelope({
+    operationId: newId(),
     contractId,
     html: '<p>Terms</p>',
     signer: SIGNER,
@@ -118,14 +125,20 @@ const calls = (browser: TestBrowser, refs: { identity: string; esign: string }) 
       () => browser.query('expert', `${identity}.get`, { ref: refs.identity }),
       () =>
         browser.mutate('expert', `${identity}.resolve`, {
+          answerId: newId(),
           ref: refs.identity,
           outcome: 'approved',
         }),
     ],
     esign: [
       () => browser.query('expert', `${esign}.get`, { ref: refs.esign }),
-      () => browser.mutate('expert', `${esign}.sign`, { ref: refs.esign, signature: SIGNER.name }),
-      () => browser.mutate('expert', `${esign}.decline`, { ref: refs.esign }),
+      () =>
+        browser.mutate('expert', `${esign}.sign`, {
+          answerId: newId(),
+          ref: refs.esign,
+          signature: SIGNER.name,
+        }),
+      () => browser.mutate('expert', `${esign}.decline`, { answerId: newId(), ref: refs.esign }),
     ],
   };
 };
@@ -141,7 +154,11 @@ describe('fake identity page', () => {
     const expert = await signedIn('expert');
     const ref = await startIdentity(expert.id);
     const resolve = (outcome: string) =>
-      expert.browser.mutate('expert', 'fakeProviders.identity.resolve', { ref, outcome });
+      expert.browser.mutate('expert', 'fakeProviders.identity.resolve', {
+        answerId: newId(),
+        ref,
+        outcome,
+      });
 
     const before = await expert.browser.query('expert', 'fakeProviders.identity.get', { ref });
     const first = await resolve('rejected');
@@ -178,7 +195,11 @@ describe('fake signing page', () => {
     const expert = await signedIn('expert');
     const ref = await startContract(expert.id);
     const sign = (signature: string) =>
-      expert.browser.mutate('expert', 'fakeProviders.esign.sign', { ref, signature });
+      expert.browser.mutate('expert', 'fakeProviders.esign.sign', {
+        answerId: newId(),
+        ref,
+        signature,
+      });
 
     const shown = await expert.browser.query('expert', 'fakeProviders.esign.get', { ref });
     const wrong = await sign('Someone Else');
@@ -201,8 +222,12 @@ describe('fake signing page', () => {
   it('can be declined, and then no longer signed', async () => {
     const expert = await signedIn('expert');
     const ref = await startContract(expert.id);
-    const declined = await expert.browser.mutate('expert', 'fakeProviders.esign.decline', { ref });
+    const declined = await expert.browser.mutate('expert', 'fakeProviders.esign.decline', {
+      answerId: newId(),
+      ref,
+    });
     const signed = await expert.browser.mutate('expert', 'fakeProviders.esign.sign', {
+      answerId: newId(),
       ref,
       signature: SIGNER.name,
     });
@@ -285,8 +310,10 @@ describe('PgFakeStateStore', () => {
   it('refuses state without an owner, such as an envelope for an unsaved contract', async () => {
     const store = new PgFakeStateStore(database.db);
 
-    await expect(store.set('ref-1', { contractId: newId() })).rejects.toThrow(/needs an owner/);
-    await expect(store.set('ref-2', { anything: true })).rejects.toThrow(/needs an owner/);
+    await expect(
+      store.create(`fake-env-${newId()}`, { contractId: newId(), status: 'sent' }),
+    ).resolves.toBeUndefined();
+    await expect(store.create(`fake-idv-${newId()}`, { anything: true })).resolves.toBeUndefined();
   });
 
   it('only replaces exactly what was read, whatever the key order', async () => {
@@ -294,7 +321,7 @@ describe('PgFakeStateStore', () => {
     const expert = await insertUser(database.db, 'expert');
     const ref = `fake-idv-${newId()}`;
     const value = { expertId: expert.id, result: { status: 'pending' } };
-    await store.set(ref, value);
+    expect(await store.create(ref, value)).toEqual(value);
     await database.db.insert(identityVerifications).values({
       expertId: expert.id,
       provider: 'fake',
@@ -340,6 +367,7 @@ it.each(['expired', 'cancelled', 'elapsed'] as const)(
       .where(eq(identityVerifications.providerReference, ref));
 
     const result = await owner.browser.mutate('expert', 'fakeProviders.identity.resolve', {
+      answerId: newId(),
       ref,
       outcome: 'approved',
     });
@@ -357,6 +385,7 @@ it('refuses a void contract and leaves its envelope unanswered', async () => {
     .set({ status: 'voided', voidedAt: new Date() })
     .where(eq(contracts.esignReference, ref));
   const result = await owner.browser.mutate('expert', 'fakeProviders.esign.sign', {
+    answerId: newId(),
     ref,
     signature: SIGNER.name,
   });
@@ -384,7 +413,11 @@ it.each(['void', 'signature'] as const)(
         db,
         owner.browser,
         (browser) =>
-          browser.mutate('expert', 'fakeProviders.esign.sign', { ref, signature: SIGNER.name }),
+          browser.mutate('expert', 'fakeProviders.esign.sign', {
+            answerId: newId(),
+            ref,
+            signature: SIGNER.name,
+          }),
         { blob },
       );
     const put = blob.put.bind(blob);
@@ -499,6 +532,7 @@ it('preserves an aged PDF reservation through cleanup so erasure can collect it 
     await Promise.all(collected.map((key) => target.deps.ports.blob.delete(key)));
   });
   const result = await owner.browser.mutate('expert', 'fakeProviders.esign.sign', {
+    answerId: newId(),
     ref,
     signature: SIGNER.name,
   });
@@ -537,6 +571,7 @@ it('deletes a PDF that lands after successful erasure deletion and retries faile
     throw new Error('upload reply lost');
   });
   const signing = owner.browser.mutate('expert', 'fakeProviders.esign.sign', {
+    answerId: newId(),
     ref,
     signature: SIGNER.name,
   });
@@ -607,6 +642,7 @@ it('reclaims a crashed signer’s expired reservations without forgetting its ke
   await database.db.execute(age);
   expect(
     await owner.browser.mutate('expert', 'fakeProviders.esign.sign', {
+      answerId: newId(),
       ref,
       signature: SIGNER.name,
     }),
@@ -627,6 +663,7 @@ it.each([
   const { db } = database;
   const owner = await insertUser(db, 'expert');
   const contractId = await makeContract(owner.id);
+  const operationId = newId();
   await raceErasure(
     database,
     when,
@@ -635,8 +672,9 @@ it.each([
       const { identity, esign } = adapters(db);
       const created =
         kind === 'identity'
-          ? identity.createSession({ expertId: owner.id, returnUrl: RETURN_URL })
+          ? identity.createSession({ operationId, expertId: owner.id, returnUrl: RETURN_URL })
           : esign.createEnvelope({
+              operationId,
               contractId,
               html: '<p>Terms</p>',
               signer: SIGNER,
@@ -665,6 +703,24 @@ it.each([
   expect(
     await db.select().from(fakeProviderStates).where(eq(fakeProviderStates.expertId, owner.id)),
   ).toEqual([]);
+  const ref = `fake-${kind === 'identity' ? 'idv' : 'env'}-${operationId}`;
+  expect(await db.select().from(fakeOperations).where(eq(fakeOperations.ref, ref))).toEqual([
+    { ref },
+  ]);
+  const other = await insertUser(db, 'expert');
+  const otherContractId = await makeContract(other.id);
+  const { identity, esign } = adapters(db);
+  await expect(
+    kind === 'identity'
+      ? identity.createSession({ operationId, expertId: other.id, returnUrl: RETURN_URL })
+      : esign.createEnvelope({
+          operationId,
+          contractId: otherContractId,
+          html: '<p>Other</p>',
+          signer: SIGNER,
+          returnUrl: RETURN_URL,
+        }),
+  ).rejects.toMatchObject({ name: 'FakeStateUnavailable' });
   await expect(
     db.insert(fakeProviderStates).values({
       ref: `fake-idv-raw-after-erasure-${owner.id}`,
@@ -784,4 +840,384 @@ it('makes erasure wait for a pending fake PDF reservation and keeps its cleanup 
     .from(fakePdfArtifacts)
     .where(eq(fakePdfArtifacts.storageKey, key));
   expect(reservation).toMatchObject({ envelopeRef: null, canPromote: false, retryDelete: true });
+});
+
+it('returns only the owner’s identity status and replays a changed answer under the same ID', async () => {
+  const owner = await signedIn('expert');
+  const other = await signedIn('expert');
+  const ref = await startIdentity(owner.id);
+  const status = (browser: TestBrowser, session = ref) =>
+    browser.query('expert', 'fakeProviders.identity.status', { ref: session });
+  const answerId = newId();
+  const answer = (outcome: 'approved' | 'rejected') =>
+    owner.browser.mutate('expert', 'fakeProviders.identity.resolve', { ref, answerId, outcome });
+  expect((await status(owner.browser)).data).toEqual({ status: 'pending', returnUrl: RETURN_URL });
+  expect((await status(other.browser)).error?.data.reason).toBe('not_found');
+  const first = await answer('approved');
+  expect(first.data).toEqual({ status: 'approved', returnUrl: RETURN_URL });
+  expect((await answer('rejected')).data).toEqual(first.data);
+  expect((await status(owner.browser)).data).toEqual(first.data);
+  const expired = await startIdentity(other.id);
+  await database.db
+    .update(identityVerifications)
+    .set({ expiresAt: new Date(Date.now() - 60_000) })
+    .where(eq(identityVerifications.providerReference, expired));
+  const unavailable = await status(other.browser, expired);
+  const missing = await status(other.browser, 'missing');
+  expect(unavailable.status).toBe(404);
+  expect(unavailable.error?.data.reason).toBe(missing.error?.data.reason);
+});
+
+it('replays a saved decline from sign with the same ID and exposes no PDF key in status', async () => {
+  const owner = await signedIn('expert');
+  const other = await signedIn('expert');
+  const ref = await startContract(owner.id);
+  const answerId = newId();
+  const status = (browser: TestBrowser) =>
+    browser.query('expert', 'fakeProviders.esign.status', { ref });
+  expect((await status(owner.browser)).data).toEqual({ status: 'sent', returnUrl: RETURN_URL });
+  expect((await status(other.browser)).error?.data.reason).toBe('not_found');
+  const declined = await owner.browser.mutate('expert', 'fakeProviders.esign.decline', {
+    ref,
+    answerId,
+  });
+  const replay = await owner.browser.mutate('expert', 'fakeProviders.esign.sign', {
+    ref,
+    answerId,
+    signature: 'A different name',
+  });
+  expect(declined.data).toEqual({ status: 'declined', returnUrl: RETURN_URL });
+  expect(replay.data).toEqual(declined.data);
+  expect((await status(owner.browser)).data).toEqual(declined.data);
+});
+
+it.each(['identity', 'esign'] as const)(
+  'serializes concurrent %s creates on the expert',
+  async (kind) => {
+    const owner = await insertUser(database.db, 'expert');
+    const contractId = await makeContract(owner.id);
+    const operationId = newId();
+    const create = async (db: Db) =>
+      kind === 'identity'
+        ? adapters(db).identity.createSession({
+            operationId,
+            expertId: owner.id,
+            returnUrl: RETURN_URL,
+          })
+        : adapters(db).esign.createEnvelope({
+            operationId,
+            contractId,
+            html: '<p>Terms</p>',
+            signer: SIGNER,
+            returnUrl: RETURN_URL,
+          });
+    const [first, second] = await lockRace(database, {
+      first: create,
+      pauseAfter: userForUpdate,
+      userId: owner.id,
+      second: create,
+      waitsOn: userForUpdate,
+    });
+    expect(second).toEqual(first);
+  },
+);
+
+it.each([
+  ['identity', 'create'],
+  ['identity', 'cleanup'],
+  ['esign', 'create'],
+  ['esign', 'cleanup'],
+] as const)('fences %s operations when %s wins', async (kind, first) => {
+  const owner = await insertUser(database.db, 'expert');
+  const contractId = await makeContract(owner.id);
+  const operationId = newId();
+  const create = async (db: Db) =>
+    kind === 'identity'
+      ? adapters(db).identity.createSession({
+          operationId,
+          expertId: owner.id,
+          returnUrl: RETURN_URL,
+        })
+      : adapters(db).esign.createEnvelope({
+          operationId,
+          contractId,
+          html: '<p>Terms</p>',
+          signer: SIGNER,
+          returnUrl: RETURN_URL,
+        });
+  const close = (db: Db) =>
+    kind === 'identity'
+      ? adapters(db).identity.cleanup(operationId)
+      : adapters(db).esign.cleanup(operationId, { retainPdfKey: null });
+  const closed = (db: Db) =>
+    expect(create(db)).rejects.toMatchObject({ name: 'FakeStateUnavailable' });
+  const waitsOn = /insert into "fake_operations"/i;
+  if (first === 'create') {
+    await lockRace(database, { first: create, second: close, waitsOn });
+  } else {
+    await lockRace(database, { first: close, second: closed, waitsOn });
+  }
+  await close(database.db);
+  await closed(database.db);
+});
+
+it.each(['approved', 'rejected'] as const)(
+  'keeps %s when that identity answer acquires the lock first',
+  async (status) => {
+    const owner = await insertUser(database.db, 'expert');
+    const ref = await startIdentity(owner.id);
+    const [first, second] = await lockRace(database, {
+      first: (db) => adapters(db).identity.resolve(ref, { status }, newId()),
+      pauseAfter: userForUpdate,
+      userId: owner.id,
+      second: (db) =>
+        adapters(db).identity.resolve(
+          ref,
+          {
+            status: status === 'approved' ? 'rejected' : 'approved',
+          },
+          newId(),
+        ),
+      waitsOn: userForUpdate,
+    });
+    expect(first.result.status).toBe(status);
+    expect(second.result).toEqual(first.result);
+  },
+);
+
+it.each(['answer', 'cleanup'] as const)(
+  'fences an existing identity link when %s locks first',
+  async (first) => {
+    const owner = await insertUser(database.db, 'expert');
+    const ref = await startIdentity(owner.id);
+    const operationId = ref.slice('fake-idv-'.length);
+    const close = (db: Db) => adapters(db).identity.cleanup(operationId);
+    const answer = (db: Db) => adapters(db).identity.resolve(ref, { status: 'approved' }, newId());
+    const locks = { pauseAfter: userForUpdate, userId: owner.id, waitsOn: userForUpdate };
+    if (first === 'answer') {
+      const [saved] = await lockRace(database, { ...locks, first: answer, second: close });
+      expect(saved.result.status).toBe('approved');
+    } else {
+      await lockRace(database, {
+        ...locks,
+        first: close,
+        second: (db) => expect(answer(db)).rejects.toMatchObject({ name: 'FakeStateUnavailable' }),
+      });
+    }
+    expect(await adapters(database.db).identity.getSession(ref)).toBeUndefined();
+  },
+);
+
+it.each(['signed', 'declined'] as const)(
+  'keeps %s when that e-sign answer acquires the lock first',
+  async (outcome) => {
+    const owner = await insertUser(database.db, 'expert');
+    const ref = await startContract(owner.id);
+    const [first, second] = await lockRace(database, {
+      first: (db) => adapters(db).esign.resolve(ref, outcome, newId()),
+      pauseAfter: userForUpdate,
+      userId: owner.id,
+      skipMatches: outcome === 'signed' ? 1 : 0,
+      second: (db) =>
+        adapters(db).esign.resolve(ref, outcome === 'signed' ? 'declined' : 'signed', newId()),
+      waitsOn: userForUpdate,
+    });
+    expect(first.status).toBe(outcome);
+    expect(second).toEqual(first);
+  },
+);
+
+it.each(['upload', 'cleanup'] as const)(
+  'removes an unfiled PDF when %s finishes first',
+  async (order) => {
+    const owner = await insertUser(database.db, 'expert');
+    const ref = await startContract(owner.id);
+    const operationId = ref.slice('fake-env-'.length);
+    const blob = target.deps.ports.blob;
+    const put = blob.put.bind(blob);
+    const uploadEntered = latch();
+    const close = (db: Db) => adapters(db).esign.cleanup(operationId, { retainPdfKey: null });
+    let key = '';
+    const upload = vi.spyOn(blob, 'put');
+    try {
+      if (order === 'upload') {
+        const [saved] = await lockRace(database, {
+          first: (db) => adapters(db).esign.resolve(ref, 'signed', newId()),
+          pauseAfter: userForUpdate,
+          userId: owner.id,
+          skipMatches: 1,
+          second: close,
+          waitsOn: userForUpdate,
+        });
+        key = saved.signedPdfKey ?? '';
+        expect(saved.status).toBe('signed');
+      } else {
+        await lockRace(database, {
+          first: async (db) => {
+            await uploadEntered.promise;
+            await close(db);
+          },
+          pauseAfter: userForUpdate,
+          userId: owner.id,
+          second: async (db, firstPaused) => {
+            upload.mockImplementationOnce(async (objectKey, bytes, type) => {
+              key = objectKey;
+              uploadEntered.resolve();
+              await firstPaused;
+              await put(objectKey, bytes, type);
+            });
+            try {
+              await expect(
+                adapters(db).esign.resolve(ref, 'signed', newId()),
+              ).rejects.toMatchObject({
+                name: 'FakeStateUnavailable',
+              });
+            } finally {
+              uploadEntered.resolve();
+            }
+          },
+          startSecondEarly: true,
+          waitsOn: userForUpdate,
+        });
+      }
+    } finally {
+      upload.mockRestore();
+    }
+    expect(key).not.toBe('');
+    expect(await blob.head(key)).toBeUndefined();
+    expect(await adapters(database.db).esign.getEnvelope(ref)).toBeUndefined();
+  },
+);
+
+it('retries cleanup after erasure and preserves filed evidence and its deleted-file policy', async () => {
+  const owner = await insertUser(database.db, 'expert');
+  const ref = await startContract(owner.id);
+  const operationId = ref.slice('fake-env-'.length);
+  const { esign } = adapters(database.db);
+  const { signedPdfKey } = await esign.resolve(ref, 'signed', newId());
+  if (signedPdfKey === undefined) throw new Error('Missing signed PDF');
+  const blob = target.deps.ports.blob;
+  const fileId = newId();
+  const sha256 = 'a'.repeat(64);
+  await database.db.insert(files).values({
+    id: fileId,
+    ownerUserId: owner.id,
+    kind: 'document',
+    storageKey: signedPdfKey,
+    contentType: 'application/pdf',
+    sizeBytes: (await blob.head(signedPdfKey))?.sizeBytes ?? 0,
+    uploadedAt: new Date(),
+    sha256,
+  });
+  await database.db
+    .update(contracts)
+    .set({
+      status: 'signed',
+      signedAt: new Date(),
+      signedFileId: fileId,
+      signedSha256: sha256,
+    })
+    .where(eq(contracts.esignReference, ref));
+  const candidate = `document/contracts/${newId()}-signed.pdf`;
+  await database.db.insert(fakePdfArtifacts).values({
+    storageKey: candidate,
+    envelopeRef: ref,
+    uploadUntil: new Date(),
+    nextCleanupAt: new Date(),
+    canPromote: true,
+    retryDelete: true,
+  });
+  await blob.put(candidate, new Uint8Array([1]), 'application/pdf');
+  await erase(database.db, owner.id);
+  await esign.cleanup(operationId, { retainPdfKey: signedPdfKey });
+  expect(await blob.head(candidate)).toBeUndefined();
+  expect(await blob.head(signedPdfKey)).toBeDefined();
+  const [contract] = await database.db
+    .select({ id: contracts.id })
+    .from(contracts)
+    .where(eq(contracts.esignReference, ref));
+  if (contract === undefined) throw new Error('Missing signed contract');
+  const released = await database.db.transaction((tx) =>
+    eraseExpertPersonalData(tx, owner.id, {
+      actorUserId: null,
+      keepSignedContracts: false,
+      approvedSignedContractIds: [contract.id],
+    }),
+  );
+  expect(released.storageKeys).toContain(signedPdfKey);
+  await esign.cleanup(operationId, { retainPdfKey: null });
+  expect(await blob.head(signedPdfKey)).toBeDefined();
+  expect(
+    await database.db.select().from(fakeOperations).where(eq(fakeOperations.ref, ref)),
+  ).toEqual([{ ref }]);
+});
+
+it('serializes conflicting creates for two owners on the same opaque operation', async () => {
+  const [owner, other] = await Promise.all([
+    insertUser(database.db, 'expert'),
+    insertUser(database.db, 'expert'),
+  ]);
+  const operationId = newId();
+  const create = (db: Db, expertId: string) =>
+    adapters(db).identity.createSession({
+      operationId,
+      expertId,
+      returnUrl: RETURN_URL,
+    });
+  await lockRace(database, {
+    first: (db) => create(db, owner.id),
+    second: (db) =>
+      expect(create(db, other.id)).rejects.toMatchObject({
+        reason: 'request_id_reused',
+      }),
+    waitsOn: /insert into "fake_operations"/i,
+  });
+});
+
+it('keeps a failed PDF attempt pending and returns a generic error', async () => {
+  const owner = await signedIn('expert');
+  const ref = await startContract(owner.id);
+  const answerId = newId();
+  const canary = 'private signer and storage details';
+  const upload = vi.spyOn(target.deps.ports.blob, 'put').mockRejectedValueOnce(new Error(canary));
+  try {
+    const sign = () =>
+      owner.browser.mutate('expert', 'fakeProviders.esign.sign', {
+        ref,
+        answerId,
+        signature: SIGNER.name,
+      });
+    const failed = await sign();
+    expect(failed).toMatchObject({
+      status: 503,
+      error: { data: { reason: 'provider_unavailable' } },
+    });
+    expect(JSON.stringify(failed)).not.toContain(canary);
+    expect(
+      (await owner.browser.query('expert', 'fakeProviders.esign.status', { ref })).data,
+    ).toEqual({ status: 'sent', returnUrl: RETURN_URL });
+    const saved = await sign();
+    expect(saved.data).toEqual({ status: 'signed', returnUrl: RETURN_URL });
+    expect((await sign()).data).toEqual(saved.data);
+    expect(upload).toHaveBeenCalledTimes(2);
+  } finally {
+    upload.mockRestore();
+  }
+});
+
+it('expires unlinked provider state without letting a late create reuse the operation', async () => {
+  const { db } = database;
+  const owner = await insertUser(db, 'expert');
+  const { identity } = adapters(db);
+  const input = { operationId: newId(), expertId: owner.id, returnUrl: RETURN_URL };
+  const { providerRef } = await identity.createSession(input);
+  await db
+    .update(fakeProviderStates)
+    .set({ createdAt: sql`now() - interval '91 days'` })
+    .where(eq(fakeProviderStates.ref, providerRef));
+  await cleanupTasks.cleanUp(db);
+  expect(await identity.getSession(providerRef)).toBeUndefined();
+  await expect(identity.createSession(input)).rejects.toMatchObject({
+    name: 'FakeStateUnavailable',
+  });
 });

@@ -864,6 +864,23 @@ Sliding-window limits (sign-in, sign-up, upload requests) that hold across API p
   acquiring the row lock supplies both the accepted hit and its expiry.
 - The hash is keyed because emails and IPs are easy to guess from a plain hash.
 
+### `fake_operations`
+
+One permanent row per fake provider operation. Its only column, `ref`, is a
+provider-prefixed opaque UUID. Generate a UUIDv4 or UUIDv7 independently of the
+expert and the input, and reserve it under the expert lock before making the
+provider call. The same ID is used on every retry. The fake adapter maps it to
+the same provider reference.
+
+Create inserts the operation and its state atomically. For a live replay, the
+adapter compares the saved create fields, using the canonical same-origin
+return URL. A change returns `request_id_reused`. Closing removes the state.
+An operation with no state is a tombstone. It has no owner, input, outcome or
+input hash. Retries against a tombstone are refused without comparing input.
+Cleanup also reserves a tombstone for an operation that has yet to arrive.
+Retention and erasure leave these opaque records in place. Pause old fake
+provider writers while migrating so the backfill sees existing state.
+
 ### `fake_provider_states`
 
 What the fake identity and e-sign providers remember, so that the API and the worker agree.
@@ -878,7 +895,10 @@ It stands in for the vendor's own database and is empty when real providers are 
 - `expert_id` is required, because both access and erasure depend on it. For e-sign it is the
   contract's expert, so the `contracts` row must be committed before the envelope is created.
 - Answers only ever update a row, and only if it still holds what was read. The first answer
-  wins, and a late one cannot bring back a row that erasure deleted.
+  wins, and a late one cannot bring back a row that erasure deleted. The fake
+  pages send a client-generated answer UUID. The winning answer saves its ID
+  with the result. A replay returns the saved result. Owner-only status reads
+  show the pending or final state while the parent link remains active.
 - `CASCADE`: like `sessions`, it is worthless without its owner.
 - Index `(created_at)`: the cleanup.
 
@@ -890,6 +910,9 @@ to reserve the key. One S3 request is issued without SDK retries. Sixteen active
 per envelope can hold places until the reservation expires. Promotion locks the exact live
 reservation and removes it in the transaction that saves the first answer. Erasure detaches
 remaining reservations and records unfiled signed keys in the same transaction.
+Explicit cleanup does the same fencing and attempts deletion after commit. The
+opaque `cleanup_ref` lets a retry find a detached artifact. A signed or deleted
+file with a `files` row follows the file hold and tombstone policy.
 
 The worker claims due unfiled keys in batches of eight, fences promotion and deletes after the claim commits. A key with a file row follows the file tombstone procedure. A crashed claim is due again after five minutes. The first
 scheduled cleanup runs after the reservation window and a 30-second grace period. A
@@ -944,7 +967,7 @@ checks every function in `public`; add
    `expert_profiles` → `applications` → `application_steps` → `offers` →
    `contracts` → `files` → `notes` → `assessment_attempts` → `expert_step_results` →
    `identity_verifications` → `events` → `integrity_signals` → `project_assignments` →
-   `sessions` → `fake_provider_states` → `fake_pdf_artifacts` → `notifications`. Erasure already locks any shared integrity
+   `sessions` → `fake_operations` → `fake_provider_states` → `fake_pdf_artifacts` → `notifications`. Erasure already locks any shared integrity
    signal rows by ID and inserts its new event after the other writes.
 
 3. Insert new parents before their children, for example a new event before its
@@ -1153,21 +1176,21 @@ WHERE id = $1::uuid AND storage_key = $2::text
 **Retention defaults** (to be confirmed with legal before launch; enforced by scheduled jobs
 the platform team owns). File actions use the object deletion procedure above:
 
-| Data                                        | Keep                                                                | Then                                                                                         |
-| ------------------------------------------- | ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `sessions`                                  | 30 days after `expires_at`                                          | delete                                                                                       |
-| `notifications`                             | 180 days                                                            | delete                                                                                       |
-| CV files, profile                           | life of the account + 24 months inactive                            | erase as above                                                                               |
-| Identity documents (if stored)              | 30 days after the decision                                          | queue object deletion, keep the outcome row                                                  |
-| `identity_verifications`                    | 6 years after the last engagement                                   | delete                                                                                       |
-| Signed contracts and their files            | 7 years after the contract ends                                     | approve and save each exact hold release before queuing the PDF                              |
-| `assessment_attempts.responses`, recordings | 24 months                                                           | null the JSON, queue object deletion, keep scores                                            |
-| `events`                                    | 7 years                                                             | convert to yearly partitions before the first purge, then drop the oldest (see `events`)     |
-| Soft-deleted `files`                        | S3 object purged within 30 days of `deleted_at`                     | row stays as a tombstone                                                                     |
-| `outbox_messages`                           | Completed and last sent more than 30 days ago                       | Delete completed rows. Keep unresolved and quarantined jobs for recovery.                    |
-| `processed_jobs`                            | 30 days and until the job's outbox row is removed                   | Delete expired receipts after supported replay is over.                                      |
-| `job_dedupe_keys`, `rate_limits`            | until `expires_at`                                                  | delete                                                                                       |
-| `fake_provider_states`                      | 90 days for unreferenced state without a reserved or signed PDF key | Delete eligible rows. Erasure handles retained provider state and collects unfiled PDF keys. |
+| Data                                        | Keep                                                                | Then                                                                                           |
+| ------------------------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `sessions`                                  | 30 days after `expires_at`                                          | delete                                                                                         |
+| `notifications`                             | 180 days                                                            | delete                                                                                         |
+| CV files, profile                           | life of the account + 24 months inactive                            | erase as above                                                                                 |
+| Identity documents (if stored)              | 30 days after the decision                                          | queue object deletion, keep the outcome row                                                    |
+| `identity_verifications`                    | 6 years after the last engagement                                   | delete                                                                                         |
+| Signed contracts and their files            | 7 years after the contract ends                                     | approve and save each exact hold release before queuing the PDF                                |
+| `assessment_attempts.responses`, recordings | 24 months                                                           | null the JSON, queue object deletion, keep scores                                              |
+| `events`                                    | 7 years                                                             | convert to yearly partitions before the first purge, then drop the oldest (see `events`)       |
+| Soft-deleted `files`                        | S3 object purged within 30 days of `deleted_at`                     | row stays as a tombstone                                                                       |
+| `outbox_messages`                           | Completed and last sent more than 30 days ago                       | Delete completed rows. Keep unresolved and quarantined jobs for recovery.                      |
+| `processed_jobs`                            | 30 days and until the job's outbox row is removed                   | Delete expired receipts after supported replay is over.                                        |
+| `job_dedupe_keys`, `rate_limits`            | until `expires_at`                                                  | delete                                                                                         |
+| `fake_provider_states`                      | 90 days for unreferenced state without a reserved or signed PDF key | Delete eligible state and preserve its operation tombstone. Erasure collects unfiled PDF keys. |
 
 The last four rows and `sessions` are enforced today: the worker runs
 `apps/api/src/core/cleanup.ts` when it starts and then every hour, in small batches.

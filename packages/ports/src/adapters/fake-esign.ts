@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { PDFDocument, StandardFonts, rgb, type PDFFont } from 'pdf-lib';
 import type { BlobStore } from '../blob.js';
 import type { ESignPort } from '../esign.js';
+import { ProviderRequestIdReusedError } from '../identity.js';
 import {
   FakeStateUnavailable,
+  operationReference,
   MemoryFakeStateStore,
   isRecord,
   safeReturnUrl,
@@ -20,6 +22,7 @@ export interface Envelope {
   returnUrl: string;
   status: 'sent' | 'signed' | 'declined';
   signedPdfKey?: string;
+  answerId?: string;
 }
 
 /**
@@ -39,18 +42,53 @@ export class FakeESign implements ESignPort {
   }
 
   async createEnvelope(a: {
+    operationId: string;
     contractId: string;
     html: string;
     signer: { name: string; email: string };
     returnUrl: string;
   }): Promise<{ providerRef: string; signUrl: string }> {
     const returnUrl = safeReturnUrl(a.returnUrl, this.expertAppUrl);
-    const providerRef = `fake-env-${randomUUID()}`;
-    await this.store.set(providerRef, { ...a, kind: 'esign', returnUrl, status: 'sent' });
+    const providerRef = operationReference('env', a.operationId);
+    const {
+      contractId,
+      html,
+      signer: { name, email },
+    } = a;
+    const saved = await this.store.create(providerRef, {
+      kind: 'esign',
+      contractId,
+      html,
+      signer: { name, email },
+      returnUrl,
+      status: 'sent',
+    });
+    if (!isEnvelope(saved)) throw new FakeStateUnavailable('e-sign operation is unavailable');
+    if (
+      saved.contractId !== contractId ||
+      saved.html !== html ||
+      saved.returnUrl !== returnUrl ||
+      saved.signer.name !== name ||
+      saved.signer.email !== email
+    ) {
+      throw new ProviderRequestIdReusedError();
+    }
     return {
       providerRef,
       signUrl: `${this.expertAppUrl}/fake/sign/${providerRef}?return=${encodeURIComponent(returnUrl)}`,
     };
+  }
+
+  async cleanup(
+    operationId: string,
+    { retainPdfKey }: { retainPdfKey: string | null },
+  ): Promise<void> {
+    const ref = operationReference('env', operationId);
+    const keys = await this.store.cleanup(ref, retainPdfKey);
+    for (const key of keys) {
+      await this.blob.delete(key);
+      await this.store.releaseArtifact(ref, key);
+    }
   }
 
   async getStatus(
@@ -63,11 +101,16 @@ export class FakeESign implements ESignPort {
   }
 
   /** Called by the fake signing page. Signing renders and stores the PDF. */
-  async resolve(providerRef: string, outcome: 'signed' | 'declined'): Promise<Envelope> {
+  async resolve(
+    providerRef: string,
+    outcome: 'signed' | 'declined',
+    answerId?: string,
+  ): Promise<Envelope> {
     const envelope = await this.require(providerRef);
     if (envelope.status !== 'sent') return envelope; // already final; keep the first answer
+    const answer = answerId === undefined ? envelope : { ...envelope, answerId };
     if (outcome === 'declined') {
-      const declined: Envelope = { ...envelope, status: 'declined' };
+      const declined: Envelope = { ...answer, status: 'declined' };
       const recorded = await this.store.replace(providerRef, envelope, declined);
       return recorded ? declined : this.requireAnswer(providerRef);
     }
@@ -79,7 +122,7 @@ export class FakeESign implements ESignPort {
     if (!(await this.store.reserveArtifact(providerRef, key))) {
       return this.requireAnswer(providerRef);
     }
-    const signed: Envelope = { ...envelope, status: 'signed', signedPdfKey: key };
+    const signed: Envelope = { ...answer, status: 'signed', signedPdfKey: key };
     try {
       await putWithDeadline(this.blob, key, pdf, putUntil);
     } catch (error) {
@@ -144,6 +187,7 @@ function isEnvelope(value: unknown): value is Envelope {
     typeof value.signer.email === 'string' &&
     (value.signedPdfKey === undefined || typeof value.signedPdfKey === 'string') &&
     typeof value.returnUrl === 'string' &&
+    (value.answerId === undefined || typeof value.answerId === 'string') &&
     (value.status === 'sent' || value.status === 'signed' || value.status === 'declined')
   );
 }

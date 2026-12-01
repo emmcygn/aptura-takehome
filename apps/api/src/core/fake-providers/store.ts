@@ -1,16 +1,19 @@
 import {
   contracts,
   fakeProviderStates,
+  fakeOperations,
+  files,
   fakePdfArtifacts,
   ExpertErasedError,
   lockExpertForPersonalData,
+  lockUserRows,
   identityVerifications,
   users,
   type Db,
   type Tx,
 } from '@aptura/db';
 import { FAKE_PDF_RESERVATION_MS, type FakeStateStore } from '@aptura/ports';
-import { and, eq, isNull, gt, sql } from 'drizzle-orm';
+import { and, eq, isNull, gt, notExists, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { retryableTransaction } from '../transaction.js';
 
@@ -36,27 +39,92 @@ export class PgFakeStateStore implements FakeStateStore {
     return (await readState(this.db, ref))?.value;
   }
 
-  async set(ref: string, value: unknown): Promise<void> {
-    await retryableTransaction(this.db, async (tx) => {
+  async create(ref: string, value: unknown): Promise<unknown> {
+    const result = await retryableTransaction(this.db, async (tx) => {
       const expertId = await findOwner(tx, ref, value);
-      if (expertId === undefined || !(await lockActiveExpert(tx, expertId, true))) {
-        throw new Error(
-          'fake provider state needs an owner: commit the contract before creating its envelope',
-        );
+      if (expertId === undefined) return { value: (await readState(tx, ref))?.value };
+      try {
+        if (!(await lockActiveExpert(tx, expertId, true))) {
+          const existing = await readState(tx, ref);
+          return { value: existing?.expertId === expertId ? undefined : existing?.value };
+        }
+      } catch (error) {
+        if (!(error instanceof ExpertErasedError)) throw error;
+        // An erased owner can fence a late create without saving any input.
+        await reserveOperation(tx, ref);
+        const existing = await readState(tx, ref);
+        return existing === undefined ? { error } : { value: existing.value };
       }
-      // Creation precedes attaching the provider reference. Revalidate the
-      // existing contract under lock without requiring a reference yet.
       const envelope = envelopeState.safeParse(value);
       if (envelope.success) {
         const [contract] = await tx
-          .select({ id: contracts.id })
+          .select({ status: contracts.status })
           .from(contracts)
           .where(and(eq(contracts.id, envelope.data.contractId), eq(contracts.expertId, expertId)))
-          .for('key share');
-        if (contract === undefined) throw new Error('fake envelope needs an existing contract');
+          .for('no key update');
+        if (contract?.status !== 'draft' && contract?.status !== 'sent') {
+          return { value: (await readState(tx, ref))?.value };
+        }
       }
+      const created = await reserveOperation(tx, ref);
+      // INSERT waited for any uncommitted operation. READ COMMITTED sees its state
+      // in the next statement, if it still has any.
+      const existing = await readState(tx, ref);
+      if (!created || existing !== undefined) return { value: existing?.value };
       await tx.insert(fakeProviderStates).values({ ref, expertId, value });
+      return { value };
     });
+    if (result.error !== undefined) throw result.error;
+    return result.value;
+  }
+
+  async cleanup(ref: string, _retainPdfKey: string | null): Promise<string[]> {
+    for (;;) {
+      const keys = await retryableTransaction(this.db, async (tx) => {
+        const row = await readState(tx, ref);
+        if (row === undefined) {
+          await reserveOperation(tx, ref);
+          // A creator may have won the insert race. Restart before taking its user lock.
+          if ((await readState(tx, ref)) !== undefined) return undefined;
+          return fenceArtifacts(tx, ref);
+        }
+
+        // Cleanup is also allowed for inactive and anonymized owners.
+        await lockUserRows(tx, [row.expertId], []);
+        await reserveOperation(tx, ref);
+        const [removed] = await tx
+          .delete(fakeProviderStates)
+          .where(
+            and(eq(fakeProviderStates.ref, ref), eq(fakeProviderStates.expertId, row.expertId)),
+          )
+          .returning({ value: fakeProviderStates.value });
+        const envelope = envelopeState.safeParse(removed?.value);
+        const signedKey = envelope.success ? envelope.data.signedPdfKey : undefined;
+        if (signedKey?.startsWith('document/contracts/') === true) {
+          // The database decides which keys belong to files. Even a deleted file
+          // remains under the file tombstone/hold policy.
+          const [file] = await tx
+            .select({ id: files.id })
+            .from(files)
+            .where(eq(files.storageKey, signedKey));
+          if (file === undefined) {
+            await tx
+              .insert(fakePdfArtifacts)
+              .values({
+                storageKey: signedKey,
+                cleanupRef: ref,
+                uploadUntil: sql`now()`,
+                nextCleanupAt: sql`now()`,
+                canPromote: false,
+                retryDelete: false,
+              })
+              .onConflictDoNothing();
+          }
+        }
+        return fenceArtifacts(tx, ref);
+      });
+      if (keys !== undefined) return keys;
+    }
   }
 
   async replace(ref: string, expected: unknown, next: unknown): Promise<boolean> {
@@ -149,24 +217,50 @@ export class PgFakeStateStore implements FakeStateStore {
       .update(fakePdfArtifacts)
       .set({
         canPromote: false,
-        ...(uploadSettled ? { envelopeRef: null, retryDelete: false } : {}),
+        ...(uploadSettled ? { cleanupRef: ref, envelopeRef: null, retryDelete: false } : {}),
       })
       .where(and(eq(fakePdfArtifacts.storageKey, key), eq(fakePdfArtifacts.envelopeRef, ref)))
       .returning({ key: fakePdfArtifacts.storageKey });
     return updated.length > 0;
   }
 
-  async releaseArtifact(_ref: string, key: string): Promise<void> {
+  async releaseArtifact(ref: string, key: string): Promise<void> {
     await this.db
       .delete(fakePdfArtifacts)
       .where(
         and(
           eq(fakePdfArtifacts.storageKey, key),
-          isNull(fakePdfArtifacts.envelopeRef),
+          or(isNull(fakePdfArtifacts.envelopeRef), eq(fakePdfArtifacts.envelopeRef, ref)),
+          eq(fakePdfArtifacts.canPromote, false),
           eq(fakePdfArtifacts.retryDelete, false),
         ),
       );
   }
+}
+
+async function reserveOperation(tx: Tx, ref: string): Promise<boolean> {
+  const rows = await tx.insert(fakeOperations).values({ ref }).onConflictDoNothing().returning({
+    ref: fakeOperations.ref,
+  });
+  return rows.length > 0;
+}
+
+async function fenceArtifacts(tx: Tx, ref: string): Promise<string[]> {
+  const filed = tx
+    .select({ id: files.id })
+    .from(files)
+    .where(eq(files.storageKey, fakePdfArtifacts.storageKey));
+  const artifacts = await tx
+    .update(fakePdfArtifacts)
+    .set({ canPromote: false, cleanupRef: ref })
+    .where(
+      and(
+        or(eq(fakePdfArtifacts.envelopeRef, ref), eq(fakePdfArtifacts.cleanupRef, ref)),
+        notExists(filed),
+      ),
+    )
+    .returning({ key: fakePdfArtifacts.storageKey });
+  return artifacts.map(({ key }) => key);
 }
 
 async function readState(db: Db | Tx, ref: string, forWrite = false) {
