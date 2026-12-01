@@ -1,6 +1,6 @@
 import { loadEnv } from '@aptura/config';
 import { assessmentResults } from '@aptura/db';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { createDeps } from './deps.js';
 
 const env = loadEnv({
@@ -25,6 +25,60 @@ it.each(['api', 'worker'] as const)(
     try {
       expect(seams.assessmentResults).toBe(assessmentResults);
     } finally {
+      await db.$client.end();
+    }
+  },
+);
+
+it.each(['api', 'worker'] as const)(
+  'exposes staffing in the %s and rejects malformed input before using the database',
+  async (service) => {
+    const { db, seams } = createDeps(service, env);
+    const transaction = vi.spyOn(db, 'transaction');
+    const id = '00000000-0000-4000-8000-abcdef000001';
+    const terms = {
+      rateMinor: 1000,
+      currency: 'GBP',
+      rateUnit: 'task',
+      hoursPerWeek: null,
+      startsOn: null,
+    } as const;
+    const expected = { applicationId: id, consentId: id, terms };
+    try {
+      const { staffing } = seams;
+      expect(staffing).toBeDefined();
+      const scope = { actorId: id, projectId: id };
+      const actions = { ...scope, expertId: id };
+      for (const expertIds of [
+        Array.from(
+          { length: 101 },
+          (_, n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`,
+        ),
+        [id, id.toUpperCase()],
+        ['invalid'],
+      ]) {
+        await expect(staffing.check({ ...scope, expertIds })).rejects.toMatchObject({
+          reason: 'invalid_input',
+          code: 'BAD_REQUEST',
+        });
+      }
+      await expect(
+        staffing.assign({
+          ...actions,
+          expected: { ...expected, terms: { ...terms, hoursPerWeek: 0 } },
+          override: null,
+        }),
+      ).rejects.toMatchObject({ reason: 'invalid_input', code: 'BAD_REQUEST' });
+      await expect(
+        staffing.invite({
+          ...actions,
+          expectedApplicationId: id,
+          terms: { ...terms, currency: 'invalid', message: null, expiresInDays: 7 },
+        }),
+      ).rejects.toMatchObject({ reason: 'invalid_input', code: 'BAD_REQUEST' });
+      expect(transaction).not.toHaveBeenCalled();
+    } finally {
+      transaction.mockRestore();
       await db.$client.end();
     }
   },

@@ -726,6 +726,30 @@ Partial UQ `(project_id, expert_id) WHERE status = 'active'`: an expert is on a 
 most once at a time, and can return later as a new row, which keeps the history of each stint.
 "Past projects" search reads `(expert_id, assigned_at DESC)`.
 
+The foundation staffing seam checks active ops access and reads the project, experts,
+assignments and applications in one repeatable-read, read-only transaction. It returns up
+to 100 distinct experts in request order. An active assignment takes precedence over
+account, pool and project status. For experts who clear those checks, it prefers a `ready`
+application whose job belongs to this project, then falls back to another `ready`
+application. Within either group it sorts by `status_changed_at DESC, id DESC`.
+
+The next check requires live consent for the chosen project and application. The
+foundation has accepted offers but lacks the consent generation, its expiry and its
+withdrawal or consumption state. Candidates who reach this check get `needs_consent`.
+Every outcome links to the ops staffing route. The substitute actions check access in a
+read-only transaction and return `terms_unavailable` for Assign and
+`invitations_unavailable` for Invite.
+
+Strand 1 owns the consent lifecycle and exact accepted terms, including the pay unit
+and nullable hours, plus assignment terms history and invitation terms. After consent,
+staffing must check current identity and signed MSA evidence, then current and exact-source
+assessment results for the chosen application's project tests and active project test
+requirements. The foundation lacks the standalone requirements table. Availability must
+use saved assignment hours and preserve unknown hours. Headcount uses active assignments
+and the project target. The full-project confirmation also requires the selected
+application, exact consent and terms. Strand 1 owns the project job link and the A8
+replacement of the assignment action.
+
 ### `notes`
 
 Free-text notes ops staff keep on an expert.
