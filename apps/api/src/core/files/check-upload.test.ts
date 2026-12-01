@@ -303,7 +303,7 @@ describe('checking upload bytes', () => {
     expect(checkUploadBytes(pdf, PDF, pdf.length - 1)).toBe(false);
     for (const bad of [
       Buffer.from('%PDF-1.7\n%%EOF'),
-      pdf.subarray(0, -8),
+      pdf.subarray(0, pdf.indexOf('3 0 obj')),
       Buffer.concat([pdf, Buffer.alloc(2048, 0x78)]),
     ]) {
       expect(checkUploadBytes(bad, PDF, bad.length)).toBe(false);
@@ -361,6 +361,128 @@ describe('checking upload bytes', () => {
       withoutXref(original) + '3 0 obj\n<< /Type /Font >>\nendobj\n%%EOF\n',
     );
     expect(checkUploadBytes(latest, PDF, latest.length)).toBe(false);
+  });
+
+  it.each(['missing pointer', 'shifted offsets'])(
+    'recovers a stream with a later integer length and %s',
+    (damage) => {
+      const data = '8 0 obj\n9999\nendobj\n8 0 obj\n1\nendobj\n';
+      const base =
+        withoutXref(smallPdf()) +
+        `7 0 obj\n<< /Length 8 0 R >>\nstream\n${data}\nendstream\nendobj\n8 0 obj\n${data.length}\nendobj\n`;
+      const rows = [1, 2, 3, 7, 8].map((id) => {
+        const off = base.lastIndexOf(`\n${id} 0 obj\n`) + 1;
+        const offset = damage === 'shifted offsets' ? off - 1 : off;
+        return `${id} 1\n${String(offset).padStart(10, '0')} 00000 n \n`;
+      });
+      const pointer = damage === 'missing pointer' ? 0 : base.length;
+      const pdf = Buffer.from(
+        base +
+          'xref\n0 1\n0000000000 65535 f \n' +
+          rows.join('') +
+          `trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n${pointer}\n%%EOF\n`,
+      );
+      expect(inspectUploadBytes(pdf, PDF, pdf.length)).toBe('valid');
+    },
+  );
+
+  it('does not trust an indirect length declared only inside its own stream', () => {
+    const data = '8 0 obj\n00\nendobj';
+    const payload = data.replace('00', String(data.length));
+    const pdf = Buffer.from(
+      withoutXref(smallPdf()) +
+        `7 0 obj\n<< /Length 8 0 R >>\nstream\n${payload}\nendstream\nendobj\n%%EOF\n`,
+    );
+    expect(inspectUploadBytes(pdf, PDF, pdf.length)).toBe('invalid');
+  });
+
+  it('does not use a damaged xref entry to trust an in-stream integer', () => {
+    const fakeLength = '8 0 obj\n00\nendobj';
+    const data = fakeLength.replace('00', String(fakeLength.length));
+    const base =
+      withoutXref(smallPdf()) +
+      `7 0 obj\n<< /Length 8 0 R >>\nstream\n${data}\nendstream\nendobj\n`;
+    const rows = [1, 2, 3, 7, 8].map((id) => {
+      const off = base.indexOf(`\n${id} 0 obj\n`) + 1 + (id === 2 ? 1 : 0);
+      return `${id} 1\n${String(off).padStart(10, '0')} 00000 n \n`;
+    });
+    const pdf = Buffer.from(
+      base +
+        'xref\n0 1\n0000000000 65535 f \n' +
+        rows.join('') +
+        `trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n${base.length}\n%%EOF\n`,
+    );
+    expect(inspectUploadBytes(pdf, PDF, pdf.length)).toBe('invalid');
+  });
+
+  it('keeps apparent object headers behind an in-stream false ending opaque', () => {
+    const noPage = withoutXref(smallPdf()).replace(/3 0 obj[^]*?endobj\n/, '');
+    const fakeLength = '8 0 obj\n00\nendobj';
+    const fakeEnd = fakeLength.replace('00', String(fakeLength.length));
+    const data = fakeEnd + '\nendstream\nendobj\n3 0 obj\n<< /Type /Page >>\nendobj\n';
+    const pdf = Buffer.from(
+      noPage +
+        `7 0 obj\n<< /Length 8 0 R >>\nstream\n${data}\nendstream\nendobj\n8 0 obj\n${data.length}\nendobj\n%%EOF\n`,
+    );
+    expect(inspectUploadBytes(pdf, PDF, pdf.length)).toBe('invalid');
+  });
+
+  it('uses verified later lengths when decoding compressed pages during recovery', () => {
+    const source = streamPdf().toString('latin1');
+    const length = /\/Length (\d+)/.exec(source)?.[1];
+    if (length === undefined) throw new Error('Missing stream length');
+    const pdf = Buffer.from(
+      source
+        .replace('/Length ' + length, '/Length 6 0 R')
+        .replace(/startxref\n\d+/, `6 0 obj\n${length}\nendobj\nstartxref\n0`),
+      'latin1',
+    );
+    expect(inspectUploadBytes(pdf, PDF, pdf.length)).toBe('valid');
+  });
+
+  it('recovers a direct stream with whitespace padding before endstream', () => {
+    const pdf = Buffer.from(
+      withoutXref(smallPdf()) +
+        '7 0 obj\n<< /Length 3 >>\nstream\nabc\r\n \t\r\nendstream\nendobj\n%%EOF\n',
+    );
+    expect(inspectUploadBytes(pdf, PDF, pdf.length)).toBe('valid');
+  });
+
+  it('accepts repeated stream dictionary keys during recovery', () => {
+    const pdf = Buffer.from(
+      withoutXref(smallPdf()) +
+        '7 0 obj\n<< /Length 3 /Filter /ASCII85Decode /Filter /FlateDecode >>\nstream\nabc\nendstream\nendobj\n%%EOF\n',
+    );
+    expect(inspectUploadBytes(pdf, PDF, pdf.length)).toBe('valid');
+  });
+
+  it('recovers the catalog when a classic table starts at one with the free sentinel', () => {
+    const pdf = Buffer.from(
+      smallPdf()
+        .toString()
+        .replace('xref\n0 4', 'xref\n1 4')
+        .replace(/startxref\n\d+/, 'startxref\n0'),
+    );
+    expect(inspectUploadBytes(pdf, PDF, pdf.length)).toBe('valid');
+  });
+
+  it.each(['header padding', 'missing EOF'])('accepts a PDF with %s', (damage) => {
+    const source = smallPdf().toString();
+    const pdf = Buffer.from(
+      damage === 'header padding'
+        ? source.replace('%PDF-1.4', '%PDF-1.4 \t')
+        : source.replace('%%EOF\n', ''),
+    );
+    expect(inspectUploadBytes(pdf, PDF, pdf.length)).toBe('valid');
+  });
+
+  it('reports encryption before trying to decode a damaged object stream', () => {
+    const pdf = Buffer.from(
+      withoutXref(smallPdf()) +
+        '7 0 obj\n<< /Type /ObjStm /Length 3 /Filter /FlateDecode >>\nstream\nabc\nendstream\nendobj\n' +
+        'trailer\n<< /Size 8 /Root 1 0 R /Encrypt 4 0 R >>\nstartxref\n0\n%%EOF\n',
+    );
+    expect(inspectUploadBytes(pdf, PDF, pdf.length)).toBe('encrypted_pdf');
   });
 
   it('accepts a page reachable through Kids despite stale Count and Parent metadata', () => {
@@ -737,6 +859,24 @@ describe('checking upload bytes', () => {
       const bytes = zip({ ...document, ...parts });
       expect(checkUploadBytes(bytes, DOCX, bytes.length)).toBe(false);
     }
+  });
+
+  it.each([
+    ['slide embedding', { 'word/embeddings/slide.sldx': 'opaque' }],
+    ['glossary embedding', { 'word/glossary/embeddings/chart.xlsx': 'opaque' }],
+    ['Office trash folder', { '[trash]/': '', '[trash]/discarded.bin': 'opaque' }],
+    [
+      'C1 characters in XML',
+      { 'word/document.xml': main.replace('<w:body/>', '<w:body>\u0085\u009f</w:body>') },
+    ],
+  ] as const)('accepts Word packages with %s', (_, parts) => {
+    const word = zip({ ...document, ...parts });
+    expect(inspectUploadBytes(word, DOCX, word.length)).toBe('valid');
+  });
+
+  it.each(['xls', 'xlsb'])('refuses embedded .%s files that can contain macros', (type) => {
+    const word = zip({ ...document, [`word/glossary/embeddings/chart.${type}`]: 'opaque' });
+    expect(inspectUploadBytes(word, DOCX, word.length)).toBe('invalid');
   });
 
   it('requires a bounded Word package with consistent ZIP metadata', () => {

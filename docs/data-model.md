@@ -258,7 +258,7 @@ allows four concurrent checks and four queued checks. Waiting for a slot takes
 at most 500 ms, worker startup takes at most 8 seconds, and inspection takes at
 most 3 seconds after the worker signals readiness. Source runs prepare an in-memory
 JavaScript bundle on first use with a separate 4-second deadline. Concurrent checks
-share the bundle, and a failed build can be retried. Production uses the built worker
+share the bundle. Each failed build logs one bundle-level error and can be retried. Production uses the built worker
 file. A cold source check takes at most 15.5 seconds and a production check takes
 at most 11.5 seconds. The 20-second request deadline also bounds storage and
 publication. Cancellation stops queued or running checks, including an upload's
@@ -270,8 +270,13 @@ PDF validation follows classic and compressed cross-references, including hybrid
 linearized and incremental files. Newer revisions supersede older entries, including
 when a revision frees an object. If the index is missing or damaged, a bounded
 scan recovers top-level objects, skipping strings and streams with verified
-boundaries. It accepts up to 1 KiB of padding at either end and requires a real
-page reachable through the catalog's page tree. Limits are 32 xref sections,
+boundaries. A later indirect stream length must be verified against a top-level
+integer object and the stream's closing markers. The scan considers up to eight
+speculative candidates per reference and 16,384 per file. Recovery allows repeated
+dictionary keys and uses the last value. It allows up to 32 whitespace bytes
+after a direct stream length. PDFs can omit the final EOF marker.
+The checker accepts up to 1 KiB of padding at either end and requires a real page
+reachable through the catalog's page tree. Limits are 32 xref sections,
 100,000 xref entries, 100,000 scanned objects, 4,096 page tree nodes, page tree
 depth 32, 64 KiB per structural dictionary and 8 MiB of structural decode work
 counted across filter stages. Structural streams support Flate, LZW, ASCIIHex, ASCII85 and RunLength,
@@ -286,8 +291,10 @@ Transitional and Strict WordprocessingML namespaces and UTF-8 or UTF-16, with
 Required declarations must be XML elements. DTDs, custom entities, external
 main-document relationships, macros, ZIP64 and unsafe paths are refused. Optional
 XML parts may contain processing instructions. Embedded macro-free Office
-packages under `word/embeddings/` count toward the expanded byte limit and stay
-opaque. Strand 2 owns bounded extraction. The checks never open links, render
+packages under `word/embeddings/` and `word/glossary/embeddings/` count toward the
+expanded byte limit and stay opaque. This includes `.sldx`. The checker refuses
+embedded `.xls` and `.xlsb` files, which can contain macros. It accepts the Office
+`[trash]/` folder and C1 characters in Word XML. Strand 2 owns bounded extraction. The checks never open links, render
 pages or execute content.
 
 To check local samples in place from the repository root, use
@@ -295,7 +302,7 @@ To check local samples in place from the repository root, use
 After `pnpm --filter @aptura/api run build`, use
 `node apps/api/dist/check-local-cvs.js DIRECTORY [DIRECTORY ...]`.
 The command reads PDF and DOCX candidates, skips symlinks, and prints counts by
-fixed reason. It writes no copies and reports no filenames.
+fixed reason. It writes no copies and reports no filenames. The production image omits the command.
 
 Local `db:reset` pins seeded application links and writes checked synthetic text
 to fixed `cv/demo/reset-<slot>.txt` keys. A second reset overwrites the same slots.
@@ -472,7 +479,12 @@ makes one-click re-apply work: a new application copies passed, unexpired result
   open application steps can distinguish an expired pass from a missing result. A void
   or corrected fail is never a current pass. Use `result_attempt_id` or
   `result_baseline_id` on an application step to keep its exact source. Closed steps
-  retain the decision they used. The legacy schema did not identify the exact source of
+  retain the decision they used. Reconcile scopes step discovery to applications in
+  the matching open phase and rechecks that phase after locking. The trigger
+  and needed result sources keep their usual parent and step locks. A void that
+  reopens a completed step records the reopening even if its prerequisites lock
+  it. Restoring a prior decision records another completion if the history
+  contains a later reopening. The legacy schema did not identify the exact source of
   closed steps, so their source columns remain empty on upgrade.
 - `assessment_result_baselines` retains outcome and provenance only, under the same
   erasure policy as assessment scores. Its rows are append-only, and writes for erased
@@ -2274,7 +2286,8 @@ and releases only the matching live token. A crash leaves the row reclaimable at
 The runner holds no database transaction or connection across the hook. It signals
 cancellation on loss, timeout or shutdown and waits at most ten seconds for a hook to
 settle during shutdown, alongside job drain. It records success only for an uncancelled
-pass whose release confirms it still owned the lease.
+pass whose release confirms it still owned the lease. Stuck monitoring ends as soon
+as the hook returns. Lease release has its own eight-second deadline.
 
 Recovery hooks persist progress in their own durable rows using keyset order. Write
 progress with the same short transaction as its database effects. Prepare expensive

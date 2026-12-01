@@ -13,8 +13,10 @@ import {
   newId,
   type Db,
 } from '@aptura/db';
-import { and, eq } from 'drizzle-orm';
-import { expect, it } from 'vitest';
+import { and, eq, inArray, sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/postgres-js';
+import * as schema from '../../../../../packages/db/src/schema/index.js';
+import { expect, it, vi } from 'vitest';
 import {
   decidedAt,
   expiresAt,
@@ -479,7 +481,7 @@ async function orderedApplication() {
   const third = await addStep(3, 'written');
   const second = await addStep(2, 'video_interview');
   const first = await addStep(1, 'quiz');
-  return { db, expert, first, second, third, fourth, now };
+  return { db, expert, ops, first, second, third, fourth, now };
 }
 
 it.each(['attempt', 'baseline'] as const)(
@@ -603,6 +605,153 @@ it.each([false, true])(
     ]);
   },
 );
+
+async function expiringPrerequisite(
+  db: Db,
+  first: Awaited<ReturnType<typeof orderedApplication>>['first'],
+) {
+  const [clock] = await db.execute<{ now: Date }>(sql`SELECT clock_timestamp() AS now`);
+  if (clock === undefined) throw new Error('Missing fixture clock');
+  const expires = new Date(clock.now.getTime() + 6_000);
+  const id = await first.addAttempt({ at: new Date(expires.getTime() - 86_400_000) });
+  const waitForExpiry = () =>
+    vi.waitFor(
+      async () => {
+        const [row] = await db.execute<{ expired: boolean }>(
+          sql`SELECT clock_timestamp() >= ${expires.toISOString()}::timestamptz AS expired`,
+        );
+        expect(row?.expired).toBe(true);
+      },
+      { timeout: 10_000, interval: 100 },
+    );
+  return { id, waitForExpiry };
+}
+
+it('records a void once when a completed step must wait for its prerequisite again', async () => {
+  const { db, first, second } = await orderedApplication();
+  const sitting = await second.addAttempt();
+  const prerequisite = await expiringPrerequisite(db, first);
+  await deliver(db, prerequisite.id);
+  expect(await second.read()).toMatchObject({ status: 'passed', resultAttemptId: sitting });
+
+  await prerequisite.waitForExpiry();
+  await db.transaction((tx) => voidAndQueueAttempt(tx, sitting));
+  await deliver(db, sitting);
+  expect(await second.read()).toMatchObject({ status: 'locked' });
+
+  const reearned = await first.addAttempt({ number: 2, at: new Date() });
+  for (const id of [reearned, sitting, prerequisite.id, reearned]) await deliver(db, id);
+  expect(await second.read()).toMatchObject({ status: 'available' });
+  expect(await second.history()).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        type: 'step.completed',
+        payload: expect.objectContaining({ attemptId: sitting }),
+      }),
+      expect.objectContaining({
+        type: 'step.reopened',
+        payload: expect.objectContaining({ attemptId: sitting, cause: 'attempt_voided' }),
+      }),
+    ]),
+  );
+  expect(await second.history()).toHaveLength(2);
+});
+
+it('completes a carried pass again after a recorded reopen and prerequisite relock', async () => {
+  const { db, first, second, now } = await orderedApplication();
+  const pass = await second.addAttempt({ sitting: false, at: new Date(now.getTime() - 60_000) });
+  const prerequisite = await expiringPrerequisite(db, first);
+  await deliver(db, prerequisite.id);
+  expect(await second.read()).toMatchObject({
+    status: 'passed',
+    carriedOver: true,
+    resultAttemptId: pass,
+  });
+
+  const fail = await second.addAttempt({ sitting: false, passed: false, number: 2 });
+  await deliver(db, fail);
+  expect(await second.read()).toMatchObject({ status: 'available' });
+  await prerequisite.waitForExpiry();
+  await deliver(db, prerequisite.id);
+  expect(await second.read()).toMatchObject({ status: 'locked' });
+  await db.transaction((tx) => voidAndQueueAttempt(tx, fail));
+  await deliver(db, fail);
+  expect(await second.read()).toMatchObject({ status: 'locked' });
+
+  const reearned = await first.addAttempt({ number: 2, at: new Date() });
+  for (const id of [reearned, fail, pass, prerequisite.id, reearned, pass]) await deliver(db, id);
+  expect(await second.read()).toMatchObject({
+    status: 'passed',
+    carriedOver: true,
+    resultAttemptId: pass,
+  });
+  const history = await second.history();
+  expect(history.filter(({ type }) => type === 'step.reopened')).toMatchObject([
+    { payload: { attemptId: pass, cause: 'carried_result_ended' } },
+  ]);
+  expect(history.filter(({ type }) => type === 'step.completed')).toMatchObject([
+    { payload: { attemptId: pass, carriedOver: true } },
+    { payload: { attemptId: pass, carriedOver: true } },
+  ]);
+  expect(history).toHaveLength(3);
+});
+
+it('reconciles an open application without waiting on unrelated closed steps for the same test', async () => {
+  const { db, expert, ops, first } = await orderedApplication();
+  const sittingReads: unknown[][] = [];
+  const traced = drizzle(db.$client, {
+    schema,
+    logger: {
+      logQuery(query, params) {
+        if (
+          query.startsWith('select') &&
+          query.includes('from "assessment_attempts" inner join "assessment_versions"') &&
+          query.includes('where ("assessment_attempts"."application_step_id" =')
+        )
+          sittingReads.push(params);
+      },
+    },
+  });
+  const trigger = await first.addAttempt();
+  await deliver(traced, trigger);
+  sittingReads.length = 0;
+  await deliver(traced, trigger);
+  const openApplicationReads = sittingReads.slice();
+  expect(openApplicationReads.length).toBeGreaterThan(0);
+  sittingReads.length = 0;
+
+  const closedIds: string[] = [];
+  for (let i = 0; i < 12; i++) {
+    const job = await makeJob(db, ops.id);
+    const requirement = await makeJobStep(db, job.id, 1, 'assessment', first.assessment.id);
+    const closed = await makeApplication(db, expert.id, job.id);
+    closedIds.push((await makeApplicationStep(db, closed, requirement.id)).id);
+    await db
+      .update(applications)
+      .set({ status: 'withdrawn', withdrawnAt: new Date() })
+      .where(eq(applications.id, closed.id));
+  }
+  let delivered = false;
+  let work: Promise<void> | undefined;
+  try {
+    await db.transaction(async (tx) => {
+      await tx
+        .select({ id: applicationSteps.id })
+        .from(applicationSteps)
+        .where(inArray(applicationSteps.id, closedIds))
+        .for('update');
+      work = deliver(traced, trigger).then(() => {
+        delivered = true;
+      });
+      void work.catch(() => {});
+      await vi.waitFor(() => expect(delivered).toBe(true), { timeout: 5_000 });
+    });
+  } finally {
+    await work;
+  }
+  expect(sittingReads).toEqual(openApplicationReads);
+  expect(await first.read()).toMatchObject({ status: 'passed', resultAttemptId: trigger });
+});
 
 it('does not report a failed step as reopened when a new sitting is already in progress', async () => {
   const { db, first } = await orderedApplication();

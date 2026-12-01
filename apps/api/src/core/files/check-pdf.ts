@@ -9,16 +9,15 @@ const MAX_PDF_SECTIONS = 32;
 const MAX_PDF_PADDING = 1024;
 const MAX_DICTIONARY_BYTES = 64 * 1024;
 const PDF_NUL = String.fromCharCode(0);
+const PDF_SPACE = PDF_NUL + '\t\n\f\r ';
 
 type PdfEntry = { generation: number; offset: number } | { stream: number; index: number } | null;
 type XrefSection = { trailer: Map<string, PdfValue>; entries: Map<number, PdfEntry> };
-type UnpackStream = (
-  offset: number,
-  length?: (ref: string) => number | undefined,
-) => ReturnType<typeof readPdfStream>;
+type StreamBounds = { dictionary: Map<string, PdfValue>; start: number; size: number };
+type UnpackStream = (offset: number, recovered?: StreamBounds) => ReturnType<typeof readPdfStream>;
 
 export function pdfHeader(body: Buffer) {
-  const match = /%PDF-(?:1\.[0-7]|2\.0)(?:\r\n?|\n)/.exec(
+  const match = /%PDF-(?:1\.[0-7]|2\.0)[ \t]*(?:\r\n?|\n)/.exec(
     body.toString('latin1', 0, MAX_PDF_PADDING + 16),
   );
   return match !== null && match.index <= MAX_PDF_PADDING ? match : null;
@@ -33,12 +32,13 @@ export function isPdf(body: Buffer): boolean {
   const eof = /(?:^|[\r\n])%%EOF(?=[\t\n\f\r ]|$)/g;
   let last: RegExpExecArray | undefined;
   for (const marker of tail.matchAll(eof)) last = marker;
-  if (last === undefined || tail.length - last.index - last[0].length > MAX_PDF_PADDING)
+  if (last !== undefined && tail.length - last.index - last[0].length > MAX_PDF_PADDING)
     return false;
-  const end = tailStart + last.index;
+  const end = last === undefined ? body.length : tailStart + last.index;
   const footer = /[\r\n]startxref[ \t]*[\r\n]+([0-9]{1,10})[ \t\r\n]*$/.exec(
-    tail.slice(0, last.index),
+    last === undefined ? tail : tail.slice(0, last.index),
   );
+  if (last === undefined && footer === null && body.lastIndexOf('%%EOF') >= 0) return false;
   const first = footer === null ? undefined : Number(footer[1]);
   const bias = first !== undefined && isXrefAt(body, first) ? 0 : header.index;
   const entries = new Map<number, PdfEntry>();
@@ -53,8 +53,15 @@ export function isPdf(body: Buffer): boolean {
     const scalar = body.toString('latin1', header.end, Math.min(end, header.end + 128));
     return pdfScalar(scalar);
   };
-  const unpack: UnpackStream = (offset, length = resolveLength) => {
-    const stream = readPdfStream(body, offset, end, remaining, length);
+  const unpack: UnpackStream = (offset, recovered) => {
+    const stream =
+      recovered === undefined
+        ? readPdfStream(body, offset, end, remaining, resolveLength)
+        : decodePdfStream(
+            body.subarray(recovered.start, recovered.start + recovered.size),
+            recovered.dictionary,
+            remaining,
+          );
     remaining -= stream.work;
     return stream;
   };
@@ -64,12 +71,14 @@ export function isPdf(body: Buffer): boolean {
     return readCrossReferences(body, start, end, first, bias, entries, unpack);
   } catch (error) {
     if (!(error instanceof RecoverableXrefError)) throw error;
-    return recoverPdf(body, start, end, header.index, unpack, resolveLength);
+    return recoverPdf(body, start, end, header.index, unpack);
   }
 }
 
 function pdfScalar(source: string): number | undefined {
-  return pdfInteger(/^\s*(\d{1,10})\s+endobj\b/.exec(source)?.[1]);
+  return pdfInteger(
+    new RegExp(String.raw`^[${PDF_SPACE}]*(\+?\d{1,10})[${PDF_SPACE}]+endobj\b`).exec(source)?.[1],
+  );
 }
 
 function entryBudget() {
@@ -170,9 +179,37 @@ function readCrossReferences(
 type RecoveredObject = {
   generation: number;
   position: number;
-  dictionary?: () => Map<string, PdfValue> | undefined;
+  bounds?: readonly [number, number];
+  compressed?: { stream: ReturnType<typeof readObjectStream>; index: number };
   scalar?: number | undefined;
 };
+
+const MAX_LENGTH_CANDIDATES_PER_REF = 8;
+const MAX_LENGTH_CANDIDATES = 16_384;
+
+type LengthCandidate = { position: number; size: number; verified?: boolean; used?: boolean };
+
+function scanLengthCandidates(source: string) {
+  // This pre-scan only proposes byte offsets. The structural scan must still
+  // see the selected scalar as a top-level object outside strings and streams.
+  const scalar = new RegExp(
+    String.raw`(?<![^${PDF_SPACE}])(\d{1,10})[${PDF_SPACE}]{1,64}(\d{1,5})[${PDF_SPACE}]{1,64}obj[${PDF_SPACE}]{1,128}(\+?\d{1,10})[${PDF_SPACE}]{1,128}endobj`,
+    'g',
+  );
+  const candidates = new Map<string, LengthCandidate[]>();
+  let count = 0;
+  for (const match of source.matchAll(scalar)) {
+    if (!isPdfTokenBoundary(source, match.index + match[0].length)) continue;
+    const ref = Number(match[1]) + ':' + Number(match[2]);
+    const list = candidates.get(ref) ?? [];
+    if (list.length < MAX_LENGTH_CANDIDATES_PER_REF) {
+      if (++count > MAX_LENGTH_CANDIDATES) throw new Error('PDF length candidate limit');
+      list.push({ position: match.index, size: Number(match[3]) });
+      candidates.set(ref, list);
+    }
+  }
+  return candidates;
+}
 
 function recoverPdf(
   body: Buffer,
@@ -180,11 +217,27 @@ function recoverPdf(
   end: number,
   headerOffset: number,
   unpack: UnpackStream,
-  indexedLength: (ref: string) => number | undefined,
 ): boolean {
-  const source = body.toString('latin1', 0, end).replaceAll(PDF_NUL, ' ');
+  const source = body.toString('latin1', 0, end);
   const objects = new Map<number, RecoveredObject>();
   const streamEntries = new Map<number, Map<number, PdfEntry>>();
+  const sectionsToApply: (
+    | { position: number; table: XrefSection }
+    | {
+        position: number;
+        stream: Omit<StreamBounds, 'dictionary'>;
+        bounds: readonly [number, number];
+        xref: boolean;
+      }
+  )[] = [];
+  let candidates: Map<string, LengthCandidate[]> | undefined;
+  const dictionaryFor = (object: RecoveredObject) => {
+    if (object.compressed !== undefined) {
+      return objectStreamDictionary(object.compressed.stream, object.compressed.index, true);
+    }
+    const bounds = object.bounds;
+    return bounds === undefined ? undefined : recoveryDictionary(source, ...bounds);
+  };
   const spendObjects = entryBudget();
   const spendReferences = entryBudget();
   let sections = 0;
@@ -195,25 +248,42 @@ function recoverPdf(
   const resolveLength = (ref: string) => {
     const [id = -1, generation] = ref.split(':').map(Number);
     const object = objects.get(id);
-    return object === undefined
-      ? indexedLength(ref)
-      : object.generation === generation
-        ? object.scalar
-        : undefined;
+    return object?.generation === generation ? object?.scalar : undefined;
   };
-  const readTrailer = (trailer: Map<string, PdfValue>, entries?: Map<number, PdfEntry>) => {
-    rejectEncrypted(trailer);
-    root = trailer.get('/Root') ?? root;
-    if (entries === undefined) return;
+  const applyXref = (position: number, { trailer, entries }: XrefSection) => {
     const supplemental = pdfInteger(trailer.get('/XRefStm'));
     const supplementalEntries =
       supplemental === undefined
         ? undefined
         : (streamEntries.get(supplemental) ?? streamEntries.get(supplemental + headerOffset));
     for (const [id, entry] of entries) {
-      if (entry === null && !supplementalEntries?.has(id)) objects.delete(id);
+      if (
+        entry === null &&
+        !supplementalEntries?.has(id) &&
+        (objects.get(id)?.position ?? Infinity) < position
+      )
+        objects.delete(id);
     }
   };
+
+  function streamLength(ref: string, dataStart: number) {
+    const known = resolveLength(ref);
+    if (known !== undefined && pdfStreamEnd(source, dataStart, known) !== undefined) return known;
+
+    const list = (candidates ??= scanLengthCandidates(source)).get(ref);
+    let selected: LengthCandidate | undefined;
+    // Prefer the furthest verified end marker so embedded marker text cannot
+    // truncate a stream with a legitimate later length.
+    for (const candidate of list ?? []) {
+      if (
+        (selected === undefined || candidate.size > selected.size) &&
+        pdfStreamEnd(source, dataStart, candidate.size) !== undefined
+      )
+        selected = candidate;
+    }
+    if (selected !== undefined) selected.used = true;
+    return selected?.size;
+  }
 
   const lexer = pdfLexer(source);
   let cursor = start;
@@ -222,8 +292,10 @@ function recoverPdf(
     if (token.value === 'xref') {
       spendSection();
       try {
-        const section = readClassicXref(body, cursor, end, spendReferences);
-        readTrailer(section.trailer, section.entries);
+        const section = readClassicXref(body, cursor, end, spendReferences, true);
+        rejectEncrypted(section.trailer);
+        root = section.trailer.get('/Root') ?? root;
+        sectionsToApply.push({ position: cursor, table: section });
         cursor = section.end;
         continue;
       } catch (error) {
@@ -235,7 +307,10 @@ function recoverPdf(
       const begin = skipPdfSpace(source, token.end);
       cursor = lexer.valueEnd(begin);
       const trailer = recoveryDictionary(source, begin, cursor);
-      if (trailer !== undefined) readTrailer(trailer);
+      if (trailer !== undefined) {
+        rejectEncrypted(trailer);
+        root = trailer.get('/Root') ?? root;
+      }
       continue;
     }
 
@@ -258,48 +333,93 @@ function recoverPdf(
     }
 
     const position = cursor;
-    const dictionary = () => recoveryDictionary(source, begin, valueEnd);
     if (next.value === 'stream') {
-      const metadata = dictionary();
-      const length = metadata?.get('/Length');
-      const size = isPdfReference(length) ? resolveLength(length) : pdfInteger(length);
-      const stop = pdfStreamEnd(source, next.end, size);
-      if (stop === undefined) throw new Error('Indeterminate PDF stream boundary');
+      const dictionary = recoveryDictionary(source, begin, valueEnd);
+      const dataStart = pdfStreamStart(source, next.end);
+      const length = dictionary?.get('/Length');
+      const size =
+        dataStart === undefined
+          ? undefined
+          : isPdfReference(length)
+            ? streamLength(length, dataStart)
+            : pdfInteger(length);
+      const stop =
+        dataStart === undefined || size === undefined
+          ? undefined
+          : pdfStreamEnd(source, dataStart, size, !isPdfReference(length));
+      if (stop === undefined || dataStart === undefined || size === undefined)
+        throw new Error('Indeterminate PDF stream boundary');
       cursor = stop;
       objects.set(id, { generation, position });
-      if (metadata?.get('/Type') === '/XRef') {
-        spendSection();
-        readTrailer(metadata);
-        try {
-          const xref = readStreamXref(unpack(position, resolveLength), spendReferences);
-          streamEntries.set(position, xref.entries);
-          readTrailer(xref.trailer, xref.entries);
-        } catch (error) {
-          if (!(error instanceof RecoverableXrefError)) throw error;
+      const type = dictionary?.get('/Type');
+      if (dictionary !== undefined && (type === '/XRef' || type === '/ObjStm')) {
+        if (type === '/XRef') {
+          spendSection();
+          rejectEncrypted(dictionary);
+          root = dictionary.get('/Root') ?? root;
         }
-      } else if (metadata?.get('/Type') === '/ObjStm') {
-        const stream = readObjectStream(unpack(position, resolveLength));
-        spendObjects(stream.objects.length);
-        stream.objects.forEach((entry, index) => {
-          objects.set(entry.id, {
-            generation: 0,
-            position,
-            dictionary: () => objectStreamDictionary(stream, index),
-          });
+        sectionsToApply.push({
+          position,
+          stream: { start: dataStart, size },
+          bounds: [begin, valueEnd],
+          xref: type === '/XRef',
         });
       }
     } else {
       if (next.value !== 'endobj') throw new Error('Unterminated PDF object');
       cursor = next.end;
-      const scalar = valueEnd - begin <= 10 ? pdfInteger(source.slice(begin, valueEnd)) : undefined;
-      objects.set(id, { generation, position, dictionary, scalar });
+      const scalar = valueEnd - begin <= 11 ? pdfInteger(source.slice(begin, valueEnd)) : undefined;
+      const lengthCandidate =
+        scalar === undefined
+          ? undefined
+          : candidates?.get(header.ref)?.find((entry) => entry.position === position);
+      if (lengthCandidate !== undefined) lengthCandidate.verified = true;
+      objects.set(id, { generation, position, bounds: [begin, valueEnd], scalar });
+    }
+  }
+
+  for (const list of candidates?.values() ?? []) {
+    if (
+      list.some(
+        ({ size, used }) => used && !list.some((other) => other.size === size && other.verified),
+      )
+    )
+      throw new Error('Unverified PDF stream length');
+  }
+
+  // Check all visible trailers before decoding potentially encrypted streams.
+  // Apply structural streams and free entries in physical revision order.
+  for (const section of sectionsToApply) {
+    const { position } = section;
+    if ('table' in section) {
+      applyXref(position, section.table);
+      continue;
+    }
+    const dictionary = recoveryDictionary(source, ...section.bounds);
+    if (dictionary === undefined) throw new Error('Missing PDF stream dictionary');
+    const decoded = unpack(position, { ...section.stream, dictionary });
+    if (section.xref) {
+      try {
+        const xref = readStreamXref(decoded, spendReferences);
+        streamEntries.set(position, xref.entries);
+        applyXref(position, xref);
+      } catch (error) {
+        if (!(error instanceof RecoverableXrefError)) throw error;
+      }
+    } else {
+      const stream = readObjectStream(decoded);
+      spendObjects(stream.objects.length);
+      stream.objects.forEach((entry, index) => {
+        if ((objects.get(entry.id)?.position ?? -1) <= position)
+          objects.set(entry.id, { generation: 0, position, compressed: { stream, index } });
+      });
     }
   }
 
   if (root === undefined) {
     let latest = -1;
     for (const [id, object] of objects) {
-      if (object.position >= latest && object.dictionary?.()?.get('/Type') === '/Catalog') {
+      if (object.position >= latest && dictionaryFor(object)?.get('/Type') === '/Catalog') {
         latest = object.position;
         root = id + ':' + object.generation;
       }
@@ -310,18 +430,23 @@ function recoverPdf(
     hasPdfPages(root, (ref) => {
       const [id = -1, generation] = ref.split(':').map(Number);
       const object = objects.get(id);
-      return object?.generation === generation ? object?.dictionary?.() : undefined;
+      return object !== undefined && object.generation === generation
+        ? dictionaryFor(object)
+        : undefined;
     })
   );
 }
 
 function recoveryDictionary(source: string, start: number, end: number) {
   if (!source.startsWith('<<', start) || end - start > MAX_DICTIONARY_BYTES) return undefined;
-  return pdfDictionary(source.slice(start, end))?.dictionary;
+  return pdfDictionary(source.slice(start, end), false, true)?.dictionary;
 }
 
 function pdfLexer(source: string) {
-  const token = /<<|>>|<[^<>]*>|[()[\]{}<>]|\/?[^\t\n\f\r ()<>[\]{}%/]+|\//y;
+  const token = new RegExp(
+    String.raw`<<|>>|<[^<>]*>|[()[\]{}<>]|\/?[^${PDF_SPACE}()<>[\]{}%/]+|\/`,
+    'y',
+  );
   const at = (start: number) => {
     token.lastIndex = start;
     const value = token.exec(source)?.[0];
@@ -354,14 +479,20 @@ function pdfLexer(source: string) {
   return { at, valueEnd };
 }
 
-function pdfStreamEnd(source: string, afterStream: number, size: number | undefined) {
-  // The declared length is the only boundary trusted in a recovery scan.
-  // Content bytes may contain any number of apparent endstream/endobj markers.
+function pdfStreamStart(source: string, afterStream: number) {
   const newline = /\r\n?|\n/y;
   newline.lastIndex = afterStream;
-  if (size === undefined || !newline.test(source)) return undefined;
-  const stop = /(?:\r\n?|\n)?endstream/y;
-  stop.lastIndex = newline.lastIndex + size;
+  return newline.test(source) ? newline.lastIndex : undefined;
+}
+
+const directStreamStop = new RegExp(`[${PDF_SPACE}]{0,32}endstream`, 'y');
+const indirectStreamStop = /(?:\r\n?|\n)?endstream/y;
+
+function pdfStreamEnd(source: string, start: number, size: number, directLength = false) {
+  // A declared direct length can be followed by bounded whitespace padding.
+  // For speculative indirect lengths, require the stricter closing marker.
+  const stop = directLength ? directStreamStop : indirectStreamStop;
+  stop.lastIndex = start + size;
   if (!stop.test(source) || !isPdfTokenBoundary(source, stop.lastIndex)) return undefined;
   const closing = skipPdfSpace(source, stop.lastIndex);
   return endObjectAt(source, closing) ? closing + 'endobj'.length : undefined;
@@ -393,6 +524,7 @@ function readClassicXref(
   offset: number,
   end: number,
   spend: (count: number) => void,
+  recovery = false,
 ): XrefSection & { end: number } {
   const source = body.toString(
     'latin1',
@@ -409,7 +541,11 @@ function readClassicXref(
     const trailerStart = /^trailer(?=[ \t]|<<|$)/.exec(current ?? '');
     if (trailerStart !== null) {
       const start = lineStart + trailerStart[0].length;
-      const result = pdfDictionary(source.slice(start, start + MAX_DICTIONARY_BYTES), true);
+      const result = pdfDictionary(
+        source.slice(start, start + MAX_DICTIONARY_BYTES),
+        true,
+        recovery,
+      );
       if (result === undefined) throw new RecoverableXrefError();
       checkTrailer(result.dictionary);
       return { trailer: result.dictionary, entries, end: offset + start + result.end };
@@ -425,6 +561,9 @@ function readClassicXref(
       if (id >= MAX_PDF_ENTRIES) throw new Error('PDF reference limit');
       if (row === null || entries.has(id) || Number(row[2]) > 65535)
         throw new RecoverableXrefError();
+      // Some tables number the standard object-zero sentinel as object one.
+      if (recovery && id === 1 && row[1] === '0000000000' && row[2] === '65535' && row[3] === 'f')
+        continue;
       entries.set(
         id,
         row[3] === 'f' || Number(row[1]) === 0
@@ -438,26 +577,29 @@ function readClassicXref(
 
 type PdfValue = string | PdfValue[] | Map<string, PdfValue>;
 
-function pdfDictionary(source: string, prefix = false) {
+const dictionaryTokens = new RegExp(
+  String.raw`%[^\r\n]*|[${PDF_SPACE}]+|<<|>>|\[|\]|\(|<[^<>]*>|\/[^[\]()<>/%${PDF_SPACE}]+|[^[\]()<>/%${PDF_SPACE}]+`,
+  'y',
+);
+
+function pdfDictionary(source: string, prefix = false, recovery = false) {
   // Tokenize only bounded structural dictionaries. Strings, comments and names
   // remain distinct, so a nested or quoted /Pages cannot satisfy the catalog.
-  source = source.replaceAll(PDF_NUL, ' ');
-  const tokens =
-    /%[^\r\n]*|[\t\n\f\r ]+|<<|>>|\[|\]|\(|<[^<>]*>|\/[^[\]()<>/%\t\n\f\r ]+|[^[\]()<>/%\t\n\f\r ]+/y;
+  dictionaryTokens.lastIndex = 0;
   const values: string[] = [];
   let nesting = 0;
-  while (tokens.lastIndex < source.length) {
-    const token = tokens.exec(source)?.[0];
+  while (dictionaryTokens.lastIndex < source.length) {
+    const token = dictionaryTokens.exec(source)?.[0];
     if (token === undefined) return undefined;
-    if (/^[%\t\n\f\r ]/.test(token)) continue;
+    if (token[0] === '%' || isPdfSpace(token.charCodeAt(0))) continue;
     if (values.length === 0 && token !== '<<') return undefined;
     if (token === '<<') nesting++;
     if (token === '>>') nesting--;
     if (token === '(') {
       let depth = 1;
-      while (depth > 0 && tokens.lastIndex < source.length) {
-        const ch = source[tokens.lastIndex++];
-        if (ch === '\\') tokens.lastIndex++;
+      while (depth > 0 && dictionaryTokens.lastIndex < source.length) {
+        const ch = source[dictionaryTokens.lastIndex++];
+        if (ch === '\\') dictionaryTokens.lastIndex++;
         else if (ch === '(') depth++;
         else if (ch === ')') depth--;
         if (depth > 32) throw new Error('PDF string nesting limit');
@@ -483,7 +625,8 @@ function pdfDictionary(source: string, prefix = false) {
       const dictionary = new Map<string, PdfValue>();
       while (values[cursor] !== '>>') {
         const key = values[cursor++];
-        if (!key?.startsWith('/') || dictionary.has(key)) throw new Error('Invalid PDF key');
+        if (!key?.startsWith('/')) throw new Error('Invalid PDF key');
+        if (!recovery && dictionary.has(key)) throw new RecoverableXrefError();
         dictionary.set(key, read(depth + 1));
       }
       cursor++;
@@ -511,7 +654,7 @@ function pdfDictionary(source: string, prefix = false) {
   }
   const result = read(0);
   return cursor === values.length && result instanceof Map
-    ? { dictionary: result, end: tokens.lastIndex }
+    ? { dictionary: result, end: dictionaryTokens.lastIndex }
     : undefined;
 }
 
@@ -560,12 +703,16 @@ function readPdfObject(body: Buffer, end: number, offset: number) {
     : undefined;
 }
 
-function objectStreamDictionary(stream: ReturnType<typeof readObjectStream>, index: number) {
+function objectStreamDictionary(
+  stream: ReturnType<typeof readObjectStream>,
+  index: number,
+  recovery = false,
+) {
   const start = stream.objects[index]?.start;
   if (start === undefined) return undefined;
   const stop = stream.objects[index + 1]?.start ?? stream.source.length;
   return stop - start <= MAX_DICTIONARY_BYTES
-    ? pdfDictionary(stream.source.slice(start, stop))?.dictionary
+    ? pdfDictionary(stream.source.slice(start, stop), false, recovery)?.dictionary
     : undefined;
 }
 
@@ -650,7 +797,10 @@ function readPdfStream(
     )
   )
     throw new Error('Invalid PDF stream bounds');
-  const encoded = body.subarray(start, start + size);
+  return decodePdfStream(body.subarray(start, start + size), dictionary, limit);
+}
+
+function decodePdfStream(encoded: Buffer, dictionary: Map<string, PdfValue>, limit: number) {
   const filter = dictionary.get('/Filter');
   const params = dictionary.get('/DecodeParms');
   const filters = Array.isArray(filter) ? filter : filter === undefined ? [] : [filter];
@@ -679,17 +829,9 @@ function readPdfStream(
         if (dictionary?.has('/Predictor')) bytes = decodePredictor(bytes, dictionary);
         else budget += bytes.length;
         break;
-      case '/ASCIIHexDecode': {
-        const hex = bytes
-          .toString('latin1')
-          .replaceAll(PDF_NUL, '')
-          .replace(/[\t\n\f\r ]/g, '');
-        if (!/^[a-f0-9]*>$/i.test(hex) || Math.ceil((hex.length - 1) / 2) > budget)
-          throw new Error('Invalid PDF hex stream');
-        const digits = hex.slice(0, -1);
-        bytes = Buffer.from(digits.length % 2 === 1 ? digits + '0' : digits, 'hex');
+      case '/ASCIIHexDecode':
+        bytes = decodeAsciiHex(bytes, budget);
         break;
-      }
       case '/ASCII85Decode':
         bytes = decodeAscii85(bytes, budget);
         break;
@@ -704,6 +846,34 @@ function readPdfStream(
   if (filters.length === 0) budget -= bytes.length;
   if (budget < 0) throw new Error('PDF expansion limit');
   return { dictionary, bytes, work: limit - budget };
+}
+
+function decodeAsciiHex(input: Buffer, limit: number): Buffer {
+  const output = Buffer.allocUnsafe(Math.min(limit, Math.ceil(input.length / 2)));
+  let total = 0;
+  let high: number | undefined;
+  for (let index = 0; index < input.length; index++) {
+    const byte = input.readUInt8(index);
+    if (isPdfSpace(byte)) continue;
+    if (byte === 62 && input.subarray(index + 1).every(isPdfSpace)) {
+      if (high !== undefined) {
+        if (total >= output.length) break;
+        output[total++] = high << 4;
+      }
+      return output.subarray(0, total);
+    }
+    const lower = byte | 32;
+    const digit =
+      byte >= 48 && byte <= 57 ? byte - 48 : lower >= 97 && lower <= 102 ? lower - 87 : -1;
+    if (digit < 0) break;
+    if (high === undefined) high = digit;
+    else {
+      if (total >= output.length) break;
+      output[total++] = (high << 4) | digit;
+      high = undefined;
+    }
+  }
+  throw new Error('Invalid PDF hex stream');
 }
 
 function decodeAscii85(input: Buffer, limit: number): Buffer {
@@ -729,7 +899,7 @@ function decodeAscii85(input: Buffer, limit: number): Buffer {
         value = 0;
       }
     } else if (byte === 126 && input[index + 1] === 62 && digits !== 1) {
-      if (!/^[\t\n\f\r ]*$/.test(input.toString('latin1', index + 2).replaceAll(PDF_NUL, '')))
+      if (!input.subarray(index + 2).every(isPdfSpace))
         throw new Error('Invalid PDF ASCII85 terminator');
       if (digits > 0) {
         for (let i = digits; i < 5; i++) value = value * 85 + 84;

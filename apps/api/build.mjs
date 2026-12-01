@@ -7,12 +7,12 @@ import { build } from 'esbuild';
 // Bundles each process into one file with its dependencies, so the image needs
 // no node_modules. Native modules (argon2) are copied next to it, for the
 // platform this runs on: build inside the image, not on your own machine.
-export function buildApi({ write = true } = {}) {
+export function buildApi({ write = true, includeLocalChecker = false } = {}) {
   return build({
     entryPoints: {
       main: 'src/main.ts',
       migrate: 'src/migrate.ts',
-      'check-local-cvs': 'src/core/files/check-local-cvs.ts',
+      ...(includeLocalChecker ? { 'check-local-cvs': 'src/core/files/check-local-cvs.ts' } : {}),
       'verify-upload-worker': 'src/core/files/verify-upload-worker.ts',
     },
     outdir: 'dist',
@@ -38,7 +38,7 @@ export function buildApi({ write = true } = {}) {
 
 if (fileURLToPath(import.meta.url) === resolve(process.argv[1] ?? '')) {
   await rm('dist', { recursive: true, force: true });
-  await buildApi();
+  await buildApi({ includeLocalChecker: !process.argv.includes('--production') });
   await cp('../../packages/db/migrations', 'dist/migrations', { recursive: true });
 
   // Resolve using the ports package, which owns the font dependency.

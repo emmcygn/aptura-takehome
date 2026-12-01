@@ -368,6 +368,60 @@ describe('stuck recovery passes', () => {
     },
   );
 
+  it.each(['finishes', 'hangs'] as const)(
+    'bounds lease release that %s after the hook returns late without restarting',
+    async (release) => {
+      const task = hook('recover.slow-release', 30_000);
+      const work = deferred<void>();
+      const cleanup = deferred<void>();
+      task.run.mockReturnValue(work.promise);
+      const held = lease();
+      held.release.mockReturnValue(cleanup.promise);
+      const onStuck = vi.fn();
+      const runner = createRecoveryRunner({
+        db,
+        hooks: [task],
+        leases: { tryAcquire: async () => held },
+        log: silentLogger,
+        passTimeoutMs: 40,
+        onStuck,
+      });
+      runner.start();
+      await vi.advanceTimersByTimeAsync(0);
+      held.loss.abort();
+      await vi.advanceTimersByTimeAsync(6_000);
+      work.resolve();
+      await vi.advanceTimersByTimeAsync(4_001);
+      expect(held.release).toHaveBeenCalledOnce();
+      expect(onStuck).not.toHaveBeenCalled();
+      if (release === 'finishes') cleanup.resolve();
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(await runner.stop()).toEqual({ unfinished: [] });
+      expect(onStuck).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it('does not count a hanging release after a successful hook as a stuck pass', async () => {
+    const held = lease();
+    held.release.mockReturnValue(new Promise(() => {}));
+    const onStuck = vi.fn();
+    const info = vi.fn();
+    const runner = createRecoveryRunner({
+      db,
+      hooks: [hook('recover.release', 30_000)],
+      leases: { tryAcquire: async () => held },
+      log: { ...silentLogger, info },
+      passTimeoutMs: 40,
+      onStuck,
+    });
+    runner.start();
+    await vi.advanceTimersByTimeAsync(11_000);
+    expect(info.mock.calls.every(([fields]) => fields.stuck === 0)).toBe(true);
+    expect(onStuck).not.toHaveBeenCalled();
+    expect(await runner.stop()).toEqual({ unfinished: [] });
+  });
+
   it('does not request restart for failures or a slow hook that responds to cancellation', async () => {
     const task = hook();
     const onStuck = vi.fn();

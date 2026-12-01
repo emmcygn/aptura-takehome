@@ -164,12 +164,17 @@ async function completionEvent(tx: Tx, event: EventInput<'step.completed'>, rest
   if (restored) {
     // A prerequisite can relock a completed step without changing its decision.
     const [previous] = await tx
-      .select({ payload: eventRows.payload })
+      .select({ type: eventRows.type, payload: eventRows.payload })
       .from(eventRows)
-      .where(and(eq(eventRows.subjectId, event.subjectId), eq(eventRows.type, event.type)))
+      .where(
+        and(
+          eq(eventRows.subjectId, event.subjectId),
+          inArray(eventRows.type, ['step.completed', 'step.reopened']),
+        ),
+      )
       .orderBy(desc(eventRows.occurredAt), desc(eventRows.id))
       .limit(1);
-    if (previous !== undefined) {
+    if (previous?.type === 'step.completed') {
       const saved = events['step.completed'].schema.safeParse(previous.payload);
       if (
         saved.success &&
@@ -268,7 +273,7 @@ async function reconcileStep(
     );
   } else if (
     changed &&
-    next.status === 'available' &&
+    (next.status === 'available' || (next.status === 'locked' && previous?.state === 'voided')) &&
     (step.status === 'passed' || step.status === 'failed' || step.status === 'in_progress')
   ) {
     const cause =
@@ -541,7 +546,11 @@ export function reconcileAttempt({ attemptId }: { attemptId: string }, ctx: JobC
     const participants =
       applicationIds.length === 0
         ? []
-        : await readTestSteps(tx, key.expertId, { applicationIds, includePrerequisites: true });
+        : await readTestSteps(tx, key.expertId, {
+            applicationIds,
+            includePrerequisites: true,
+            openPhase: kind,
+          });
     const initialCandidate = await readAssessmentResultCandidate(tx, key);
     const [candidateBinding] =
       initialCandidate?.source.kind === 'attempt'
@@ -606,9 +615,9 @@ export function reconcileAttempt({ attemptId }: { attemptId: string }, ctx: JobC
     }
     if (applicationIds.length === 0) return;
     const locked = new Set(participants.map(({ step }) => step.id));
-    const current = (await readTestSteps(tx, key.expertId, { applicationIds })).filter(
-      ({ step, kind }) => locked.has(step.id) && kind === key.kind,
-    );
+    const current = (
+      await readTestSteps(tx, key.expertId, { applicationIds, openPhase: kind })
+    ).filter(({ step, kind }) => locked.has(step.id) && kind === key.kind);
     const firstPosition = new Map<string, number>();
     for (const { step, position, assessmentId } of current) {
       if (assessmentId !== key.assessmentId) continue;

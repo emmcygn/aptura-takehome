@@ -23,8 +23,6 @@ const unavailable = () => new Error('Document check unavailable');
 const log = createLogger('api', process.stderr);
 
 type FailureCode =
-  | 'SOURCE_BUNDLE_FAILED'
-  | 'SOURCE_BUNDLE_TIMEOUT'
   | 'WORKER_START_FAILED'
   | 'WORKER_START_TIMEOUT'
   | 'WORKER_CHECK_TIMEOUT'
@@ -80,7 +78,10 @@ function prepareSourceBundle(load: () => Promise<typeof Esbuild>): Promise<strin
   sourceBundle = Promise.race([build(), deadline])
     .catch(() => {
       sourceBundle = undefined;
-      logFailure(expired ? 'SOURCE_BUNDLE_TIMEOUT' : 'SOURCE_BUNDLE_FAILED');
+      log.error(
+        { code: expired ? 'SOURCE_BUNDLE_TIMEOUT' : 'SOURCE_BUNDLE_FAILED', requestId: undefined },
+        'document check source bundle failed',
+      );
       throw unavailable();
     })
     .finally(() => clearTimeout(timer));
