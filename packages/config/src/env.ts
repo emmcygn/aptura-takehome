@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { resolveEnvSource, type EnvSource } from './env-files.js';
 
 /** Treat empty strings (as left in `.env` files) as unset. */
 const emptyToUndefined = (value: unknown): unknown => (value === '' ? undefined : value);
@@ -7,7 +8,7 @@ const optionalString = z.preprocess(emptyToUndefined, z.string().min(1).optional
 
 const envSchema = z
   .object({
-    NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+    NODE_ENV: z.enum(['development', 'test', 'production']),
     DATABASE_URL: z.string().min(1),
 
     S3_ENDPOINT: z.preprocess(emptyToUndefined, z.url().optional()),
@@ -53,8 +54,10 @@ export type Env = z.infer<typeof envSchema>;
 /**
  * Parse and validate environment variables. This is the only place in the
  * codebase that interprets `process.env`; everything else receives an `Env`.
+ * Without an argument it also reads the development env files (see
+ * `resolveEnvSource`). Error messages name variables, never their values.
  */
-export function loadEnv(source: Record<string, string | undefined> = process.env): Env {
+export function loadEnv(source: EnvSource = resolveEnvSource(process.env)): Env {
   const result = envSchema.safeParse(source);
   if (!result.success) {
     const details = result.error.issues
