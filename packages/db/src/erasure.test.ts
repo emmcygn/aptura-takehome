@@ -1,0 +1,127 @@
+import { eq, sql } from 'drizzle-orm';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createDb, type Db } from './client.js';
+import { eraseExpertPersonalData } from './erasure.js';
+import { events, expertProfiles, sessions, users } from './schema/index.js';
+import { seed } from './seed.js';
+import { createTestDatabase, loadTestEnv, type TestDatabase } from './testing/index.js';
+
+let database: TestDatabase;
+let db: Db;
+
+// Runs against the seed, which has an expert with every kind of row.
+beforeAll(async () => {
+  database = await createTestDatabase(loadTestEnv().DATABASE_URL);
+  db = createDb(database.url, { max: 2 });
+  await seed(db, { password: 'erasure-test-password' });
+});
+
+afterAll(async () => {
+  await db.$client.end();
+  await database.drop();
+});
+
+async function expertByEmail(email: string) {
+  const [row] = await db
+    .select({
+      id: users.id,
+      fullName: users.fullName,
+      phoneNormalized: expertProfiles.phoneNormalized,
+    })
+    .from(users)
+    .innerJoin(expertProfiles, eq(expertProfiles.userId, users.id))
+    .where(eq(users.email, email));
+  if (!row) throw new Error(`no seeded expert ${email}`);
+  return row;
+}
+
+/** Every table and how many of its rows contain `needle` in any column. */
+async function tablesContaining(needle: string): Promise<Record<string, number>> {
+  const tables = await db.execute<{ name: string }>(sql`
+    SELECT tablename::text AS name FROM pg_tables WHERE schemaname = 'public'
+  `);
+  const hits: Record<string, number> = {};
+  for (const table of tables) {
+    const [row] = await db.execute<{ total: number }>(sql`
+      SELECT count(*)::int AS total FROM ${sql.identifier(table.name)} AS r
+      WHERE r::text ILIKE ${`%${needle}%`}
+    `);
+    if (row && row.total > 0) hits[table.name] = row.total;
+  }
+  return hits;
+}
+
+describe('eraseExpertPersonalData', () => {
+  it('leaves no trace of the name, email or phone in any table once the legal hold is lifted', async () => {
+    const expert = await expertByEmail('ines.castillo@example.com');
+    await db.insert(sessions).values({
+      userId: expert.id,
+      tokenHash: 'a'.repeat(64),
+      expiresAt: new Date(Date.now() + 1000),
+      ip: '203.0.113.9',
+      userAgent: 'Ines Castillo browser',
+    });
+    const before = await tablesContaining('castillo');
+
+    const result = await db.transaction((tx) =>
+      eraseExpertPersonalData(tx, expert.id, { actorUserId: null, keepSignedContracts: false }),
+    );
+
+    expect(Object.keys(before)).toEqual(
+      expect.arrayContaining(['users', 'expert_profiles', 'files', 'contracts']),
+    );
+    expect(await tablesContaining('castillo')).toEqual({});
+    expect(await tablesContaining('Ines')).toEqual({});
+    expect(await tablesContaining(expert.phoneNormalized ?? 'no phone seeded')).toEqual({});
+    expect(result.storageKeys.length).toBeGreaterThanOrEqual(2);
+    expect(result.identityChecks).toHaveLength(1);
+  });
+
+  it('keeps the rows, so history and counts survive', async () => {
+    const expert = await expertByEmail('jonas.weber@example.com');
+    const count = async (table: string) => {
+      const [row] = await db.execute<{ total: number }>(sql`
+        SELECT count(*)::int AS total FROM ${sql.identifier(table)} WHERE expert_id = ${expert.id}
+      `);
+      return row?.total ?? 0;
+    };
+    const tables = ['applications', 'contracts', 'project_assignments', 'notes', 'events'];
+    const before = await Promise.all(tables.map(count));
+
+    await db.transaction((tx) => eraseExpertPersonalData(tx, expert.id, { actorUserId: null }));
+
+    const after = await Promise.all(tables.map(count));
+    // One more event: the erasure itself.
+    expect(after).toEqual([...before.slice(0, 4), (before[4] ?? 0) + 1]);
+    const [erasure] = await db
+      .select()
+      .from(events)
+      .where(sql`${events.expertId} = ${expert.id} AND ${events.type} = 'user.erased'`);
+    expect(erasure?.actorRole).toBe('system');
+  });
+
+  it('keeps signed contracts by default and erases everything else', async () => {
+    // Jonas was erased above with the default legal hold.
+    const hits = await tablesContaining('Jonas Weber');
+
+    expect(Object.keys(hits)).toEqual(['contracts']);
+  });
+
+  it('gives every erased user a different normalised email, so they are not flagged as duplicates', async () => {
+    const rows = await db
+      .select({ normalized: users.emailNormalized })
+      .from(users)
+      .where(sql`${users.anonymizedAt} IS NOT NULL`);
+
+    expect(rows.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(rows.map((row) => row.normalized)).size).toBe(rows.length);
+  });
+
+  it('refuses an id that is not an expert', async () => {
+    const [ops] = await db.select().from(users).where(eq(users.role, 'ops'));
+
+    await expect(eraseExpertPersonalData(db, ops?.id ?? '', { actorUserId: null })).rejects.toThrow(
+      /No expert/,
+    );
+  });
+});

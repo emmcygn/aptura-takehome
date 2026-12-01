@@ -1,0 +1,27 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1796070787957,
+      "tag": "20261130203307_extensions_and_functions",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796070790421,
+      "tag": "20261130203310_core_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796070793010,
+      "tag": "20261130203313_triggers_and_rules",
+      "breakpoints": true
+    }
+  ]
+}
