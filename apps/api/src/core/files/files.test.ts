@@ -1,0 +1,318 @@
+import { events, files, newId, rateLimits, type UserRole } from '@aptura/db';
+import { S3BlobStore, UPLOAD_LIMITS } from '@aptura/ports';
+import { and, eq, like } from 'drizzle-orm';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createTestApp, insertAccount, TestBrowser, type TestApp } from '../../testing/app.js';
+import { useTestDatabase } from '../../testing/database.js';
+
+const database = useTestDatabase();
+const PDF = 'application/pdf';
+
+let target: TestApp;
+
+beforeEach(async () => {
+  target = createTestApp(database.db);
+  await database.db.delete(rateLimits);
+});
+
+interface Person {
+  id: string;
+  role: UserRole;
+  browser: TestBrowser;
+}
+
+async function signedIn(role: UserRole, on: TestApp = target): Promise<Person> {
+  const user = await insertAccount(database.db, role);
+  const browser = new TestBrowser(on);
+  expect((await browser.signIn(role, user.email)).status).toBe(200);
+  return { id: user.id, role, browser };
+}
+
+interface Upload {
+  fileId: string;
+  url: string;
+  headers: Record<string, string>;
+}
+
+const request = (person: Person, input: Record<string, unknown> = {}) =>
+  person.browser.mutate<Upload>(person.role, 'files.requestUpload', {
+    purpose: person.role === 'ops' ? 'document' : 'cv',
+    contentType: PDF,
+    bytes: 4,
+    ...input,
+  });
+const confirm = (person: Person, fileId: string) =>
+  person.browser.mutate(person.role, 'files.confirmUpload', { fileId });
+const view = (person: Person, fileId: string) =>
+  person.browser.mutate<{ url: string; expiresInSeconds: number }>(
+    person.role,
+    'files.createViewUrl',
+    { fileId },
+  );
+
+async function requested(person: Person, input?: Record<string, unknown>): Promise<Upload> {
+  const { data, raw } = await request(person, input);
+  if (data === undefined) throw new Error(raw);
+  return data;
+}
+
+async function uploaded(person: Person): Promise<string> {
+  const upload = await requested(person);
+  await target.deps.ports.blob.simulateUpload(upload.url, upload.headers, new Uint8Array(4));
+  expect((await confirm(person, upload.fileId)).status).toBe(200);
+  return upload.fileId;
+}
+
+async function fileRow(fileId: string) {
+  const [row] = await database.db.select().from(files).where(eq(files.id, fileId));
+  if (row === undefined) throw new Error('no such file');
+  return row;
+}
+
+const fileEvents = (fileId: string) =>
+  database.db
+    .select()
+    .from(events)
+    .where(and(eq(events.subjectId, fileId), like(events.type, 'file.%')));
+
+describe('requestUpload', () => {
+  it('signs exactly the declared size and type, under a key made of ids only', async () => {
+    const expert = await signedIn('expert');
+    const presign = vi.spyOn(target.deps.ports.blob, 'presignUpload');
+
+    const upload = await requested(expert, { bytes: 1234 });
+
+    const key = `cv/${expert.id}/${upload.fileId}`;
+    expect(presign).toHaveBeenCalledWith({ key, contentType: PDF, maxBytes: 1234 });
+    expect(upload.headers).toMatchObject({ 'Content-Type': PDF, 'Content-Length': '1234' });
+    expect(await fileRow(upload.fileId)).toMatchObject({
+      ownerUserId: expert.id,
+      storageKey: key,
+      sizeBytes: 1234,
+      originalFilename: null,
+      uploadedAt: null,
+    });
+  });
+
+  it.each([
+    ['a 200 MB CV', { bytes: 200 * 1024 * 1024 }, 'upload_too_large'],
+    ['one byte too many', { bytes: UPLOAD_LIMITS['cv/'].maxBytes + 1 }, 'upload_too_large'],
+    ['an .exe', { contentType: 'application/x-msdownload' }, 'upload_type_not_allowed'],
+    ['a video as a CV', { contentType: 'video/mp4' }, 'upload_type_not_allowed'],
+    ['an empty file', { bytes: 0 }, 'invalid_input'],
+    ['a fraction of a byte', { bytes: 1.5 }, 'invalid_input'],
+    ['another purpose', { purpose: 'identity_document' }, 'invalid_input'],
+    ['a file name', { filename: '../../ines-castillo.pdf' }, 'invalid_input'],
+  ])('rejects %s before a link exists', async (_name, input, reason) => {
+    const expert = await signedIn('expert');
+    const presign = vi.spyOn(target.deps.ports.blob, 'presignUpload');
+
+    const result = await request(expert, input);
+
+    expect(result.status).toBe(400);
+    expect(result.error?.data.reason).toBe(reason);
+    expect(presign).not.toHaveBeenCalled();
+    const rows = await database.db.select().from(files).where(eq(files.ownerUserId, expert.id));
+    expect(rows).toEqual([]);
+  });
+
+  it('accepts the three CV types at the size limit', async () => {
+    const expert = await signedIn('expert');
+    for (const contentType of UPLOAD_LIMITS['cv/'].contentTypes) {
+      const result = await request(expert, {
+        contentType,
+        bytes: UPLOAD_LIMITS['cv/'].maxBytes,
+      });
+      expect(result.status).toBe(200);
+    }
+  });
+
+  it('offers each role only what it needs', async () => {
+    const expert = await signedIn('expert');
+    const ops = await signedIn('ops');
+    const video = { purpose: 'video', contentType: 'video/webm' };
+    const status = async (person: Person, input: Record<string, unknown>) =>
+      (await request(person, input)).status;
+
+    expect(await status(expert, video)).toBe(200);
+    expect(await status(expert, { purpose: 'document' })).toBe(200);
+    expect(await status(ops, { purpose: 'document' })).toBe(200);
+    expect(await status(ops, { purpose: 'cv' })).toBe(403);
+    expect(await status(ops, video)).toBe(403);
+  });
+
+  it('needs a signed-in user, and is limited per user', async () => {
+    const stranger = { id: '', role: 'expert', browser: new TestBrowser(target) } as const;
+    expect((await request(stranger)).status).toBe(401);
+
+    const expert = await signedIn('expert');
+    const statuses: number[] = [];
+    for (let call = 1; call <= 31; call += 1) statuses.push((await request(expert)).status);
+    expect(statuses).toEqual([...Array<number>(30).fill(200), 429]);
+    expect((await request(await signedIn('expert'))).status).toBe(200);
+  });
+});
+
+describe('confirmUpload', () => {
+  it('confirms once when called at the same time and again later', async () => {
+    const expert = await signedIn('expert');
+    const upload = await requested(expert);
+    await target.deps.ports.blob.simulateUpload(upload.url, upload.headers, new Uint8Array(4));
+
+    const results = await Promise.all([1, 2, 3].map(() => confirm(expert, upload.fileId)));
+    results.push(await confirm(expert, upload.fileId));
+
+    expect(results.map((result) => result.status)).toEqual([200, 200, 200, 200]);
+    expect((await fileRow(upload.fileId)).uploadedAt).not.toBeNull();
+    const recorded = await fileEvents(upload.fileId);
+    expect(recorded.map((event) => event.type).sort()).toEqual([
+      'file.upload_requested',
+      'file.uploaded',
+    ]);
+    expect(recorded[0]?.expertId).toBe(expert.id);
+  });
+
+  it('checks the stored object without downloading it', async () => {
+    const expert = await signedIn('expert');
+    const get = vi.spyOn(target.deps.ports.blob, 'get');
+    await uploaded(expert);
+
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it('refuses a missing object, another size and another type', async () => {
+    const expert = await signedIn('expert');
+    const { blob } = target.deps.ports;
+    const missing = await requested(expert);
+    const bigger = await requested(expert);
+    const retyped = await requested(expert);
+    await blob.put((await fileRow(bigger.fileId)).storageKey, new Uint8Array(5), PDF);
+    await blob.put((await fileRow(retyped.fileId)).storageKey, new Uint8Array(4), 'text/html');
+
+    const reason = async (upload: Upload) => {
+      const result = await confirm(expert, upload.fileId);
+      expect(result.status).toBe(412);
+      expect((await fileRow(upload.fileId)).uploadedAt).toBeNull();
+      return result.error?.data.reason;
+    };
+    expect(await reason(missing)).toBe('upload_missing');
+    expect(await reason(bigger)).toBe('upload_mismatch');
+    expect(await reason(retyped)).toBe('upload_mismatch');
+  });
+
+  it("answers the same for someone else's file and for none, for both roles", async () => {
+    const owner = await signedIn('expert');
+    const { fileId } = await requested(owner);
+
+    for (const person of [await signedIn('expert'), await signedIn('ops')]) {
+      const theirs = await confirm(person, fileId);
+      const none = await confirm(person, newId());
+      expect([theirs.status, none.status]).toEqual([404, 404]);
+      expect(theirs.error?.message).toBe(none.error?.message);
+      expect(theirs.error?.data.reason).toBe(none.error?.data.reason);
+    }
+  });
+
+  it('does not confirm a file that is deleted while its object is being checked', async () => {
+    const expert = await signedIn('expert');
+    const upload = await requested(expert);
+    const { blob } = target.deps.ports;
+    vi.spyOn(blob, 'head').mockImplementation(async () => {
+      await database.db
+        .update(files)
+        .set({ deletedAt: new Date() })
+        .where(eq(files.id, upload.fileId));
+      return { sizeBytes: 4, contentType: PDF };
+    });
+
+    expect((await confirm(expert, upload.fileId)).status).toBe(404);
+
+    expect((await fileRow(upload.fileId)).uploadedAt).toBeNull();
+    const recorded = await fileEvents(upload.fileId);
+    expect(recorded.map((event) => event.type)).toEqual(['file.upload_requested']);
+  });
+});
+
+describe('createViewUrl', () => {
+  it('gives an expert a short link to their own file only, and records nothing', async () => {
+    const owner = await signedIn('expert');
+    const fileId = await uploaded(owner);
+
+    const own = await view(owner, fileId);
+
+    expect(own.data?.expiresInSeconds).toBe(60);
+    expect(own.data?.url).toContain('ttl=60');
+    expect((await view(await signedIn('expert'), fileId)).status).toBe(404);
+    const types = (await fileEvents(fileId)).map((event) => event.type);
+    expect(types).not.toContain('file.viewed');
+  });
+
+  it('records every time ops opens an expert file, without the link', async () => {
+    const owner = await signedIn('expert');
+    const ops = await signedIn('ops');
+    const fileId = await uploaded(owner);
+
+    await view(ops, fileId);
+    await view(ops, fileId);
+
+    const views = (await fileEvents(fileId)).filter((event) => event.type === 'file.viewed');
+    expect(views).toHaveLength(2);
+    expect(views[0]).toMatchObject({
+      actorUserId: ops.id,
+      actorRole: 'ops',
+      expertId: owner.id,
+      payload: { kind: 'cv' },
+    });
+  });
+
+  it('gives ops no link when the view cannot be recorded', async () => {
+    const ops = await signedIn('ops');
+    const fileId = await uploaded(await signedIn('expert'));
+    vi.spyOn(database.db, 'transaction').mockRejectedValueOnce(new Error('database down'));
+
+    const result = await view(ops, fileId);
+
+    expect(result.status).toBe(500);
+    expect(result.raw).not.toContain('memory://');
+  });
+
+  it('hides files that are not uploaded yet or deleted, from both roles', async () => {
+    const owner = await signedIn('expert');
+    const ops = await signedIn('ops');
+    const { fileId: pending } = await requested(owner);
+    const deleted = await uploaded(owner);
+    await database.db.update(files).set({ deletedAt: new Date() }).where(eq(files.id, deleted));
+
+    for (const person of [owner, ops]) {
+      expect((await view(person, pending)).status).toBe(404);
+      expect((await view(person, deleted)).status).toBe(404);
+    }
+  });
+});
+
+describe('with MinIO', () => {
+  it('uploads, refuses another size, confirms and downloads', async () => {
+    const blob = new S3BlobStore(target.deps.env);
+    const real = createTestApp(database.db, { ports: { blob } });
+    const expert = await signedIn('expert', real);
+    const body = new TextEncoder().encode('my cv');
+    const upload = await requested(expert, { contentType: 'text/plain', bytes: body.byteLength });
+    const { storageKey } = await fileRow(upload.fileId);
+    // Browsers set Content-Length themselves and do not let scripts do it.
+    const headers = { 'Content-Type': upload.headers['Content-Type'] ?? '' };
+    const put = (data: string | Uint8Array<ArrayBuffer>) =>
+      fetch(upload.url, { method: 'PUT', headers, body: data });
+    try {
+      expect((await put('a longer body than declared')).ok).toBe(false);
+      expect((await confirm(expert, upload.fileId)).error?.data.reason).toBe('upload_missing');
+
+      expect((await put(body)).ok).toBe(true);
+      expect((await confirm(expert, upload.fileId)).status).toBe(200);
+
+      const { data } = await view(expert, upload.fileId);
+      expect(await (await fetch(data?.url ?? '')).text()).toBe('my cv');
+    } finally {
+      await blob.delete(storageKey);
+    }
+  });
+});
