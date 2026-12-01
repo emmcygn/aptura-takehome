@@ -1,9 +1,10 @@
 import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { eq, sql } from 'drizzle-orm';
+import { eq, inArray, sql } from 'drizzle-orm';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createDb, type Db } from './client.js';
+import { eraseExpertPersonalData } from './erasure.js';
 import { newId } from './ids.js';
 import { NO_TRANSACTION_MARKER, runMigrations } from './migrate.js';
 import {
@@ -16,7 +17,8 @@ import {
   users,
 } from './schema/index.js';
 import { populateCa6df7f } from './testing/ca6df7f-fixture.js';
-import { makeAssessment, makeUser } from './testing/fixtures.js';
+import { openTransaction, untilBlocked } from './testing/concurrency.js';
+import { makeAssessment, makeContractTemplate, makeUser, rejectionOf } from './testing/fixtures.js';
 import { loadTestEnv } from './testing/index.js';
 import {
   CA6DF7F_LAST_TAG,
@@ -36,7 +38,11 @@ const SERVER_URL = loadTestEnv().DATABASE_URL;
 const cleanups: (() => Promise<void>)[] = [];
 
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  const failures: unknown[] = [];
+  for (const cleanup of cleanups.splice(0).reverse()) {
+    await cleanup().catch((error: unknown) => failures.push(error));
+  }
+  if (failures.length > 0) throw new AggregateError(failures, 'Migration test cleanup failed');
 });
 
 async function emptyDatabase(max = 1): Promise<Db> {
@@ -438,24 +444,31 @@ describe('upgrading a database from ca6df7f', () => {
     expect(after[table]).not.toEqual(before[table]);
   });
 
-  /** Ways a ca6df7f database can already break a rule the upgrade adds. */
-  const violations: { rule: string; create: (db: Db) => Promise<string> }[] = [
+  const ownershipViolations: {
+    rule: string;
+    column: string;
+    diagnostic: string;
+    create: (db: Db) => Promise<string>;
+  }[] = [
     {
       rule: 'contracts.signed_file_id points at a file of another user',
+      column: 'contracts.signed_file_id',
+      diagnostic: 'example contract',
       create: async (db) => {
-        const foreign = await fileOfAnOpsUser(db);
+        const foreign = await fileOfAnOpsUser(db, 'contract');
         const [contract] = await db
           .select()
           .from(contracts)
           .where(sql`signed_file_id IS NOT NULL`);
+        if (!contract) throw new Error('Missing historical signed contract');
         // At ca6df7f the freeze trigger stops this on a signed contract, so
         // insert an unsigned one.
         const id = newId();
         await db.insert(contracts).values({
           id,
-          expertId: contract?.expertId ?? '',
-          templateId: contract?.templateId ?? '',
-          templateVersionId: contract?.templateVersionId ?? '',
+          expertId: contract.expertId,
+          templateId: contract.templateId,
+          templateVersionId: contract.templateVersionId,
           signedFileId: foreign,
         });
         return id;
@@ -463,8 +476,10 @@ describe('upgrading a database from ca6df7f', () => {
     },
     {
       rule: 'expert_profiles.cv_file_id points at a file of another user',
+      column: 'expert_profiles.cv_file_id',
+      diagnostic: 'example profile',
       create: async (db) => {
-        const foreign = await fileOfAnOpsUser(db);
+        const foreign = await fileOfAnOpsUser(db, 'cv');
         const expert = await makeUser(db, 'expert');
         await db
           .update(expertProfiles)
@@ -473,6 +488,51 @@ describe('upgrading a database from ca6df7f', () => {
         return expert.id;
       },
     },
+  ];
+
+  async function fileOfAnOpsUser(db: Db, kind: 'contract' | 'cv'): Promise<string> {
+    const ops = await makeUser(db, 'ops');
+    const id = newId();
+    await db.insert(files).values({
+      id,
+      ownerUserId: ops.id,
+      kind,
+      storageKey: id,
+      contentType: 'application/pdf',
+      sizeBytes: 1,
+    });
+    return id;
+  }
+
+  for (const { rule, column, diagnostic, create } of ownershipViolations) {
+    it(`stops at the ownership check, preserves every row and names the row: ${rule}`, async () => {
+      const db = await seededAtCa6df7f();
+      const id = await create(db);
+      const before = await contents(db);
+      const folder = migrationsUpTo('20261201010818_file_owner_keys');
+
+      const failure = runMigrations(db, { migrationsFolder: folder });
+      const [message, result] = await Promise.all([messageOf(failure), rejectionOf(failure)]);
+
+      const [state] = await db.execute<{ applied: number; added: number; keys: number }>(sql`
+        SELECT
+          (SELECT count(*) FROM drizzle.__drizzle_migrations)::int AS applied,
+          (SELECT count(*) FROM pg_trigger WHERE tgname = 'users_guard_erasure')::int AS added,
+          (SELECT count(*) FROM pg_constraint WHERE conname IN
+            ('files_id_owner_unique', 'contracts_signed_file_fk', 'expert_profiles_cv_file_fk'))::int AS keys
+      `);
+      expect(result).toEqual({ code: '23514', constraint: 'file_owner_keys_existing_rows' });
+      expect(message).toContain(column);
+      expect(message).toContain(`${diagnostic}: ${id}`);
+      expect(message).not.toContain('SECRET');
+      // Integrity rules and indexes commit before the ownership check runs.
+      expect({ ...state }).toEqual({ applied: 5, added: 1, keys: 0 });
+      expect(await contents(db)).toEqual(before);
+    });
+  }
+
+  /** Ways a ca6df7f database can already break an integrity rule. */
+  const violations: { rule: string; create: (db: Db) => Promise<string> }[] = [
     {
       rule: 'assessment_attempts over the attempt limit',
       create: async (db) => {
@@ -533,27 +593,15 @@ describe('upgrading a database from ca6df7f', () => {
     },
   ];
 
-  async function fileOfAnOpsUser(db: Db): Promise<string> {
-    const ops = await makeUser(db, 'ops');
-    const id = newId();
-    await db.insert(files).values({
-      id,
-      ownerUserId: ops.id,
-      kind: 'contract',
-      storageKey: id,
-      contentType: 'application/pdf',
-      sizeBytes: 1,
-    });
-    return id;
-  }
-
   for (const { rule, create } of violations) {
     it(`stops, changes nothing and names the row: ${rule}`, async () => {
       const db = await seededAtCa6df7f();
       const id = await create(db);
       const before = await contents(db);
 
-      const message = await messageOf(upgradeFileKeys(db));
+      const message = await messageOf(
+        runMigrations(db, { migrationsFolder: migrationsUpTo('20261201010800_integrity_rules') }),
+      );
 
       const [state] = await db.execute<{ applied: number; added: number }>(sql`
         SELECT
@@ -596,4 +644,249 @@ describe('upgrading a database from ca6df7f', () => {
 
     expect(await upgradeFileKeys(db)).toHaveLength(5);
   });
+});
+
+describe('file ownership upgrade', () => {
+  const finishUpgrade = (db: Db) =>
+    runMigrations(db, {
+      migrationsFolder: migrationsUpTo('20261201010821_drop_replaced_file_keys'),
+    });
+
+  async function setup(buildIndexes = true) {
+    const database = await createScratchDatabase(SERVER_URL);
+    cleanups.push(() => database.drop());
+    const migrator = createDb(database.url, { max: 1 });
+    const writers = createDb(database.url, { max: 5 });
+    cleanups.push(
+      () => migrator.$client.end(),
+      () => writers.$client.end(),
+    );
+    await runMigrations(migrator, {
+      migrationsFolder: migrationsUpTo(
+        buildIndexes ? '20261201010816_file_owner_indexes' : '20261201010800_integrity_rules',
+      ),
+    });
+    const [backend] = await migrator.execute<{ pid: number }>(sql`
+      SELECT pg_backend_pid() AS pid
+    `);
+    if (!backend) throw new Error('No migrator backend');
+    const ops = await makeUser(writers, 'ops');
+    const expert = await makeUser(writers, 'expert');
+    const { template, version } = await makeContractTemplate(writers, ops.id);
+    const [pdf, cv] = [newId(), newId()] as const;
+    await writers.insert(files).values(
+      ([pdf, cv] as const).map((id, i) => ({
+        id,
+        storageKey: id,
+        ownerUserId: ops.id,
+        kind: i === 0 ? ('contract' as const) : ('cv' as const),
+        contentType: 'application/pdf',
+        sizeBytes: 1,
+      })),
+    );
+    const contract = {
+      id: newId(),
+      templateId: template.id,
+      templateVersionId: version.id,
+      expertId: expert.id,
+      signedFileId: pdf,
+      signedAt: new Date(),
+      status: 'signed' as const,
+    };
+    const profile = eq(expertProfiles.userId, expert.id);
+    const addPdf = (tx: Pick<Db, 'insert'>) => tx.insert(contracts).values(contract).execute();
+    const addCv = (tx: Pick<Db, 'update'>) =>
+      tx.update(expertProfiles).set({ cvFileId: cv }).where(profile).execute();
+    const state = async () => {
+      const [row] = await writers.execute<{ applied: number; keys: number; indexes: number }>(sql`
+        SELECT (SELECT count(*) FROM drizzle.__drizzle_migrations)::int AS applied,
+               (SELECT count(*) FROM pg_constraint WHERE conname IN
+                 ('files_id_owner_unique', 'contracts_signed_file_fk', 'expert_profiles_cv_file_fk'))::int AS keys,
+               (SELECT count(*) FROM pg_index i JOIN pg_class c ON i.indexrelid = c.oid
+                WHERE i.indisvalid AND c.relname IN
+                 ('files_id_owner_unique', 'contracts_signed_file_idx', 'expert_profiles_cv_file_idx'))::int AS indexes
+      `);
+      return { ...row };
+    };
+    return {
+      migrator,
+      writers,
+      pid: backend.pid,
+      contract,
+      profile,
+      pdf,
+      cv,
+      addPdf,
+      addCv,
+      state,
+    };
+  }
+
+  it('rejects both bad links written after indexes and preserves frozen evidence on repair', async () => {
+    const { migrator, writers, contract, profile, pdf, addPdf, addCv, state } = await setup();
+    await addPdf(writers);
+    await addCv(writers);
+    const failure = finishUpgrade(migrator);
+    const result = rejectionOf(failure);
+    expect(await messageOf(failure)).toMatch(
+      /contracts\.signed_file_id[\s\S]*expert_profiles\.cv_file_id/,
+    );
+    expect(await result).toEqual({ code: '23514', constraint: 'file_owner_keys_existing_rows' });
+    expect(await state()).toEqual({ applied: 5, keys: 0, indexes: 3 });
+    await writers.update(expertProfiles).set({ cvFileId: null }).where(profile);
+    // The file was incorrectly attributed to ops, and this contract is its only reference.
+    await writers.update(files).set({ ownerUserId: contract.expertId }).where(eq(files.id, pdf));
+    expect(await finishUpgrade(migrator)).toHaveLength(3);
+    expect(await state()).toEqual({ applied: 8, keys: 3, indexes: 3 });
+    const [retained] = await writers.select().from(contracts).where(eq(contracts.id, contract.id));
+    expect(retained).toMatchObject(contract);
+  }, 30_000);
+
+  it('detects bad links committed while the concurrent index build waits', async () => {
+    const { migrator, writers, pid, addPdf, addCv, state } = await setup(false);
+    const gate = await openTransaction(writers);
+    try {
+      await gate.tx.execute(sql`LOCK TABLE files IN SHARE UPDATE EXCLUSIVE MODE`);
+      const migration = rejectionOf(finishUpgrade(migrator));
+      migration.catch(() => {});
+      await untilBlocked(writers, pid, gate.pid);
+      await addPdf(writers);
+      await addCv(writers);
+      await gate.commit();
+      expect(await migration).toEqual({
+        code: '23514',
+        constraint: 'file_owner_keys_existing_rows',
+      });
+      expect(await state()).toEqual({ applied: 5, keys: 0, indexes: 3 });
+    } finally {
+      await gate.rollback();
+    }
+  }, 30_000);
+
+  it('keeps another expert’s held PDF and CV during erasure before keys are installed', async () => {
+    const { writers, contract, profile, pdf, cv, addPdf, addCv } = await setup();
+    const owner = await makeUser(writers, 'expert');
+    await addPdf(writers);
+    await addCv(writers);
+    await writers
+      .update(files)
+      .set({ ownerUserId: owner.id })
+      .where(inArray(files.id, [pdf, cv]));
+
+    const result = await writers.transaction((tx) =>
+      eraseExpertPersonalData(tx, owner.id, { actorUserId: null, keepSignedContracts: false }),
+    );
+
+    expect(result.storageKeys).toEqual([]);
+    const [held] = await writers.select().from(contracts).where(eq(contracts.id, contract.id));
+    const [linked] = await writers.select().from(expertProfiles).where(profile);
+    expect(held?.signedFileId).toBe(pdf);
+    expect(linked?.cvFileId).toBe(cv);
+    for (const id of [pdf, cv]) {
+      const [file] = await writers.select().from(files).where(eq(files.id, id));
+      expect(file).toMatchObject({ deletedAt: null, purgedAt: null });
+    }
+  }, 30_000);
+
+  it('times out waiting on files, rolls back its locks and retries cleanly', async () => {
+    const { migrator, writers, pid, pdf, addPdf, addCv, state } = await setup();
+    const gate = await openTransaction(writers);
+    const pdfWriter = await openTransaction(writers);
+    const cvWriter = await openTransaction(writers);
+    try {
+      await migrator.execute(sql`SET lock_timeout = '17s'`);
+      await gate.tx.execute(sql`LOCK TABLE public.files IN ROW EXCLUSIVE MODE`);
+      const migration = rejectionOf(finishUpgrade(migrator));
+      migration.catch(() => {});
+      await untilBlocked(writers, pid, gate.pid);
+      const pdfWrite = addPdf(pdfWriter.tx);
+      const cvWrite = addCv(cvWriter.tx);
+      pdfWrite.catch(() => {});
+      cvWrite.catch(() => {});
+      await Promise.all([
+        untilBlocked(writers, pdfWriter.pid, pid),
+        untilBlocked(writers, cvWriter.pid, pid),
+      ]);
+      expect(await migration).toEqual({ code: '55P03', constraint: null });
+      await Promise.all([pdfWrite, cvWrite]);
+      await pdfWriter.rollback();
+      await cvWriter.rollback();
+      expect(await state()).toEqual({ applied: 5, keys: 0, indexes: 3 });
+      const [settings] = await migrator.execute<{ timeout: string }>(sql`
+        SELECT current_setting('lock_timeout') AS timeout
+      `);
+      expect(settings?.timeout).toBe('17s');
+      // The earlier committed steps still permit legitimate file writes.
+      await gate.tx.update(files).set({ originalFilename: 'test.pdf' }).where(eq(files.id, pdf));
+      await gate.commit();
+      expect(await finishUpgrade(migrator)).toHaveLength(3);
+      expect(await state()).toEqual({ applied: 8, keys: 3, indexes: 3 });
+    } finally {
+      await gate.rollback();
+      await pdfWriter.rollback();
+      await cvWriter.rollback();
+    }
+  }, 30_000);
+
+  it('blocks PDF, CV and file writers between the scan and the new keys', async () => {
+    const { migrator, writers, pid, pdf, addPdf, addCv, state } = await setup();
+    // The event trigger stops the real migration at its first ALTER TABLE.
+    await writers.execute(sql`
+      CREATE FUNCTION public.pause_file_owner_ddl() RETURNS event_trigger
+      LANGUAGE plpgsql AS $$
+      BEGIN
+        IF current_query() LIKE '%ADD CONSTRAINT "files_id_owner_unique"%' THEN
+          PERFORM pg_advisory_xact_lock(82018);
+        END IF;
+      END
+      $$
+    `);
+    await writers.execute(sql`
+      CREATE EVENT TRIGGER pause_file_owner_ddl ON ddl_command_start
+      WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION public.pause_file_owner_ddl()
+    `);
+    const gate = await openTransaction(writers);
+    const pdfWriter = await openTransaction(writers);
+    const cvWriter = await openTransaction(writers);
+    const fileWriter = await openTransaction(writers);
+    try {
+      await gate.tx.execute(sql`SELECT pg_advisory_xact_lock(82018)`);
+      // Stop before validation, which is allowed to contend with normal writes.
+      const migration = runMigrations(migrator, {
+        migrationsFolder: migrationsUpTo('20261201010818_file_owner_keys'),
+      });
+      migration.catch(() => {});
+      await untilBlocked(writers, pid, gate.pid);
+      const pdfWrite = rejectionOf(addPdf(pdfWriter.tx));
+      const cvWrite = rejectionOf(addCv(cvWriter.tx));
+      const fileWrite = fileWriter.tx
+        .update(files)
+        .set({ originalFilename: 'test.pdf' })
+        .where(eq(files.id, pdf))
+        .execute();
+      pdfWrite.catch(() => {});
+      cvWrite.catch(() => {});
+      fileWrite.catch(() => {});
+      await Promise.all([
+        untilBlocked(writers, pdfWriter.pid, pid),
+        untilBlocked(writers, cvWriter.pid, pid),
+        untilBlocked(writers, fileWriter.pid, pid),
+      ]);
+      await gate.commit();
+      expect(await migration).toHaveLength(1);
+      await fileWrite;
+      await fileWriter.commit();
+      expect(await pdfWrite).toEqual({ code: '23503', constraint: 'contracts_signed_file_fk' });
+      expect(await cvWrite).toEqual({ code: '23503', constraint: 'expert_profiles_cv_file_fk' });
+      await pdfWriter.rollback();
+      await cvWriter.rollback();
+      expect(await state()).toEqual({ applied: 6, keys: 3, indexes: 3 });
+      expect(await finishUpgrade(migrator)).toHaveLength(2);
+    } finally {
+      await gate.rollback();
+      await fileWriter.rollback();
+      await pdfWriter.rollback();
+      await cvWriter.rollback();
+    }
+  }, 30_000);
 });

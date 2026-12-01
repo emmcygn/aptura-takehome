@@ -1,9 +1,15 @@
 import { and, eq, ne, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDb, type Db } from './client.js';
-import { eraseExpertPersonalData } from './erasure.js';
+import { lockExpertsForPersonalData } from './expert-lock.js';
 import { newId } from './ids.js';
-import { assessmentAttempts, assessmentVersions, events, users } from './schema/index.js';
+import {
+  assessmentAttempts,
+  assessmentVersions,
+  events,
+  notifications,
+  users,
+} from './schema/index.js';
 import { openTransaction, settledOrBlocked, untilBlocked } from './testing/concurrency.js';
 import {
   SQLSTATE,
@@ -346,64 +352,119 @@ describe('the limit holds at every isolation level', () => {
 });
 
 describe('lock order', () => {
-  it('attempt, then the expert-authored event: does not deadlock with erasure', async () => {
+  it('reproduces the event / account lock upgrade deadlock', async () => {
     const { bucket } = await setUp(2);
-    const writer = await openTransaction(db);
-    const eraser = await openTransaction(db);
+    const eventId = newId();
+    const eventWriter = await openTransaction(db);
+    const accountWriter = await openTransaction(db);
+    const outcomes: Promise<Rejection | 'committed'>[] = [];
+    const finish = async (transaction: typeof eventWriter, statement: Promise<unknown>) => {
+      try {
+        await statement;
+        await transaction.commit();
+        return 'committed' as const;
+      } catch (error) {
+        await transaction.rollback();
+        return rejectionOf(Promise.reject(error));
+      }
+    };
     try {
+      await eventWriter.tx.insert(events).values({ ...eventBy(bucket.expertId), id: eventId });
+      await accountWriter.tx.execute(
+        sql`SELECT 1 FROM users WHERE id = ${bucket.expertId} FOR NO KEY UPDATE`,
+      );
+      const changeEmail = accountWriter.tx
+        .update(users)
+        .set({ email: `changed-${bucket.expertId}@example.test` })
+        .where(eq(users.id, bucket.expertId))
+        .execute();
+      outcomes.push(finish(accountWriter, changeEmail));
+      outcomes[0]?.catch(() => {});
+      await untilBlocked(observer, accountWriter.pid, eventWriter.pid);
+      outcomes.push(
+        finish(
+          eventWriter,
+          eventWriter.tx
+            .insert(assessmentAttempts)
+            .values({
+              ...bucket,
+              attemptNumber: 1,
+              status: 'expired',
+            })
+            .execute(),
+        ),
+      );
+      const results = await Promise.all(outcomes);
+      expect(results).toContain('committed');
+      expect(results).toContainEqual({ code: '40P01', constraint: null });
+      const eventCount = await observer.$count(events, eq(events.id, eventId));
+      expect(eventCount).toBe(results[1] === 'committed' ? 1 : 0);
+      expect(
+        await observer.$count(assessmentAttempts, eq(assessmentAttempts.expertId, bucket.expertId)),
+      ).toBe(eventCount);
+    } finally {
+      await eventWriter.rollback();
+      await accountWriter.rollback();
+      await Promise.allSettled(outcomes);
+    }
+  }, 25_000);
+
+  it('prelocks users at full strength before writing an attempt, event and notification', async () => {
+    const { bucket, opsId } = await setUp(2);
+    const recipient = await makeUser(observer, 'expert');
+    const writer = await openTransaction(db);
+    const competing = await openTransaction(db);
+    const eventId = newId();
+    try {
+      await lockExpertsForPersonalData(writer.tx, [recipient.id, bucket.expertId], [opsId]);
+      // A foreign-key check must wait now, before it can hold a lock that
+      // conflicts with this transaction changing the expert's email.
+      const addEvent = competing.tx.insert(events).values(eventBy(bucket.expertId)).execute();
+      addEvent.catch(() => {});
+      await untilBlocked(observer, competing.pid, writer.pid);
       await writer.tx
-        .insert(assessmentAttempts)
-        .values({ ...bucket, attemptNumber: 1, status: 'expired' });
-      const erasure = eraseExpertPersonalData(eraser.tx, bucket.expertId, { actorUserId: null });
-      erasure.catch(() => {});
-      await untilBlocked(observer, eraser.pid, writer.pid);
-      await writer.tx.insert(events).values(eventBy(bucket.expertId));
+        .update(users)
+        .set({ email: `changed-${bucket.expertId}@example.test` })
+        .where(eq(users.id, bucket.expertId));
+      await writer.tx.insert(assessmentAttempts).values({
+        ...bucket,
+        attemptNumber: 1,
+        status: 'expired',
+      });
+      await writer.tx.insert(events).values({
+        ...eventBy(bucket.expertId),
+        id: eventId,
+        actorRole: 'ops',
+        actorUserId: opsId,
+      });
+      await writer.tx.insert(notifications).values({
+        eventId,
+        recipientUserId: recipient.id,
+        type: 'attempt.started',
+        channel: 'in_app',
+        title: 'Attempt started',
+      });
       await writer.commit();
-      await erasure;
-      await eraser.commit();
+      await addEvent;
+      await competing.commit();
+      expect(await observer.$count(notifications, eq(notifications.eventId, eventId))).toBe(1);
     } finally {
       await writer.rollback();
-      await eraser.rollback();
+      await competing.rollback();
     }
-
-    expect(await isErased(bucket.expertId)).toBe(true);
-  });
-
-  it('event first, then the attempt: does not deadlock with erasure either', async () => {
-    const { bucket } = await setUp(2);
-    const writer = await openTransaction(db);
-    const eraser = await openTransaction(db);
-    try {
-      await writer.tx.insert(events).values(eventBy(bucket.expertId));
-      const erasure = eraseExpertPersonalData(eraser.tx, bucket.expertId, { actorUserId: null });
-      erasure.catch(() => {});
-      await untilBlocked(observer, eraser.pid, writer.pid);
-      await writer.tx
-        .insert(assessmentAttempts)
-        .values({ ...bucket, attemptNumber: 1, status: 'expired' });
-      await writer.commit();
-      await erasure;
-      await eraser.commit();
-    } finally {
-      await writer.rollback();
-      await eraser.rollback();
-    }
-
-    expect(await isErased(bucket.expertId)).toBe(true);
-  });
+  }, 25_000);
 
   /**
    * Two single-statement bulk inserts, each stopped half-way by a locked
    * expert ("gate") that the test releases once both are stopped.
    */
-  async function raceBulkInserts(orders: (low: string, high: string) => [string[], string[]]) {
+  async function raceBulkInserts(sorted: boolean) {
     const { bucket } = await setUp(5);
-    const [low, high] = [
-      (await makeUser(observer, 'expert')).id,
-      (await makeUser(observer, 'expert')).id,
-    ].sort() as [string, string];
-    const gates = [await makeUser(observer, 'expert'), await makeUser(observer, 'expert')];
-    const [firstOrder, secondOrder] = orders(low, high);
+    const ids = (await Promise.all(Array.from({ length: 4 }, () => makeUser(observer, 'expert'))))
+      .map(({ id }) => id)
+      .sort();
+    const [low, firstGate, secondGate, high] = ids as [string, string, string, string];
+    const gates = [firstGate, secondGate];
 
     const gate = await openTransaction(db);
     const first = await openTransaction(db);
@@ -415,14 +476,19 @@ describe('lock order', () => {
       attemptNumber: number,
     ): Promise<Rejection | 'committed'> => {
       const [before, after] = order;
-      const rows = [before, gateId, after].map((expertId) => ({
-        ...bucket,
-        expertId: expertId ?? '',
-        attemptNumber,
-        status: 'expired' as const,
-      }));
       try {
-        await transaction.tx.insert(assessmentAttempts).values(rows);
+        await transaction.tx.execute(sql`
+          INSERT INTO assessment_attempts
+            (id, expert_id, assessment_id, assessment_version_id, attempt_number, status)
+          SELECT source.id, source.expert_id, ${bucket.assessmentId}::uuid,
+                 ${bucket.assessmentVersionId}::uuid, ${attemptNumber}, 'expired'
+          FROM (VALUES
+            (1, ${newId()}::uuid, ${before}::uuid),
+            (2, ${newId()}::uuid, ${gateId}::uuid),
+            (3, ${newId()}::uuid, ${after}::uuid)
+          ) AS source(position, id, expert_id)
+          ORDER BY ${sorted ? sql`source.expert_id` : sql`source.position`}
+        `);
         await transaction.commit();
         return 'committed';
       } catch (error) {
@@ -431,18 +497,15 @@ describe('lock order', () => {
       }
     };
     try {
-      for (const { id } of gates) {
+      for (const id of gates) {
         await gate.tx.execute(sql`SELECT 1 FROM users WHERE id = ${id} FOR NO KEY UPDATE`);
-        await gate.tx.execute(
-          sql`SELECT 1 FROM expert_profiles WHERE user_id = ${id} FOR NO KEY UPDATE`,
-        );
       }
-      const firstRun = bulkInsert(first, firstOrder, gates[0]?.id ?? '', 1);
+      const firstRun = bulkInsert(first, [low, high], firstGate, 1);
       await untilBlocked(observer, first.pid, gate.pid);
-      const secondRun = bulkInsert(second, secondOrder, gates[1]?.id ?? '', 2);
+      const secondRun = bulkInsert(second, [high, low], secondGate, 2);
       // Opposite orders: second stops at its gate. Same order: it already
       // waits for first. Either way it is blocked before the gates open.
-      await untilBlocked(observer, second.pid, gate.pid, first.pid);
+      await untilBlocked(observer, second.pid, sorted ? first.pid : gate.pid);
       await gate.commit();
       const outcomes = await Promise.all([firstRun, secondRun]);
       const rows = await observer.$count(
@@ -458,26 +521,20 @@ describe('lock order', () => {
   }
 
   it('bulk inserts in opposite orders deadlock safely: one is refused whole, one commits', async () => {
-    const { outcomes, rows } = await raceBulkInserts((low, high) => [
-      [low, high],
-      [high, low],
-    ]);
+    const { outcomes, rows } = await raceBulkInserts(false);
 
     expect(outcomes).toContain('committed');
     expect(outcomes).toContainEqual({ code: SQLSTATE.deadlockDetected, constraint: null });
     // Three rows from the winner, none from the loser.
     expect(rows).toBe(3);
-  });
+  }, 25_000);
 
   it('bulk inserts sorted by expert id both commit', async () => {
-    const { outcomes, rows } = await raceBulkInserts((low, high) => [
-      [low, high],
-      [low, high],
-    ]);
+    const { outcomes, rows } = await raceBulkInserts(true);
 
     expect(outcomes).toEqual(['committed', 'committed']);
     expect(rows).toBe(6);
-  });
+  }, 25_000);
 });
 
 describe('an attempt needs a published version that exists', () => {
@@ -546,9 +603,4 @@ function eventBy(expertId: string) {
     subjectId: newId(),
     expertId,
   };
-}
-
-async function isErased(expertId: string): Promise<boolean> {
-  const [row] = await observer.select().from(users).where(eq(users.id, expertId));
-  return row?.anonymizedAt != null;
 }

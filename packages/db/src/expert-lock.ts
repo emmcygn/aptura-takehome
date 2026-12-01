@@ -1,64 +1,86 @@
-import { and, asc, eq, inArray, is } from 'drizzle-orm';
+import { asc, inArray, is } from 'drizzle-orm';
 import { PgTransaction } from 'drizzle-orm/pg-core';
 import type { Tx } from './client.js';
 import { users } from './schema/index.js';
-
-/*
- * The shared per-expert lock is the expert's `users` row. Everything that must
- * take turns for one expert meets there:
- *
- * - `lockExpertForPersonalData` and the attempt-limit trigger take it
- *   FOR NO KEY UPDATE, so they exclude each other;
- * - erasure takes it FOR UPDATE, so it excludes everything;
- * - the personal-data guard triggers take it FOR KEY SHARE, like a foreign key
- *   check, so they exclude only erasure.
- *
- * Lock order: see "Lock order" in docs/data-model.md.
- */
 
 /** The expert's personal data was erased; nothing personal may be written again. */
 export class ExpertErasedError extends Error {
   readonly expertId: string;
 
   constructor(expertId: string) {
-    super(`The personal data of expert ${expertId} has been erased`);
+    super('The expert’s personal data has been erased');
     this.name = 'ExpertErasedError';
     this.expertId = expertId;
   }
 }
 
 /**
- * Take the shared lock for one expert until the transaction ends. Call it
- * before any other statement that touches the expert, whenever the transaction
- * writes personal data: then the write cannot land after an erasure.
+ * Lock one expert for personal-data writes. Use the plural helper when the
+ * same transaction has other user references.
  *
- * @throws ExpertErasedError if the expert has been erased. Drop the result;
- *   retrying never helps.
+ * @throws ExpertErasedError if the expert has been erased.
  */
 export async function lockExpertForPersonalData(tx: Tx, expertId: string): Promise<void> {
   await lockExpertsForPersonalData(tx, [expertId]);
 }
 
 /**
- * The same for several experts. Locks them in ascending id order, whatever
- * order they are given in, so two callers cannot deadlock. Pass every expert
- * the transaction will touch in one call.
+ * Call once, before locking or writing other rows. Pass every expert being
+ * written with FOR UPDATE, and users referenced only by FKs (such as an ops
+ * event actor) in referenceOnlyUserIds. The two sets are locked in one ID
+ * order. A user changing identity or otherwise needing a stronger lock must
+ * be locked at that strength up front. See the lock order in docs/data-model.md.
  */
-export async function lockExpertsForPersonalData(tx: Tx, expertIds: string[]): Promise<void> {
-  assertTransaction(tx);
-  if (expertIds.length === 0) return;
-  const rows = await tx
-    .select({ id: users.id, anonymizedAt: users.anonymizedAt })
-    .from(users)
-    .where(and(inArray(users.id, expertIds), eq(users.role, 'expert')))
-    .orderBy(asc(users.id))
-    .for('no key update');
-  const byId = new Map(rows.map((row) => [row.id, row]));
+export async function lockExpertsForPersonalData(
+  tx: Tx,
+  expertIds: readonly string[],
+  referenceOnlyUserIds: readonly string[] = [],
+): Promise<void> {
+  const rows = await lockUserRows(tx, expertIds, referenceOnlyUserIds);
   for (const expertId of expertIds) {
-    const row = byId.get(expertId.toLowerCase());
-    if (!row) throw new Error(`No expert with id ${expertId}`);
+    const row = rows.get(expertId.toLowerCase());
+    if (row?.role !== 'expert') throw new Error('No expert with the requested ID');
     if (row.anonymizedAt !== null) throw new ExpertErasedError(row.id);
   }
+  for (const id of referenceOnlyUserIds) {
+    if (!rows.has(id.toLowerCase())) throw new Error('A referenced user does not exist');
+  }
+}
+
+/** Used by erasure as well, which must be able to lock an already erased row. */
+export async function lockUserRows(
+  tx: Tx,
+  updateIds: readonly string[],
+  referenceOnlyIds: readonly string[],
+) {
+  assertTransaction(tx);
+  type Strength = 'update' | 'key share';
+  const strengths = new Map<string, Strength>();
+  for (const id of referenceOnlyIds) strengths.set(id.toLowerCase(), 'key share');
+  for (const id of updateIds) strengths.set(id.toLowerCase(), 'update');
+  const batches: { strength: Strength; ids: string[] }[] = [];
+  for (const [id, strength] of [...strengths].sort(([a], [b]) => (a < b ? -1 : a === b ? 0 : 1))) {
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) {
+      throw new Error('Invalid user ID');
+    }
+    const last = batches.at(-1);
+    if (last?.strength === strength) last.ids.push(id);
+    else batches.push({ strength, ids: [id] });
+  }
+  const lockedRows = new Map<
+    string,
+    Pick<typeof users.$inferSelect, 'id' | 'role' | 'anonymizedAt'>
+  >();
+  for (const { strength, ids } of batches) {
+    const rows = await tx
+      .select({ id: users.id, role: users.role, anonymizedAt: users.anonymizedAt })
+      .from(users)
+      .where(inArray(users.id, ids))
+      .orderBy(asc(users.id))
+      .for(strength);
+    for (const row of rows) lockedRows.set(row.id, row);
+  }
+  return lockedRows;
 }
 
 /**

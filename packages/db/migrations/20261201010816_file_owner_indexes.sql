@@ -1,9 +1,8 @@
 -- aptura:no-transaction
 -- A linked file must belong to the same expert (step 1 of 4: indexes).
--- drizzle-kit generated this change as one blocking file. It is split so that
--- no step holds a lock while it reads a table:
+-- The upgrade builds the indexes before taking writer-blocking locks:
 --   1. this file: build the indexes without blocking writes;
---   2. file_owner_keys: add the keys NOT VALID (new rows are checked at once);
+--   2. file_owner_keys: lock writers, check ownership and add NOT VALID keys atomically;
 --   3. validate_file_owner_keys: check the existing rows, drop the old keys;
 --   4. drop_replaced_file_keys: drop the indexes of the old keys.
 CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "files_id_owner_unique" ON public."files" USING btree ("id","owner_user_id");
