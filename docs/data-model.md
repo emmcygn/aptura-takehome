@@ -1302,11 +1302,21 @@ rewrite of `users`); plan it as an off-peak migration.
 file, an event) blocks the delete with a foreign-key error. This is the documented rule
 tested in `constraints.test.ts`.
 
-**Erasure request (GDPR Art. 17 and similar).** History rows are kept; personal data is
-removed. Application code calls `eraseExpert(db, expertId, options)` in
-`apps/api/src/core/erasure-hooks.ts` with the eraser connection. It owns the READ COMMITTED transaction and calls
-the database primitive once inside it. The worker boundary test checks ownership of
-that primitive. The database test seeds the database,
+**This version can't complete an erasure request.** Not every module can clear its
+personal data yet. `eraseExpert` always refuses a first erasure, a repeat or a
+signed-evidence release before it uses the database. This stops it from erasing only
+some of the data. **Before using real people's data,** finish and test every module's
+hook, cleanup and recovery. Check every table and stored file too, then let
+`eraseExpert` run. The database protections stay on.
+
+**How erasure will work (GDPR Art. 17 and similar).** Below are the core steps, which have
+tests, and the rules for module hooks. The app can't run them in this version. History
+rows are kept; personal data is removed. Application code will call
+`eraseExpert(db, expertId, options)` in `apps/api/src/core/erasure-hooks.ts` with the eraser
+connection. `createErasure` owns the READ COMMITTED transaction and calls
+the database primitive once inside it. The worker boundary test stops other app code from
+using either one. It doesn't stop manual SQL or code outside the API and worker. The
+database test seeds the database,
 erases an expert and then searches **every column of every table** for the expert's name,
 email and phone. It finds nothing in the seeded data. That includes `events` only because
 the seed keeps to the payload rule; a second test shows that the database does not clean

@@ -4,10 +4,38 @@ import { createErasure, eraseExpert } from './erasure-hooks.js';
 
 const expertId = '018fc1b0-7c01-71d0-8000-000000000001';
 
+it.each([
+  ['a first erasure', { actorUserId: null }],
+  [
+    'a signed-evidence release',
+    { actorUserId: null, keepSignedContracts: false, approvedSignedContractIds: [expertId] },
+  ],
+  [
+    'an invalid request',
+    {
+      actorUserId: null,
+      keepSignedContracts: false,
+      approvedSignedContractIds: ['private value'],
+    },
+  ],
+] as const)('refuses %s without using the database', async (_name, options) => {
+  const used = vi.fn();
+  const db = new Proxy({} as Db, {
+    get(_target, property) {
+      used(property);
+      throw new Error('The database was used');
+    },
+  });
+  await expect(eraseExpert(db, expertId, options)).rejects.toThrow(
+    new Error('Erasure is not available in this version'),
+  );
+  expect(used).not.toHaveBeenCalled();
+});
+
 it('rejects unsafe approval input before starting a transaction', async () => {
   const transaction = vi.fn();
   await expect(
-    eraseExpert({ transaction } as unknown as Db, expertId, {
+    createErasure([])({ transaction } as unknown as Db, expertId, {
       actorUserId: null,
       keepSignedContracts: false,
       approvedSignedContractIds: ['private value'],

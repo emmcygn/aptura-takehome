@@ -157,10 +157,15 @@ reachable from the service security groups. The API and worker share database
 credentials today.
 
 Keep personal details and raw inputs out of immutable event payloads and logs.
-The single erasure entry point runs core changes and module hooks in one
-transaction. It clears personal fields, revokes sessions and retires eligible
-files while preserving required history and signed PDF holds. Cleanup after
-commit uses tombstones and checks outstanding upload grants. See
+**This version can't erase an expert.** Not every module can clear its data yet,
+so `eraseExpert` always refuses before it uses the database. This means it
+can't erase only part of someone's data. The database protections remain. The
+core steps and hook transaction are tested, but the app can't run them.
+
+When it's finished, one transaction will run the core changes and module hooks.
+It will clear personal fields, revoke sessions and retire eligible files, but
+keep required history and signed PDF holds. Cleanup after commit will use
+tombstones and check outstanding upload grants. See
 [erasure and retention](data-model.md#deletion-erasure-and-retention).
 
 ## Scaling, cost and trade-offs
@@ -235,7 +240,9 @@ and [web release procedure](../infra/README.md)
 ## What's next
 
 1. Wire and test the full two-role journey from job publication to staffing,
-   including failure recovery and late work after erasure.
+   including failure recovery. **Before using real people's data,** finish every
+   module's erasure, its cleanup and recovery, and tests for late work. Then let
+   `eraseExpert` run.
 2. Integrate real identity and signing providers, verify email ownership and
    provision separate least-privilege database roles before deployment.
 3. Rehearse a staging release, an alert-driven recovery and a restore.
