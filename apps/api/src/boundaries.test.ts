@@ -113,6 +113,9 @@ describe('modules', () => {
 const tableWrites =
   /\b(?:insert\s+into|update|delete\s+from|truncate(?:\s+table)?|copy|merge\s+into)\s+(?:(?:"?public"?|\w+)\s*\.\s*)?"?(?:events|outbox_messages)"?(?![\w])/i;
 const protectedTables = new Set(['events', 'outboxMessages']);
+const rawAttemptStatusWrite =
+  /\bupdate\s+(?:only\s+)?(?:(?:"[^"]+"|\w+)\s*\.\s*)?"?assessment_attempts"?(?!\w)[^;]*?\bset\s+(?:(?!\bwhere\b|\breturning\b)[^;])*?"?\bstatus"?\s*=(?!\s*'(?:in_progress|submitted|graded|expired)')/i;
+const nonVoidStatuses = new Set(['in_progress', 'submitted', 'graded', 'expired']);
 const writerCalls = new Set(['appendEventRow', 'recordEvent']);
 const ormWrites = new Set(['insert', 'update', 'delete']);
 
@@ -120,6 +123,7 @@ function forbiddenWrites(
   source: ts.SourceFile,
   checker?: ts.TypeChecker,
   module = false,
+  allowAttemptVoid = false,
 ): string[] {
   const offenders: string[] = [];
   function originalName(expression: ts.Expression): string {
@@ -130,6 +134,49 @@ function forbiddenWrites(
     }
     return ts.isIdentifier(target) ? target.text : '';
   }
+  function isDirectVoidAllowed(node: ts.Node): boolean {
+    if (!allowAttemptVoid) return false;
+    for (let parent = node.parent; parent !== undefined; parent = parent.parent) {
+      if (ts.isFunctionDeclaration(parent)) return parent.name?.text === 'voidAssessmentAttempt';
+    }
+    return false;
+  }
+
+  function savedBuilder(expression: ts.Expression): ts.Expression | undefined {
+    while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+    if (!ts.isIdentifier(expression)) return expression;
+    const declaration = checker?.getSymbolAtLocation(expression)?.valueDeclaration;
+    if (
+      declaration !== undefined &&
+      ts.isVariableDeclaration(declaration) &&
+      declaration.getSourceFile() === source
+    ) {
+      let { initializer } = declaration;
+      while (initializer !== undefined && ts.isParenthesizedExpression(initializer)) {
+        initializer = initializer.expression;
+      }
+      return initializer;
+    }
+    return undefined;
+  }
+
+  function canVoid(values: ts.Expression | undefined): boolean {
+    if (values === undefined || !ts.isObjectLiteralExpression(values)) return true;
+    return values.properties.some((property) => {
+      if (ts.isSpreadAssignment(property) || ts.isComputedPropertyName(property.name)) return true;
+      if (
+        (!ts.isIdentifier(property.name) && !ts.isStringLiteralLike(property.name)) ||
+        property.name.text !== 'status'
+      )
+        return false;
+      return (
+        !ts.isPropertyAssignment(property) ||
+        !ts.isStringLiteralLike(property.initializer) ||
+        !nonVoidStatuses.has(property.initializer.text)
+      );
+    });
+  }
+
   function visit(node: ts.Node): void {
     if (
       (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) &&
@@ -137,9 +184,43 @@ function forbiddenWrites(
     ) {
       offenders.push('raw protected-table write');
     }
+    if (
+      ts.isStringLiteralLike(node) &&
+      rawAttemptStatusWrite.test(node.text) &&
+      !isDirectVoidAllowed(node)
+    ) {
+      offenders.push('raw attempt void');
+    }
+    if (ts.isTemplateExpression(node) && !isDirectVoidAllowed(node)) {
+      let statement = node.head.text;
+      for (const { expression, literal } of node.templateSpans) {
+        statement +=
+          originalName(expression) === 'assessmentAttempts'
+            ? 'assessment_attempts'
+            : ts.isStringLiteralLike(expression)
+              ? `'${expression.text}'`
+              : '?';
+        statement += literal.text;
+      }
+      if (rawAttemptStatusWrite.test(statement)) offenders.push('raw attempt void');
+    }
     if (ts.isCallExpression(node)) {
       const fn = originalName(node.expression);
       const table = node.arguments[0];
+      if (fn === 'set' && ts.isPropertyAccessExpression(node.expression)) {
+        const update = savedBuilder(node.expression.expression);
+        if (
+          update !== undefined &&
+          ts.isCallExpression(update) &&
+          originalName(update.expression) === 'update' &&
+          update.arguments[0] !== undefined &&
+          originalName(update.arguments[0]) === 'assessmentAttempts' &&
+          canVoid(table) &&
+          !isDirectVoidAllowed(node)
+        ) {
+          offenders.push('ORM attempt void');
+        }
+      }
       if (ormWrites.has(fn) && table !== undefined && protectedTables.has(originalName(table))) {
         offenders.push('ORM protected-table write');
       }
@@ -171,7 +252,63 @@ it('detects forbidden ORM writes and quoted, schema-qualified raw SQL writes', (
   ]);
 });
 
-it('restricts event and outbox writes to their approved entry points', () => {
+it('detects direct attempt voids through ORM and raw SQL', () => {
+  const source = ts.createSourceFile(
+    'fixture.ts',
+    [
+      'tx.update(assessmentAttempts).set({ status: "voided" });',
+      'tx.update(assessmentAttempts).set(input);',
+      `tx.execute(sql\`UPDATE "public"."assessment_attempts" a SET "status" = 'voided' WHERE a.id = 1\`);`,
+      'tx.execute(sql`UPDATE ONLY ${assessmentAttempts} SET status = ${status}`);',
+      'tx.update(assessmentAttempts).set({ status: "expired" });',
+      `tx.execute(sql\`UPDATE assessment_attempts SET status = 'expired'\`);`,
+      `tx.execute(sql\`UPDATE assessment_attempts SET grading = NULL WHERE status = 'voided'\`);`,
+    ].join('\n'),
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  expect(forbiddenWrites(source)).toEqual([
+    'ORM attempt void',
+    'ORM attempt void',
+    'raw attempt void',
+    'raw attempt void',
+  ]);
+});
+
+it.each([
+  {
+    name: 'reports a void on a saved attempt update builder',
+    writes: `const attemptUpdate = tx.update(assessmentAttempts);
+             attemptUpdate.set({ status: 'voided' });`,
+    expected: ['ORM attempt void'],
+  },
+  {
+    name: 'reports a void on a saved builder in parentheses',
+    writes: `const attemptUpdate = ((tx.update(assessmentAttempts)));
+             (attemptUpdate).set({ status: 'voided' });`,
+    expected: ['ORM attempt void'],
+  },
+  {
+    name: 'allows non-void updates and shadowed builders for another table',
+    writes: `const attemptUpdate = tx.update(assessmentAttempts);
+             attemptUpdate.set({ status: 'expired' });
+             {
+               const attemptUpdate = tx.update(anotherTable);
+               attemptUpdate.set({ status: 'voided' });
+             }`,
+    expected: [],
+  },
+])('$name', ({ writes, expected }) => {
+  const filename = 'fixture.ts';
+  const source = ts.createSourceFile(filename, writes, ts.ScriptTarget.Latest, true);
+  const options = { noLib: true, types: [] };
+  const host = ts.createCompilerHost(options);
+  host.getSourceFile = (name) => (name === filename ? source : undefined);
+  const checker = ts.createProgram([filename], options, host).getTypeChecker();
+  expect(forbiddenWrites(source, checker)).toEqual(expected);
+});
+
+it('restricts event, outbox and attempt void writes to their approved entry points', () => {
   const roots = [src, resolve(src, '../../../packages/db/src'), resolve(src, '../../worker/src')];
   const filenames = roots.flatMap((root) =>
     readdirSync(root, { recursive: true, encoding: 'utf8' })
@@ -194,12 +331,17 @@ it('restricts event and outbox writes to their approved entry points', () => {
     '/packages/db/src/seed.ts',
   ];
   const offenders = filenames.flatMap((filename) => {
-    if (approved.some((suffix) => filename.endsWith(suffix))) return [];
     const source = program.getSourceFile(filename);
     if (source === undefined) throw new Error('source file missing');
-    return forbiddenWrites(source, checker, filename.startsWith(resolve(src, 'modules') + '/')).map(
-      (violation) => `${filename}: ${violation}`,
-    );
+    const approvedEvents = approved.some((suffix) => filename.endsWith(suffix));
+    return forbiddenWrites(
+      source,
+      checker,
+      filename.startsWith(resolve(src, 'modules') + '/'),
+      filename === resolve(src, '../../../packages/db/src/assessment-attempts.ts'),
+    )
+      .filter((violation) => !approvedEvents || violation.endsWith('attempt void'))
+      .map((violation) => `${filename}: ${violation}`);
   });
   expect(offenders).toEqual([]);
 });

@@ -14,6 +14,7 @@ import {
 } from 'drizzle-orm/pg-core';
 import { ATTEMPT_STATUSES } from '../enums.js';
 import { applicationSteps, applications } from './applications.js';
+import { assessmentTimestampRange } from './assessment-timestamps.js';
 import { assessmentVersions } from './assessments.js';
 import { createdAt, id, inList, score, scoreRange, timestamptz, updatedAt } from './columns.js';
 import { expertProfiles } from './experts.js';
@@ -51,6 +52,13 @@ export const assessmentAttempts = pgTable(
     dueAt: timestamptz('due_at'),
     submittedAt: timestamptz('submitted_at'),
     gradedAt: timestamptz('graded_at'),
+    awaiting: text('awaiting', { enum: ['expert', 'system', 'ops'] }),
+    endReason: text('end_reason', {
+      enum: ['handed_in', 'time_limit', 'access_ended', 'ops_ended', 'consent_withdrawn', 'erased'],
+    }),
+    /** Null on open attempts and imported terminal rows with no known end. */
+    endedAt: timestamptz('ended_at'),
+    failureCode: text('failure_code', { enum: ['marking_failed', 'recording_failed'] }),
     /** Machine grade. */
     autoScore: score('auto_score'),
     /** Grade after ops review; equals `auto_score` when nobody overrides it. */
@@ -84,6 +92,12 @@ export const assessmentAttempts = pgTable(
       foreignColumns: [applications.id, applications.expertId],
     }).onDelete('restrict'),
     // A composite foreign key is not checked while one of its columns is null.
+    assessmentTimestampRange('assessment_attempts', 'started_at'),
+    assessmentTimestampRange('assessment_attempts', 'due_at'),
+    assessmentTimestampRange('assessment_attempts', 'submitted_at'),
+    assessmentTimestampRange('assessment_attempts', 'graded_at'),
+    assessmentTimestampRange('assessment_attempts', 'ended_at'),
+    assessmentTimestampRange('assessment_attempts', 'created_at'),
     check(
       'assessment_attempts_application_pair_check',
       sql`(application_step_id IS NULL) = (application_id IS NULL)`,
@@ -99,6 +113,27 @@ export const assessmentAttempts = pgTable(
     check(
       'assessment_attempts_graded_check',
       sql`status <> 'graded' OR (final_score IS NOT NULL AND passed IS NOT NULL AND graded_at IS NOT NULL)`,
+    ),
+    check(
+      'assessment_attempts_progress_check',
+      sql`CASE
+        WHEN status = 'in_progress' THEN
+          awaiting IS NOT NULL AND awaiting IN ('expert', 'system') AND end_reason IS NULL
+          AND ended_at IS NULL AND failure_code IS NULL
+        WHEN status = 'submitted' THEN
+          awaiting IS NOT NULL AND awaiting IN ('system', 'ops') AND end_reason IS NOT NULL
+          AND end_reason IN ('handed_in', 'time_limit') AND ended_at IS NOT NULL
+          AND (failure_code IS NULL OR (awaiting = 'ops' AND failure_code IN ('marking_failed', 'recording_failed')))
+        WHEN status = 'graded' OR (status = 'expired' AND passed IS NOT NULL AND graded_at IS NOT NULL) THEN
+          awaiting IS NULL AND end_reason IS NOT NULL AND end_reason IN ('handed_in', 'time_limit')
+          AND (status = 'expired' OR ended_at IS NOT NULL) AND failure_code IS NULL
+        WHEN status = 'expired' THEN
+          awaiting IS NULL AND end_reason IS NOT NULL
+          AND end_reason IN ('time_limit', 'access_ended', 'ops_ended', 'consent_withdrawn', 'erased')
+          AND failure_code IS NULL
+        ELSE awaiting IS NULL AND failure_code IS NULL
+          AND (end_reason IS NULL OR end_reason IN ('handed_in', 'time_limit', 'access_ended', 'ops_ended', 'consent_withdrawn', 'erased'))
+      END`,
     ),
     index('assessment_attempts_version_idx').on(t.assessmentVersionId, t.assessmentId),
     check(

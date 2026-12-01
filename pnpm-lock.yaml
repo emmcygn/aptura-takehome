@@ -44,6 +44,9 @@ importers:
       '@aptura/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@aptura/domain':
+        specifier: workspace:*
+        version: link:../../packages/domain
       '@aptura/ports':
         specifier: workspace:*
         version: link:../../packages/ports

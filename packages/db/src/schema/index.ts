@@ -7,6 +7,7 @@ export * from './assessments.js';
 export * from './jobs.js';
 export * from './applications.js';
 export * from './assessment-attempts.js';
+export * from './assessment-attempt-grants.js';
 export * from './onboarding.js';
 export * from './staffing.js';
 export * from './notes.js';

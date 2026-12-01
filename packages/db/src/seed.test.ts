@@ -2,6 +2,7 @@ import { verify } from '@node-rs/argon2';
 import { count, eq, isNull, sql } from 'drizzle-orm';
 import type { PgTable } from 'drizzle-orm/pg-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { assessmentResults } from './assessment-results.js';
 import { createDb, type Db } from './client.js';
 import { eraseExpertPersonalData } from './erasure.js';
 import { APPLICATION_STATUSES } from './enums.js';
@@ -52,6 +53,35 @@ async function countRows(table: PgTable): Promise<number> {
   const [row] = await db.select({ value: count() }).from(table);
   return row?.value ?? 0;
 }
+
+it('links every seeded test decision to the attempt on its saved step', async () => {
+  const rows = await db.execute<{ id: string; expert_id: string; status: string }>(sql`
+    SELECT r.id, r.expert_id, r.status
+    FROM public.expert_step_results r
+    WHERE r.assessment_id IS NOT NULL
+  `);
+  expect(new Set(rows.map(({ status }) => status))).toEqual(new Set(['passed', 'failed']));
+
+  const linked = await db.execute<{ id: string }>(sql`
+    SELECT r.id
+    FROM public.expert_step_results r
+    JOIN public.assessment_attempts a ON a.id = r.source_attempt_id
+    JOIN public.application_steps s ON s.id = a.application_step_id AND s.result_attempt_id = a.id
+    WHERE a.expert_id = r.expert_id AND a.assessment_id = r.assessment_id
+      AND a.application_id = r.source_application_id AND a.status = 'graded'
+      AND a.graded_at = r.decided_at AND a.passed = (r.status = 'passed')
+      AND s.status = r.status AND s.score = r.score
+  `);
+  expect(new Set(linked.map(({ id }) => id))).toEqual(new Set(rows.map(({ id }) => id)));
+
+  const results = await assessmentResults.getCurrent(db, {
+    expertIds: rows.map(({ expert_id }) => expert_id),
+    asOf: new Date(),
+  });
+  expect(new Set(results.map(({ resultId }) => resultId))).toEqual(
+    new Set(rows.map(({ id }) => id)),
+  );
+});
 
 const expectedListings = [
   {
@@ -520,6 +550,18 @@ describe('seed', () => {
 
     expect(carried).toHaveLength(1);
     expect(carried[0]?.value).toBe(5);
+
+    const carriedTests = await db.execute(sql`
+      SELECT s.result_attempt_id IS NOT NULL AND s.result_attempt_id = r.source_attempt_id
+             AND s.score IS NOT DISTINCT FROM r.score AS exact_source
+      FROM public.application_steps s
+      JOIN public.applications a ON a.id = s.application_id
+      JOIN public.job_steps j ON j.id = s.job_step_id
+      JOIN public.expert_step_results r
+        ON r.expert_id = a.expert_id AND r.assessment_id = j.assessment_id AND r.kind = j.kind
+      WHERE s.carried_over AND j.assessment_id IS NOT NULL
+    `);
+    expect([...carriedTests]).toEqual([{ exact_source: true }]);
   });
 
   it('writes an event trail for every expert and flags the duplicate account', async () => {
@@ -600,5 +642,6 @@ describe('seed', () => {
       resets.push(await readSeedPay());
     }
     expect(resets[1]).toEqual(resets[0]);
-  });
+    // Two full resets can take longer than the default 5 seconds on a busy machine.
+  }, 30_000);
 });

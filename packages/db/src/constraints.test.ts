@@ -20,6 +20,7 @@ import {
   users,
   type UserRole,
 } from './schema/index.js';
+import { createTestDatabase, loadTestEnv } from './testing/index.js';
 
 const UNIQUE_VIOLATION = '23505';
 const FOREIGN_KEY_VIOLATION = '23503';
@@ -291,9 +292,17 @@ describe('events', () => {
   });
 
   it('rejects TRUNCATE', async () => {
-    const state = await sqlStateOf(db.execute(sql`TRUNCATE events CASCADE`));
+    // TRUNCATE locks whole tables, so in the shared database it can deadlock other test files.
+    const database = await createTestDatabase(loadTestEnv().DATABASE_URL);
+    const isolated = createDb(database.url, { max: 1 });
+    try {
+      const state = await sqlStateOf(isolated.execute(sql`TRUNCATE events CASCADE`));
 
-    expect(state).toBe(RESTRICT_VIOLATION);
+      expect(state).toBe(RESTRICT_VIOLATION);
+    } finally {
+      await isolated.$client.end();
+      await database.drop();
+    }
   });
 
   it('accepts a system event with no actor, and rejects a system event with one', async () => {
