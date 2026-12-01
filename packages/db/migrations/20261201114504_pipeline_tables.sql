@@ -348,11 +348,13 @@ WHEN (
   (NEW.id, NEW.project_id, NEW.expert_id, NEW.rate_minor, NEW.currency, NEW.rate_unit,
    NEW.hours_per_week, NEW.starts_on, NEW.expires_at)
   OR (OLD.status <> 'pending' AND NEW.status <> OLD.status)
+  OR (OLD.responded_at IS NOT NULL AND NEW.responded_at IS DISTINCT FROM OLD.responded_at)
 )
 EXECUTE FUNCTION public.freeze_agreed_terms();
 --> statement-breakpoint
--- An offer can be edited until it is sent. Its status, response time and
--- message can change after that, but it never goes back to being a draft.
+-- An offer can be edited until it is sent. It can then be answered or closed,
+-- and its message cleared. An accepted offer can later be withdrawn, for
+-- example when it is replaced, but it keeps the time it was accepted.
 CREATE TRIGGER offers_freeze_sent_terms
 BEFORE UPDATE ON public.offers
 FOR EACH ROW
@@ -365,6 +367,9 @@ WHEN (
     (NEW.id, NEW.application_id, NEW.project_id, NEW.rate_minor, NEW.currency, NEW.rate_unit,
      NEW.hours_per_week, NEW.starts_on, NEW.sent_at, NEW.expires_at)
     OR NEW.status = 'draft'
+    OR (OLD.status <> 'sent' AND NEW.status <> OLD.status
+        AND NOT (OLD.status = 'accepted' AND NEW.status = 'withdrawn'))
+    OR (OLD.responded_at IS NOT NULL AND NEW.responded_at IS DISTINCT FROM OLD.responded_at)
   )
 )
 EXECUTE FUNCTION public.freeze_agreed_terms();
@@ -408,27 +413,46 @@ EXECUTE FUNCTION public.freeze_agreed_terms();
 -- Private reasons have no expert_id column, so find the person through the
 -- step's application or the assignment. The lock works as it does in
 -- refuse_personal_data_after_erasure. Callers still lock the user first.
+-- The record could move to someone else before the user lock is taken, so it
+-- is then locked and read again. A missing record is refused here, not left to
+-- its foreign key: it could be saved in between, after these checks are skipped.
 CREATE FUNCTION public.refuse_private_reason_after_erasure() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
   person uuid;
+  person_now uuid;
+  parent uuid;
   erased_at timestamptz;
 BEGIN
   IF TG_TABLE_NAME = 'step_waivers' THEN
-    SELECT a.expert_id INTO person
+    SELECT a.id, a.expert_id INTO parent, person
     FROM public.application_steps s
     JOIN public.applications a ON a.id = s.application_id
     WHERE s.id = NEW.application_step_id;
   ELSE
-    SELECT expert_id INTO person
+    SELECT id, expert_id INTO parent, person
     FROM public.project_assignments WHERE id = NEW.assignment_id;
   END IF;
-  IF person IS NULL THEN
-    RETURN NEW; -- the foreign key reports the missing record
+  IF NOT FOUND THEN
+    RAISE EXCEPTION '% refers to a record that does not exist', TG_TABLE_NAME
+      USING ERRCODE = 'foreign_key_violation',
+            CONSTRAINT = TG_ARGV[0],
+            TABLE = TG_TABLE_NAME;
   END IF;
   SELECT anonymized_at INTO erased_at FROM public.users WHERE id = person FOR KEY SHARE;
+  IF TG_TABLE_NAME = 'step_waivers' THEN
+    SELECT expert_id INTO person_now FROM public.applications WHERE id = parent FOR SHARE;
+  ELSE
+    -- Consents come before assignments in the lock order.
+    PERFORM 1 FROM public.project_consents WHERE id = NEW.consent_id FOR SHARE;
+    SELECT expert_id INTO person_now FROM public.project_assignments WHERE id = parent FOR SHARE;
+  END IF;
+  IF person_now IS DISTINCT FROM person THEN
+    RAISE EXCEPTION 'the record moved to another expert while it was being checked'
+      USING ERRCODE = 'serialization_failure';
+  END IF;
   IF erased_at IS NOT NULL THEN
     RAISE EXCEPTION 'the personal data of expert % has been erased', person
       USING ERRCODE = 'restrict_violation',
@@ -444,13 +468,15 @@ CREATE TRIGGER step_waivers_refuse_after_erasure
 BEFORE INSERT OR UPDATE OF application_step_id, reason ON public.step_waivers
 FOR EACH ROW
 WHEN (NEW.reason IS NOT NULL)
-EXECUTE FUNCTION public.refuse_private_reason_after_erasure();
+EXECUTE FUNCTION public.refuse_private_reason_after_erasure('step_waivers_application_step_fk');
 --> statement-breakpoint
 CREATE TRIGGER project_assignment_terms_refuse_after_erasure
 BEFORE INSERT OR UPDATE OF assignment_id, over_target_reason ON public.project_assignment_terms
 FOR EACH ROW
 WHEN (NEW.over_target_reason IS NOT NULL)
-EXECUTE FUNCTION public.refuse_private_reason_after_erasure();
+EXECUTE FUNCTION public.refuse_private_reason_after_erasure(
+  'project_assignment_terms_assignment_fk'
+);
 --> statement-breakpoint
 
 -- Linked records must be about the same person, project and application, and
@@ -458,10 +484,14 @@ EXECUTE FUNCTION public.refuse_private_reason_after_erasure();
 -- of this: an offer only names its expert through its application.
 --
 -- Each parent is locked FOR SHARE until the transaction ends, so its owner
--- cannot change in the meantime (a plain foreign key would allow that). These
--- triggers are named to run after the erasure guards, which lock the user, and
--- they follow the lock order in docs/data-model.md. A missing parent is left
--- for its foreign key to report.
+-- cannot change in the meantime (a plain foreign key would allow that). Not
+-- every table here has an erasure guard that locks the user, so callers must
+-- lock the users first, then the parents in the order in docs/data-model.md.
+-- Where there is a guard, these triggers are named to run after it.
+--
+-- A missing parent is refused here, using its foreign key's name. Postgres
+-- checks foreign keys only at the end of the statement, so a parent saved in
+-- between would pass that check after these checks were skipped.
 CREATE FUNCTION public.verify_pipeline_links() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
@@ -471,17 +501,50 @@ DECLARE
   owner uuid;
   source record;
   other record;
+  earlier_text boolean := false;
+  missing_key text;
   problem text;
 BEGIN
   IF TG_TABLE_NAME IN ('project_consents', 'agreement_addenda') THEN
     IF NEW.offer_id IS NOT NULL THEN
+      IF TG_TABLE_NAME = 'agreement_addenda' THEN
+        earlier_text := NEW.consent_id IS NULL;
+      END IF;
+      -- The checks below for existing consent and text need a new snapshot
+      -- after the offer lock.
+      IF earlier_text
+         AND current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted')
+      THEN
+        RAISE EXCEPTION 'agreement text without consent cannot be checked at isolation level %',
+          current_setting('transaction_isolation')
+          USING ERRCODE = 'invalid_transaction_state',
+                CONSTRAINT = 'agreement_addenda_read_committed',
+                TABLE = TG_TABLE_NAME,
+                HINT = 'Use a READ COMMITTED transaction. Retrying at this level cannot succeed.';
+      END IF;
       SELECT application_id INTO linked_application FROM public.offers WHERE id = NEW.offer_id;
       IF NOT FOUND THEN
-        RETURN NEW;
+        missing_key := TG_TABLE_NAME || '_offer_fk';
+      ELSE
+        SELECT expert_id INTO owner
+        FROM public.applications WHERE id = linked_application FOR SHARE;
+        -- Text without consent takes the stronger lock, so it waits for other
+        -- text and for consent. Upgrading from FOR SHARE could deadlock.
+        IF earlier_text THEN
+          SELECT * INTO source FROM public.offers WHERE id = NEW.offer_id FOR NO KEY UPDATE;
+        ELSE
+          SELECT * INTO source FROM public.offers WHERE id = NEW.offer_id FOR SHARE;
+        END IF;
+        IF NOT FOUND THEN
+          missing_key := TG_TABLE_NAME || '_offer_fk';
+        END IF;
       END IF;
-      SELECT expert_id INTO owner
-      FROM public.applications WHERE id = linked_application FOR SHARE;
-      SELECT * INTO source FROM public.offers WHERE id = NEW.offer_id FOR SHARE;
+      IF missing_key IS NOT NULL THEN
+        RAISE EXCEPTION '% refers to a record that does not exist', TG_TABLE_NAME
+          USING ERRCODE = 'foreign_key_violation',
+                CONSTRAINT = missing_key,
+                TABLE = TG_TABLE_NAME;
+      END IF;
       IF source.application_id IS DISTINCT FROM linked_application THEN
         RAISE EXCEPTION 'the offer moved while it was being checked'
           USING ERRCODE = 'serialization_failure';
@@ -490,8 +553,9 @@ BEGIN
         problem := 'is not for this expert''s sent offer and project';
       ELSIF source.project_id IS DISTINCT FROM NEW.project_id THEN
         -- Text with no project is also allowed for an offer accepted before
-        -- consent was saved. Nothing records which tests that expert saw. The
-        -- checks run only for a project offer, and stop once there is consent.
+        -- consent was saved. Nothing records which tests that expert saw. It
+        -- is allowed once, and never after consent. The offer lock above makes
+        -- other writers take turns.
         IF TG_TABLE_NAME = 'project_consents'
            OR NEW.project_id IS NOT NULL
            OR source.status <> 'accepted'
@@ -506,13 +570,15 @@ BEGIN
       SELECT * INTO source
       FROM public.project_invitations WHERE id = NEW.invitation_id FOR SHARE;
       IF NOT FOUND THEN
-        RETURN NEW;
+        missing_key := TG_TABLE_NAME || '_invitation_fk';
       END IF;
     ELSE
       RETURN NEW; -- the source check reports this
     END IF;
 
-    IF TG_TABLE_NAME = 'project_consents' THEN
+    IF missing_key IS NOT NULL THEN
+      NULL; -- refused below
+    ELSIF TG_TABLE_NAME = 'project_consents' THEN
       IF (NEW.rate_minor, NEW.currency, NEW.rate_unit, NEW.hours_per_week, NEW.starts_on)
          IS DISTINCT FROM
          (source.rate_minor, source.currency, source.rate_unit, source.hours_per_week,
@@ -522,7 +588,9 @@ BEGIN
       END IF;
     ELSIF NEW.consent_id IS NOT NULL THEN
       SELECT * INTO other FROM public.project_consents WHERE id = NEW.consent_id FOR SHARE;
-      IF FOUND AND (
+      IF NOT FOUND THEN
+        missing_key := 'agreement_addenda_consent_fk';
+      ELSIF (
         (NEW.offer_id, NEW.invitation_id, NEW.consent_generation, NEW.requirements_revision)
         IS DISTINCT FROM
         (other.offer_id, other.invitation_id, other.consent_generation,
@@ -537,11 +605,19 @@ BEGIN
     WHERE id IN (NEW.old_offer_id, NEW.new_offer_id) ORDER BY id FOR SHARE;
     SELECT application_id, project_id, status INTO source
     FROM public.offers WHERE id = NEW.old_offer_id;
+    IF NOT FOUND THEN
+      missing_key := 'offer_supersessions_old_offer_fk';
+    END IF;
     SELECT application_id, project_id, status INTO other
     FROM public.offers WHERE id = NEW.new_offer_id;
-    IF (source.application_id, source.project_id)
-       IS DISTINCT FROM (other.application_id, other.project_id)
-       OR source.status = 'draft' OR other.status = 'draft'
+    IF NOT FOUND THEN
+      missing_key := coalesce(missing_key, 'offer_supersessions_new_offer_fk');
+    END IF;
+    IF missing_key IS NOT NULL THEN
+      NULL; -- refused below
+    ELSIF (source.application_id, source.project_id)
+          IS DISTINCT FROM (other.application_id, other.project_id)
+          OR source.status = 'draft' OR other.status = 'draft'
     THEN
       problem := 'must link two sent offers on one application';
     END IF;
@@ -549,14 +625,18 @@ BEGIN
   ELSIF TG_TABLE_NAME = 'provider_operations' THEN
     IF NEW.contract_id IS NOT NULL THEN
       SELECT expert_id INTO owner FROM public.contracts WHERE id = NEW.contract_id FOR SHARE;
-      IF FOUND AND owner <> NEW.expert_id THEN
+      IF NOT FOUND THEN
+        missing_key := 'provider_operations_contract_fk';
+      ELSIF owner <> NEW.expert_id THEN
         problem := 'must use this expert''s contract';
       END IF;
     END IF;
     IF NEW.identity_verification_id IS NOT NULL THEN
       SELECT expert_id INTO owner
       FROM public.identity_verifications WHERE id = NEW.identity_verification_id FOR SHARE;
-      IF FOUND AND owner <> NEW.expert_id THEN
+      IF NOT FOUND THEN
+        missing_key := coalesce(missing_key, 'provider_operations_identity_fk');
+      ELSIF owner <> NEW.expert_id THEN
         problem := coalesce(problem, 'must use this expert''s identity check');
       END IF;
     END IF;
@@ -564,14 +644,17 @@ BEGIN
   ELSIF TG_TABLE_NAME = 'project_assignment_terms' THEN
     SELECT * INTO source FROM public.project_consents WHERE id = NEW.consent_id FOR SHARE;
     IF NOT FOUND THEN
-      RETURN NEW;
+      missing_key := 'project_assignment_terms_consent_fk';
     END IF;
     SELECT expert_id, project_id INTO other
     FROM public.project_assignments WHERE id = NEW.assignment_id FOR SHARE;
     IF NOT FOUND THEN
-      RETURN NEW;
+      missing_key := coalesce(missing_key, 'project_assignment_terms_assignment_fk');
     END IF;
-    IF (source.expert_id, source.project_id) IS DISTINCT FROM (other.expert_id, other.project_id)
+    IF missing_key IS NOT NULL THEN
+      NULL; -- refused below
+    ELSIF (source.expert_id, source.project_id)
+          IS DISTINCT FROM (other.expert_id, other.project_id)
     THEN
       problem := 'must use consent from the same expert and project';
     ELSIF (NEW.rate_minor, NEW.currency, NEW.rate_unit, NEW.hours_per_week, NEW.starts_on)
@@ -583,6 +666,12 @@ BEGIN
     END IF;
   END IF;
 
+  IF missing_key IS NOT NULL THEN
+    RAISE EXCEPTION '% refers to a record that does not exist', TG_TABLE_NAME
+      USING ERRCODE = 'foreign_key_violation',
+            CONSTRAINT = missing_key,
+            TABLE = TG_TABLE_NAME;
+  END IF;
   IF problem IS NOT NULL THEN
     RAISE EXCEPTION '% %', TG_TABLE_NAME, problem
       USING ERRCODE = 'check_violation',
@@ -617,7 +706,8 @@ FOR EACH ROW EXECUTE FUNCTION public.verify_pipeline_links();
 
 -- The other half of the same rule: a linked record cannot move to another
 -- person or project. The update waits for any link that is being saved, and
--- then sees it.
+-- then sees it. An older snapshot would miss it, so this needs READ COMMITTED.
+-- Lock both owners first.
 CREATE FUNCTION public.keep_linked_owner() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
@@ -625,6 +715,14 @@ AS $$
 DECLARE
   linked boolean;
 BEGIN
+  IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
+    RAISE EXCEPTION 'linked records cannot be checked at isolation level %',
+      current_setting('transaction_isolation')
+      USING ERRCODE = 'invalid_transaction_state',
+            CONSTRAINT = 'pipeline_linked_owner_read_committed',
+            TABLE = TG_TABLE_NAME,
+            HINT = 'Use a READ COMMITTED transaction. Retrying at this level cannot succeed.';
+  END IF;
   CASE TG_TABLE_NAME
     WHEN 'contracts' THEN
       linked := EXISTS (SELECT 1 FROM public.provider_operations WHERE contract_id = OLD.id);

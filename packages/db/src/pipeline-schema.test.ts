@@ -1,8 +1,10 @@
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { createDb, type Db } from './client.js';
+import { createDb, type Db, type Tx } from './client.js';
 import { RATE_UNITS } from './enums.js';
 import { eraseExpertPersonalData } from './erasure.js';
+import { lockExpertsForPersonalData } from './expert-lock.js';
+import { newId } from './ids.js';
 import {
   agreementAddenda,
   applications,
@@ -26,9 +28,12 @@ import {
   makeJobStep,
   makeProject,
   makeUser,
+  rejectionOf,
+  rejectionOrSuccess,
   SQLSTATE,
   sqlStateOf,
 } from './testing/fixtures.js';
+import { openTransaction, settledOrBlocked } from './testing/concurrency.js';
 import { createTestDatabase, loadTestEnv, type TestDatabase } from './testing/index.js';
 
 let database: TestDatabase;
@@ -105,20 +110,22 @@ async function makeStranger() {
   return { id, application: (await makeApplication(db, id, job.id)).id };
 }
 
+const consentValues = (values: Partial<typeof projectConsents.$inferInsert>) => ({
+  expertId: expert,
+  projectId: project,
+  ...pay,
+  consentGeneration: 1,
+  requirementsRevision: 1,
+  acceptedAt: new Date(),
+  expiresAt: soon(),
+  ...values,
+});
+
 const consent = (values: Partial<typeof projectConsents.$inferInsert>) =>
-  db
-    .insert(projectConsents)
-    .values({
-      expertId: expert,
-      projectId: project,
-      ...pay,
-      consentGeneration: 1,
-      requirementsRevision: 1,
-      acceptedAt: new Date(),
-      expiresAt: soon(),
-      ...values,
-    })
-    .returning();
+  db.insert(projectConsents).values(consentValues(values)).returning();
+
+const frozenTerms = { code: SQLSTATE.restrictViolation, constraint: 'agreed_terms_frozen' };
+const linksMustMatch = { code: SQLSTATE.checkViolation, constraint: 'pipeline_links_match' };
 
 describe('invitations and consent', () => {
   it.each(RATE_UNITS)('saves complete pay per %s', async (rateUnit) => {
@@ -514,7 +521,30 @@ describe('sent offers and finished invitations', () => {
     expect(saved).toMatchObject({ rateMinor: 5000, status: 'withdrawn', message: null });
   });
 
-  it('cannot reopen an invitation', async () => {
+  it('cannot move a sent offer to another application, or change its ID', async () => {
+    const offer = await makeOffer();
+    const stranger = await makeStranger();
+    for (const change of [{ applicationId: stranger.application }, { id: newId() }]) {
+      expect(
+        await rejectionOf(db.update(offers).set(change).where(eq(offers.id, offer.id)).execute()),
+      ).toEqual(frozenTerms);
+    }
+  });
+
+  it.each([
+    { from: 'accepted', change: { status: 'sent', respondedAt: null } },
+    { from: 'accepted', change: { status: 'declined' } },
+    { from: 'accepted', change: { respondedAt: new Date('2030-01-01T00:00:00Z') } },
+    { from: 'accepted', change: { status: 'withdrawn', respondedAt: null } },
+    { from: 'withdrawn', change: { status: 'accepted' } },
+  ] as const)('keeps an answer: $from cannot become $change', async ({ from, change }) => {
+    const offer = await makeOffer({ status: from });
+    expect(
+      await rejectionOf(db.update(offers).set(change).where(eq(offers.id, offer.id)).execute()),
+    ).toEqual(frozenTerms);
+  });
+
+  it('cannot reopen an invitation or change when it was answered', async () => {
     const invitation = only(await invite());
     const update = (values: Partial<typeof projectInvitations.$inferInsert>) =>
       db
@@ -523,9 +553,330 @@ describe('sent offers and finished invitations', () => {
         .where(eq(projectInvitations.id, invitation.id))
         .execute();
     await update({ status: 'declined', respondedAt: new Date() });
-    expect(await sqlStateOf(update({ status: 'pending', respondedAt: null }))).toBe(
-      SQLSTATE.restrictViolation,
+    for (const change of [
+      { status: 'pending' as const, respondedAt: null },
+      { respondedAt: new Date('2030-01-01T00:00:00Z') },
+    ]) {
+      expect(await rejectionOf(update(change))).toEqual(frozenTerms);
+    }
+  });
+});
+
+describe('links checked while other work is running', () => {
+  const addText = (tx: Db | Tx, offerId: string) =>
+    tx
+      .insert(agreementAddenda)
+      .values({ expertId: expert, offerId, termsText: 'Terms', acceptedAt: new Date() })
+      .execute();
+
+  /** Checks that `second` waits for `first`, then returns how it ended. */
+  async function race(first: (tx: Tx) => Promise<unknown>, second: (tx: Tx) => Promise<unknown>) {
+    const one = await openTransaction(db);
+    const two = await openTransaction(db);
+    try {
+      await first(one.tx);
+      const outcome = rejectionOrSuccess(second(two.tx));
+      expect(await settledOrBlocked(outcome, db, two.pid, one.pid)).toBe('blocked');
+      await one.commit();
+      return await outcome;
+    } finally {
+      await one.rollback();
+      await two.rollback();
+    }
+  }
+
+  it('reports each missing record by its own foreign key', async () => {
+    const offer = await makeOffer();
+    const saved = only(await consent({ offerId: offer.id }));
+    const missing = newId();
+    const text = { expertId: expert, termsText: 'Terms', acceptedAt: new Date() };
+    const revisions = { consentGeneration: 1, requirementsRevision: 1 };
+    const checks: [string, () => Promise<unknown>][] = [
+      ['project_consents_offer_fk', () => consent({ offerId: missing })],
+      ['project_consents_invitation_fk', () => consent({ invitationId: missing })],
+      [
+        'agreement_addenda_offer_fk',
+        () => db.insert(agreementAddenda).values({ ...text, offerId: missing }),
+      ],
+      [
+        'agreement_addenda_consent_fk',
+        () =>
+          db.insert(agreementAddenda).values({
+            ...text,
+            ...revisions,
+            offerId: offer.id,
+            projectId: project,
+            consentId: missing,
+          }),
+      ],
+      [
+        'offer_supersessions_old_offer_fk',
+        () =>
+          db
+            .insert(offerSupersessions)
+            .values({ oldOfferId: missing, newOfferId: newId(), createdBy: ops }),
+      ],
+      [
+        'offer_supersessions_new_offer_fk',
+        () =>
+          db
+            .insert(offerSupersessions)
+            .values({ oldOfferId: offer.id, newOfferId: missing, createdBy: ops }),
+      ],
+      [
+        'provider_operations_contract_fk',
+        () =>
+          db.insert(providerOperations).values({
+            expertId: expert,
+            kind: 'contract',
+            provider: 'fake',
+            contractId: missing,
+          }),
+      ],
+      [
+        'project_assignment_terms_assignment_fk',
+        () =>
+          db
+            .insert(projectAssignmentTerms)
+            .values({ assignmentId: missing, consentId: saved.id, ...pay }),
+      ],
+      [
+        'project_assignment_terms_assignment_fk',
+        () =>
+          db.insert(projectAssignmentTerms).values({
+            assignmentId: missing,
+            consentId: saved.id,
+            ...pay,
+            overTargetReason: 'Reason',
+          }),
+      ],
+      [
+        'step_waivers_application_step_fk',
+        () =>
+          db
+            .insert(stepWaivers)
+            .values({ applicationStepId: missing, reason: 'Reason', waivedBy: ops }),
+      ],
+    ];
+    for (const [constraint, write] of checks) {
+      expect(await rejectionOf(write())).toEqual({
+        code: SQLSTATE.foreignKeyViolation,
+        constraint,
+      });
+    }
+  });
+
+  it('refuses consent when its offer is saved after the link check but before the foreign key check', async () => {
+    // Another active consent makes the insert wait on the unique index, after
+    // its trigger. The offer is saved in that gap, with different pay.
+    const older = await makeOffer({ status: 'withdrawn' });
+    const offerId = newId();
+    const now = new Date();
+    const holding = await openTransaction(db);
+    const sending = await openTransaction(db);
+    const agreeing = await openTransaction(db);
+    try {
+      await holding.tx.insert(projectConsents).values(consentValues({ offerId: older.id }));
+      await sending.tx.insert(offers).values({
+        id: offerId,
+        applicationId: application,
+        projectId: project,
+        status: 'accepted',
+        ...pay,
+        sentAt: now,
+        respondedAt: now,
+        expiresAt: soon(),
+        createdBy: ops,
+      });
+      const outcome = rejectionOrSuccess(
+        agreeing.tx
+          .insert(projectConsents)
+          .values(consentValues({ offerId, rateMinor: 1 }))
+          .execute(),
+      );
+      await settledOrBlocked(outcome, db, agreeing.pid, holding.pid);
+      await sending.commit();
+      await holding.rollback();
+      expect(await outcome).toEqual({
+        code: SQLSTATE.foreignKeyViolation,
+        constraint: 'project_consents_offer_fk',
+      });
+    } finally {
+      await holding.rollback();
+      await sending.rollback();
+      await agreeing.rollback();
+    }
+  });
+
+  it('saves earlier text for an offer only once when two writers race', async () => {
+    const offer = await makeOffer();
+    const outcome = await race(
+      (tx) => addText(tx, offer.id),
+      (tx) => addText(tx, offer.id),
     );
+    expect(outcome).toEqual(linksMustMatch);
+  });
+
+  it('refuses earlier text when consent is being saved first', async () => {
+    const offer = await makeOffer();
+    const outcome = await race(
+      (tx) => tx.insert(projectConsents).values(consentValues({ offerId: offer.id })),
+      (tx) => addText(tx, offer.id),
+    );
+    expect(outcome).toEqual(linksMustMatch);
+  });
+
+  it('needs READ COMMITTED to save earlier text or move a record', async () => {
+    const offer = await makeOffer();
+    const stranger = await makeStranger();
+    const at = (work: (tx: Tx) => Promise<unknown>) =>
+      rejectionOf(db.transaction(work, { isolationLevel: 'repeatable read' }));
+    expect(await at((tx) => addText(tx, offer.id))).toEqual({
+      code: SQLSTATE.invalidTransactionState,
+      constraint: 'agreement_addenda_read_committed',
+    });
+    expect(
+      await at((tx) =>
+        tx
+          .update(applications)
+          .set({ expertId: stranger.id })
+          .where(eq(applications.id, application)),
+      ),
+    ).toEqual({
+      code: SQLSTATE.invalidTransactionState,
+      constraint: 'pipeline_linked_owner_read_committed',
+    });
+  });
+
+  it('keeps an application’s owner and its consent together, whichever is saved first', async () => {
+    const stranger = await makeStranger();
+    const offer = await makeOffer();
+    const move = (tx: Tx) =>
+      tx
+        .update(applications)
+        .set({ expertId: stranger.id })
+        .where(eq(applications.id, application))
+        .execute();
+    const save = (tx: Tx) =>
+      tx
+        .insert(projectConsents)
+        .values(consentValues({ offerId: offer.id }))
+        .execute();
+    expect(await race(save, move)).toEqual({
+      code: SQLSTATE.restrictViolation,
+      constraint: 'pipeline_linked_owner_frozen',
+    });
+
+    const other = await makeStranger();
+    const theirOffer = await makeOffer({ applicationId: other.application });
+    expect(
+      await race(
+        (tx) =>
+          tx
+            .update(applications)
+            .set({ expertId: stranger.id })
+            .where(eq(applications.id, other.application)),
+        (tx) =>
+          tx
+            .insert(projectConsents)
+            .values(consentValues({ offerId: theirOffer.id, expertId: other.id })),
+      ),
+    ).toEqual(linksMustMatch);
+  });
+
+  it('cannot change the expert on an assignment that has terms', async () => {
+    const stranger = await makeStranger();
+    const saved = only(await consent({ offerId: (await makeOffer()).id }));
+    const assignment = only(
+      await db
+        .insert(projectAssignments)
+        .values({ projectId: project, expertId: expert, assignedBy: ops })
+        .returning(),
+    );
+    await db
+      .insert(projectAssignmentTerms)
+      .values({ assignmentId: assignment.id, consentId: saved.id, ...pay });
+    expect(
+      await rejectionOf(
+        db
+          .update(projectAssignments)
+          .set({ expertId: stranger.id })
+          .where(eq(projectAssignments.id, assignment.id))
+          .execute(),
+      ),
+    ).toEqual({
+      code: SQLSTATE.restrictViolation,
+      constraint: 'pipeline_linked_owner_frozen',
+    });
+  });
+
+  it('checks the owner again before saving a private reason', async () => {
+    const stranger = await makeStranger();
+    const { jobId } = only(
+      await db.select().from(applications).where(eq(applications.id, application)),
+    );
+    const jobStep = await makeJobStep(db, jobId, 1, 'cv');
+    const step = await makeApplicationStep(db, { id: application, jobId }, jobStep.id);
+    const saved = only(await consent({ offerId: (await makeOffer()).id }));
+    const assignment = only(
+      await db
+        .insert(projectAssignments)
+        .values({ projectId: project, expertId: expert, assignedBy: ops })
+        .returning(),
+    );
+    const retry = { code: SQLSTATE.serializationFailure, constraint: null };
+
+    const spare = await makeStranger();
+    const spareJob = only(
+      await db.select().from(applications).where(eq(applications.id, spare.application)),
+    );
+    const spareStep = await makeApplicationStep(
+      db,
+      { id: spare.application, jobId: spareJob.jobId },
+      (await makeJobStep(db, spareJob.jobId, 1, 'cv')).id,
+    );
+    expect(
+      await race(
+        async (tx) => {
+          await lockExpertsForPersonalData(tx, [spare.id, stranger.id]);
+          await tx
+            .update(applications)
+            .set({ expertId: stranger.id })
+            .where(eq(applications.id, spare.application));
+        },
+        (tx) =>
+          tx
+            .insert(stepWaivers)
+            .values({ applicationStepId: spareStep.id, reason: 'Reason', waivedBy: ops }),
+      ),
+    ).toEqual(retry);
+
+    expect(
+      await race(
+        async (tx) => {
+          await lockExpertsForPersonalData(tx, [expert, stranger.id]);
+          await tx
+            .update(projectAssignments)
+            .set({ expertId: stranger.id })
+            .where(eq(projectAssignments.id, assignment.id));
+        },
+        (tx) =>
+          tx.insert(projectAssignmentTerms).values({
+            assignmentId: assignment.id,
+            consentId: saved.id,
+            ...pay,
+            overTargetReason: 'Reason',
+          }),
+      ),
+    ).toEqual(retry);
+
+    // The step still belongs to the same expert, so this works.
+    expect(
+      await db
+        .insert(stepWaivers)
+        .values({ applicationStepId: step.id, reason: 'Already checked by phone', waivedBy: ops })
+        .returning(),
+    ).toHaveLength(1);
   });
 });
 
