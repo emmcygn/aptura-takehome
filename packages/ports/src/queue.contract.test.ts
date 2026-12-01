@@ -10,7 +10,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { MemoryQueue } from './adapters/memory-queue.js';
 import { SqsQueue } from './adapters/sqs-queue.js';
 import { DEFAULT_DEDUPE_TTL_SECONDS, MemoryDedupeStore, QueueError, type Queue } from './queue.js';
-import { testEnv } from './test-env.js';
+import { AWS_TARGET, AWS_TEST_QUEUE_PREFIX, awsTestEnv, testEnv } from './test-env.js';
 
 const quiet = { warn: () => undefined, error: () => undefined };
 
@@ -47,68 +47,103 @@ function memoryHarness(): Promise<Harness> {
   });
 }
 
-const sqs = new SQSClient({
-  region: 'us-east-1',
-  endpoint: 'http://localhost:9324',
-  credentials: { accessKeyId: 'x', secretAccessKey: 'x' },
-});
+const targetEnv = (overrides: Record<string, string> = {}) =>
+  AWS_TARGET ? awsTestEnv(overrides) : testEnv(overrides);
+
+// Real AWS: default credential chain (AWS_PROFILE), no endpoint, no static keys.
+const sqs = AWS_TARGET
+  ? new SQSClient({ region: awsTestEnv().SQS_REGION ?? 'eu-west-2' })
+  : new SQSClient({
+      region: 'us-east-1',
+      endpoint: 'http://localhost:9324',
+      credentials: { accessKeyId: 'x', secretAccessKey: 'x' },
+    });
+
+const QUEUE_PREFIX = AWS_TARGET ? AWS_TEST_QUEUE_PREFIX : 'test-';
 
 async function sqsHarness(): Promise<Harness> {
+  // Unique per run: SQS will not let a deleted name be reused for ~60 s.
   const suffix = randomUUID().slice(0, 8);
-  const dlqUrl = (await sqs.send(new CreateQueueCommand({ QueueName: `test-dlq-${suffix}` })))
-    .QueueUrl as string;
-  const dlqArn = (
-    await sqs.send(
-      new GetQueueAttributesCommand({ QueueUrl: dlqUrl, AttributeNames: ['QueueArn'] }),
-    )
-  ).Attributes?.QueueArn as string;
-  const queueUrl = (
-    await sqs.send(
-      new CreateQueueCommand({
-        QueueName: `test-jobs-${suffix}`,
-        Attributes: {
-          VisibilityTimeout: '1',
-          RedrivePolicy: JSON.stringify({
-            deadLetterTargetArn: dlqArn,
-            maxReceiveCount: String(MAX_RECEIVE),
-          }),
-        },
-      }),
-    )
-  ).QueueUrl as string;
-
-  const queue = new SqsQueue({
-    env: testEnv({ SQS_QUEUE_URL: queueUrl }),
-    dedupe: new MemoryDedupeStore(),
-    logger: quiet,
-    waitTimeSeconds: 2,
-  });
-  return {
-    queue,
-    queueUrl,
-    async deadLetters() {
-      const out = await sqs.send(
-        new ReceiveMessageCommand({
-          QueueUrl: dlqUrl,
-          MaxNumberOfMessages: 10,
-          VisibilityTimeout: 0,
-        }),
-      );
-      return (out.Messages ?? []).map((m) => JSON.parse(m.Body ?? '{}') as { name: string });
-    },
-    async cleanup() {
-      await sqs.send(new DeleteQueueCommand({ QueueUrl: queueUrl }));
-      await sqs.send(new DeleteQueueCommand({ QueueUrl: dlqUrl }));
-    },
+  const created: string[] = [];
+  const deleteAll = async (): Promise<void> => {
+    for (const url of created.splice(0)) {
+      try {
+        await sqs.send(new DeleteQueueCommand({ QueueUrl: url }));
+      } catch {
+        // already gone, or never fully created
+      }
+    }
   };
+  try {
+    const dlqUrl = (
+      await sqs.send(new CreateQueueCommand({ QueueName: `${QUEUE_PREFIX}dlq-${suffix}` }))
+    ).QueueUrl as string;
+    created.push(dlqUrl);
+    const dlqArn = (
+      await sqs.send(
+        new GetQueueAttributesCommand({ QueueUrl: dlqUrl, AttributeNames: ['QueueArn'] }),
+      )
+    ).Attributes?.QueueArn as string;
+    const queueUrl = (
+      await sqs.send(
+        new CreateQueueCommand({
+          QueueName: `${QUEUE_PREFIX}jobs-${suffix}`,
+          Attributes: {
+            VisibilityTimeout: '1',
+            RedrivePolicy: JSON.stringify({
+              deadLetterTargetArn: dlqArn,
+              maxReceiveCount: String(MAX_RECEIVE),
+            }),
+          },
+        }),
+      )
+    ).QueueUrl as string;
+    created.push(queueUrl);
+
+    const queue = new SqsQueue({
+      env: targetEnv({ SQS_QUEUE_URL: queueUrl }),
+      dedupe: new MemoryDedupeStore(),
+      logger: quiet,
+      waitTimeSeconds: 2,
+    });
+    return {
+      queue,
+      queueUrl,
+      async deadLetters() {
+        const out = await sqs.send(
+          new ReceiveMessageCommand({
+            QueueUrl: dlqUrl,
+            MaxNumberOfMessages: 10,
+            VisibilityTimeout: 0,
+            // Long poll: real SQS short polls sample only some servers.
+            WaitTimeSeconds: 1,
+          }),
+        );
+        // With VisibilityTimeout 0 real SQS can return the same message several
+        // times in one batch; count each message once.
+        const unique = new Map((out.Messages ?? []).map((m) => [m.MessageId, m.Body]));
+        return [...unique.values()].map((b) => JSON.parse(b ?? '{}') as { name: string });
+      },
+      cleanup: deleteAll,
+    };
+  } catch (error) {
+    await deleteAll();
+    throw error;
+  }
 }
 
-const harnesses: [string, () => Promise<Harness>][] = [
-  ['memory', memoryHarness],
-  ['sqs (ElasticMQ)', sqsHarness],
-];
+// `pnpm test:aws` runs the same suite against real SQS and nothing else.
+const harnesses: [string, () => Promise<Harness>][] = AWS_TARGET
+  ? [['sqs (real AWS)', sqsHarness]]
+  : [
+      ['memory', memoryHarness],
+      ['sqs (ElasticMQ)', sqsHarness],
+    ];
 
-async function waitFor(check: () => boolean | Promise<boolean>, ms = 20_000): Promise<void> {
+async function waitFor(
+  check: () => boolean | Promise<boolean>,
+  ms = AWS_TARGET ? 60_000 : 20_000,
+): Promise<void> {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
     if (await check()) return;
@@ -285,7 +320,7 @@ describe.each(harnesses)('Queue contract: %s', (_name, make) => {
   });
 });
 
-describe('MemoryDedupeStore', () => {
+describe.skipIf(AWS_TARGET)('MemoryDedupeStore', () => {
   it('claims a key once until its ttl expires', async () => {
     let now = 1_000_000;
     const store = new MemoryDedupeStore(() => now);
@@ -321,22 +356,24 @@ class RecordingDedupeStore extends MemoryDedupeStore {
 
 describe('dedupe claim lifecycle', () => {
   it('claims for 300 seconds by default and honours dedupeTtlSeconds', async () => {
-    const store = new RecordingDedupeStore();
-    const q = new MemoryQueue({ dedupe: store, logger: quiet });
-    await q.enqueue('test.ping', { n: 1 }, { dedupeKey: 'a' });
-    const custom = new MemoryQueue({ dedupe: store, dedupeTtlSeconds: 42, logger: quiet });
-    await custom.enqueue('test.ping', { n: 1 }, { dedupeKey: 'b' });
-    expect(DEFAULT_DEDUPE_TTL_SECONDS).toBe(300);
-    expect(store.claimed).toEqual([
-      { key: 'a', ttlSeconds: 300 },
-      { key: 'b', ttlSeconds: 42 },
-    ]);
+    if (!AWS_TARGET) {
+      const store = new RecordingDedupeStore();
+      const q = new MemoryQueue({ dedupe: store, logger: quiet });
+      await q.enqueue('test.ping', { n: 1 }, { dedupeKey: 'a' });
+      const custom = new MemoryQueue({ dedupe: store, dedupeTtlSeconds: 42, logger: quiet });
+      await custom.enqueue('test.ping', { n: 1 }, { dedupeKey: 'b' });
+      expect(DEFAULT_DEDUPE_TTL_SECONDS).toBe(300);
+      expect(store.claimed).toEqual([
+        { key: 'a', ttlSeconds: 300 },
+        { key: 'b', ttlSeconds: 42 },
+      ]);
+    }
 
     const h = await sqsHarness();
     try {
       const sqsStore = new RecordingDedupeStore();
       const sqsQueue = new SqsQueue({
-        env: testEnv({ SQS_QUEUE_URL: h.queueUrl as string }),
+        env: targetEnv({ SQS_QUEUE_URL: h.queueUrl as string }),
         dedupe: sqsStore,
         dedupeTtlSeconds: 7,
         logger: quiet,
@@ -350,19 +387,24 @@ describe('dedupe claim lifecycle', () => {
 
   it('releases the claim when the send fails, so a retry gets through', async () => {
     const store = new RecordingDedupeStore();
-    const broken = new SqsQueue({
-      env: testEnv({ SQS_QUEUE_URL: 'http://localhost:9324/000000000000/does-not-exist-queue' }),
-      dedupe: store,
-      logger: quiet,
-    });
-    const key = `k-${randomUUID()}`;
-    await expect(broken.enqueue('test.ping', { n: 1 }, { dedupeKey: key })).rejects.toThrow();
-    expect(store.releases).toEqual([key]);
-
     const h = await sqsHarness();
     try {
+      // Same account and host as the real queue, but a name that was never created.
+      const missingUrl = (h.queueUrl as string).replace(
+        /[^/]+$/,
+        `${QUEUE_PREFIX}missing-${randomUUID().slice(0, 8)}`,
+      );
+      const broken = new SqsQueue({
+        env: targetEnv({ SQS_QUEUE_URL: missingUrl }),
+        dedupe: store,
+        logger: quiet,
+      });
+      const key = `k-${randomUUID()}`;
+      await expect(broken.enqueue('test.ping', { n: 1 }, { dedupeKey: key })).rejects.toThrow();
+      expect(store.releases).toEqual([key]);
+
       const working = new SqsQueue({
-        env: testEnv({ SQS_QUEUE_URL: h.queueUrl as string }),
+        env: targetEnv({ SQS_QUEUE_URL: h.queueUrl as string }),
         dedupe: store,
         logger: quiet,
       });

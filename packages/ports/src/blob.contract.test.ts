@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { DeleteObjectCommand, ListObjectsV2Command, S3Client } from '@aws-sdk/client-s3';
+import { afterAll, describe, expect, it } from 'vitest';
 import { UPLOAD_LIMITS, UploadRejectedError, type BlobStore } from './blob.js';
 import { MemoryBlobStore } from './adapters/memory-blob.js';
 import { S3BlobStore } from './adapters/s3-blob.js';
-import { testEnv } from './test-env.js';
+import { AWS_TARGET, awsTestEnv, testEnv } from './test-env.js';
 
 interface Harness {
   blob: BlobStore;
@@ -14,6 +15,8 @@ interface Harness {
     headerOverrides?: Record<string, string>,
   ): Promise<boolean>;
   download(url: string): Promise<Uint8Array>;
+  /** Deletes every object under `prefix`. Only real AWS needs it. */
+  cleanup?(prefix: string): Promise<void>;
 }
 
 function memoryHarness(): Harness {
@@ -39,8 +42,8 @@ function memoryHarness(): Harness {
   };
 }
 
-function s3Harness(): Harness {
-  const blob = new S3BlobStore(testEnv());
+function s3Harness(env = testEnv()): Harness {
+  const blob = new S3BlobStore(env);
   return {
     blob,
     async upload(presigned, body, headerOverrides = {}) {
@@ -58,15 +61,46 @@ function s3Harness(): Harness {
   };
 }
 
-const harnesses: [string, () => Harness][] = [
-  ['memory', memoryHarness],
-  ['s3 (MinIO)', s3Harness],
-];
+/** Real S3 via the default credential chain; deletes what it wrote. */
+function awsHarness(): Harness {
+  const env = awsTestEnv();
+  const client = new S3Client({ region: env.S3_REGION });
+  return {
+    ...s3Harness(env),
+    async cleanup(prefix) {
+      let token: string | undefined;
+      do {
+        const page = await client.send(
+          new ListObjectsV2Command({
+            Bucket: env.S3_BUCKET,
+            Prefix: `${prefix}/`,
+            ...(token !== undefined ? { ContinuationToken: token } : {}),
+          }),
+        );
+        for (const o of page.Contents ?? []) {
+          await client.send(new DeleteObjectCommand({ Bucket: env.S3_BUCKET, Key: o.Key }));
+        }
+        token = page.NextContinuationToken;
+      } while (token !== undefined);
+    },
+  };
+}
+
+// `pnpm test:aws` runs the same suite against real S3 and nothing else.
+const harnesses: [string, () => Harness][] = AWS_TARGET
+  ? [['s3 (real AWS)', awsHarness]]
+  : [
+      ['memory', memoryHarness],
+      ['s3 (MinIO)', s3Harness],
+    ];
 
 const PDF = 'application/pdf';
 
 describe.each(harnesses)('BlobStore contract: %s', (_name, make) => {
   const run = `cv/test-${randomUUID()}`;
+  afterAll(async () => {
+    await make().cleanup?.(run);
+  });
 
   it('round-trips put and get', async () => {
     const { blob } = make();
@@ -188,5 +222,67 @@ describe.each(harnesses)('BlobStore contract: %s', (_name, make) => {
         blob.presignUpload({ key: 'cv/a.pdf', contentType: PDF, maxBytes: 0 }),
       ).rejects.toMatchObject({ reason: 'size' });
     });
+  });
+});
+
+// Behaviour MinIO does not reproduce: real S3 checks the signature and the
+// signed headers. The presigned PUT checksum bug was found this way.
+describe.runIf(AWS_TARGET)('BlobStore on real S3: presigned URL enforcement', () => {
+  const h = awsHarness();
+  const run = `cv/test-${randomUUID()}`;
+  afterAll(async () => {
+    await h.cleanup?.(run);
+  });
+
+  async function put(
+    presigned: { url: string; headers: Record<string, string> },
+    body: Uint8Array,
+    headerOverrides: Record<string, string> = {},
+  ): Promise<Response> {
+    const headers = { ...presigned.headers, ...headerOverrides };
+    delete headers['Content-Length']; // fetch derives it from the body
+    return fetch(presigned.url, { method: 'PUT', headers, body });
+  }
+
+  it('accepts a PUT sent with the returned headers', async () => {
+    const body = new TextEncoder().encode('real s3 put');
+    const presigned = await h.blob.presignUpload({
+      key: `${run}/put.pdf`,
+      contentType: PDF,
+      maxBytes: body.byteLength,
+    });
+    const res = await put(presigned, body);
+    expect(res.status).toBe(200);
+  });
+
+  it('rejects the same URL with a different Content-Type with 403', async () => {
+    const body = new TextEncoder().encode('wrong type');
+    const presigned = await h.blob.presignUpload({
+      key: `${run}/type.pdf`,
+      contentType: PDF,
+      maxBytes: body.byteLength,
+    });
+    const res = await put(presigned, body, { 'Content-Type': 'text/html' });
+    expect(res.status).toBe(403);
+  });
+
+  it('rejects a body of a different length', async () => {
+    const presigned = await h.blob.presignUpload({
+      key: `${run}/len.pdf`,
+      contentType: PDF,
+      maxBytes: 4,
+    });
+    const res = await put(presigned, new Uint8Array(40));
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(res.status).toBeLessThan(500);
+  });
+
+  it('serves the stored bytes from the presigned GET', async () => {
+    const body = new Uint8Array([9, 8, 7, 6, 5]);
+    await h.blob.put(`${run}/get.pdf`, body, PDF);
+    const url = await h.blob.presignDownload(`${run}/get.pdf`, 60);
+    const res = await fetch(url);
+    expect(res.status).toBe(200);
+    expect(Array.from(new Uint8Array(await res.arrayBuffer()))).toEqual([9, 8, 7, 6, 5]);
   });
 });

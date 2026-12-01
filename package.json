@@ -18,6 +18,7 @@
     "lint": "eslint .",
     "typecheck": "pnpm -r --if-present run typecheck",
     "test": "pnpm -r --if-present run test",
+    "test:aws": "pnpm --filter @aptura/ports run test:aws",
     "test:e2e": "pnpm -r --if-present run test:e2e",
     "build": "pnpm -r --if-present run build",
     "infra:synth": "pnpm --filter @aptura/infra run synth",

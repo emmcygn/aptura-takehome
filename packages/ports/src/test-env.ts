@@ -24,3 +24,31 @@ export function testEnv(overrides: Record<string, string> = {}): Env {
 }
 
 export const MAILPIT_API_URL = 'http://localhost:8025';
+
+export const AWS_TEST_REGION = 'eu-west-2';
+export const AWS_TEST_DEFAULT_BUCKET = 'aptura-test-000000000000-euw2';
+/** The test IAM user may only touch queues whose name starts with this. */
+export const AWS_TEST_QUEUE_PREFIX = 'aptura-test-';
+
+/** True when `pnpm test:aws` launched this run. Contract suites then target real AWS only. */
+export const AWS_TARGET = process.env.APTURA_AWS_TEST === '1';
+
+/**
+ * Env for real AWS: no endpoint and no static keys, so the SDK uses its
+ * default credential chain (honours AWS_PROFILE). `SQS_QUEUE_URL` is a
+ * placeholder; each test passes the URL of the queue it created.
+ */
+export function awsTestEnv(overrides: Record<string, string> = {}): Env {
+  const region = process.env.AWS_REGION ?? AWS_TEST_REGION;
+  return testEnv({
+    S3_ENDPOINT: '',
+    S3_REGION: region,
+    S3_BUCKET: process.env.APTURA_AWS_TEST_BUCKET ?? AWS_TEST_DEFAULT_BUCKET,
+    S3_ACCESS_KEY_ID: '',
+    S3_SECRET_ACCESS_KEY: '',
+    SQS_ENDPOINT: '',
+    SQS_REGION: region,
+    SQS_QUEUE_URL: `https://sqs.${region}.amazonaws.com/000000000000/${AWS_TEST_QUEUE_PREFIX}placeholder`,
+    ...overrides,
+  });
+}
