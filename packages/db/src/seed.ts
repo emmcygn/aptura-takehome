@@ -702,12 +702,16 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
     }
 
     // --- Experts and their applications ------------------------------------
-    const expertIds = new Map<string, string>();
+    // Create IDs oldest first, so their order matches the sign-up times.
+    const expertIds = new Map(
+      [...EXPERTS]
+        .sort((a, b) => b.signedUpDaysAgo - a.signedUpDaysAgo)
+        .map(({ email }) => [email, newId()] as const),
+    );
     let applicationCount = 0;
 
     for (const [index, expert] of EXPERTS.entries()) {
-      const expertId = newId();
-      expertIds.set(expert.email, expertId);
+      const expertId = must(expertIds.get(expert.email), `expert ${expert.email}`);
       const clock = makeClock(daysAgo(expert.signedUpDaysAgo));
       const signedUpAt = clock.tick();
       const actor = { actorUserId: expertId, expertId } as const;

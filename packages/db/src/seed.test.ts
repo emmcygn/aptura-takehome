@@ -1,5 +1,5 @@
 import { verify } from '@node-rs/argon2';
-import { count, eq, isNull, sql } from 'drizzle-orm';
+import { count, desc, eq, isNull, sql } from 'drizzle-orm';
 import type { PgTable } from 'drizzle-orm/pg-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { assessmentResults } from './assessment-results.js';
@@ -53,6 +53,17 @@ async function countRows(table: PgTable): Promise<number> {
   const [row] = await db.select({ value: count() }).from(table);
   return row?.value ?? 0;
 }
+
+it('gives newer expert accounts later IDs, as real sign-ups do', async () => {
+  const experts = () =>
+    db.select({ email: users.email }).from(users).where(eq(users.role, 'expert'));
+  const byId = await experts().orderBy(desc(users.id));
+  const bySignUp = await experts().orderBy(desc(users.createdAt));
+
+  expect(byId).toHaveLength(SEED_EMAILS.experts.length);
+  expect(byId[0]?.email).toBe('amara.okafor@example.com');
+  expect(byId).toEqual(bySignUp);
+});
 
 it('links every seeded test decision to the attempt on its saved step', async () => {
   const rows = await db.execute<{ id: string; expert_id: string; status: string }>(sql`
