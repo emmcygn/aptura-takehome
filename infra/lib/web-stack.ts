@@ -14,27 +14,21 @@ export interface WebStackProps extends StackProps {
   data: DataStack;
 }
 
-const SPA_ROUTES = {
-  expert:
-    /^\/(?:(?:sign-in|sign-up|jobs|applications|onboarding|projects|profile|fake\/(?:identity|sign)\/[^/]+)\/?)?$/,
-  ops: /^\/(?:(?:sign-in|jobs|applicants(?:\/[^/]+(?:\/review)?)?|assessments|onboarding|projects|experts|search)\/?)?$/,
-};
-
-// Match only navigation routes on the default behavior. Check segments without
-// decoding the forwarded URI, so malformed paths and encoded separators stay
-// with the origin instead of acquiring a different routing meaning at the edge.
-function spaRewrite(site: keyof typeof SPA_ROUTES): string {
-  return String.raw`function handler(event) {
+// Use the same routing rules for both apps. Validate segments without changing
+// the URI that CloudFront forwards when a request bypasses the SPA shell.
+const SPA_REWRITE = String.raw`function handler(event) {
   var request = event.request;
-  if ((request.method !== 'GET' && request.method !== 'HEAD') ||
-      !${SPA_ROUTES[site]}.test(request.uri)) {
+  var uri = request.uri;
+  if ((request.method !== 'GET' && request.method !== 'HEAD') || !uri.startsWith('/') ||
+      uri.startsWith('/assets/') || uri.startsWith('/api/') ||
+      uri === '/index.html' || uri === '/favicon.ico' || uri === '/robots.txt') {
     return request;
   }
 
-  var segments = request.uri.replace(/\/$/, '').split('/').slice(1);
+  var segments = uri.replace(/\/$/, '').split('/').slice(1);
   for (var i = 0; i < segments.length; i++) {
     var raw = segments[i];
-    if (/[?#]/.test(raw)) return request;
+    if (!raw || /[?#]/.test(raw)) return request;
     try {
       var decoded = decodeURIComponent(raw);
       if (decoded === '.' || decoded === '..' || /[\\\/%\x00-\x1f\x7f]/.test(decoded)) {
@@ -48,7 +42,6 @@ function spaRewrite(site: keyof typeof SPA_ROUTES): string {
   request.uri = '/index.html';
   return request;
 }`;
-}
 
 /** Tells the API which distribution a request came through (`expert` or `ops`). */
 export const EDGE_HEADER = 'X-Aptura-Edge';
@@ -115,7 +108,7 @@ export class WebStack extends Stack {
     ): cloudfront.Distribution => {
       const siteOrigin = origins.S3BucketOrigin.withOriginAccessControl(siteBucket);
       const rewrite = new cloudfront.Function(this, `${name}SpaRewrite`, {
-        code: cloudfront.FunctionCode.fromInline(spaRewrite(edge)),
+        code: cloudfront.FunctionCode.fromInline(SPA_REWRITE),
         runtime: cloudfront.FunctionRuntime.JS_2_0,
       });
       return new cloudfront.Distribution(this, name, {

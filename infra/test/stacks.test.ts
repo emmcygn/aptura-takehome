@@ -720,8 +720,11 @@ describe('infrastructure (dev defaults)', () => {
           '/profile/',
           '/fake/identity/ref.1',
           '/fake/sign/a%20b.%C3%A9',
+          '/applicants',
+          '/search',
+          '/fake/identity',
+          '/fake/sign/ref/extra',
         ],
-        ['/applicants', '/search', '/fake/identity', '/fake/sign/ref/extra'],
       ],
       [
         'ops',
@@ -732,10 +735,13 @@ describe('infrastructure (dev defaults)', () => {
           '/search',
           '/applicants/person.1',
           '/applicants/a%20b/review/',
+          '/sign-up',
+          '/profile',
+          '/fake/sign/ref',
+          '/applicants/person/extra',
         ],
-        ['/sign-up', '/profile', '/fake/sign/ref', '/applicants/person/extra'],
       ],
-    ] as const)('executes the deployed %s viewer-request handler', (site, pages, otherPaths) => {
+    ] as const)('executes the deployed %s viewer-request handler', (site, pages) => {
       const behavior = asJson(distributionConfig(site)['DefaultCacheBehavior']);
       const [association] = behavior['FunctionAssociations'] as Json[];
       const [functionId, attribute] = asJson(association?.['FunctionARN'])[
@@ -758,34 +764,48 @@ describe('infrastructure (dev defaults)', () => {
         });
       }
 
-      for (const uri of ['/', '/sign-in', '/jobs', '/projects/', '/onboarding', ...pages]) {
+      for (const uri of [
+        '/',
+        '/sign-in',
+        '/jobs',
+        '/projects/',
+        '/onboarding',
+        '/linden-compass-workbench-742',
+        '/linden-compass-workbench-742/reports/a%20b.%C3%A9/%23notes',
+        '/LICENSE',
+        '/app-Abc12345.js',
+        '/nested/robots.txt',
+        '/favicon.ico/',
+        '/assets',
+        '/api',
+        ...pages,
+      ]) {
         check(uri, '/index.html');
       }
-      check('/sign-in', '/index.html', 'HEAD');
+      check('/linden-compass-workbench-742', '/index.html', 'HEAD');
       check('/sign-in', '/sign-in', 'POST');
       for (const uri of [
-        ...otherPaths,
         '/index.html',
         '/robots.txt',
         '/favicon.ico',
-        '/LICENSE',
-        '/app-Abc12345.js',
-        '/assets',
         '/assets/',
         '/assets/missing',
         '/assets/missing.js',
         '/assets//jobs',
-        '/api',
         '/api/',
         '/api/trpc/auth.me',
         '/api/missing',
         '',
         '//',
         '/jobs//',
+        '/jobs//details',
         'jobs',
         '/jobs/.',
         '/jobs/../sign-in',
         '/jobs\\',
+        '/jobs?details',
+        '/jobs#details',
+        '/jobs/\u0000',
         '/fake/sign/%',
         '/fake/sign/%2F',
         '/fake/sign/%5c',
@@ -793,7 +813,6 @@ describe('infrastructure (dev defaults)', () => {
         '/applicants/%FF',
         '/applicants/%252F',
         '/applicants/%00',
-        '/unknown',
       ]) {
         check(uri, uri);
       }
