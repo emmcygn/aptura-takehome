@@ -6,9 +6,11 @@ import {
   newId,
   notifications,
   sessions,
+  uploadObjects,
   type Db,
 } from '@aptura/db';
 import { eq } from 'drizzle-orm';
+import { cleanUpUploads } from './core/upload-cleanup.js';
 import { expect, it, vi } from 'vitest';
 import type { Context } from './context.js';
 import { signIn, signOut, signUp } from './core/auth/service.js';
@@ -282,30 +284,78 @@ it.each(['before', 'after'] as const)(
   },
 );
 
-it('refuses confirmation if the file changes owner during storage verification', async () => {
-  const db = database.db;
+it('rejects moving a pending staging key to a different owner or declaring it uploaded', async () => {
+  const { db } = database;
   const owner = await insertUser(db, 'expert');
   const other = await insertUser(db, 'expert');
-  const ctx = context(db, owner);
-  const { fileId } = await requestUpload(ctx, owner, upload);
-  const [file] = await db.select().from(files).where(eq(files.id, fileId));
-  if (!file) throw new Error('Missing upload');
-  await ctx.ports.blob.put(file.storageKey, smallPdf(), upload.contentType);
-  const head = ctx.ports.blob.head.bind(ctx.ports.blob);
-  vi.spyOn(ctx.ports.blob, 'head').mockImplementationOnce(async (key) => {
-    const stored = await head(key);
-    await db
+  const { fileId } = await requestUpload(context(db, owner), owner, upload);
+  await expect(
+    db
       .update(files)
       .set({ ownerUserId: other.id, uploadedAt: new Date() })
-      .where(eq(files.id, fileId));
-    return stored;
+      .where(eq(files.id, fileId)),
+  ).rejects.toMatchObject({
+    cause: { code: '23001', constraint_name: 'files_staging_key_reserved' },
   });
-  await expect(confirmUpload(ctx, owner, fileId)).rejects.toMatchObject({
-    reason: 'file_not_found',
-  });
-  const audit = await db.select().from(events).where(eq(events.subjectId, fileId));
-  expect(audit.map(({ type }) => type)).toEqual(['file.upload_requested']);
 });
+
+it.each(['present', 'storage error'] as const)(
+  'refuses confirmation if the file changes owner during storage verification (%s)',
+  async (outcome) => {
+    const { db } = database;
+    const owner = await insertUser(db, 'expert');
+    const other = await insertUser(db, 'expert');
+    const ctx = context(db, owner);
+    const { fileId } = await requestUpload(ctx, owner, upload);
+    const [file] = await db.select().from(files).where(eq(files.id, fileId));
+    if (!file) throw new Error('Missing upload');
+    const replacement = `document/imported/${newId()}`;
+    const blob = ctx.ports.blob;
+    await blob.put(file.storageKey, smallPdf(), upload.contentType);
+    await blob.put(replacement, smallPdf(), upload.contentType);
+    const head = blob.head.bind(blob);
+    const spy = vi.spyOn(blob, 'head').mockImplementationOnce(async (key) => {
+      const stored = await head(key);
+      await db
+        .update(files)
+        .set({ ownerUserId: other.id, uploadedAt: new Date(), storageKey: replacement })
+        .where(eq(files.id, fileId));
+      if (outcome === 'storage error') throw new Error('Lost storage reply');
+      return stored;
+    });
+    for (const id of [fileId, fileId, newId()]) {
+      await expect(confirmUpload(ctx, owner, id)).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+        reason: 'file_not_found',
+        message: 'This file does not exist.',
+      });
+    }
+    expect(spy).toHaveBeenCalledTimes(1);
+    const audit = await db.select().from(events).where(eq(events.subjectId, fileId));
+    expect(audit.map(({ type }) => type)).toEqual(['file.upload_requested']);
+
+    await db
+      .update(uploadObjects)
+      .set({ nextCleanupAt: new Date(0) })
+      .where(eq(uploadObjects.fileId, fileId));
+    await cleanUpUploads(db, blob, { limit: 100, signal: new AbortController().signal });
+    const objects = await db.select().from(uploadObjects).where(eq(uploadObjects.fileId, fileId));
+    expect(objects).toHaveLength(2);
+    expect(objects.find(({ kind }) => kind === 'candidate')).toMatchObject({
+      writeStartedAt: null,
+      nextCleanupAt: null,
+      cleanupAttempts: 1,
+    });
+    expect(await head(file.storageKey)).toBeUndefined();
+    expect(await head(replacement)).toBeDefined();
+    const [current] = await db.select().from(files).where(eq(files.id, fileId));
+    expect(current).toMatchObject({
+      ownerUserId: other.id,
+      storageKey: replacement,
+      deletedAt: null,
+    });
+  },
+);
 
 it('leaves a filed PDF to the file tombstone workflow even with a due cleanup record', async () => {
   const db = database.db;

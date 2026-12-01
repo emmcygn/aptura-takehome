@@ -477,6 +477,7 @@ it('keeps a replacement in-memory PDF claim intact when an expired claimant fini
   const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 300_001);
   try {
     expect(await store.extendArtifactClaim(old)).toBe(false);
+    await store.releaseArtifact(old);
     const [current] = await store.cleanup(providerRef, null);
     if (current === undefined) throw new Error('Missing replacement claim');
     expect(current.token).not.toBe(old.token);

@@ -18,7 +18,8 @@ type CleanupOptions = {
 
 const now = sql`clock_timestamp()`;
 const shortly = sql`clock_timestamp() + interval '5 minutes'`;
-const PROBE_DELAYS_SECONDS = [60, 300, 1800] as const;
+// The last visit is reserved for writes whose result is still unknown after the normal probes.
+const PROBE_DELAYS_SECONDS = [60, 300, 1800, 3600] as const;
 
 function due() {
   return and(
@@ -119,7 +120,7 @@ export async function cleanUpUploads(
 async function acknowledgeUploadCleanup(
   tx: Tx,
   target: Target,
-  leased: { token: string; delay: number | undefined },
+  leased: { token: string; delay: number | undefined; unknownWrite?: boolean },
 ) {
   await lockUserRows(tx, [target.ownerId], []);
   const [file] = await tx
@@ -132,10 +133,16 @@ async function acknowledgeUploadCleanup(
     .update(uploadObjects)
     .set({
       cleanupAttempts: sql`${uploadObjects.cleanupAttempts} + 1`,
-      nextCleanupAt:
-        leased.delay === undefined
-          ? null
-          : sql`clock_timestamp() + make_interval(secs => ${leased.delay})`,
+      // A definitive reply can land after HEAD but before acknowledgement.
+      // In that case one final cleanup sees the now-settled write.
+      nextCleanupAt: sql`CASE
+        WHEN ${leased.unknownWrite ?? false} AND ${uploadObjects.writeSettledAt} IS NOT NULL
+        THEN clock_timestamp()
+        ELSE ${
+          leased.delay === undefined
+            ? sql`NULL::timestamptz`
+            : sql`clock_timestamp() + make_interval(secs => ${leased.delay})`
+        } END`,
     })
     .where(
       and(
@@ -233,12 +240,14 @@ async function claimUploadCleanup(tx: Tx, target: Target) {
   }
   await tx.update(uploadObjects).set({ cleanupToken: token, nextCleanupAt: shortly }).where(key);
   const unpublished = object.kind === 'candidate' && !currentKey;
+  const unknownWrite =
+    unpublished && object.writeStartedAt !== null && object.writeSettledAt === null;
   return {
     token,
     deleteObject: !unpublished || object.writeStartedAt !== null,
+    unknownWrite,
     delay:
-      object.kind !== 'candidate' ||
-      (unpublished && object.writeStartedAt !== null && object.writeSettledAt === null)
+      object.kind !== 'candidate' || unknownWrite
         ? PROBE_DELAYS_SECONDS[object.cleanupAttempts]
         : undefined,
   };

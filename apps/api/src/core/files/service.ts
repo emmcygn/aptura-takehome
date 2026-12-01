@@ -25,7 +25,7 @@ import { checkRequestDeadline } from '../http/deadline.js';
 import { recordEvent } from '../events/record-event.js';
 import { consumeRateLimit, type RateLimit } from '../rate-limit.js';
 import { retryableTransaction } from '../transaction.js';
-import { checkUploadBytes } from './check-upload.js';
+import { verifyUploadInWorker } from './verify-upload.js';
 
 export const UPLOAD_PURPOSES = ['cv', 'video', 'document'] as const;
 export type UploadPurpose = (typeof UPLOAD_PURPOSES)[number];
@@ -207,32 +207,21 @@ export async function confirmUpload(
   const { file, candidate } = reserved;
   // Recheck the stored declaration before the download. Only the downloaded
   // snapshot is inspected and sent to the server-owned key.
-  const limit = assertUploadAllowed({
-    key: file.storageKey,
-    contentType: file.contentType,
-    maxBytes: file.sizeBytes,
-  });
-  const stored = await storageOperation(() => blob.head(file.storageKey), signal);
-  if (stored === undefined)
-    throw new AppError({
-      code: 'PRECONDITION_FAILED',
-      reason: 'upload_missing',
-      message: 'The file has not been uploaded yet.',
-    });
-  if (stored.sizeBytes !== file.sizeBytes || stored.contentType !== file.contentType)
-    throw uploadMismatch();
-  const body = await storageOperation(
-    () =>
-      blob.get(file.storageKey, {
-        maxBytes: Math.min(file.sizeBytes, limit.maxBytes),
-        signal,
-      }),
-    signal,
-  );
-  if (!checkUploadBytes(body, file.contentType, file.sizeBytes)) throw uploadMismatch();
+  const recheck = () =>
+    retryableTransaction(ctx.db, (tx) => lockUploadSnapshot(tx, user, file, 'share')).catch(
+      rethrowDatabaseError,
+    );
+  let body: Uint8Array;
+  try {
+    body = await readUpload(blob, file, signal);
+  } catch (error) {
+    // Storage results belong to the original grant. Reauthorize before
+    // exposing them, including errors, after I/O has released the user lock.
+    if ((await recheck()).checkedAt !== null) return;
+    throw error;
+  }
   const shouldCopy = await retryableTransaction(ctx.db, async (tx) => {
-    await lockFileUsers(tx, user, user);
-    const current = await lockOwnedUpload(tx, user, fileId, 'share');
+    const current = await lockUploadSnapshot(tx, user, file, 'share');
     if (current.checkedAt !== null) return false;
     const [armed] = await tx
       .update(uploadObjects)
@@ -249,6 +238,7 @@ export async function confirmUpload(
     await blob.put(candidate, body, file.contentType, signal);
   } catch (error) {
     if (error instanceof BlobPutRejectedError) await markWriteSettled(ctx, candidate);
+    if ((await recheck()).checkedAt !== null) return;
     checkRequestDeadline(signal);
     throw uploadUnavailable();
   }
@@ -258,6 +248,43 @@ export async function confirmUpload(
     await publishCheckedUpload(tx, user, file, candidate, body.byteLength);
     checkRequestDeadline(signal);
   }).catch(rethrowDatabaseError);
+}
+
+async function readUpload(
+  blob: Context['ports']['blob'],
+  file: File,
+  signal: AbortSignal,
+): Promise<Uint8Array> {
+  const limit = assertUploadAllowed({
+    key: file.storageKey,
+    contentType: file.contentType,
+    maxBytes: file.sizeBytes,
+  });
+  const stored = await storageOperation(() => blob.head(file.storageKey, signal), signal);
+  if (stored === undefined)
+    throw new AppError({
+      code: 'PRECONDITION_FAILED',
+      reason: 'upload_missing',
+      message: 'The file has not been uploaded yet.',
+    });
+  if (stored.sizeBytes !== file.sizeBytes || stored.contentType !== file.contentType)
+    throw uploadMismatch();
+  const body = await storageOperation(
+    () => blob.get(file.storageKey, { maxBytes: Math.min(file.sizeBytes, limit.maxBytes), signal }),
+    signal,
+  );
+  const result = await storageOperation(
+    () => verifyUploadInWorker(body, file.contentType, file.sizeBytes, signal),
+    signal,
+  );
+  if (result === 'encrypted_pdf')
+    throw new AppError({
+      code: 'PRECONDITION_FAILED',
+      reason: 'upload_pdf_encrypted',
+      message: 'This PDF is password-protected. Upload a copy without a password.',
+    });
+  if (result === 'invalid') throw uploadMismatch();
+  return body;
 }
 
 async function markWriteSettled(ctx: Pick<Context, 'db'>, key: string): Promise<void> {
@@ -279,15 +306,8 @@ async function publishCheckedUpload(
   candidate: string,
   sizeBytes: number,
 ) {
-  await lockFileUsers(tx, user, user);
-  const current = await lockOwnedUpload(tx, user, file.id, 'update');
+  const current = await lockUploadSnapshot(tx, user, file, 'update');
   if (current.checkedAt !== null) return;
-  if (
-    current.storageKey !== file.storageKey ||
-    current.contentType !== file.contentType ||
-    current.sizeBytes !== file.sizeBytes
-  )
-    throw uploadMismatch();
 
   const [reservedKey] = await tx
     .update(uploadObjects)
@@ -326,6 +346,20 @@ function liveCandidate(key: string, fileId: string) {
     isNull(uploadObjects.cleanupToken),
     gt(uploadObjects.nextCleanupAt, sql`clock_timestamp()`),
   );
+}
+
+async function lockUploadSnapshot(tx: Tx, user: User, snapshot: File, lock: 'share' | 'update') {
+  await lockFileUsers(tx, user, user);
+  const current = await lockOwnedUpload(tx, user, snapshot.id, lock);
+  if (
+    current.checkedAt === null &&
+    (current.storageKey !== snapshot.storageKey ||
+      current.contentType !== snapshot.contentType ||
+      current.sizeBytes !== snapshot.sizeBytes ||
+      current.uploadedAt !== null)
+  )
+    throw uploadMismatch();
+  return current;
 }
 
 async function lockOwnedUpload(
@@ -477,10 +511,12 @@ async function issueView(
     checkRequestDeadline(ctx.deadline);
   }).catch(rethrowDatabaseError);
 
-  const url = await ctx.ports.blob.presignDownload(file.storageKey, VIEW_TTL_SECONDS);
-  checkRequestDeadline(ctx.deadline);
+  const signed = await ctx.ports.blob.presignDownload(file.storageKey, VIEW_TTL_SECONDS).then(
+    (url) => ({ url }),
+    () => null,
+  );
   // Reauthorize under the same user locks as erasure before releasing the URL.
-  await retryableTransaction(ctx.db, async (tx) => {
+  const url = await retryableTransaction(ctx.db, async (tx) => {
     if (scope.kind === 'contract') {
       const people = await lockUserRows(tx, [], [], [user.id, file.ownerUserId]);
       const owner = people.get(file.ownerUserId);
@@ -517,6 +553,8 @@ async function issueView(
     )
       throw fileNotFound();
     await authorizeView(tx, user, current, scope);
+    checkRequestDeadline(ctx.deadline);
+    if (signed === null) throw new Error('Download link signing failed');
     await recordEvent(tx, {
       actor: user,
       type: 'file.viewed',
@@ -526,6 +564,7 @@ async function issueView(
       payload: { fileId, purpose },
     });
     checkRequestDeadline(ctx.deadline);
+    return signed.url;
   }).catch(rethrowDatabaseError);
   return { url, expiresInSeconds: VIEW_TTL_SECONDS };
 }

@@ -342,6 +342,19 @@ describe('createViewUrl', () => {
     expect((await fileEvents(fileId)).map((event) => event.type)).not.toContain('file.viewed');
   });
 
+  it('returns file_not_found if retirement takes place during failed download signing', async () => {
+    const owner = await signedIn('expert');
+    const fileId = await uploaded(owner);
+    vi.spyOn(target.deps.ports.blob, 'presignDownload').mockImplementationOnce(async () => {
+      await database.db.update(files).set({ deletedAt: new Date() }).where(eq(files.id, fileId));
+      throw new Error('Private signing failure');
+    });
+    const result = await view(owner, fileId);
+    expect(result.status).toBe(404);
+    expect(result.error?.data.reason).toBe('file_not_found');
+    expect((await fileEvents(fileId)).map(({ type }) => type)).not.toContain('file.viewed');
+  });
+
   it('gives ops no link when the view cannot be recorded', async () => {
     const ops = await signedIn('ops');
     const fileId = await uploaded(await signedIn('expert'));
@@ -736,7 +749,7 @@ it('keeps staging until grant expiry plus the completion bound, then retires aba
   remove.mockRestore();
 });
 
-it('waits for a full grant lifetime after expiry and probes staging exactly three more times, then finishes', async () => {
+it('waits for a full grant lifetime after expiry and probes staging exactly four more times, then finishes', async () => {
   const person = await signedIn('expert');
   const { fileId, key } = await stagedText(person);
   const { db } = database;
@@ -762,7 +775,7 @@ it('waits for a full grant lifetime after expiry and probes staging exactly thre
   await sweep();
   expect((await fileRow(fileId)).purgedAt).toBeInstanceOf(Date);
   expect(await blob.head(key)).toBeUndefined();
-  for (const delay of [60, 300, 1800]) {
+  for (const delay of [60, 300, 1800, 3600]) {
     const [pending] = await db
       .select()
       .from(uploadObjects)
@@ -777,7 +790,7 @@ it('waits for a full grant lifetime after expiry and probes staging exactly thre
   expect(finished?.nextCleanupAt).toBeNull();
   await blob.put(key, Buffer.from('after the last probe'), 'text/plain');
   await sweep();
-  expect(remove.mock.calls.filter(([removed]) => removed === key)).toHaveLength(4);
+  expect(remove.mock.calls.filter(([removed]) => removed === key)).toHaveLength(5);
 });
 
 it('waits for the erasure user lock and routes an attached CV to just one cleanup owner', async () => {
@@ -888,6 +901,43 @@ it('retries a fenced final copy after a late PUT following erasure', async () =>
   }
 });
 
+it('rechecks an ambiguous candidate that settles during the final absence check', async () => {
+  const person = await signedIn('expert');
+  const { fileId } = await stagedText(person);
+  const { db } = database;
+  const blob = target.deps.ports.blob;
+  vi.spyOn(blob, 'put').mockRejectedValueOnce(new Error('Lost write reply'));
+  await expect(confirmUpload(serviceContext(db, person), person, fileId)).rejects.toMatchObject({
+    reason: 'upload_unavailable',
+  });
+  const [candidate] = await db
+    .select()
+    .from(uploadObjects)
+    .where(and(eq(uploadObjects.fileId, fileId), eq(uploadObjects.kind, 'candidate')));
+  if (candidate === undefined) throw new Error('Missing candidate');
+  const match = eq(uploadObjects.storageKey, candidate.storageKey);
+  await db
+    .update(uploadObjects)
+    .set({ cleanupAttempts: 4, nextCleanupAt: new Date(0) })
+    .where(match);
+  const head = blob.head.bind(blob);
+  vi.spyOn(blob, 'head').mockImplementationOnce(async (key, signal) => {
+    const absent = await head(key, signal);
+    await blob.put(key, Buffer.from('late'), 'text/plain');
+    await db.update(uploadObjects).set({ writeSettledAt: new Date() }).where(match);
+    return absent;
+  });
+  const sweep = () =>
+    cleanUpUploads(db, blob, { limit: 100, signal: new AbortController().signal });
+  await sweep();
+  const [scheduled] = await db.select().from(uploadObjects).where(match);
+  expect(scheduled?.nextCleanupAt).toBeInstanceOf(Date);
+  await sweep();
+  expect(await head(candidate.storageKey)).toBeUndefined();
+  const [finished] = await db.select().from(uploadObjects).where(match);
+  expect(finished).toMatchObject({ nextCleanupAt: null, cleanupAttempts: 6 });
+});
+
 it.each(['rejected', 'unknown'] as const)(
   'finishes an unpublished candidate with a %s PUT result',
   async (outcome) => {
@@ -910,8 +960,10 @@ it.each(['rejected', 'unknown'] as const)(
     expect(candidate?.writeStartedAt).toBeInstanceOf(Date);
     expect(candidate?.writeSettledAt).toEqual(outcome === 'rejected' ? expect.any(Date) : null);
     if (candidate === undefined) throw new Error('Missing candidate');
-    const attempts = outcome === 'rejected' ? 1 : 4;
+    const attempts = outcome === 'rejected' ? 1 : 5;
     for (let step = 0; step < attempts; step++) {
+      if (outcome === 'unknown' && step === attempts - 1)
+        await blob.put(candidate.storageKey, Buffer.from('late'), 'text/plain');
       await db
         .update(uploadObjects)
         .set({ nextCleanupAt: new Date(0) })
@@ -921,6 +973,7 @@ it.each(['rejected', 'unknown'] as const)(
       expect(current?.cleanupAttempts).toBe(step + 1);
       expect(current?.nextCleanupAt).toEqual(step + 1 === attempts ? null : expect.any(Date));
     }
+    expect(await blob.head(candidate.storageKey)).toBeUndefined();
   },
 );
 
@@ -1088,12 +1141,43 @@ it('persists the first observation of a committed legacy tombstone before waitin
   expect(waiting?.cleanupToken).not.toBeNull();
   expect(waiting?.nextCleanupAt?.getTime()).toBeGreaterThan(Date.now() + 900_000);
 
-  await db
-    .update(uploadObjects)
-    .set({ nextCleanupAt: new Date(0) })
-    .where(eq(uploadObjects.storageKey, key));
+  const due = () =>
+    db
+      .update(uploadObjects)
+      .set({ nextCleanupAt: new Date(0) })
+      .where(eq(uploadObjects.storageKey, key));
+  await due();
   await sweep();
   expect(await blob.head(key)).toBeUndefined();
+  for (const delay of [60, 300, 1800, 3600]) {
+    const [pending] = await db
+      .select()
+      .from(uploadObjects)
+      .where(eq(uploadObjects.storageKey, key));
+    expect(pending?.nextCleanupAt?.getTime()).toBeGreaterThan(Date.now() + (delay - 2) * 1000);
+    if (delay === 3600) await blob.put(key, Buffer.from('old link completed late'), 'text/plain');
+    await due();
+    await sweep();
+  }
+  expect(await blob.head(key)).toBeUndefined();
+  const [finished] = await db.select().from(uploadObjects).where(eq(uploadObjects.storageKey, key));
+  expect(finished).toMatchObject({ nextCleanupAt: null, cleanupAttempts: 5 });
+});
+
+it('returns a fixed reason and message for a password-protected PDF', async () => {
+  const person = await signedIn('expert');
+  const pdf = Buffer.from(
+    smallPdf().toString().replace('/Root 1 0 R', '/Root 1 0 R /Encrypt 4 0 R'),
+  );
+  const data = await requested(person, { contentType: PDF, bytes: pdf.length });
+  await target.deps.ports.blob.simulateUpload(data.url, data.headers, pdf);
+  const result = await confirm(person, data.fileId);
+  expect(result.status).toBe(412);
+  expect(result.error).toMatchObject({
+    message: 'This PDF is password-protected. Upload a copy without a password.',
+    data: { reason: 'upload_pdf_encrypted' },
+  });
+  expect((await fileRow(data.fileId)).checkedAt).toBeNull();
 });
 
 it('keeps bounded-storage errors and private keys out of the HTTP response and logs', async () => {

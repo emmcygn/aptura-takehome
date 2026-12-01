@@ -320,6 +320,7 @@ export async function finishPdfArtifactClaim(
         WHEN ${fakePdfArtifacts.cleanupAttempts} = 0 THEN clock_timestamp() + interval '1 minute'
         WHEN ${fakePdfArtifacts.cleanupAttempts} = 1 THEN clock_timestamp() + interval '5 minutes'
         WHEN ${fakePdfArtifacts.cleanupAttempts} = 2 THEN clock_timestamp() + interval '30 minutes'
+        WHEN ${fakePdfArtifacts.cleanupAttempts} = 3 THEN clock_timestamp() + interval '60 minutes'
         ELSE NULL END`,
       cleanupAttempts: sql`${fakePdfArtifacts.cleanupAttempts} +
       CASE WHEN ${fakePdfArtifacts.uploadUntil} > clock_timestamp() THEN 0 ELSE 1 END`,

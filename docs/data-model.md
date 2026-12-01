@@ -253,21 +253,29 @@ candidate's cleanup deadline in the same transaction. The DB freezes the checked
 and its metadata. The old PUT grant addresses staging for its entire lifetime.
 
 Confirmation accepts up to 10 MiB for PDF, DOCX and UTF-8 CVs. Supporting documents
-use PDF. PDF checks follow the catalog's actual page tree, require at least one page,
-and reject cycles, repeated references, inconsistent parent links and counts, and missing
-objects. They resolve classic cross-references and supported Flate xref and object streams,
-with at most 100,000 xref entries, 4,096 tree nodes, depth 32 and 8 MiB of decoded structural
-streams. Encrypted, incremental and hybrid PDFs and unsupported structural stream filters
-must be exported as a fresh supported PDF. Content streams stay opaque.
+use PDF. A separate worker thread checks the frozen byte snapshot. Each API process
+allows four concurrent checks and each check has a three-second deadline, a 64 MiB
+old-generation heap, a 16 MiB young-generation heap and a 2 MiB stack. Separate byte
+and work limits cover buffers and decoders.
 
-DOCX checks up to 512 ZIP parts and 32 MiB expanded, with matching headers, offsets
-and checksums. The three required manifests use strict UTF-8, namespace-aware XML,
-with a 4 MiB limit per manifest and at most 128 levels and 256 attributes per element.
-Required parts must appear as actual elements in the required namespaces. Comments,
-CDATA and text do not supply elements. DTDs, custom entities, external main-document
-relationships, macros, ZIP64 and ZIP data descriptors are refused. Standard XML
-character escapes are accepted. Strand 2 owns bounded extraction. These checks never
-open links, render pages or execute content.
+PDF validation follows classic and compressed cross-references, including hybrid,
+linearized and incremental files. Newer revisions supersede older entries, including
+when a revision frees an object. It accepts up to 1 KiB of padding at either end and
+requires a reachable page with consistent parents and counts. Limits are 32 xref
+sections, 100,000 total xref entries, 4,096 page tree nodes, page tree depth 32, 64 KiB
+per structural dictionary and 8 MiB of structural decode work counted across filter
+stages. Structural streams support Flate, LZW, ASCIIHex, ASCII85 and RunLength,
+including TIFF and PNG predictors where applicable. Page content stays opaque.
+Password-protected PDFs return `upload_pdf_encrypted`.
+
+DOCX validation checks up to 512 ZIP parts and 32 MiB expanded. Local and central
+headers, offsets, data descriptors if present, and CRCs must agree. The archive
+relationships and content types identify the main part. The XML checks use the
+Transitional and Strict WordprocessingML namespaces and UTF-8 or UTF-16, with
+4 MiB per required XML part, at most 128 levels and 256 attributes per element.
+Required declarations must be XML elements. DTDs, custom entities, external
+main-document relationships, macros, ZIP64 and unsafe paths are refused. Strand 2
+owns bounded extraction. The checks never open links, render pages or execute content.
 
 Local `db:reset` pins seeded application links and writes checked synthetic text
 to fixed `cv/demo/reset-<slot>.txt` keys. A second reset overwrites the same slots.
@@ -1036,9 +1044,10 @@ A stale response cannot update a new claim.
 Abandoned reservations first become due after the upload window and a 30-second
 grace period. Erasure makes detached reservations due immediately. An early probe
 rechecks at the end of the upload window. A definite PUT response ends cleanup
-after deletion or an absence check. An ambiguous PUT receives at most three more
-probes, delayed by 1, 5 and 30 minutes, after which the durable fence remains
-without a due date. The final-prefix residual risk is described in
+after deletion or an absence check. An ambiguous PUT receives the ordinary follow-up
+probes after 1, 5 and 30 minutes, then one final probe 60 minutes later. If the
+result is still unknown, the durable fence remains without a due date. The final-prefix
+residual risk is described in
 [Object deletion](#object-deletion).
 
 ## Database functions and triggers
@@ -1336,24 +1345,37 @@ bucket. Dispose of that bucket with the local environment.
 
 The first staging delete follows the saved grant expiry and 15-minute grace.
 Legacy keys with unknown expiry wait 30 minutes from the first observation of
-their committed tombstone. Successful attempts have at most three follow-up
-probes after 1, 5 and 30 minutes. A definite final PUT success or rejection ends
-its candidate's cleanup after the next successful deletion or absence check.
-An unknown PUT uses the same fixed schedule. A definite reply reported after an
-absence check can schedule one final cleanup. The queue clears finished records
-while retaining reservations as fences. S3's staging lifecycle covers later
-staging writes. An ambiguous final-prefix or pre-migration PUT that completes
-after the final probe falls outside that rule. Current-key deletion leaves
-noncurrent final versions to the existing 90-day lifecycle.
+their committed tombstone. Ambiguous keys receive follow-up probes after 1, 5 and
+30 minutes, then a final probe 60 minutes later. A definite final PUT success or
+rejection ends its candidate's cleanup after the next successful deletion or
+absence check. A settlement concurrent with an absence check schedules one settled
+visit, including when settlement arrives after the last check. Published copies are
+kept until retired. Finished reservations remain as fences.
+
+Before worker scheduling and retries, the final probe is due after **98 minutes**
+for an abandoned final copy (2 + 1 + 5 + 30 + 60), **97 minutes** for an abandoned fake
+PDF (30-second reservation plus 30-second grace, then 1 + 5 + 30 + 60 minutes), and
+**126 minutes** after the saved staging grant starts or a legacy tombstone is first
+observed (15 + 15 + 1 + 5 + 30 + 60). The API budgets 15 seconds for receipt and 20
+seconds for processing, or 35 seconds together. The server-initiated CV PUT has at
+most 20 seconds inside processing, the fake PDF PUT has a 10-second application
+deadline and each S3 PUT has a 5-second client deadline with one attempt. These
+deadlines bound the client side. Storage can still complete a previously accepted
+PUT without returning a reply. A staging PUT arriving after the final probe is
+covered by S3's staging lifecycle. MinIO has no configured staging lifecycle. A
+still-ambiguous final-prefix or legacy PUT that first becomes visible after the
+last check can remain current, as can keys from an unmanaged writer with unknown
+grant history. Existing noncurrent final versions use the 90-day lifecycle.
 
 One healthy worker can start up to 64 upload visits per 10-second cycle plus batch
 execution time, around 384/minute for short batches. Work is limited to eight
 concurrent keys. With both sequential batch budgets fully used, a 50-second cycle
 that completes all 64 visits still handles about 77/minute. The documented
-per-actor limits are 30 grants and 60 confirmations per 15 minutes. Counting
-four visits for every grant and every confirmation gives a conservative 24
-visits/minute per continuously rate-limited actor, before deletes and failures.
-Aggregate throughput depends on the number of active actors and storage latency.
+per-actor limits are 30 grants and 60 confirmations per 15 minutes. Allowing
+five visits per grant and six per confirmation, including a concurrent definite reply,
+gives 34 visits/minute per continuously rate-limited actor, before retirement,
+legacy backlog and failed storage calls. Aggregate throughput depends on the number
+of active actors and storage latency.
 
 Apply the per-file upload expiry check before using any selected key. Revalidate queued
 keys against these conditions, including keys returned by erasure. After the object

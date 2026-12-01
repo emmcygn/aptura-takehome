@@ -651,11 +651,16 @@ it('deletes a PDF that lands after the first erasure probe and retries failed cl
       await due();
       await cleanup();
     }
+    // An ambiguous write can still appear after the ordinary probes.
+    await put(key, new Uint8Array([1]), 'application/pdf');
+    await due();
+    await cleanup();
+    expect(await blob.head(key)).toBeUndefined();
     const [finished] = await database.db
       .select()
       .from(fakePdfArtifacts)
       .where(eq(fakePdfArtifacts.storageKey, key));
-    expect(finished).toMatchObject({ nextCleanupAt: null, cleanupAttempts: 4 });
+    expect(finished).toMatchObject({ nextCleanupAt: null, cleanupAttempts: 5 });
   } finally {
     resume();
     await signing;
@@ -821,6 +826,7 @@ it('waits on the expert when erasure starts during the signature PUT', async () 
   const blob = target.deps.ports.blob;
   const put = blob.put.bind(blob);
   const uploaded = latch();
+  const deletion = vi.spyOn(blob, 'delete');
   let key = '';
   const [erasure] = await lockRace(database, {
     first: async (db) => {
@@ -855,7 +861,8 @@ it('waits on the expert when erasure starts during the signature PUT', async () 
     .select()
     .from(fakePdfArtifacts)
     .where(eq(fakePdfArtifacts.storageKey, key));
-  expect(cleanup).toMatchObject({ envelopeRef: null, canPromote: false, retryDelete: true });
+  expect(cleanup).toBeUndefined();
+  expect(deletion.mock.calls.filter(([deleted]) => deleted === key)).toHaveLength(1);
   expect(await blob.head(key)).toBeUndefined();
 });
 
