@@ -122,6 +122,9 @@ authentication, sessions, notifications and "who did it" in `events` are identic
   and `ab@gmail.com` may be the same person, but refusing sign-up on a heuristic would lock
   out real people. The index lets the integrity job find the collisions and raise an
   `integrity_signals` row for a human.
+- Account email validation reserves `@erased.invalid` case-insensitively after trimming.
+  Use the shared account email validator for any future email change. The erasure
+  transaction writes its placeholder directly.
 - No hard delete once a user has history; see erasure.
 
 ### `sessions`
@@ -772,9 +775,11 @@ at four seconds and normally waits at most one more second for a reply. A query 
 waiting for its Parse/Describe reply can miss that cancellation deadline. The runtime
 socket gives each exchange seven seconds to receive its complete `ReadyForQuery`,
 starting at the later of its first write and the previous exchange's completion. Idle
-sockets have no exchange deadline. A socket that starts closing has one second to
-finish before it is destroyed. This also covers idle connections retiring at the end
-of their lifetime and peer half-closes.
+sockets have no exchange deadline. COPY FROM data and completion frames use the
+original exchange deadline. A socket that starts closing has one second to finish
+before it is destroyed. The close timer follows the socket's reference state, so
+an unreferenced socket can retire without keeping the process alive. This also
+covers peer half-closes.
 
 Closing a socket rejects its pending queries and transaction lease. The pool creates a
 replacement on demand, and the relay waits at least one second after an error before
@@ -950,6 +955,7 @@ checks every function in `public`; add
 | --------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | User being erased, expert passed to a personal-data helper, user being deleted or having an FK-target key changed (including the unique email key)  | `FOR UPDATE`                                                                                                                              |
 | User in a counting limited-attempt write, or user receiving only a non-key account update                                                           | `FOR NO KEY UPDATE`                                                                                                                       |
+| User whose non-key fields authorize a write, such as an ops actor who must still be active                                                          | `FOR SHARE` unless the transaction already needs a stronger lock.                                                                         |
 | User referenced only by an FK or by a personal-data guard                                                                                           | `FOR KEY SHARE`                                                                                                                           |
 | FK-only parent such as a project, job, template or version, profile, application, application step, offer, or event                                 | `FOR KEY SHARE`. Use it for both direct and composite FK parents. The offer guard uses it to recheck application ownership.               |
 | Available PDF or CV selected for new evidence                                                                                                       | `FOR SHARE` on the file after the profile and any existing contract row. This conflicts with retirement and is stronger than the FK lock. |
@@ -1456,12 +1462,14 @@ Sign-up deliberately reports `email_taken` under the existing limits. This revea
 whether the address already has an account. Email verification is needed to remove that
 disclosure. Sign-in must give the same response for an unknown account and a wrong password.
 
-Every AWS stage runs with `NODE_ENV=production`. Set the CDK context `identityProvider`
-and `esignProvider` to the registered real adapters for that stage. The synth defaults are
-`unconfigured`, so credential-free synth remains available. The AWS service cannot run
-until both real adapters are registered and their stage-specific credentials are wired.
-Selecting `fake` fails production API and worker startup. The migration task does
-not construct onboarding adapters.
+Every AWS stage runs with `NODE_ENV=production`. Set the CDK context
+`llmProvider`, `embeddingProvider`, `identityProvider`, `esignProvider`, and
+`transcriptionProvider` for that stage. CDK uses `unconfigured` for each omitted
+or blank setting. Synth still works without credentials, and API and worker startup
+name the first unregistered provider setting. The AWS service requires registered
+identity and e-sign adapters and their stage-specific credentials. Selecting `fake`
+for either of those two adapters fails production startup. Local and test runtime
+defaults are fake. The migration task does not construct these adapters.
 
 The API uses a one-result S3 list under the exact upload key only when a HEAD returns an
 ambiguous 403. Its task role limits listing to `cv/`, `document/` and `video/` prefixes and
@@ -1900,9 +1908,11 @@ recipient selection, connecting the dispatch job, and SMTP outcome handling. Tre
 
 For each file view, the API authorizes
 and charges the per-person and per-file limits, signs outside the transaction, then locks
-and rechecks the file and commits `file.viewed`
+the users in ID order and rechecks the file before committing `file.viewed`
 with `{ fileId, purpose }` and its notification job before returning the URL. This
-records link issuance for both experts and ops. A link issued before later erasure
+records link issuance for both experts and ops. The ops actor's `FOR SHARE`
+lock serializes authorization with suspension. The same lock covers upload
+reservation and confirmation. A link issued before later erasure
 is usable while its 60-second signature remains valid and the object is available.
 The generic ops file route uses `document_review` for opening a file as a document.
 The expert's own-file route uses `self_service`. The reader normalizes historical kind-based

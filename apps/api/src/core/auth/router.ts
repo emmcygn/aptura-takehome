@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import { publicProcedure, requireSite, router } from '../../trpc.js';
+import { accountEmail, emailAddress } from './email.js';
 import { findAccount, signIn, signOut, signUp } from './service.js';
 
-const email = z.string().trim().max(254).pipe(z.email());
 /** The upper bound keeps one request from hashing megabytes. */
 const MAX_PASSWORD = 200;
 
@@ -11,7 +11,7 @@ export const authRouter = router({
   signUp: publicProcedure
     .input(
       z.strictObject({
-        email,
+        email: accountEmail,
         password: z.string().min(12).max(MAX_PASSWORD),
         fullName: z.string().trim().min(1).max(200),
       }),
@@ -23,7 +23,7 @@ export const authRouter = router({
 
   /** Signs in to the site the request came through; only that site's role can. */
   signIn: publicProcedure
-    .input(z.strictObject({ email, password: z.string().min(1).max(MAX_PASSWORD) }))
+    .input(z.strictObject({ email: emailAddress, password: z.string().min(1).max(MAX_PASSWORD) }))
     .mutation(async ({ ctx, input }) => ({ user: await signIn(ctx, input) })),
 
   /** Safe to call when already signed out. */

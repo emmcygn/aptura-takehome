@@ -5,14 +5,24 @@ import {
   newId,
   outboxMessages,
   rateLimits,
+  users,
+  type Db,
   type UserRole,
 } from '@aptura/db';
-import { S3BlobStore, UPLOAD_LIMITS } from '@aptura/ports';
+import { S3BlobStore, UPLOAD_LIMITS, type BlobStore } from '@aptura/ports';
 import { and, eq, like, sql } from 'drizzle-orm';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { createTestApp, insertAccount, TestBrowser, type TestApp } from '../../testing/app.js';
+import {
+  createTestApp,
+  insertAccount,
+  TestBrowser,
+  type TestApp,
+  withTestReplica,
+} from '../../testing/app.js';
+import { latch, lockRace } from '../../testing/lock-race.js';
 import { useTestDatabase } from '../../testing/database.js';
 import { readEvent } from '../events/read-event.js';
+import { createViewUrl } from './service.js';
 
 const database = useTestDatabase();
 const PDF = 'application/pdf';
@@ -30,7 +40,7 @@ interface Person {
   browser: TestBrowser;
 }
 
-async function signedIn(role: UserRole, on: TestApp = target): Promise<Person> {
+async function signedIn(role: UserRole, on: TestApp<BlobStore> = target): Promise<Person> {
   const user = await insertAccount(database.db, role);
   const browser = new TestBrowser(on);
   expect((await browser.signIn(role, user.email)).status).toBe(200);
@@ -374,17 +384,109 @@ describe('with MinIO', () => {
   });
 });
 
-it('does not record or return a view when deletion happened during signing', async () => {
+it.each(['before', 'after'] as const)('orders ops suspension %s link issuance', async (when) => {
   const owner = await signedIn('expert');
   const fileId = await uploaded(owner);
-  vi.spyOn(target.deps.ports.blob, 'presignDownload').mockImplementationOnce(async () => {
-    await database.db.update(files).set({ deletedAt: new Date() }).where(eq(files.id, fileId));
-    return 'https://example.test/stale-link';
-  });
-  const result = await view(owner, fileId);
-  expect(result.status).toBe(404);
-  expect(result.raw).not.toContain('stale-link');
-  expect((await fileEvents(fileId)).map((event) => event.type)).not.toContain('file.viewed');
+  const ops = await signedIn('ops');
+  const staffShare = /select .* from "users" .* for share$/i;
+  const suspendQuery = /update "users" set "status" = /i;
+  const suspend = (db: Db) =>
+    db.transaction(async (tx) => {
+      await tx.update(users).set({ status: 'suspended' }).where(eq(users.id, ops.id));
+    });
+  const issue = (db: Db) =>
+    createViewUrl(
+      {
+        ...target.deps,
+        db,
+        user: ops,
+        requestId: newId(),
+        site: 'ops',
+        wrongSite: false,
+        http: { token: null, ip: '127.0.0.1', userAgent: null, setToken: vi.fn() },
+      },
+      ops,
+      fileId,
+      'document_review',
+    );
+
+  if (when === 'before') {
+    await lockRace(database, {
+      first: suspend,
+      second: async (db) => {
+        await expect(issue(db)).rejects.toMatchObject({ reason: 'file_not_found' });
+      },
+      waitsOn: staffShare,
+    });
+  } else {
+    await lockRace(database, {
+      first: async (db) => {
+        await expect(issue(db)).resolves.toMatchObject({ url: expect.any(String) });
+      },
+      pauseAfter: staffShare,
+      second: suspend,
+      waitsOn: suspendQuery,
+    });
+  }
+  const [staff] = await database.db.select().from(users).where(eq(users.id, ops.id));
+  expect(staff?.status).toBe('suspended');
+  expect((await fileEvents(fileId)).filter(({ type }) => type === 'file.viewed')).toHaveLength(
+    when === 'before' ? 0 : 1,
+  );
+});
+
+it.each(['during', 'after'] as const)('orders file deletion %s signing and audit', async (when) => {
+  const owner = await signedIn('expert');
+  const fileId = await uploaded(owner);
+  const blob = target.deps.ports.blob;
+  const fileLock = /select .* from "files" .* for share$/i;
+  const deletion = /update "files" set "deleted_at" = /i;
+  const retire = (db: Db) =>
+    db.transaction(async (tx) => {
+      await tx.update(files).set({ deletedAt: new Date() }).where(eq(files.id, fileId));
+    });
+  const issue = (db: Db) =>
+    withTestReplica(db, owner.browser, (browser) => view({ ...owner, browser }, fileId), { blob });
+
+  if (when === 'during') {
+    const signing = latch();
+    const [, result] = await lockRace(database, {
+      first: async (db) => {
+        await signing.promise;
+        return retire(db);
+      },
+      second: async (db, firstPaused) => {
+        const sign = vi.spyOn(blob, 'presignDownload').mockImplementationOnce(async () => {
+          signing.resolve();
+          await firstPaused;
+          return 'https://example.test/stale-link';
+        });
+        try {
+          return await issue(db);
+        } finally {
+          signing.resolve();
+          sign.mockRestore();
+        }
+      },
+      startSecondEarly: true,
+      waitsOn: fileLock,
+    });
+    expect(result.status).toBe(404);
+    expect(result.raw).not.toContain('stale-link');
+  } else {
+    const [result] = await lockRace(database, {
+      first: issue,
+      pauseAfter: fileLock,
+      second: retire,
+      waitsOn: deletion,
+    });
+    expect(result.status).toBe(200);
+    expect(result.data?.url).toBeTypeOf('string');
+  }
+  expect((await fileRow(fileId)).deletedAt).toBeInstanceOf(Date);
+  expect((await fileEvents(fileId)).filter(({ type }) => type === 'file.viewed')).toHaveLength(
+    when === 'during' ? 0 : 1,
+  );
 });
 
 it('charges each view in batches across replicas before signing or writing audit jobs', async () => {

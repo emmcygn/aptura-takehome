@@ -5,6 +5,9 @@ import type postgres from 'postgres';
 
 const SSL_REQUEST = Buffer.from([0, 0, 0, 8, 4, 210, 22, 47]);
 const QUERY = 'Q'.charCodeAt(0);
+const COPY_DATA = 'd'.charCodeAt(0);
+const COPY_DONE = 'c'.charCodeAt(0);
+const COPY_FAIL = 'f'.charCodeAt(0);
 const SYNC = 'S'.charCodeAt(0);
 const READY_FOR_QUERY = 'Z'.charCodeAt(0);
 const CLOSE_GRACE_MS = 1_000;
@@ -17,7 +20,7 @@ function connectionError(code: string): Error {
 function frameReader(
   onFrame: (type: number, length: number) => void,
   invalid: () => void,
-  onStart?: () => void,
+  onStart?: (type: number) => void,
 ) {
   const header = Buffer.alloc(5);
   let used = 0;
@@ -27,7 +30,7 @@ function frameReader(
     let offset = 0;
     while (offset < bytes.length) {
       if (used < header.length) {
-        if (used === 0) onStart?.();
+        if (used === 0) onStart?.(bytes[offset]!);
         const size = Math.min(header.length - used, bytes.length - offset);
         header.set(bytes.subarray(offset, offset + size), used);
         used += size;
@@ -61,6 +64,7 @@ type SocketListener =
 
 function watch(socket: Socket, ms: number): WatchedSocket {
   let started = false;
+  let referenced = true;
   let sending = false;
   let queued = 0;
   let exchangeTimer: NodeJS.Timeout | undefined;
@@ -90,8 +94,9 @@ function watch(socket: Socket, ms: number): WatchedSocket {
       }
     },
     destroy,
-    () => {
-      sending = true;
+    (type) => {
+      // The original COPY exchange already owns the deadline.
+      if (type !== COPY_DATA && type !== COPY_DONE && type !== COPY_FAIL) sending = true;
     },
   );
 
@@ -127,6 +132,7 @@ function watch(socket: Socket, ms: number): WatchedSocket {
   function startClosing() {
     if (closeTimer === undefined && !socket.destroyed) {
       closeTimer = setTimeout(destroy, CLOSE_GRACE_MS);
+      if (!referenced) closeTimer.unref();
     }
   }
 
@@ -179,8 +185,16 @@ function watch(socket: Socket, ms: number): WatchedSocket {
     ...(socket instanceof tls.TLSSocket
       ? { getPeerCertificate: socket.getPeerCertificate.bind(socket) }
       : {}),
-    ref: socket.ref.bind(socket),
-    unref: socket.unref.bind(socket),
+    ref() {
+      referenced = true;
+      closeTimer?.ref();
+      return socket.ref();
+    },
+    unref() {
+      referenced = false;
+      closeTimer?.unref();
+      return socket.unref();
+    },
   };
 }
 
