@@ -681,14 +681,18 @@ it('keeps the rate-limit bucket expiry aligned with a hit after waiting for its 
   await database.db.transaction(async (tx) => {
     await tx.execute(sql`SELECT 1 FROM rate_limits FOR UPDATE`);
     hit = consumeRateLimit(dev.deps, limit, []);
-    await vi.waitFor(async () => {
-      const waiting = await tx.execute(sql`
-        SELECT 1 FROM pg_stat_activity
-        WHERE pid <> pg_backend_pid() AND wait_event_type = 'Lock'
-          AND query LIKE '%INSERT INTO rate_limits%'
-      `);
-      expect(waiting.length).toBeGreaterThan(0);
-    });
+    await vi.waitFor(
+      async () => {
+        // Within a transaction, Postgres keeps showing each session's first-seen query.
+        const waiting = await database.db.execute(sql`
+          SELECT 1 FROM pg_stat_activity
+          WHERE datname = current_database() AND pid <> pg_backend_pid()
+            AND wait_event_type = 'Lock' AND query LIKE '%INSERT INTO rate_limits%'
+        `);
+        expect(waiting.length).toBeGreaterThan(0);
+      },
+      { timeout: 5_000 },
+    );
   });
   await hit;
   const [row] = await database.db.execute<{ aligned: boolean }>(sql`
