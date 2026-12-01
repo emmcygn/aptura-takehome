@@ -2573,9 +2573,13 @@ it('blocks a stale second tab after the first tab has saved and removed its mark
   expect(writes).toHaveLength(1);
 });
 
-it.each(['status unavailable', 'storage full'] as const)(
-  'keeps the contract draft and sends nothing when %s',
-  async (failure) => {
+it.each([
+  ['status unavailable', 'Sign demo contract'],
+  ['storage full', 'Sign demo contract'],
+  ['storage full', 'Decline demo contract'],
+] as const)(
+  'keeps the contract draft and sends nothing when %s choosing %s',
+  async (failure, choice) => {
     const returnUrl = location.origin + '/onboarding';
     const details = {
       status: 'sent',
@@ -2615,13 +2619,15 @@ it.each(['status unavailable', 'storage full'] as const)(
       });
     }
     const sign = screen.getByRole('button', { name: 'Sign demo contract' });
-    fireEvent.click(sign);
+    const decline = screen.getByRole('button', { name: 'Decline demo contract' });
+    fireEvent.click(screen.getByRole('button', { name: choice }));
     const message =
       failure === 'storage full'
-        ? /could not save your choice in this browser/i
+        ? new RegExp(`could not save.*${choice}.*in this browser`, 'i')
         : /service is temporarily unavailable/i;
     expect(await screen.findByText(message)).toBeVisible();
     expect(sign).not.toHaveAttribute('aria-disabled', 'true');
+    expect(decline).not.toHaveAttribute('aria-disabled', 'true');
     expect(field).toHaveValue(account.fullName);
     expect(write).not.toHaveBeenCalled();
     expect(Object.keys(localStorage).some((key) => key.includes(':fake-answer:'))).toBe(false);
@@ -2632,6 +2638,203 @@ it.each(['status unavailable', 'storage full'] as const)(
       await waitFor(() => expect(sign).not.toHaveAttribute('aria-disabled', 'true'));
       expect(screen.getByText(message)).toBeVisible();
       expect(field).toHaveValue(account.fullName);
+    }
+  },
+);
+
+it.each(['Approve identity check', 'Fail identity check'])(
+  'names %s and keeps both identity choices available when storage is full',
+  async (choice) => {
+    const pending = { status: 'pending', returnUrl: location.origin + '/onboarding' };
+    const write = vi.fn();
+    network((path) => {
+      if (path === 'auth.me') return { data: { user: account } };
+      if (path === 'fakeProviders.identity.resolve') write();
+      return { data: pending };
+    });
+    open(`/fake/identity/${identityRef}`);
+    const button = await screen.findByRole('button', { name: choice });
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+      if (key.includes(':fake-answer:')) throw new DOMException('Full', 'QuotaExceededError');
+      setItem.call(this, key, value);
+    });
+    fireEvent.click(button);
+    expect(await screen.findByText(new RegExp(`could not save.*${choice}`, 'i'))).toBeVisible();
+    for (const name of ['Approve identity check', 'Fail identity check']) {
+      expect(screen.getByRole('button', { name })).not.toHaveAttribute('aria-disabled', 'true');
+    }
+    expect(write).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ['identity', 'approved', 'Identity check approved.'],
+  ['identity', 'rejected', 'Identity check failed.'],
+  ['sign', 'signed', 'Demo contract signed.'],
+  ['sign', 'declined', 'Demo contract declined.'],
+] as const)(
+  'shows a saved %s %s with blocked cleanup, including on reload',
+  async (provider, outcome, result) => {
+    const ref = provider === 'identity' ? identityRef : contractRef;
+    const path = `/fake/${provider}/${ref}`;
+    const hash = async (value: string) =>
+      Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))).toString(
+        'hex',
+      );
+    const slot = `aptura:expert:fake-answer:${await hash(`${provider}:${ref}`)}`;
+    localStorage.setItem(
+      slot,
+      JSON.stringify({
+        owner: await hash(JSON.stringify([provider, ref, account.id])),
+        answerId: crypto.randomUUID(),
+        outcome,
+        retried: false,
+      }),
+    );
+    const releaseLock = deferred<void>();
+    const lock = navigator.locks.request(slot, () => releaseLock.promise);
+    const returnUrl = location.origin + '/onboarding';
+    const details = deferred();
+    const getDetails = vi.fn(() => details.promise);
+    let status = deferred();
+    const statusRead = vi.fn(() => status.promise);
+    network((procedure) => {
+      if (procedure === 'auth.me') return { data: { user: account } };
+      return procedure.endsWith('.status') ? statusRead() : getDetails();
+    });
+    const tab = () =>
+      render(<App router={createAppRouter(createMemoryHistory({ initialEntries: [path] }))} />);
+    function expectResult() {
+      expect(screen.getByText(result)).toBeVisible();
+      expect(screen.getByRole('link', { name: 'Back to onboarding' })).toBeVisible();
+      expect(screen.queryByRole('button', { name: /try again|check status again/i })).toBeNull();
+    }
+    const first = tab();
+    try {
+      await waitFor(() => expect(statusRead).toHaveBeenCalledTimes(1));
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await act(async () => status.resolve({ data: { status: outcome, returnUrl } }));
+      expectResult();
+      expect(localStorage.getItem(slot)).not.toBeNull();
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expectResult();
+      if (provider === 'sign') {
+        expect(getDetails).toHaveBeenCalledTimes(1);
+        expect(screen.getByText('Contract details are unavailable.')).toBeVisible();
+      } else {
+        expect(getDetails).not.toHaveBeenCalled();
+      }
+      first.unmount();
+      vi.useRealTimers();
+      status = deferred();
+      tab();
+      await waitFor(() => expect(statusRead).toHaveBeenCalledTimes(2));
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await act(async () => status.resolve({ data: { status: outcome, returnUrl } }));
+      expectResult();
+      expect(statusRead).toHaveBeenCalledTimes(2);
+      if (provider === 'sign') expect(getDetails).toHaveBeenCalledTimes(2);
+      const remove = Storage.prototype.removeItem;
+      const cleanup = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(function (
+        this: Storage,
+        key,
+      ) {
+        if (key === slot && cleanup.mock.calls.filter(([name]) => name === slot).length === 1)
+          throw new DOMException('Storage temporarily unavailable', 'SecurityError');
+        remove.call(this, key);
+      });
+      await act(async () => {
+        releaseLock.resolve();
+        await lock;
+      });
+      expectResult();
+      expect(localStorage.getItem(slot)).not.toBeNull();
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expectResult();
+      expect(localStorage.getItem(slot)).toBeNull();
+      if (provider === 'sign') {
+        expect(screen.getByText('Contract details are unavailable.')).toBeVisible();
+        await act(async () =>
+          details.resolve({
+            data: {
+              status: outcome === 'signed' ? 'declined' : 'signed',
+              returnUrl,
+              html: '<p>Late contract terms</p>',
+              signerName: account.fullName,
+            },
+          }),
+        );
+        expect(screen.queryByText('Late contract terms')).toBeNull();
+        expectResult();
+      }
+    } finally {
+      releaseLock.resolve();
+      await lock;
+      vi.useRealTimers();
+    }
+  },
+);
+
+it('recovers the saved contract result on reload after the marker has cleared', async () => {
+  const returnUrl = location.origin + '/onboarding';
+  const statusRead = vi.fn(() => ({ data: { status: 'declined', returnUrl } }));
+  const details = deferred();
+  const readDetails = vi.fn(() => details.promise);
+  network((path) => {
+    if (path === 'auth.me') return { data: { user: account } };
+    return path === 'fakeProviders.esign.status' ? statusRead() : readDetails();
+  });
+  const timers = vi.spyOn(window, 'setTimeout');
+  open(`/fake/sign/${contractRef}`);
+  await waitFor(() => expect(readDetails).toHaveBeenCalledTimes(1));
+  const timeout = timers.mock.calls.find(([, delay]) => delay === 10_000)?.[0];
+  if (typeof timeout !== 'function') throw new Error('Missing details deadline');
+  await act(async () => timeout());
+  expect(statusRead).toHaveBeenCalledTimes(1);
+  expect(screen.getByText('Demo contract declined.')).toBeVisible();
+  expect(screen.getByText('Contract details are unavailable.')).toBeVisible();
+  expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+});
+
+it.each(['status button', 'another control'] as const)(
+  'announces a confirmed result once with focus on %s',
+  async (focus) => {
+    const returnUrl = location.origin + '/onboarding';
+    const pending = { status: 'pending', returnUrl };
+    const held = deferred();
+    const started = deferred<void>();
+    let checking = false;
+    network((path) => {
+      if (path === 'auth.me') return { data: { user: account } };
+      if (path === 'fakeProviders.identity.resolve') throw new TypeError('Lost reply');
+      if (!checking) return { data: pending };
+      started.resolve();
+      return held.promise;
+    });
+    open(`/fake/identity/${identityRef}`);
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve identity check' }));
+    const check = await screen.findByRole('button', { name: 'Check status again' });
+    const skip = screen.getByRole('link', { name: 'Skip to main content' });
+    check.focus();
+    checking = true;
+    await userEvent.setup().keyboard('{Enter}');
+    await act(() => started.promise);
+    if (focus === 'another control') skip.focus();
+    const live = screen.getAllByRole('status').filter((region) => region.textContent === '');
+    await act(async () => held.resolve({ data: { status: 'approved', returnUrl } }));
+    const result = 'Identity check approved.';
+    const heading = screen.getByRole('heading', { name: result, level: 2 });
+    const announcements = screen
+      .getAllByRole('status')
+      .filter((region) => region.textContent?.includes(result));
+    if (focus === 'status button') {
+      expect(heading).toHaveFocus();
+      expect(announcements).toHaveLength(0);
+    } else {
+      expect(skip).toHaveFocus();
+      expect(announcements).toHaveLength(1);
+      expect(live).toContain(announcements[0]);
     }
   },
 );

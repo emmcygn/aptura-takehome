@@ -1,5 +1,5 @@
 import { Button, Card, ErrorState, Field, Form, Input, TextLink } from '@aptura/ui';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { ProblemText } from './auth';
 import { PageLoading } from './page-view';
 import type { PageProps } from './pages';
@@ -19,6 +19,7 @@ const uncertainMessage = "We don't know yet if your answer was saved";
 const answerPrefix = 'aptura:expert:fake-answer:';
 const answerTimeout = 15_000;
 const statusCheckTimeout = 10_000;
+const markerCleanupRetryDelay = 10_000;
 
 class ProviderTimeout extends Error {}
 
@@ -51,10 +52,12 @@ function providerProblem(error: unknown) {
     : problem;
 }
 
-const storageProblem = {
-  ...describeProblem(new SessionFenceError('unavailable'), 'fake'),
-  message: 'We could not save your choice in this browser. Free up site storage and try again.',
-};
+function storageProblem(outcome: Outcome) {
+  return {
+    ...describeProblem(new SessionFenceError('unavailable'), 'fake'),
+    message: `We could not save “${choices[outcome]}” in this browser. Free up site storage and try again.`,
+  };
+}
 
 async function digest(value: string) {
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
@@ -155,7 +158,14 @@ type State<T> =
   | { phase: 'recovery'; pending: boolean; retry?: Retry; details?: T; problem?: Problem }
   | { phase: 'error'; problem: Problem }
   | { phase: 'open'; view: T; problem?: Problem }
-  | { phase: 'finished'; answer: Answer; details?: T; different: boolean };
+  | {
+      phase: 'finished';
+      answer: Answer;
+      details?: T;
+      detailsUnavailable?: boolean;
+      different: boolean;
+      moveFocus: boolean;
+    };
 
 function validateAnswer(answer: Answer, provider: Provider) {
   if (
@@ -203,6 +213,8 @@ function useFakePage<T extends View>(
   const storageKey = useRef<string | undefined>(undefined);
   const ownerKey = useRef<string | undefined>(undefined);
   const details = useRef<T | undefined>(undefined);
+  const confirmed = useRef<Answer | undefined>(undefined);
+  const statusButton = useRef<HTMLButtonElement>(null);
   const submitted = useRef<Outcome | undefined>(undefined);
   const unusedReservation = useRef<string | undefined>(undefined);
   const reservationProblem = useRef<Problem | undefined>(undefined);
@@ -217,14 +229,86 @@ function useFakePage<T extends View>(
     return removed;
   }, []);
 
-  const finish = useCallback((answer: Answer, attempted?: Outcome) => {
+  const finish = useCallback((answer: Answer, attempted?: Outcome, detailsUnavailable = false) => {
+    if (confirmed.current) return;
+    confirmed.current = answer;
     setState({
       phase: 'finished',
       answer,
       details: details.current,
+      detailsUnavailable,
       different: attempted !== undefined && attempted !== answer.status,
+      moveFocus: statusButton.current === document.activeElement,
     });
   }, []);
+
+  const savedAnswer = state.phase === 'finished' ? state.answer : undefined;
+  useEffect(() => {
+    const slot = storageKey.current;
+    const owner = ownerKey.current;
+    if (!savedAnswer || !slot || !owner) return;
+    const operation = new AbortController();
+    let retryTimer: number | undefined;
+
+    async function cleanMarker(slot: string, owner: string) {
+      try {
+        await withinDeadline(operation.signal, statusCheckTimeout, (signal) =>
+          clearMarker(
+            slot,
+            (value) => {
+              const marker = parseMarker(value, provider);
+              return !marker || marker.owner === owner;
+            },
+            signal,
+          ),
+        );
+      } catch {
+        if (!operation.signal.aborted) {
+          retryTimer = window.setTimeout(
+            () => void cleanMarker(slot, owner),
+            markerCleanupRetryDelay,
+          );
+        }
+      }
+    }
+
+    void cleanMarker(slot, owner);
+    return () => {
+      operation.abort();
+      window.clearTimeout(retryTimer);
+    };
+  }, [provider, savedAnswer]);
+
+  const shouldLoadDetails =
+    provider === 'sign' &&
+    state.phase === 'finished' &&
+    !state.details &&
+    !state.detailsUnavailable;
+  useEffect(() => {
+    if (!savedAnswer || !shouldLoadDetails) return;
+    const operation = new AbortController();
+    async function loadDetails(answer: Answer) {
+      try {
+        const contract = await withinDeadline(operation.signal, statusCheckTimeout, read);
+        operation.signal.throwIfAborted();
+        validateAnswer(contract, provider);
+        if (contract.status !== answer.status) throw new Error('Contract status changed');
+        details.current = contract;
+        setState((current) =>
+          current.phase === 'finished' ? { ...current, details: contract } : current,
+        );
+      } catch {
+        if (!operation.signal.aborted) {
+          setState((current) =>
+            current.phase === 'finished' ? { ...current, detailsUnavailable: true } : current,
+          );
+        }
+      }
+    }
+
+    void loadDetails(savedAnswer);
+    return () => operation.abort();
+  }, [provider, read, savedAnswer, shouldLoadDetails]);
 
   const check = useCallback(
     async (statusOnly = false, answerProblem?: Problem, allowRetry = false) => {
@@ -234,6 +318,7 @@ function useFakePage<T extends View>(
       setRefreshing(true);
       let retry: Retry | undefined;
       let uncertain = unusedReservation.current !== undefined;
+      let readingContractWithoutMarker = false;
       try {
         await withinDeadline(operation.signal, statusCheckTimeout, async (signal) => {
           const [slot, owner] = await Promise.all([
@@ -256,33 +341,15 @@ function useFakePage<T extends View>(
             uncertain = raw !== null;
             const marker = parseMarker(raw, provider);
             retry = raw !== null && marker?.owner === owner ? { marker, raw } : undefined;
+            readingContractWithoutMarker = provider === 'sign' && raw === null && !resultOnly;
             const view = resultOnly ? undefined : await read(signal);
             const answer = view ?? (await readStatus(signal));
             signal.throwIfAborted();
             validateAnswer(answer, provider);
+            readingContractWithoutMarker = false;
+            if (confirmed.current) return;
             if (view) details.current = view;
             if (isResult(answer.status)) {
-              if (raw !== null || localStorage.getItem(slot) !== null) {
-                await clearMarker(
-                  slot,
-                  (value) => {
-                    const current = parseMarker(value, provider);
-                    return !current || current.owner === owner;
-                  },
-                  signal,
-                ).catch(() => undefined);
-              }
-              if (provider === 'sign' && !details.current) {
-                try {
-                  const contract = await read(signal);
-                  signal.throwIfAborted();
-                  validateAnswer(contract, provider);
-                  details.current = contract;
-                } catch (error) {
-                  if (providerProblem(error).unavailable) throw error;
-                }
-              }
-              signal.throwIfAborted();
               finish(answer, submitted.current ?? retry?.marker.outcome);
               return;
             }
@@ -309,12 +376,29 @@ function useFakePage<T extends View>(
           }
         });
       } catch (error) {
-        if (operation.signal.aborted) return;
+        if (operation.signal.aborted || confirmed.current) return;
+        if (readingContractWithoutMarker) {
+          // A reload can have no marker once cleanup has succeeded.
+          const answer = await withinDeadline(
+            operation.signal,
+            statusCheckTimeout,
+            async (signal) => {
+              const answer = await readStatus(signal);
+              validateAnswer(answer, provider);
+              return answer;
+            },
+          ).catch(() => undefined);
+          if (operation.signal.aborted) return;
+          if (answer && isResult(answer.status)) {
+            finish(answer, submitted.current, true);
+            return;
+          }
+        }
         const problem = providerProblem(error);
         if (problem.unavailable) details.current = undefined;
         setState((current) => {
-          if (problem.unavailable) return { phase: 'error', problem };
           if (current.phase === 'finished') return current;
+          if (problem.unavailable) return { phase: 'error', problem };
           const visibleProblem = reservationProblem.current ?? problem;
           if (uncertain || current.phase === 'recovery') {
             const canRetry =
@@ -359,7 +443,7 @@ function useFakePage<T extends View>(
   }, [check]);
 
   async function answer(outcome: Outcome, signature?: string) {
-    if (locked.current || active.current) return;
+    if (locked.current || active.current || confirmed.current) return;
     const retry = state.phase === 'recovery' ? state.retry : undefined;
     if (state.phase !== 'open' && !retry) return;
     if (retry && retry.marker.outcome !== outcome) return;
@@ -398,13 +482,13 @@ function useFakePage<T extends View>(
               : { owner, answerId: crypto.randomUUID(), outcome, retried: false };
             const raw = JSON.stringify(marker);
             if (current !== raw) {
-              // Keep the candidate for cleanup if writing succeeds but readback fails.
-              if (!retry) unusedReservation.current = raw;
               try {
                 localStorage.setItem(slot, raw);
+                // Keep the candidate for cleanup if writing succeeds but readback fails.
+                if (!retry) unusedReservation.current = raw;
                 if (localStorage.getItem(slot) !== raw) throw new Error('Answer marker changed');
               } catch (error) {
-                reservationProblem.current = storageProblem;
+                reservationProblem.current = storageProblem(outcome);
                 throw error;
               }
             }
@@ -429,11 +513,6 @@ function useFakePage<T extends View>(
       if (!saved || !isResult(saved.status)) {
         await check(true);
         return;
-      }
-      if (claim) {
-        await withinDeadline(signal, statusCheckTimeout, (signal) =>
-          clearMarker(slot, (value) => parseMarker(value, provider)?.owner === owner, signal),
-        ).catch(() => undefined);
       }
       signal.throwIfAborted();
       finish(saved, outcome);
@@ -489,7 +568,7 @@ function useFakePage<T extends View>(
     }
   }
 
-  return { state, saving, refreshing, answer, check };
+  return { state, saving, refreshing, answer, check, statusButton };
 }
 
 function validRef(ref: unknown): ref is string {
@@ -503,21 +582,69 @@ const choices: Record<Outcome, string> = {
   declined: 'Decline demo contract',
 };
 
-function Status({
+type StatusProps = {
+  state: State<View>;
+  check: () => Promise<void>;
+  answer: (outcome: Outcome) => Promise<void>;
+  busy: boolean;
+  refreshing: boolean;
+  statusButton: RefObject<HTMLButtonElement | null>;
+  showSigningProblem?: boolean;
+};
+
+function Status(props: StatusProps) {
+  const { state } = props;
+  const heading = useRef<HTMLHeadingElement>(null);
+  const announced = useRef(false);
+  const [announcement, setAnnouncement] = useState('');
+  const finished = state.phase === 'finished' ? state : undefined;
+  const result =
+    finished && isResult(finished.answer.status) ? results[finished.answer.status] : undefined;
+  const moveFocus = finished?.moveFocus;
+  const different = finished?.different;
+
+  useLayoutEffect(() => {
+    if (!result || announced.current) return;
+    announced.current = true;
+    if (moveFocus && document.activeElement === document.body) {
+      heading.current?.focus();
+      if (document.activeElement === heading.current) return;
+    }
+    setAnnouncement(
+      `${different ? 'A different answer was already saved. ' : 'Saved result: '}${result}`,
+    );
+  }, [different, moveFocus, result]);
+
+  return (
+    <>
+      <p role="status" className="sr-only">
+        {announcement}
+      </p>
+      {finished && result ? (
+        <Card>
+          {different && <p>A different answer was already saved.</p>}
+          <h2 ref={heading} tabIndex={-1} className="font-heading text-lg">
+            {result}
+          </h2>
+          {finished.detailsUnavailable && <p>Contract details are unavailable.</p>}
+          <BackLink href={returnLink(finished.answer.returnUrl)} />
+        </Card>
+      ) : (
+        <StatusControls {...props} />
+      )}
+    </>
+  );
+}
+
+function StatusControls({
   state,
   check,
   answer,
   busy,
   refreshing,
+  statusButton,
   showSigningProblem = false,
-}: {
-  state: Exclude<State<View>, { phase: 'open' }>;
-  check: () => Promise<void>;
-  answer: (outcome: Outcome) => Promise<void>;
-  busy: boolean;
-  refreshing: boolean;
-  showSigningProblem?: boolean;
-}) {
+}: StatusProps) {
   if (state.phase === 'loading') return <PageLoading title="demo details" />;
   if (state.phase === 'reading-result') {
     return (
@@ -560,22 +687,11 @@ function Status({
               </Button>
             </>
           )}
-          <Button aria-disabled={busy} loading={refreshing} onClick={check}>
+          <Button ref={statusButton} aria-disabled={busy} loading={refreshing} onClick={check}>
             Check status again
           </Button>
         </div>
         <BackLink href={fallback} />
-      </Card>
-    );
-  }
-  if (state.phase === 'finished' && isResult(state.answer.status)) {
-    return (
-      <Card>
-        <div role="status">
-          {state.different && <p>A different answer was already saved.</p>}
-          <p>{results[state.answer.status]}</p>
-        </div>
-        <BackLink href={returnLink(state.answer.returnUrl)} />
       </Card>
     );
   }
@@ -641,35 +757,42 @@ function IdentityPage({ providerRef: ref }: { providerRef: string }) {
     (signal: AbortSignal) => rpc.fakeProviders.identity.get.query({ ref }, { signal }),
     [rpc, ref],
   );
-  const { state, saving, refreshing, answer, check } = useFakePage('identity', ref, get, read);
-  if (state.phase !== 'open')
-    return (
+  const { state, saving, refreshing, answer, check, statusButton } = useFakePage(
+    'identity',
+    ref,
+    get,
+    read,
+  );
+  return (
+    <>
       <Status
         state={state}
         check={() => check(true)}
         answer={answer}
         busy={saving || refreshing}
         refreshing={refreshing}
+        statusButton={statusButton}
       />
-    );
-  return (
-    <Card>
-      <div className="flex flex-wrap gap-3">
-        <Button
-          variant="primary"
-          aria-disabled={saving || refreshing}
-          onClick={() => answer('approved')}
-        >
-          {choices.approved}
-        </Button>
-        <Button aria-disabled={saving || refreshing} onClick={() => answer('rejected')}>
-          {choices.rejected}
-        </Button>
-      </div>
-      {saving && <p role="status">Saving your answer…</p>}
-      {state.problem && <ProblemText problem={state.problem} />}
-      <BackLink href={returnLink(state.view.returnUrl)} />
-    </Card>
+      {state.phase === 'open' && (
+        <Card>
+          <div className="flex flex-wrap gap-3">
+            <Button
+              variant="primary"
+              aria-disabled={saving || refreshing}
+              onClick={() => answer('approved')}
+            >
+              {choices.approved}
+            </Button>
+            <Button aria-disabled={saving || refreshing} onClick={() => answer('rejected')}>
+              {choices.rejected}
+            </Button>
+          </div>
+          {saving && <p role="status">Saving your answer…</p>}
+          {state.problem && <ProblemText problem={state.problem} />}
+          <BackLink href={returnLink(state.view.returnUrl)} />
+        </Card>
+      )}
+    </>
   );
 }
 
@@ -699,7 +822,12 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
     (signal: AbortSignal) => rpc.fakeProviders.esign.status.query({ ref }, { signal }),
     [rpc, ref],
   );
-  const { state, saving, refreshing, answer, check } = useFakePage('sign', ref, read, readStatus);
+  const { state, saving, refreshing, answer, check, statusButton } = useFakePage(
+    'sign',
+    ref,
+    read,
+    readStatus,
+  );
   const [signatureDraft, setSignatureDraft] = useState('');
   const [invalidSignature, setInvalidSignature] = useState<string>();
   const clearDraft =
@@ -773,16 +901,15 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
           {state.phase === 'open' && <BackLink href={returnLink(state.view.returnUrl)} />}
         </Card>
       )}
-      {state.phase !== 'open' && (
-        <Status
-          state={state}
-          check={() => check(true)}
-          answer={answer}
-          busy={busy}
-          refreshing={refreshing}
-          showSigningProblem={!view}
-        />
-      )}
+      <Status
+        state={state}
+        check={() => check(true)}
+        answer={answer}
+        busy={busy}
+        refreshing={refreshing}
+        statusButton={statusButton}
+        showSigningProblem={!view}
+      />
       {state.phase === 'finished' && state.details && <ContractDetails html={state.details.html} />}
       {!view &&
         signatureDraft &&
