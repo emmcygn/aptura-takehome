@@ -1087,10 +1087,12 @@ it('keeps the typed signature while status is unresolved and refreshes without r
   let status: SignView['status'] = 'sent';
   let writes = 0;
   let reads = 0;
+  const refresh = deferred();
   network((path) => {
     if (path === 'auth.me') return { data: { user: account } };
     if (path === 'fakeProviders.esign.get') {
       reads++;
+      if (reads === 3) return refresh.promise;
       return {
         data: {
           status,
@@ -1102,6 +1104,7 @@ it('keeps the typed signature while status is unresolved and refreshes without r
     }
     if (path === 'fakeProviders.esign.status') {
       reads++;
+      if (reads === 3) return refresh.promise;
       return { data: { status, returnUrl: `${location.origin}/onboarding` } satisfies SignAnswer };
     }
     expect(path).toBe('fakeProviders.esign.sign');
@@ -1114,16 +1117,33 @@ it('keeps the typed signature while status is unresolved and refreshes without r
   });
   fireEvent.click(screen.getByRole('button', { name: 'Sign demo contract' }));
   const check = await screen.findByRole('button', { name: 'Check status again' });
-  expect(screen.getByLabelText('Name you entered')).toHaveValue(account.fullName);
-  expect(screen.queryByRole('button', { name: 'Sign demo contract' })).toBeNull();
+  const field = screen.getByLabelText<HTMLInputElement>(/^Your name\*$/);
+  expect(field).toHaveValue(account.fullName);
+  const form = field.form;
+  if (!form) throw new Error('Missing contract form');
+  const sign = screen.getByRole('button', { name: 'Sign demo contract' });
   expect(reads).toBe(2);
   status = 'signed';
   fireEvent.click(check);
+  await screen.findByText(/loading the saved result/i);
+  expect(sign).not.toBeInTheDocument();
+  fireEvent.submit(form);
+  expect(writes).toBe(1);
+  await act(async () =>
+    refresh.resolve({ data: { status, returnUrl: location.origin + '/onboarding' } }),
+  );
   expect(await screen.findByText('Demo contract signed.')).toBeVisible();
   expect(writes).toBe(1);
 });
 
-it('retries signing with the original id and signature only while the original draft is in memory', async () => {
+it.each([
+  'reload before save',
+  'reload after save',
+  'first request arrives before retry',
+  'first request arrives after retry',
+  'another tab',
+  'another account',
+] as const)('recovers a signing choice for %s', async (scenario) => {
   const ref = 'fake-env-0f6c5c31-763f-422e-b57a-b1d605641e26';
   const url = `/fake/sign/${ref}`;
   const returnUrl = `${location.origin}/onboarding`;
@@ -1134,39 +1154,112 @@ it('retries signing with the original id and signature only while the original d
     signerName: account.fullName,
   };
   const writes: SignInput[] = [];
+  let saved: SignView['status'] = 'sent';
+  let user = account;
+  let refuse = false;
+  const heldStatus = deferred();
+  let statusReads = 0;
+  const late = deferred<void>();
+  const firstArrival = late.promise.then(() => {
+    if (saved === 'sent') saved = 'signed';
+  });
   network((path, input) => {
-    if (path === 'auth.me') return { data: { user: account } };
-    if (path === 'fakeProviders.esign.get') return { data: details };
-    if (path === 'fakeProviders.esign.status')
-      return { data: { status: 'sent', returnUrl } satisfies SignAnswer };
+    if (path === 'auth.me') return { data: { user } };
+    if (user !== account) return { status: 404, reason: 'not_found' };
+    if (path === 'fakeProviders.esign.get') return { data: { ...details, status: saved } };
+    if (path === 'fakeProviders.esign.status') {
+      if (++statusReads === 1 && scenario === 'reload after save') return heldStatus.promise;
+      return { data: { status: saved, returnUrl } };
+    }
     expect(path).toBe('fakeProviders.esign.sign');
-    writes.push(input as SignInput);
-    if (writes.length === 1) throw new TypeError('lost sign reply');
-    return { data: { status: 'signed', returnUrl } satisfies SignAnswer };
+    const sign = input as SignInput;
+    writes.push(sign);
+    if (writes.length === 1) {
+      if (scenario === 'reload after save') saved = 'signed';
+      throw new TypeError('lost sign reply');
+    }
+    if (
+      saved === 'sent' &&
+      sign.signature.trim().toLowerCase() !== details.signerName.toLowerCase()
+    )
+      return { status: 400, reason: 'signature_mismatch' };
+    if (refuse) return { status: 429, reason: 'rate_limited' };
+    saved = 'signed';
+    return { data: { status: saved, returnUrl } };
   });
   const tab = () =>
-    within(
-      render(<App router={createAppRouter(createMemoryHistory({ initialEntries: [url] }))} />)
-        .container,
-    );
-  const first = tab();
+    render(<App router={createAppRouter(createMemoryHistory({ initialEntries: [url] }))} />);
+  const original = tab();
+  const first = within(original.container);
   const signature = account.fullName.toUpperCase();
   fireEvent.change(await first.findByLabelText(/^Your name\*$/), { target: { value: signature } });
   fireEvent.click(first.getByRole('button', { name: 'Sign demo contract' }));
-  await first.findByRole('button', { name: 'Try again' });
+  if (scenario === 'reload after save') {
+    await waitFor(() => expect(statusReads).toBe(1));
+    expect(saved).toBe('signed');
+  } else {
+    await first.findByRole('button', { name: 'Check status again' });
+  }
+  const marker = Object.entries(localStorage).find(([key]) => key.includes(':fake-answer:'));
+  if (scenario !== 'another tab') original.unmount();
+  if (scenario === 'another account') {
+    user = { ...account, id: '22000000-0000-4000-8000-000000000003' };
+  }
+  const reloaded = within(tab().container);
+  if (!marker) throw new Error('Missing signing attempt');
+  if (scenario === 'reload after save') {
+    expect(await reloaded.findByText('Demo contract signed.')).toBeVisible();
+    expect(reloaded.queryByRole('button', { name: 'Sign demo contract' })).toBeNull();
+    expect(writes).toHaveLength(1);
+    expect(localStorage.getItem(marker[0])).toBeNull();
+    heldStatus.resolve({ data: { status: 'signed', returnUrl } });
+    return;
+  }
+  if (scenario === 'another account') {
+    expect(await reloaded.findByText('This link is unavailable or has expired.')).toBeVisible();
+    expect(reloaded.queryByRole('button', { name: 'Sign demo contract' })).toBeNull();
+    expect(localStorage.getItem(marker[0])).toBe(marker[1]);
+    expect(writes).toHaveLength(1);
+    return;
+  }
+
+  const field = await reloaded.findByLabelText(/^Your name\*$/);
+  expect(field).toHaveValue('');
+  expect(reloaded.queryByRole('button', { name: 'Decline demo contract' })).toBeNull();
+  expect(reloaded.getByText(/you can’t change your choice/i)).toBeVisible();
   expect(Object.values(localStorage).join()).not.toContain(signature);
   expect(Object.values(sessionStorage).join()).not.toContain(signature);
-  const reloaded = tab();
-  await reloaded.findByRole('button', { name: 'Check status again' });
-  expect(reloaded.queryByRole('button', { name: 'Try again' })).toBeNull();
-  expect(reloaded.queryByRole('button', { name: 'Sign demo contract' })).toBeNull();
-  expect(reloaded.queryByRole('button', { name: 'Decline demo contract' })).toBeNull();
-  expect(reloaded.queryByLabelText('Name you entered')).toBeNull();
-  expect(reloaded.getByText(/signature is available only in the tab/i)).toBeVisible();
-  fireEvent.click(first.getByRole('button', { name: 'Try again' }));
-  expect(await first.findByText('Demo contract signed.')).toBeVisible();
-  expect(first.queryByLabelText('Name you entered')).toBeNull();
-  expect(writes).toEqual([{ ref, answerId: expect.stringMatching(uuidV4), signature }, writes[0]]);
+
+  if (scenario === 'reload before save') {
+    fireEvent.change(field, { target: { value: 'Wrong Name' } });
+    fireEvent.click(reloaded.getByRole('button', { name: 'Sign demo contract' }));
+    await waitFor(() => expect(field).toHaveAttribute('aria-invalid', 'true'));
+    expect(writes).toHaveLength(2);
+    expect(reloaded.queryByRole('button', { name: 'Decline demo contract' })).toBeNull();
+    refuse = true;
+    fireEvent.change(field, { target: { value: signature } });
+    fireEvent.click(reloaded.getByRole('button', { name: 'Sign demo contract' }));
+    expect(await reloaded.findByText(/too many attempts/i)).toBeVisible();
+    refuse = false;
+  }
+  if (scenario === 'first request arrives before retry') {
+    late.resolve();
+    await firstArrival;
+  }
+  fireEvent.change(field, { target: { value: `  ${signature}  ` } });
+  fireEvent.click(reloaded.getByRole('button', { name: 'Sign demo contract' }));
+  expect(await reloaded.findByText('Demo contract signed.')).toBeVisible();
+  expect(reloaded.queryByLabelText(/^Your name\*$/)).toBeNull();
+  expect(writes).toHaveLength(scenario === 'reload before save' ? 4 : 2);
+  expect(writes[0]).toEqual({ ref, answerId: expect.stringMatching(uuidV4), signature });
+  expect(writes.map(({ answerId }) => answerId)).toEqual(writes.map(() => writes[0]?.answerId));
+  expect(writes.at(-1)?.signature).toBe(signature);
+  if (scenario === 'first request arrives after retry') {
+    late.resolve();
+    await firstArrival;
+    expect(saved).toBe('signed');
+    expect(localStorage.getItem(marker[0])).toBeNull();
+  }
 });
 
 it('never offers a previous account’s retry and preserves that account’s marker', async () => {
@@ -1374,8 +1467,9 @@ it('withholds answers in a second app instance while an earlier answer may still
   expect(writes).toBe(1);
 });
 
-it('clears the signature and status retry when recovery confirms a 404', async () => {
+it('hides the signature and preserves an uncertain marker when recovery confirms a 404', async () => {
   let missing = false;
+  let attemptedMarker: [string, string] | undefined;
   network((path) => {
     if (path === 'auth.me') return { data: { user: account } };
     if (path === 'fakeProviders.esign.status') {
@@ -1395,6 +1489,7 @@ it('clears the signature and status retry when recovery confirms a 404', async (
           };
     }
     expect(path).toBe('fakeProviders.esign.sign');
+    attemptedMarker = Object.entries(localStorage).find(([key]) => key.includes(':fake-answer:'));
     missing = true;
     throw new TypeError('lost reply');
   });
@@ -1406,7 +1501,43 @@ it('clears the signature and status retry when recovery confirms a 404', async (
   await screen.findByText('This link is unavailable or has expired.');
   expect(screen.queryByLabelText('Name you entered')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Check status again' })).toBeNull();
-  expect(Object.keys(localStorage).filter((key) => key.includes(':fake-answer:'))).toHaveLength(0);
+  if (!attemptedMarker) throw new Error('Missing signing attempt');
+  expect(localStorage.getItem(attemptedMarker[0])).toBe(attemptedMarker[1]);
+});
+
+it('keeps the signing choice after an unconfirmed 404 from the edge', async () => {
+  const returnUrl = location.origin + '/onboarding';
+  const writes: SignInput[] = [];
+  const fetch = network((path, input) => {
+    if (path === 'auth.me') return { data: { user: account } };
+    if (path === 'fakeProviders.esign.get')
+      return {
+        data: { status: 'sent', returnUrl, html: '<p>Terms</p>', signerName: account.fullName },
+      };
+    if (path === 'fakeProviders.esign.status') return { data: { status: 'sent', returnUrl } };
+    expect(path).toBe('fakeProviders.esign.sign');
+    writes.push(input as SignInput);
+    return { data: { status: 'signed', returnUrl } };
+  });
+  const request = fetch.getMockImplementation();
+  if (!request) throw new Error('Missing test transport');
+  fetch.mockImplementation(async (url, init) => {
+    if (String(url).endsWith('esign.sign') && writes.length === 0) {
+      writes.push(JSON.parse(String(init?.body)) as SignInput);
+      return new Response('Unavailable', { status: 404 });
+    }
+    return request(url, init);
+  });
+  open(`/fake/sign/${contractRef}`);
+  fireEvent.change(await screen.findByLabelText(/^Your name\*$/), {
+    target: { value: account.fullName },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Sign demo contract' }));
+  await screen.findByRole('button', { name: 'Check status again' });
+  expect(screen.queryByRole('button', { name: 'Decline demo contract' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Sign demo contract' }));
+  expect(await screen.findByText('Demo contract signed.')).toBeVisible();
+  expect(writes).toEqual([writes[0], writes[0]]);
 });
 
 it('clears the marker and draft on a confirmed mutation 404 even if status is offline', async () => {
@@ -1710,7 +1841,7 @@ it.each([
   },
 );
 
-it.each(['focus', 'visibility', 'poll'] as const)(
+it.each(['focus', 'visibility', 'poll', 'online'] as const)(
   'keeps signed-in controls usable during a held %s check',
   async (trigger) => {
     const timer = vi.spyOn(window, 'setInterval');
@@ -1746,7 +1877,7 @@ it.each(['focus', 'visibility', 'poll'] as const)(
     const observer = new MutationObserver((records) => mutations.push(...records));
     observer.observe(gate, { attributes: true, attributeFilter: ['hidden', 'inert'] });
     try {
-      if (trigger === 'focus') fireEvent(window, new Event('focus'));
+      if (trigger === 'focus' || trigger === 'online') fireEvent(window, new Event(trigger));
       if (trigger === 'visibility') {
         visibility.mockReturnValue('hidden');
         fireEvent(document, new Event('visibilitychange'));
@@ -1860,8 +1991,8 @@ it.each(['offline', '503', 'timeout'] as const)(
     expect(message).toBeVisible();
     expect(message.closest('[role="status"]')).not.toBeNull();
     failing = false;
-    await act(async () => session.check());
-    expect(screen.queryByText('Connection problem')).toBeNull();
+    fireEvent(window, new Event('online'));
+    await waitFor(() => expect(screen.queryByText('Connection problem')).toBeNull());
     expect(screen.getByRole('navigation')).toBe(navigation);
     expect(control).toHaveFocus();
     hung.resolve({ data: { user: account } });
@@ -1984,6 +2115,130 @@ it('releases an answer marker when session verification fails before dispatch', 
   expect(writes).toBe(1);
 });
 
+it.each(['lock', 'storage', 'post-save read', 'newer marker'] as const)(
+  'recovers an undispatched reservation after %s',
+  async (failure) => {
+    const returnUrl = location.origin + '/onboarding';
+    const details = {
+      status: 'sent',
+      returnUrl,
+      html: '<p>Terms</p>',
+      signerName: account.fullName,
+    };
+    const verification = deferred();
+    let checking = false;
+    let writes = 0;
+    const statusMarkers: (string | null)[] = [];
+    const fetch = network((path) => {
+      if (path === 'auth.me') return checking ? verification.promise : { data: { user: account } };
+      if (path === 'fakeProviders.esign.get') return { data: details };
+      if (path === 'fakeProviders.esign.status') {
+        const slot = Object.keys(localStorage).find((key) => key.includes(':fake-answer:'));
+        statusMarkers.push(slot ? localStorage.getItem(slot) : null);
+        return { data: { status: 'sent', returnUrl } };
+      }
+      expect(path).toBe('fakeProviders.esign.decline');
+      writes++;
+      return { data: { status: 'declined', returnUrl } };
+    });
+    open(`/fake/sign/${contractRef}`);
+    const field = await screen.findByLabelText(/^Your name\*$/);
+    fireEvent.change(field, { target: { value: account.fullName } });
+    if (failure === 'post-save read') {
+      const get = Storage.prototype.getItem;
+      let failed = false;
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key) {
+        const value = get.call(this, key);
+        if (!failed && value !== null && key.includes(':fake-answer:')) {
+          failed = true;
+          throw new DOMException('Storage temporarily unavailable', 'SecurityError');
+        }
+        return value;
+      });
+    } else {
+      checking = true;
+    }
+
+    fireEvent.click(screen.getByRole('button', { name: 'Sign demo contract' }));
+    if (checking) {
+      fireEvent(window, new Event('focus'));
+      await waitFor(() =>
+        expect(fetch.mock.calls.filter(([url]) => String(url).endsWith('/auth.me'))).toHaveLength(
+          2,
+        ),
+      );
+    }
+    const slot = Object.keys(localStorage).find((key) => key.includes(':fake-answer:'));
+    if (checking && !slot) throw new Error('Missing reservation before dispatch');
+    if (failure === 'lock' || failure === 'newer marker') {
+      vi.spyOn(navigator.locks, 'request').mockRejectedValueOnce(new Error('Lock unavailable'));
+    }
+    if (failure === 'storage') {
+      vi.spyOn(Storage.prototype, 'removeItem').mockImplementationOnce(() => {
+        throw new DOMException('Storage temporarily unavailable', 'SecurityError');
+      });
+    }
+    if (checking) {
+      checking = false;
+      await act(async () => verification.resolve({ status: 503, reason: 'database_unavailable' }));
+    }
+
+    if (failure !== 'post-save read') {
+      fireEvent(window, new Event('online'));
+      await act(async () => {
+        await waitFor(() =>
+          expect(fetch.mock.calls.filter(([url]) => String(url).endsWith('/auth.me'))).toHaveLength(
+            3,
+          ),
+        );
+      });
+    }
+
+    if (failure === 'newer marker') {
+      const check = await screen.findByRole('button', { name: 'Check status again' });
+      if (!slot) throw new Error('Missing reservation');
+      const current = localStorage.getItem(slot);
+      if (!current) throw new Error('Missing reservation');
+      const { owner } = JSON.parse(current) as { owner: string };
+      const newer = JSON.stringify({
+        owner,
+        answerId: crypto.randomUUID(),
+        outcome: 'declined',
+        retried: false,
+      });
+      const key = slot;
+      await navigator.locks.request(key, () => localStorage.setItem(key, newer));
+      fireEvent.click(check);
+      expect(await screen.findByRole('button', { name: 'Try again' })).toBeVisible();
+      expect(localStorage.getItem(slot)).toBe(newer);
+      expect(statusMarkers).toEqual([newer]);
+      expect(writes).toBe(0);
+      return;
+    }
+
+    if (failure === 'post-save read') {
+      // Recovery may complete immediately if storage is readable again.
+      await waitFor(() =>
+        expect(Object.keys(localStorage).filter((key) => key.includes(':fake-answer:'))).toEqual(
+          [],
+        ),
+      );
+    } else {
+      const check = await screen.findByRole('button', { name: 'Check status again' });
+      expect(statusMarkers).toEqual([]);
+      expect(writes).toBe(0);
+      fireEvent.click(check);
+    }
+    const decline = await screen.findByRole('button', { name: 'Decline demo contract' });
+    expect(Object.keys(localStorage).filter((key) => key.includes(':fake-answer:'))).toEqual([]);
+    expect(statusMarkers.every((raw) => raw === null)).toBe(true);
+    expect(writes).toBe(0);
+    fireEvent.click(decline);
+    expect(await screen.findByText('Demo contract declined.')).toBeVisible();
+    expect(writes).toBe(1);
+  },
+);
+
 it('keeps the second contract field mounted but blocks answers while the saved result refreshes', async () => {
   const response = deferred();
   const refresh = deferred();
@@ -2052,12 +2307,14 @@ it('keeps the second contract field mounted but blocks answers while the saved r
   expect(decline).toHaveAttribute('aria-disabled', 'true');
   const form = field.form;
   if (!form) throw new Error('Missing contract form');
+  fireEvent.change(field, { target: { value: '' } });
   await act(async () => {
     fireEvent.click(sign);
     fireEvent.click(decline);
     fireEvent.submit(form);
   });
   expect(writes).toBe(1);
+  expect(field).not.toHaveAttribute('aria-invalid', 'true');
   await act(async () =>
     refresh.resolve({
       data: { returnUrl: details.returnUrl, status: 'signed' } satisfies SignAnswer,
@@ -2067,42 +2324,94 @@ it('keeps the second contract field mounted but blocks answers while the saved r
   expect(second.queryByRole('button', { name: 'Sign demo contract' })).toBeNull();
 });
 
-it('covers the current page as soon as sign-out starts during a passive check', async () => {
-  const verification = deferred();
-  const signOutReply = deferred();
-  let checks = 0;
-  let signedOut = false;
-  const fetch = network((path) => {
-    if (path === 'auth.signOut') {
-      return signOutReply.promise.then((reply) => {
-        signedOut = true;
-        return reply;
-      });
+it.each(['healthy', '503', 'timeout', 'lock error', 'changed marker'] as const)(
+  'covers the page and coordinates sign-out during a passive check (%s)',
+  async (result) => {
+    const timeout = vi.spyOn(window, 'setTimeout');
+    const verification = deferred();
+    const signOutReply = deferred();
+    let checks = 0;
+    let signedOut = false;
+    const fetch = network((path) => {
+      if (path === 'auth.signOut') {
+        return signOutReply.promise.then((reply) => {
+          signedOut = true;
+          return reply;
+        });
+      }
+      if (++checks === 2 && result !== 'lock error') return verification.promise;
+      return { data: { user: signedOut ? null : account } };
+    });
+    const session = open(home).options.context.session;
+    const navigation = await screen.findByRole('navigation');
+    const lockFailure = deferred<void>();
+    if (result === 'lock error') {
+      vi.spyOn(navigator.locks, 'request').mockImplementationOnce(() =>
+        lockFailure.promise.then(() => {
+          throw new DOMException('Lock temporarily unavailable', 'AbortError');
+        }),
+      );
     }
-    if (++checks === 2) return verification.promise;
-    return { data: { user: signedOut ? null : account } };
-  });
-  const session = open(home).options.context.session;
-  const navigation = await screen.findByRole('navigation');
-  fireEvent(window, new Event('focus'));
-  await waitFor(() => expect(checks).toBe(2));
-  expect(navigation).toBeVisible();
-  let completion: Promise<void> | undefined;
-  act(() => {
-    completion = session.signOut();
-    expect(navigation.closest('[hidden][inert]')).not.toBeNull();
-  });
-  const posts = () => fetch.mock.calls.filter(([, init]) => init?.method === 'POST');
-  expect(posts()).toHaveLength(0);
-  await act(async () => verification.resolve({ data: { user: account } }));
-  await waitFor(() => expect(posts()).toHaveLength(1));
-  expect(screen.queryByRole('navigation')).toBeNull();
-  await act(async () => {
-    signOutReply.resolve({ data: { ok: true } });
-    await completion;
-  });
-  expect(await screen.findByRole('button', { name: 'Sign in' })).toBeVisible();
-});
+    fireEvent(window, new Event('focus'));
+    if (result !== 'lock error') await waitFor(() => expect(checks).toBe(2));
+    expect(navigation).toBeVisible();
+    const uncovered = vi.fn();
+    const unsubscribe = session.subscribe(() => {
+      if (session.getSnapshot().state === 'ready') uncovered();
+    });
+    let completion: ReturnType<typeof startSignOut> | undefined;
+    function startSignOut() {
+      return session.signOut().then(
+        () => undefined,
+        (error: unknown) => describeProblem(error).message,
+      );
+    }
+    act(() => {
+      completion = startSignOut();
+      expect(navigation.closest('[hidden][inert]')).not.toBeNull();
+    });
+    const posts = () => fetch.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(posts()).toHaveLength(0);
+    if (result === 'changed marker') {
+      localStorage.setItem(`aptura:${SITE}:session-change`, `${crypto.randomUUID()}:settled`);
+    }
+    await act(async () => {
+      lockFailure.resolve();
+      if (result === 'timeout') {
+        const expire = timeout.mock.calls.findLast(([, delay]) => delay === 30_000)?.[0];
+        if (typeof expire !== 'function') throw new Error('Missing verification timeout');
+        expire();
+      }
+      verification.resolve(
+        result === 'healthy'
+          ? { data: { user: account } }
+          : { status: 503, reason: 'database_unavailable' },
+      );
+    });
+    if (result === 'changed marker') {
+      expect(await completion).toMatch(/session changed in another tab/i);
+      expect(posts()).toHaveLength(0);
+      unsubscribe();
+      return;
+    }
+    // A refusal here would leave the covered tab signed in and send no revocation.
+    await expect(
+      Promise.race([
+        completion,
+        waitFor(() => expect(posts()).toHaveLength(1)).then(() => undefined),
+      ]),
+    ).resolves.toBeUndefined();
+    await waitFor(() => expect(posts()).toHaveLength(1));
+    expect(screen.queryByRole('navigation')).toBeNull();
+    expect(uncovered).not.toHaveBeenCalled();
+    unsubscribe();
+    await act(async () => {
+      signOutReply.resolve({ data: { ok: true } });
+      expect(await completion).toBeUndefined();
+    });
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeVisible();
+  },
+);
 
 it('covers and clears the current page when the marker changes before auth.me replies', async () => {
   const pending = deferred();

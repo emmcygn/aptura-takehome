@@ -107,17 +107,27 @@ inspect the JSON sent to the identity and contract answer procedures.
    already saved. Open the link as another expert and verify it is unavailable,
    with no retry. Return to the owner to confirm the saved outcome.
 4. Repeat the lost-reply check on a decline and compare the two UUIDs.
-   For signing, change the case of part of the typed name, lose the POST
-   before it saves and verify the original tab resends the same spelling and
-   UUID on **Try again**. Open the same pending signature in another tab or
-   reload it. Verify that only **Check status again** is available and the
-   old typed text is absent. After the answer saves, check status again and
-   confirm the result replaces the recovery controls.
+   For a signature, drop the POST before it reaches the API and verify that
+   a reload or another tab asks for the name again with only the signing
+   choice available. Verify the previous text is absent, the page explains
+   why the choice is fixed, and browser storage contains no signature.
+   Submit a wrong name, then correct it using different case and outer
+   spaces. The POSTs should use the first UUID. Repeat with the original
+   POST reaching the API before and after the retry, and reload again after
+   saving to see the result without another POST.
 5. Make a pending link unavailable after a lost reply. Expire the identity
    check or void the unsigned contract in the disposable database. Select
    **Check status again** and verify that the unavailable message replaces
    the controls and any name draft. Confirm that a reload still shows the
    unavailable message.
+6. Hold `auth.me`, submit a contract answer, then fail session verification
+   before the answer POST. Use a DevTools override to reject the next answer
+   lock request. Repeat with storage removal failing, and with the first
+   storage read failing just after the reservation is written. Restore storage,
+   locks and session verification. **Check status again** should clear the
+   unused reservation before checking the result and restore both choices.
+   Confirm the network log shows zero answer POSTs. If another tab replaced
+   the reservation, verify the newer answer choice stays in effect.
 
 ### Session recovery in both apps
 
@@ -132,12 +142,12 @@ the network log. Use two tabs on the same app origin. Repeat for the other app.
    verification. Repeat with a session marker change while away and verify
    zero POSTs. Repeat the regular submission on Expert sign-up.
 2. While signed in, throttle `auth.me` and trigger a check by refocusing the
-   window, returning to a visible tab and waiting for the minute poll. During
+   window, returning to a visible tab, reconnecting and waiting for the minute poll. During
    each held check, verify the same controls stay usable, with focus and any
    draft text intact and no session loading announcement. Fail two checks
    in succession and verify one polite **Connection problem** message appears
-   without shifting the page or moving focus. Restore connectivity and verify
-   the next successful check clears it.
+   without shifting the page or moving focus. Restore connectivity with the
+   same tab visible and focused. Verify the immediate successful check clears it.
 3. Navigate away and go Back to a page restored from the Back cache. Verify
    private content is covered until verification finishes. With a check held
    and notifications delayed, change the stored session marker and trigger
@@ -181,7 +191,11 @@ the network log. Use two tabs on the same app origin. Repeat for the other app.
 9. Hold an ordinary `auth.me` in one tab and select **Sign out** in another.
    Release the check within 30 seconds and verify the writer signs out. With
    the first tab's notifications delayed, its rendered content should be
-   covered as soon as it receives the change message.
+   covered as soon as it receives the change message. In one tab, start signing
+   out while its own passive check is held. Repeat with a 503 and with the
+   check timing out. The page should stay covered and send one sign-out POST
+   after the lock check. Change the session marker while the check is held
+   and verify that the stale sign-out sends zero POSTs.
 10. Block access to site storage, then test separately with Web Locks disabled
     before app startup. Verify the app keeps private content covered and
     explains how to restore access.

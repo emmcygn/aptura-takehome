@@ -129,18 +129,18 @@ function loadingOrError(status: ReturnType<Session['getSnapshot']>, session: Ses
           onRetry={marker ? undefined : session.check}
         />
         {marker && (
-          <Button
-            className="mt-4"
-            variant="primary"
-            onClick={() => session.finishSignOut(marker).catch(() => undefined)}
-          >
-            Finish signing out
-          </Button>
-        )}
-        {marker && (
-          <p role="status">
-            {status.verifyingSignOut ? 'Checking whether you’re signed out…' : ''}
-          </p>
+          <>
+            <Button
+              className="mt-4"
+              variant="primary"
+              onClick={() => session.finishSignOut(marker).catch(() => undefined)}
+            >
+              Finish signing out
+            </Button>
+            <p role="status">
+              {status.verifyingSignOut ? 'Checking whether you’re signed out…' : ''}
+            </p>
+          </>
         )}
       </>
     );

@@ -972,7 +972,7 @@ it.each(['same', 'changed'] as const)(
   },
 );
 
-it.each(['focus', 'visibility', 'poll'] as const)(
+it.each(['focus', 'visibility', 'poll', 'online'] as const)(
   'keeps signed-in controls usable during a held %s check',
   async (trigger) => {
     const timer = vi.spyOn(window, 'setInterval');
@@ -1008,7 +1008,7 @@ it.each(['focus', 'visibility', 'poll'] as const)(
     const observer = new MutationObserver((records) => mutations.push(...records));
     observer.observe(gate, { attributes: true, attributeFilter: ['hidden', 'inert'] });
     try {
-      if (trigger === 'focus') fireEvent(window, new Event('focus'));
+      if (trigger === 'focus' || trigger === 'online') fireEvent(window, new Event(trigger));
       if (trigger === 'visibility') {
         visibility.mockReturnValue('hidden');
         fireEvent(document, new Event('visibilitychange'));
@@ -1122,8 +1122,8 @@ it.each(['offline', '503', 'timeout'] as const)(
     expect(message).toBeVisible();
     expect(message.closest('[role="status"]')).not.toBeNull();
     failing = false;
-    await act(async () => session.check());
-    expect(screen.queryByText('Connection problem')).toBeNull();
+    fireEvent(window, new Event('online'));
+    await waitFor(() => expect(screen.queryByText('Connection problem')).toBeNull());
     expect(screen.getByRole('navigation')).toBe(navigation);
     expect(control).toHaveFocus();
     hung.resolve({ data: { user: account } });
@@ -1199,42 +1199,94 @@ it('keeps the focused sign-out recovery button mounted during verification', asy
   expect(screen.queryByText('Checking whether you’re signed out…')).toBeNull();
 });
 
-it('covers the current page as soon as sign-out starts during a passive check', async () => {
-  const verification = deferred();
-  const signOutReply = deferred();
-  let checks = 0;
-  let signedOut = false;
-  const fetch = network((path) => {
-    if (path === 'auth.signOut') {
-      return signOutReply.promise.then((reply) => {
-        signedOut = true;
-        return reply;
-      });
+it.each(['healthy', '503', 'timeout', 'lock error', 'changed marker'] as const)(
+  'covers the page and coordinates sign-out during a passive check (%s)',
+  async (result) => {
+    const timeout = vi.spyOn(window, 'setTimeout');
+    const verification = deferred();
+    const signOutReply = deferred();
+    let checks = 0;
+    let signedOut = false;
+    const fetch = network((path) => {
+      if (path === 'auth.signOut') {
+        return signOutReply.promise.then((reply) => {
+          signedOut = true;
+          return reply;
+        });
+      }
+      if (++checks === 2 && result !== 'lock error') return verification.promise;
+      return { data: { user: signedOut ? null : account } };
+    });
+    const session = open(home).options.context.session;
+    const navigation = await screen.findByRole('navigation');
+    const lockFailure = deferred<void>();
+    if (result === 'lock error') {
+      vi.spyOn(navigator.locks, 'request').mockImplementationOnce(() =>
+        lockFailure.promise.then(() => {
+          throw new DOMException('Lock temporarily unavailable', 'AbortError');
+        }),
+      );
     }
-    if (++checks === 2) return verification.promise;
-    return { data: { user: signedOut ? null : account } };
-  });
-  const session = open(home).options.context.session;
-  const navigation = await screen.findByRole('navigation');
-  fireEvent(window, new Event('focus'));
-  await waitFor(() => expect(checks).toBe(2));
-  expect(navigation).toBeVisible();
-  let completion: Promise<void> | undefined;
-  act(() => {
-    completion = session.signOut();
-    expect(navigation.closest('[hidden][inert]')).not.toBeNull();
-  });
-  const posts = () => fetch.mock.calls.filter(([, init]) => init?.method === 'POST');
-  expect(posts()).toHaveLength(0);
-  await act(async () => verification.resolve({ data: { user: account } }));
-  await waitFor(() => expect(posts()).toHaveLength(1));
-  expect(screen.queryByRole('navigation')).toBeNull();
-  await act(async () => {
-    signOutReply.resolve({ data: { ok: true } });
-    await completion;
-  });
-  expect(await screen.findByRole('button', { name: 'Sign in' })).toBeVisible();
-});
+    fireEvent(window, new Event('focus'));
+    if (result !== 'lock error') await waitFor(() => expect(checks).toBe(2));
+    expect(navigation).toBeVisible();
+    const uncovered = vi.fn();
+    const unsubscribe = session.subscribe(() => {
+      if (session.getSnapshot().state === 'ready') uncovered();
+    });
+    let completion: ReturnType<typeof startSignOut> | undefined;
+    function startSignOut() {
+      return session.signOut().then(
+        () => undefined,
+        (error: unknown) => describeProblem(error).message,
+      );
+    }
+    act(() => {
+      completion = startSignOut();
+      expect(navigation.closest('[hidden][inert]')).not.toBeNull();
+    });
+    const posts = () => fetch.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(posts()).toHaveLength(0);
+    if (result === 'changed marker') {
+      localStorage.setItem(`aptura:${SITE}:session-change`, `${crypto.randomUUID()}:settled`);
+    }
+    await act(async () => {
+      lockFailure.resolve();
+      if (result === 'timeout') {
+        const expire = timeout.mock.calls.findLast(([, delay]) => delay === 30_000)?.[0];
+        if (typeof expire !== 'function') throw new Error('Missing verification timeout');
+        expire();
+      }
+      verification.resolve(
+        result === 'healthy'
+          ? { data: { user: account } }
+          : { status: 503, reason: 'database_unavailable' },
+      );
+    });
+    if (result === 'changed marker') {
+      expect(await completion).toMatch(/session changed in another tab/i);
+      expect(posts()).toHaveLength(0);
+      unsubscribe();
+      return;
+    }
+    // A refusal here would leave the covered tab signed in and send no revocation.
+    await expect(
+      Promise.race([
+        completion,
+        waitFor(() => expect(posts()).toHaveLength(1)).then(() => undefined),
+      ]),
+    ).resolves.toBeUndefined();
+    await waitFor(() => expect(posts()).toHaveLength(1));
+    expect(screen.queryByRole('navigation')).toBeNull();
+    expect(uncovered).not.toHaveBeenCalled();
+    unsubscribe();
+    await act(async () => {
+      signOutReply.resolve({ data: { ok: true } });
+      expect(await completion).toBeUndefined();
+    });
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeVisible();
+  },
+);
 
 it('covers and clears the current page when the marker changes before auth.me replies', async () => {
   const pending = deferred();

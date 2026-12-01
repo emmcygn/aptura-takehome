@@ -352,8 +352,11 @@ export function createSession() {
       if (!account) {
         if (snapshot.state !== 'signed-out') discard({ state: 'signed-out' });
       } else if (previous?.user.id === account.user.id) {
-        snapshot = { ...snapshot, state: 'ready', account, notice, connectionProblem: false };
-        notify();
+        // A sign-out queued behind this passive check already covered the page.
+        if (!passivePrivate || snapshot.state === 'ready') {
+          snapshot = { ...snapshot, state: 'ready', account, notice, connectionProblem: false };
+          notify();
+        }
       } else {
         discard({ state: 'ready' }, account, notice);
       }
@@ -363,12 +366,13 @@ export function createSession() {
       const current = readFence();
       if (
         passivePrivate &&
-        snapshot.state === 'ready' &&
         current?.phase === 'settled' &&
         current.stamp === initial.stamp &&
-        (operation.signal.aborted || (lockResponded && !(error instanceof SessionFenceError)))
+        (snapshot.state === 'checking' ||
+          (snapshot.state === 'ready' &&
+            (operation.signal.aborted || (lockResponded && !(error instanceof SessionFenceError)))))
       ) {
-        if (++passiveFailures === 2) {
+        if (++passiveFailures === 2 && snapshot.state === 'ready') {
           snapshot = { ...snapshot, connectionProblem: true };
           notify();
         }
@@ -470,9 +474,9 @@ export function createSession() {
     const previousAccount = snapshot.account?.user.id;
     const previousState = snapshot.state;
     const documentSignal = documentLifetime.signal;
-    if (expected.kind === 'sign-out' && checkResult && previousState === 'ready') {
-      pause({ state: 'checking' });
-    }
+    const coveredForSignOut =
+      expected.kind === 'sign-out' && checkResult !== undefined && previousState === 'ready';
+    if (coveredForSignOut) pause({ state: 'checking' });
     while (checkResult || (expected.kind !== 'sign-out' && document.visibilityState === 'hidden')) {
       if (changing || documentSignal.aborted) throw new SessionFenceError('superseded');
       if (expected.kind !== 'sign-out' && document.visibilityState === 'hidden') {
@@ -481,11 +485,13 @@ export function createSession() {
         await checkResult;
       }
     }
+    const sameState =
+      snapshot.state === previousState || (coveredForSignOut && snapshot.state === 'checking');
     if (
       changing ||
       documentSignal.aborted ||
       (interruptedSignOut === undefined &&
-        (snapshot.state !== previousState || snapshot.account?.user.id !== previousAccount))
+        (!sameState || snapshot.account?.user.id !== previousAccount))
     ) {
       throw new SessionFenceError('superseded');
     }
@@ -579,6 +585,9 @@ export function createSession() {
         if (documentLifetime.signal.aborted) documentLifetime = new AbortController();
         void check();
       };
+      const onOnline = () => {
+        if (document.visibilityState !== 'hidden') void check();
+      };
       const onPageHide = () => {
         writing?.abort();
         documentLifetime.abort();
@@ -618,6 +627,7 @@ export function createSession() {
         // Storage events and lock acquisition also observe changes.
       }
       window.addEventListener('focus', onReturn);
+      window.addEventListener('online', onOnline);
       window.addEventListener('storage', onStorage);
       window.addEventListener('pagehide', onPageHide);
       window.addEventListener('pageshow', onRestore);
@@ -639,6 +649,7 @@ export function createSession() {
         channel?.close();
         channel = undefined;
         window.removeEventListener('focus', onReturn);
+        window.removeEventListener('online', onOnline);
         window.removeEventListener('storage', onStorage);
         window.removeEventListener('pagehide', onPageHide);
         window.removeEventListener('pageshow', onRestore);

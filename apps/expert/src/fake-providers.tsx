@@ -111,7 +111,7 @@ type State<T> =
   | { phase: 'loading' }
   | { phase: 'reading-result' }
   | { phase: 'uncertain'; problem: Problem }
-  | { phase: 'pending'; retry?: Retry; needsSignature: boolean }
+  | { phase: 'pending'; retry?: Retry; details?: T; problem?: Problem }
   | { phase: 'error'; problem: Problem }
   | { phase: 'open'; view: T; problem?: Problem }
   | { phase: 'finished'; answer: Answer; details?: T; different: boolean };
@@ -163,23 +163,18 @@ function useFakePage<T extends View>(
   const ownerKey = useRef<string | undefined>(undefined);
   const details = useRef<T | undefined>(undefined);
   const submitted = useRef<Outcome | undefined>(undefined);
-  const originalSignature = useRef<{ answerId: string; value: string } | undefined>(undefined);
+  const unusedReservation = useRef<string | undefined>(undefined);
 
-  const unavailable = useCallback(
-    async (problem: Problem, slot: string, owner: string, signal: AbortSignal) => {
-      await clearMarker(slot, (raw) => parseMarker(raw, provider)?.owner === owner, signal).catch(
-        () => undefined,
-      );
-      if (signal.aborted) return;
-      originalSignature.current = undefined;
-      details.current = undefined;
-      setState({ phase: 'error', problem });
-    },
-    [provider],
-  );
+  const releaseReservation = useCallback(async (slot: string, signal: AbortSignal) => {
+    const raw = unusedReservation.current;
+    if (raw === undefined) return false;
+    const removed = await clearMarker(slot, (value) => value === raw, signal);
+    unusedReservation.current = undefined;
+    if (removed) submitted.current = undefined;
+    return removed;
+  }, []);
 
   const finish = useCallback((answer: Answer, attempted?: Outcome) => {
-    originalSignature.current = undefined;
     setState({
       phase: 'finished',
       answer,
@@ -189,27 +184,28 @@ function useFakePage<T extends View>(
   }, []);
 
   const check = useCallback(
-    async (keepOpen = false) => {
+    async (keepOpen = false, problem?: Problem) => {
       active.current?.abort();
       const operation = new AbortController();
       const { signal } = operation;
       active.current = operation;
       setRefreshing(true);
-      let slot: string | undefined;
-      let owner: string | undefined;
-      let uncertain = false;
+      let uncertain = unusedReservation.current !== undefined;
       try {
-        [slot, owner] = await Promise.all([
+        const [slot, owner] = await Promise.all([
           digest(`${provider}:${ref}`).then((key) => answerPrefix + key),
           digest(JSON.stringify([provider, ref, accountId])),
         ]);
         signal.throwIfAborted();
         storageKey.current = slot;
         ownerKey.current = owner;
+        if (unusedReservation.current !== undefined) await releaseReservation(slot, signal);
+        signal.throwIfAborted();
         let raw = localStorage.getItem(slot);
         uncertain = raw !== null;
         setState((current) =>
-          current.phase === 'finished' || (keepOpen && current.phase === 'open')
+          current.phase === 'finished' ||
+          (keepOpen && (current.phase === 'open' || current.phase === 'pending'))
             ? current
             : uncertain
               ? { phase: 'reading-result' }
@@ -258,13 +254,15 @@ function useFakePage<T extends View>(
             continue;
           }
           if (raw !== null) {
-            const needsSignature =
-              ownMarker?.outcome === 'signed' &&
-              originalSignature.current?.answerId !== ownMarker.answerId;
+            if (ownMarker?.outcome === 'signed' && !details.current) {
+              statusOnly = false;
+              continue;
+            }
             setState({
               phase: 'pending',
-              retry: ownMarker && !needsSignature ? { marker: ownMarker, raw } : undefined,
-              needsSignature,
+              retry: ownMarker ? { marker: ownMarker, raw } : undefined,
+              details: details.current,
+              problem,
             });
             return;
           }
@@ -273,16 +271,13 @@ function useFakePage<T extends View>(
             statusOnly = false;
             continue;
           }
-          setState({ phase: 'open', view: details.current });
+          setState({ phase: 'open', view: details.current, problem });
           return;
         }
       } catch (error) {
         if (signal.aborted) return;
         const problem = describeProblem(error, 'fake');
-        if (problem.unavailable && slot && owner) {
-          await unavailable(problem, slot, owner, signal);
-          return;
-        }
+        if (problem.unavailable) details.current = undefined;
         setState(
           uncertain && !problem.unavailable
             ? { phase: 'uncertain', problem }
@@ -295,7 +290,7 @@ function useFakePage<T extends View>(
         }
       }
     },
-    [accountId, finish, provider, read, readStatus, ref, unavailable],
+    [accountId, finish, provider, read, readStatus, ref, releaseReservation],
   );
 
   useEffect(() => {
@@ -332,11 +327,7 @@ function useFakePage<T extends View>(
           outcome,
           retried: false,
         };
-    if (retry?.marker.outcome === 'signed') {
-      const original = originalSignature.current;
-      if (!original || original.answerId !== marker.answerId) return;
-      signature = original.value;
-    }
+    if (outcome === 'signed' && !signature) return;
     locked.current = true;
     setSaving(true);
     submitted.current = outcome;
@@ -344,13 +335,15 @@ function useFakePage<T extends View>(
     const { signal } = operation;
     active.current = operation;
     const raw = JSON.stringify(marker);
-    let claimed = false;
     let dispatched = false;
     try {
-      claimed = await changeMarker(
+      const claimed = await changeMarker(
         slot,
         (current) => {
           if (current !== (retry?.raw ?? null)) return false;
+          if (current === raw) return true;
+          // Record the candidate before writing, since storage can fail after saving it.
+          if (!retry) unusedReservation.current = raw;
           localStorage.setItem(slot, raw);
           if (localStorage.getItem(slot) !== raw) throw new SessionFenceError('unavailable');
           return true;
@@ -361,11 +354,10 @@ function useFakePage<T extends View>(
         await check(true);
         return;
       }
-      if (signature !== undefined)
-        originalSignature.current = { answerId: marker.answerId, value: signature };
       const saved = await sendAnswer(
         scope.forWrite(() => {
           dispatched = true;
+          unusedReservation.current = undefined;
         }),
         ref,
         marker,
@@ -388,22 +380,30 @@ function useFakePage<T extends View>(
     } catch (error) {
       if (signal.aborted) return;
       const problem = describeProblem(error, 'fake');
-      if (!claimed) {
-        setState({ phase: 'error', problem });
-      } else if (problem.unavailable) {
-        await unavailable(problem, slot, owner, signal);
-      } else if (
-        state.phase === 'open' &&
-        (!dispatched || problem.reason === 'signature_mismatch') &&
-        (await clearMarker(slot, (value) => value === raw, signal).catch(() => false))
-      ) {
-        // A retry in another tab changes the marker before it can send, fencing this release.
-        originalSignature.current = undefined;
-        submitted.current = undefined;
-        if (!signal.aborted) setState({ ...state, problem });
-      } else {
-        await check();
+      const refused =
+        problem.reason === 'signature_mismatch' ||
+        problem.reason === 'not_found' ||
+        problem.reason === 'expired';
+      if (!retry && dispatched && refused) {
+        // Only the first request is known to have been refused. A retry would change the raw marker.
+        unusedReservation.current = raw;
       }
+      if (unusedReservation.current !== undefined) {
+        let removed: boolean;
+        try {
+          removed = await releaseReservation(slot, signal);
+        } catch {
+          if (!signal.aborted) setState({ phase: 'uncertain', problem });
+          return;
+        }
+        if (signal.aborted) return;
+        if (removed && state.phase === 'open') {
+          if (problem.unavailable) details.current = undefined;
+          setState(problem.unavailable ? { phase: 'error', problem } : { ...state, problem });
+          return;
+        }
+      }
+      await check(true, problem.uncertain || problem.unavailable ? undefined : problem);
     } finally {
       if (active.current === operation) active.current = null;
       locked.current = false;
@@ -451,16 +451,16 @@ function Status({
         <p role="status">
           {state.phase === 'pending' ? 'No answer was saved when we checked.' : uncertainMessage}
         </p>
-        <p>The earlier request may still finish. The first saved answer counts.</p>
-        {state.phase === 'pending' && state.needsSignature && (
-          <p>
-            The original signature is available only in the tab where you entered it. You can check
-            the saved status here.
-          </p>
-        )}
-        {state.phase === 'uncertain' && <ProblemText problem={state.problem} />}
+        <p>
+          {state.phase === 'pending' && 'You can’t change your choice. '}
+          The earlier request may still finish. The first saved answer counts.
+        </p>
+        {state.problem &&
+          (state.phase === 'uncertain' || state.retry?.marker.outcome !== 'signed') && (
+            <ProblemText problem={state.problem} />
+          )}
         <div className="flex flex-wrap gap-3">
-          {state.phase === 'pending' && state.retry && (
+          {state.phase === 'pending' && state.retry && state.retry.marker.outcome !== 'signed' && (
             <>
               <p id="pending-answer" className="w-full">
                 Answer to retry: {choices[state.retry.marker.outcome]}
@@ -623,7 +623,8 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
       setInvalidSignature(undefined);
     }
   }, [clearDraft]);
-  if (state.phase !== 'open') {
+  const signingAgain = state.phase === 'pending' && state.retry?.marker.outcome === 'signed';
+  if (state.phase !== 'open' && !signingAgain) {
     return (
       <>
         <Status state={state} check={check} answer={answer} busy={saving || refreshing} />
@@ -641,20 +642,23 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
       </>
     );
   }
-  const { view, problem } = state;
+  const view = state.phase === 'open' ? state.view : state.details;
+  const { problem } = state;
+  const busy = saving || refreshing;
 
   return (
     <>
-      <ContractDetails html={view.html} />
+      {view && <ContractDetails html={view.html} />}
       <Card>
         <Form
           onSubmit={(data) => {
-            if (saving || refreshing) return;
+            if (busy) return;
             const signature = String(data.get('signature') ?? '').trim();
             if (
               !signature ||
               signature.length > 200 ||
-              signature.toLowerCase() !== view.signerName.trim().toLowerCase()
+              (state.phase === 'open' &&
+                signature.toLowerCase() !== state.view.signerName.trim().toLowerCase())
             ) {
               setInvalidSignature('Type your name as it is shown (up to 200 characters).');
               return;
@@ -665,7 +669,11 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
         >
           <Field
             label="Your name"
-            hint={`Type your name as shown: ${view.signerName}`}
+            hint={
+              state.phase === 'open'
+                ? `Type your name as shown: ${state.view.signerName}`
+                : 'Type your name to sign again.'
+            }
             required
             error={
               invalidSignature ??
@@ -680,18 +688,23 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
             />
           </Field>
           <div className="flex flex-wrap gap-3">
-            <Button type="submit" variant="primary" aria-disabled={saving || refreshing}>
+            <Button type="submit" variant="primary" aria-disabled={busy}>
               Sign demo contract
             </Button>
-            <Button aria-disabled={saving || refreshing} onClick={() => answer('declined')}>
-              Decline demo contract
-            </Button>
+            {state.phase === 'open' && (
+              <Button aria-disabled={busy} onClick={() => answer('declined')}>
+                Decline demo contract
+              </Button>
+            )}
           </div>
           {saving && <p role="status">Saving your answer…</p>}
           {problem && <ProblemText problem={problem} />}
         </Form>
-        <BackLink href={returnLink(view.returnUrl)} />
+        {state.phase === 'open' && <BackLink href={returnLink(state.view.returnUrl)} />}
       </Card>
+      {state.phase === 'pending' && (
+        <Status state={state} check={check} answer={answer} busy={busy} />
+      )}
     </>
   );
 }
