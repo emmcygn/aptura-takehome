@@ -130,3 +130,35 @@ export type IntegritySeverity = (typeof INTEGRITY_SEVERITIES)[number];
 
 export const INTEGRITY_SIGNAL_STATUSES = ['open', 'confirmed', 'dismissed'] as const;
 export type IntegritySignalStatus = (typeof INTEGRITY_SIGNAL_STATUSES)[number];
+
+export const PROJECT_INVITATION_STATUSES = [
+  'pending',
+  'accepted',
+  'declined',
+  'expired',
+  'withdrawn',
+] as const;
+export type ProjectInvitationStatus = (typeof PROJECT_INVITATION_STATUSES)[number];
+
+export const PROJECT_CONSENT_STATUSES = [
+  'active',
+  'expired',
+  'withdrawn',
+  'cancelled',
+  'used',
+] as const;
+export type ProjectConsentStatus = (typeof PROJECT_CONSENT_STATUSES)[number];
+
+export const PROVIDER_OPERATION_KINDS = ['identity', 'contract'] as const;
+export type ProviderOperationKind = (typeof PROVIDER_OPERATION_KINDS)[number];
+
+/** `creating`, `open` and `waiting` are live. The rest are final. */
+export const PROVIDER_OPERATION_STATES = [
+  'creating',
+  'open',
+  'waiting',
+  'approved',
+  'rejected',
+  'cancelled',
+] as const;
+export type ProviderOperationState = (typeof PROVIDER_OPERATION_STATES)[number];
