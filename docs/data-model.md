@@ -256,9 +256,13 @@ Confirmation accepts up to 10 MiB for PDF, DOCX and UTF-8 CVs. Supporting docume
 use PDF. A separate worker thread checks the frozen byte snapshot. Each API process
 allows four concurrent checks and four queued checks. Waiting for a slot takes
 at most 500 ms, worker startup takes at most 8 seconds, and inspection takes at
-most 3 seconds after the worker signals readiness. The 11.5-second total fits
-within the 20-second request deadline, which also bounds storage and publication.
-Cancellation stops queued or running checks. Each worker has a 64 MiB old-generation
+most 3 seconds after the worker signals readiness. Source runs prepare an in-memory
+JavaScript bundle on first use with a separate 4-second deadline. Concurrent checks
+share the bundle, and a failed build can be retried. Production uses the built worker
+file. A cold source check takes at most 15.5 seconds and a production check takes
+at most 11.5 seconds. The 20-second request deadline also bounds storage and
+publication. Cancellation stops queued or running checks, including an upload's
+wait for the shared bundle. Each worker has a 64 MiB old-generation
 heap, a 16 MiB young-generation heap and a 2 MiB stack. Separate byte and work
 limits cover buffers and decoders.
 
@@ -286,10 +290,12 @@ packages under `word/embeddings/` count toward the expanded byte limit and stay
 opaque. Strand 2 owns bounded extraction. The checks never open links, render
 pages or execute content.
 
-To check local samples in place, run `pnpm --filter @aptura/api run build` and
-`node apps/api/dist/check-local-cvs.js DIRECTORY [DIRECTORY ...]` from the
-repository root. The command reads PDF and DOCX candidates, skips symlinks, and
-prints counts by fixed reason. It writes no copies and reports no filenames.
+To check local samples in place from the repository root, use
+`node --import tsx apps/api/src/core/files/check-local-cvs.ts DIRECTORY [DIRECTORY ...]`.
+After `pnpm --filter @aptura/api run build`, use
+`node apps/api/dist/check-local-cvs.js DIRECTORY [DIRECTORY ...]`.
+The command reads PDF and DOCX candidates, skips symlinks, and prints counts by
+fixed reason. It writes no copies and reports no filenames.
 
 Local `db:reset` pins seeded application links and writes checked synthetic text
 to fixed `cv/demo/reset-<slot>.txt` keys. A second reset overwrites the same slots.
