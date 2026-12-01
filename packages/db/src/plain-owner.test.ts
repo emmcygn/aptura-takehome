@@ -130,7 +130,10 @@ beforeAll(async () => {
       await owner.execute(
         sql`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${name}`,
       );
-      await owner.execute(sql`REVOKE UPDATE, DELETE, TRUNCATE ON events FROM ${name}`);
+      await owner.execute(
+        sql`REVOKE UPDATE, DELETE, TRUNCATE ON events, expert_cv_attachments, fake_operations FROM ${name}`,
+      );
+      await owner.execute(sql`REVOKE DELETE, TRUNCATE ON upload_objects FROM ${name}`);
       await owner.execute(sql`REVOKE TRUNCATE ON files, contracts FROM ${name}`);
       await owner.execute(sql`ALTER DEFAULT PRIVILEGES FOR ROLE ${sql.identifier(ownerRole)}
         IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${name}`);

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { FakeLlm } from './fake-llm.js';
 
-const llm = new FakeLlm();
+const llm = new FakeLlm({ NODE_ENV: 'test' });
 const base = { purpose: 'test', system: 's', prompt: 'p' };
 
 const expertSchema = z.object({

@@ -1,3 +1,5 @@
+import type { Env } from '@aptura/config';
+import { assertFakeAllowed } from './fake-environment.js';
 import type { z } from 'zod';
 import type { LlmPort } from '../llm.js';
 import { SeededRng } from './seeded.js';
@@ -286,6 +288,10 @@ class Generator {
  * answer, and the result is always checked against the schema.
  */
 export class FakeLlm implements LlmPort {
+  constructor(private readonly env: Pick<Env, 'NODE_ENV'>) {
+    assertFakeAllowed(env);
+  }
+
   generateObject<T>(a: {
     purpose: string;
     system: string;
@@ -293,6 +299,7 @@ export class FakeLlm implements LlmPort {
     schema: z.ZodType<T>;
     documents?: { mediaType: string; data: Uint8Array }[];
   }): Promise<T> {
+    assertFakeAllowed(this.env);
     try {
       const generator = new Generator(SeededRng.fromText(a.purpose, a.prompt));
       const candidate = generator.walk(a.schema, 0);

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { FakeEmbedding } from './fake-embedding.js';
 
-const embedding = new FakeEmbedding();
+const embedding = new FakeEmbedding({ NODE_ENV: 'test' });
 
 describe('FakeEmbedding', () => {
   it('returns 1024-dimension unit vectors', async () => {

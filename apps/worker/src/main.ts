@@ -9,7 +9,7 @@ import {
   monitorOutbox,
   replayJob,
   runCleanup,
-  runFakePdfCleanup,
+  runObjectCleanup,
   runRelay,
 } from '@aptura/api/worker';
 import { buildJobHandlers } from './handlers.js';
@@ -76,7 +76,7 @@ if (args.length > 0) {
     Promise.resolve().then(() => deps.ports.queue.consume(handlers, stop.signal)),
     runRelay({ db: deps.db, queue: deps.ports.queue, log: deps.log }, stop.signal),
     runCleanup(deps, stop.signal),
-    runFakePdfCleanup({ ...deps, blob: deps.ports.blob }, stop.signal),
+    runObjectCleanup({ ...deps, blob: deps.ports.blob }, stop.signal),
     monitorOutbox({ db: monitorDb, log: deps.log }, stop.signal),
   ];
   // Independent of database availability. ECS also detects a frozen event loop.

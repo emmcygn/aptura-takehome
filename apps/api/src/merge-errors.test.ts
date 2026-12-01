@@ -32,3 +32,19 @@ it('only trusts the exported erased-expert error', () => {
     reason: 'expert_erased',
   });
 });
+
+it('maps only CV capture lock contention to a retryable conflict', () => {
+  const contention = (constraint_name?: string) =>
+    Object.assign(new Error('private canary'), {
+      name: 'PostgresError',
+      code: '55P03',
+      constraint_name,
+    });
+  expect(toAppError(contention('applications_cv_user_busy'))).toMatchObject({
+    code: 'CONFLICT',
+    reason: 'application_cv_busy',
+    message: 'Your CV is being updated. Please retry the submission.',
+  });
+  expect(toAppError(contention('another_lock'))).toBeUndefined();
+  expect(toAppError(contention())).toBeUndefined();
+});

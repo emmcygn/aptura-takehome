@@ -12,6 +12,7 @@ import {
   contracts,
   expertProfiles,
   files,
+  isWorkerOwnedFileKey,
   identityVerifications,
   integritySignals,
   notes,
@@ -19,6 +20,7 @@ import {
   offers,
   projectAssignments,
   sessions,
+  uploadObjects,
   users,
 } from './schema/index.js';
 
@@ -35,9 +37,9 @@ export type EraseExpertOptions = {
 );
 
 export interface EraseExpertResult {
-  /** Pending tombstone keys. After commit and upload expiry, delete and acknowledge each purge once. */
+  /** Caller-owned pending tombstone keys. Delete after commit and upload expiry, then acknowledge the purge. */
   storageKeys: string[];
-  /** Unfiled fake PDFs with durable cleanup records. These are not file tombstones. */
+  /** Unfiled fake PDF keys already scheduled for the fake PDF worker. */
   fakePdfKeys: string[];
   /** Checks the identity vendor must be asked to delete on its side. */
   identityChecks: { provider: string; providerReference: string }[];
@@ -215,6 +217,10 @@ export async function eraseCoreExpertPersonalData(
     .select({ id: expertProfiles.userId })
     .from(expertProfiles)
     .where(eq(expertProfiles.cvFileId, files.id));
+  const managedUpload = tx
+    .select({ key: uploadObjects.storageKey })
+    .from(uploadObjects)
+    .where(and(eq(uploadObjects.fileId, files.id), eq(uploadObjects.storageKey, files.storageKey)));
   const erasedFiles = await tx
     .update(files)
     .set({
@@ -223,7 +229,14 @@ export async function eraseCoreExpertPersonalData(
       sha256: null,
     })
     .where(and(eq(files.ownerUserId, expertId), notExists(heldPdf), notExists(linkedCv)))
-    .returning({ storageKey: files.storageKey, purgedAt: files.purgedAt });
+    .returning({
+      storageKey: files.storageKey,
+      purgedAt: files.purgedAt,
+      callerOwned: (additionalErasure === undefined
+        ? sql`true`
+        : sql`NOT (${isWorkerOwnedFileKey()}) AND NOT EXISTS (${managedUpload})`
+      ).mapWith(Boolean),
+    });
 
   await tx
     .update(notes)
@@ -273,22 +286,23 @@ export async function eraseCoreExpertPersonalData(
     SELECT 1 FROM ${contracts}
     WHERE ${and(eq(contracts.expertId, expertId), isNotNull(contracts.signedFileId), remainsHeld)}
   ) AS kept`);
-  await appendEventRow(tx, {
-    id: newId(),
-    actorUserId: options.actorUserId,
-    actorRole: options.actorUserId === null ? 'system' : 'ops',
-    type: 'user.erased',
-    subjectType: 'user',
-    subjectId: expertId,
-    expertId,
-    payload: { keptSignedContracts: held?.kept === true },
-  });
+  if (expert.anonymizedAt === null)
+    await appendEventRow(tx, {
+      id: newId(),
+      actorUserId: options.actorUserId,
+      actorRole: options.actorUserId === null ? 'system' : 'ops',
+      type: 'user.erased',
+      subjectType: 'user',
+      subjectId: expertId,
+      expertId,
+      payload: { keptSignedContracts: held?.kept === true },
+    });
 
   await tx.delete(notifications).where(eq(notifications.recipientUserId, expertId));
 
   return {
     storageKeys: erasedFiles
-      .filter((file) => file.purgedAt === null)
+      .filter((file) => file.purgedAt === null && file.callerOwned)
       .map((file) => file.storageKey),
     fakePdfKeys,
     identityChecks,

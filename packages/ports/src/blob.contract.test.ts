@@ -97,7 +97,7 @@ const harnesses: [string, () => Harness][] = AWS_TARGET
 const PDF = 'application/pdf';
 
 describe.each(harnesses)('BlobStore contract: %s', (_name, make) => {
-  const run = `cv/test-${randomUUID()}`;
+  const run = `staging/cv/test-${randomUUID()}`;
   afterAll(async () => {
     await make().cleanup?.(run);
   });
@@ -212,13 +212,20 @@ describe.each(harnesses)('BlobStore contract: %s', (_name, make) => {
   });
 
   describe('presignUpload limits', () => {
+    it('will not presign a final key', async () => {
+      const { blob } = make();
+      await expect(
+        blob.presignUpload({ key: 'cv/final/a.pdf', contentType: PDF, maxBytes: 4 }),
+      ).rejects.toMatchObject({ reason: 'unknown_prefix' });
+    });
+
     it('rejects more than 10 MB for cv/ keys', async () => {
       const { blob } = make();
       await expect(
         blob.presignUpload({
-          key: 'cv/a.pdf',
+          key: 'staging/cv/a.pdf',
           contentType: PDF,
-          maxBytes: UPLOAD_LIMITS['cv/'].maxBytes + 1,
+          maxBytes: UPLOAD_LIMITS['staging/cv/'].maxBytes + 1,
         }),
       ).rejects.toMatchObject({ name: 'UploadRejectedError', reason: 'size' });
     });
@@ -226,7 +233,11 @@ describe.each(harnesses)('BlobStore contract: %s', (_name, make) => {
     it('accepts exactly 10 MB for cv/ keys', async () => {
       const { blob } = make();
       await expect(
-        blob.presignUpload({ key: 'cv/a.pdf', contentType: PDF, maxBytes: 10 * 1024 * 1024 }),
+        blob.presignUpload({
+          key: 'staging/cv/a.pdf',
+          contentType: PDF,
+          maxBytes: 10 * 1024 * 1024,
+        }),
       ).resolves.toHaveProperty('url');
     });
 
@@ -234,16 +245,24 @@ describe.each(harnesses)('BlobStore contract: %s', (_name, make) => {
       const { blob } = make();
       await expect(
         blob.presignUpload({
-          key: 'cv/a.exe',
+          key: 'staging/cv/a.exe',
           contentType: 'application/x-msdownload',
           maxBytes: 10,
         }),
       ).rejects.toMatchObject({ reason: 'content_type' });
       await expect(
-        blob.presignUpload({ key: 'document/a.txt', contentType: 'text/plain', maxBytes: 10 }),
+        blob.presignUpload({
+          key: 'staging/document/a.txt',
+          contentType: 'text/plain',
+          maxBytes: 10,
+        }),
       ).rejects.toMatchObject({ reason: 'content_type' });
       await expect(
-        blob.presignUpload({ key: 'video/a.mov', contentType: 'video/quicktime', maxBytes: 10 }),
+        blob.presignUpload({
+          key: 'staging/video/a.mov',
+          contentType: 'video/quicktime',
+          maxBytes: 10,
+        }),
       ).rejects.toMatchObject({ reason: 'content_type' });
     });
 
@@ -251,14 +270,14 @@ describe.each(harnesses)('BlobStore contract: %s', (_name, make) => {
       const { blob } = make();
       await expect(
         blob.presignUpload({
-          key: 'video/a.webm',
+          key: 'staging/video/a.webm',
           contentType: 'video/webm',
           maxBytes: 500 * 1024 * 1024,
         }),
       ).resolves.toHaveProperty('url');
       await expect(
         blob.presignUpload({
-          key: 'video/a.webm',
+          key: 'staging/video/a.webm',
           contentType: 'video/webm',
           maxBytes: 500 * 1024 * 1024 + 1,
         }),
@@ -271,10 +290,10 @@ describe.each(harnesses)('BlobStore contract: %s', (_name, make) => {
         blob.presignUpload({ key: 'other/a.pdf', contentType: PDF, maxBytes: 10 }),
       ).rejects.toMatchObject({ reason: 'unknown_prefix' });
       await expect(
-        blob.presignUpload({ key: 'cv/../secret.pdf', contentType: PDF, maxBytes: 10 }),
+        blob.presignUpload({ key: 'staging/cv/../secret.pdf', contentType: PDF, maxBytes: 10 }),
       ).rejects.toMatchObject({ reason: 'bad_key' });
       await expect(
-        blob.presignUpload({ key: 'cv/a.pdf', contentType: PDF, maxBytes: 0 }),
+        blob.presignUpload({ key: 'staging/cv/a.pdf', contentType: PDF, maxBytes: 0 }),
       ).rejects.toMatchObject({ reason: 'size' });
     });
   });
@@ -284,7 +303,7 @@ describe.each(harnesses)('BlobStore contract: %s', (_name, make) => {
 // signed headers. The presigned PUT checksum bug was found this way.
 describe.runIf(AWS_TARGET)('BlobStore on real S3: presigned URL enforcement', () => {
   const h = awsHarness();
-  const run = `cv/test-${randomUUID()}`;
+  const run = `staging/cv/test-${randomUUID()}`;
   afterAll(async () => {
     await h.cleanup?.(run);
   });

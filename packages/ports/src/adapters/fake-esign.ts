@@ -1,13 +1,18 @@
+import type { Env } from '@aptura/config';
+import { assertFakeAllowed } from './fake-environment.js';
 import { randomUUID } from 'node:crypto';
 import { PDFDocument, StandardFonts, rgb, type PDFFont } from 'pdf-lib';
-import type { BlobStore } from '../blob.js';
+import { BlobPutRejectedError, type BlobStore } from '../blob.js';
 import type { ESignPort } from '../esign.js';
+import { ProviderRequestIdReusedError } from '../identity.js';
 import {
   FakeStateUnavailable,
+  operationReference,
   MemoryFakeStateStore,
   isRecord,
   safeReturnUrl,
   type FakeStateStore,
+  type FakePdfClaim,
 } from './fake-state.js';
 
 const PDF_PUT_TIMEOUT_MS = 10_000;
@@ -20,6 +25,7 @@ export interface Envelope {
   returnUrl: string;
   status: 'sent' | 'signed' | 'declined';
   signedPdfKey?: string;
+  answerId?: string;
 }
 
 /**
@@ -32,25 +38,76 @@ export class FakeESign implements ESignPort {
   private readonly store: FakeStateStore;
   private readonly blob: BlobStore;
 
-  constructor(opts: { expertAppUrl: string; blob: BlobStore; store?: FakeStateStore }) {
+  private readonly env: Pick<Env, 'NODE_ENV'>;
+
+  constructor(opts: {
+    env: Pick<Env, 'NODE_ENV'>;
+    expertAppUrl: string;
+    blob: BlobStore;
+    store?: FakeStateStore;
+  }) {
+    assertFakeAllowed(opts.env);
+    this.env = opts.env;
     this.expertAppUrl = opts.expertAppUrl.replace(/\/+$/, '');
     this.blob = opts.blob;
     this.store = opts.store ?? new MemoryFakeStateStore();
   }
 
   async createEnvelope(a: {
+    operationId: string;
     contractId: string;
     html: string;
     signer: { name: string; email: string };
     returnUrl: string;
   }): Promise<{ providerRef: string; signUrl: string }> {
+    assertFakeAllowed(this.env);
     const returnUrl = safeReturnUrl(a.returnUrl, this.expertAppUrl);
-    const providerRef = `fake-env-${randomUUID()}`;
-    await this.store.set(providerRef, { ...a, kind: 'esign', returnUrl, status: 'sent' });
+    const providerRef = operationReference('env', a.operationId);
+    const {
+      contractId,
+      html,
+      signer: { name, email },
+    } = a;
+    const saved = await this.store.create(providerRef, {
+      kind: 'esign',
+      contractId,
+      html,
+      signer: { name, email },
+      returnUrl,
+      status: 'sent',
+    });
+    if (!isEnvelope(saved)) throw new FakeStateUnavailable('e-sign operation is unavailable');
+    if (
+      saved.contractId !== contractId ||
+      saved.html !== html ||
+      saved.returnUrl !== returnUrl ||
+      saved.signer.name !== name ||
+      saved.signer.email !== email
+    ) {
+      throw new ProviderRequestIdReusedError();
+    }
     return {
       providerRef,
       signUrl: `${this.expertAppUrl}/fake/sign/${providerRef}?return=${encodeURIComponent(returnUrl)}`,
     };
+  }
+
+  async cleanup(
+    operationId: string,
+    { retainPdfKey }: { retainPdfKey: string | null },
+  ): Promise<void> {
+    assertFakeAllowed(this.env);
+    const ref = operationReference('env', operationId);
+    const claims = await this.store.cleanup(ref, retainPdfKey);
+    let failure: { error: unknown } | undefined;
+    for (const claim of claims) {
+      try {
+        await this.deleteArtifact(claim);
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+    if (failure !== undefined) throw failure.error;
   }
 
   async getStatus(
@@ -63,11 +120,16 @@ export class FakeESign implements ESignPort {
   }
 
   /** Called by the fake signing page. Signing renders and stores the PDF. */
-  async resolve(providerRef: string, outcome: 'signed' | 'declined'): Promise<Envelope> {
+  async resolve(
+    providerRef: string,
+    outcome: 'signed' | 'declined',
+    answerId?: string,
+  ): Promise<Envelope> {
     const envelope = await this.require(providerRef);
     if (envelope.status !== 'sent') return envelope; // already final; keep the first answer
+    const answer = answerId === undefined ? envelope : { ...envelope, answerId };
     if (outcome === 'declined') {
-      const declined: Envelope = { ...envelope, status: 'declined' };
+      const declined: Envelope = { ...answer, status: 'declined' };
       const recorded = await this.store.replace(providerRef, envelope, declined);
       return recorded ? declined : this.requireAnswer(providerRef);
     }
@@ -79,13 +141,17 @@ export class FakeESign implements ESignPort {
     if (!(await this.store.reserveArtifact(providerRef, key))) {
       return this.requireAnswer(providerRef);
     }
-    const signed: Envelope = { ...envelope, status: 'signed', signedPdfKey: key };
+    const signed: Envelope = { ...answer, status: 'signed', signedPdfKey: key };
     try {
       await putWithDeadline(this.blob, key, pdf, putUntil);
     } catch (error) {
       // The PUT could still land. Fence promotion and leave the durable key
       // for delayed deletion or erasure, even if an immediate delete could run.
-      await this.store.abandonArtifact(providerRef, key).catch(() => undefined);
+      if (error instanceof BlobPutRejectedError) {
+        await this.discardArtifact(providerRef, key).catch(() => undefined);
+      } else {
+        await this.store.abandonArtifact(providerRef, key).catch(() => undefined);
+      }
       throw error;
     }
     try {
@@ -107,6 +173,7 @@ export class FakeESign implements ESignPort {
 
   /** What the fake signing page shows; undefined for an unknown ref. */
   async getEnvelope(providerRef: string): Promise<Envelope | undefined> {
+    assertFakeAllowed(this.env);
     const envelope = await this.store.get(providerRef);
     if (envelope === undefined) return undefined;
     if (!isEnvelope(envelope)) return undefined;
@@ -121,9 +188,21 @@ export class FakeESign implements ESignPort {
   private async discardArtifact(providerRef: string, key: string): Promise<void> {
     // An ambiguous write can have promoted the artifact. A missing reservation
     // can mean promotion or erasure, so only delete after fencing promotion.
-    if (!(await this.store.abandonArtifact(providerRef, key, true))) return;
-    await this.blob.delete(key);
-    await this.store.releaseArtifact(providerRef, key);
+    const claim = await this.store.abandonArtifact(providerRef, key, true);
+    if (claim !== null) await this.deleteArtifact(claim);
+  }
+
+  private async deleteArtifact(claim: FakePdfClaim): Promise<void> {
+    try {
+      if ((await this.blob.head(claim.key)) !== undefined) {
+        if (!(await this.store.extendArtifactClaim(claim))) return;
+        await this.blob.delete(claim.key);
+      }
+    } catch (error) {
+      await this.store.releaseArtifact(claim, false).catch(() => undefined);
+      throw error;
+    }
+    await this.store.releaseArtifact(claim);
   }
 
   private async require(providerRef: string): Promise<Envelope> {
@@ -144,6 +223,7 @@ function isEnvelope(value: unknown): value is Envelope {
     typeof value.signer.email === 'string' &&
     (value.signedPdfKey === undefined || typeof value.signedPdfKey === 'string') &&
     typeof value.returnUrl === 'string' &&
+    (value.answerId === undefined || typeof value.answerId === 'string') &&
     (value.status === 'sent' || value.status === 'signed' || value.status === 'declined')
   );
 }

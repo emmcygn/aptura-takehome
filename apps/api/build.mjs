@@ -6,7 +6,12 @@ import { build } from 'esbuild';
 // platform this runs on: build inside the image, not on your own machine.
 await rm('dist', { recursive: true, force: true });
 await build({
-  entryPoints: ['src/main.ts', 'src/migrate.ts'],
+  entryPoints: {
+    main: 'src/main.ts',
+    migrate: 'src/migrate.ts',
+    'check-local-cvs': 'src/core/files/check-local-cvs.ts',
+    'verify-upload-worker': 'src/core/files/verify-upload-worker.ts',
+  },
   outdir: 'dist',
   bundle: true,
   platform: 'node',

@@ -11,11 +11,11 @@ import {
   applicationSteps,
   assessments,
   ExpertErasedError,
+  eraseExpertPersonalData,
   events,
   expertProfiles,
   files,
   jobs,
-  lockExpertForPersonalData,
   jobSteps,
   newId,
   outboxMessages,
@@ -113,7 +113,7 @@ describe('job handlers', () => {
   });
 });
 
-describe('profile.parse stub', () => {
+describe('legacy profile.parse deliveries', () => {
   async function withCv() {
     const expert = await insertUser(db, 'expert');
     const fileId = newId();
@@ -145,7 +145,7 @@ describe('profile.parse stub', () => {
       .from(events)
       .where(and(eq(events.expertId, expertId), eq(events.type, 'profile.parsed')));
 
-  it('writes parser-owned data and records it once, however often it is delivered', async () => {
+  it('completes one delivery without writing profile facts or emitting an event', async () => {
     const cv = await withCv();
     const jobId = randomUUID();
 
@@ -156,10 +156,12 @@ describe('profile.parse stub', () => {
       headline: null,
       yearsExperience: null,
       skills: [],
-      parsedCv: { stub: true },
+      parsedCv: null,
+      parsedCvAt: null,
     });
-    expect(await parsedEvents(cv.expertId)).toMatchObject([
-      { actorRole: 'system', payload: { fileId: cv.fileId } },
+    expect(await parsedEvents(cv.expertId)).toEqual([]);
+    expect((await deliveryState(jobId)).receipts.map(({ effect }) => effect)).toEqual([
+      '@delivery',
     ]);
   });
 
@@ -184,7 +186,7 @@ describe('profile.parse stub', () => {
     });
   });
 
-  it('fills nothing once the details are complete, but still saves the parsed CV', async () => {
+  it('leaves completed details and parse fields untouched', async () => {
     const cv = await withCv();
     await db
       .update(expertProfiles)
@@ -197,7 +199,8 @@ describe('profile.parse stub', () => {
       headline: null,
       yearsExperience: null,
       skills: [],
-      parsedCv: { stub: true },
+      parsedCv: null,
+      parsedCvAt: null,
     });
   });
 
@@ -232,13 +235,14 @@ describe('profile.parse stub', () => {
   it('finishes without writing when the expert was erased before it ran', async () => {
     const cv = await withCv();
     const jobId = newId();
-    await raceErasure(database, 'before', cv.expertId, (db) => parseOn(db, cv, jobId));
+    await db.transaction((tx) => eraseExpertPersonalData(tx, cv.expertId, { actorUserId: null }));
+    await parseOn(db, cv, jobId);
 
     const profile = await profileOf(cv.expertId);
     expect(profile).toMatchObject({ headline: null, parsedCv: null, parsedCvAt: null });
     expect(await parsedEvents(cv.expertId)).toEqual([]);
     const saved = await deliveryState(jobId);
-    expect(saved).toEqual({ receipts: obsoleteReceipts(jobId, cv), outbox: [] });
+    expect(saved).toEqual({ receipts: obsoleteReceipts(jobId, cv).slice(0, 1), outbox: [] });
 
     await parseOn(db, cv, jobId);
     expect(await deliveryState(jobId)).toEqual(saved);
@@ -289,24 +293,21 @@ describe('profile.parse stub', () => {
     },
   );
 
-  it('clears a profile parsed before erasure and ignores a subsequent delivery', async () => {
+  it('preserves saved parse data until erasure and leaves it erased after a late delivery', async () => {
     const cv = await withCv();
-    const jobId = newId();
-    await raceErasure(database, 'after', cv.expertId, (db) => parseOn(db, cv, jobId), {
-      inspectWriter: async (tx) => {
-        const [profile] = await tx
-          .select()
-          .from(expertProfiles)
-          .where(eq(expertProfiles.userId, cv.expertId));
-        expect(profile?.parsedCv).toEqual({ stub: true });
-      },
-    });
+    const parsedCv = { summary: 'Saved profile from a real parser' };
+    const parsedCvAt = new Date();
+    await db
+      .update(expertProfiles)
+      .set({ parsedCv, parsedCvAt })
+      .where(eq(expertProfiles.userId, cv.expertId));
+    await deliver('profile.parse', cv);
+    expect(await profileOf(cv.expertId)).toMatchObject({ parsedCv, parsedCvAt });
+
+    await db.transaction((tx) => eraseExpertPersonalData(tx, cv.expertId, { actorUserId: null }));
     await deliver('profile.parse', cv);
     expect(await profileOf(cv.expertId)).toMatchObject({ parsedCv: null, parsedCvAt: null });
-    expect(await parsedEvents(cv.expertId)).toHaveLength(1);
-    expect(
-      await db.select().from(processedJobs).where(eq(processedJobs.jobId, jobId)),
-    ).toContainEqual(expect.objectContaining({ effect: 'profile.parse/profile.write' }));
+    expect(await parsedEvents(cv.expertId)).toEqual([]);
   });
 
   it('ignores a confirmed CV detached before delivery', async () => {
@@ -320,37 +321,6 @@ describe('profile.parse stub', () => {
     expect(await parsedEvents(cv.expertId)).toEqual([]);
   });
 
-  it.each(['detach', 'parse'] as const)(
-    'rechecks a concurrent detach when %s locks first',
-    async (first) => {
-      const cv = await withCv();
-      const parse = (db: Db) => parseOn(db, cv);
-      const detach = (db: Db) =>
-        db.transaction(async (tx) => {
-          await lockExpertForPersonalData(tx, cv.expertId);
-          await tx
-            .update(expertProfiles)
-            .set({ cvFileId: null })
-            .where(eq(expertProfiles.userId, cv.expertId));
-        });
-      if (first === 'detach') {
-        await lockRace(database, { first: detach, second: parse, waitsOn: userForUpdate });
-      } else {
-        await lockRace(database, {
-          first: parse,
-          pauseAfter: userForUpdate,
-          second: detach,
-          waitsOn: userForUpdate,
-        });
-      }
-      expect(await profileOf(cv.expertId)).toMatchObject({
-        cvFileId: null,
-        parsedCv: first === 'detach' ? null : { stub: true },
-      });
-      expect(await parsedEvents(cv.expertId)).toHaveLength(first === 'detach' ? 0 : 1);
-    },
-  );
-
   it('preserves intentionally cleared fields on a fresh delivery', async () => {
     const cv = await withCv();
     await db
@@ -361,7 +331,8 @@ describe('profile.parse stub', () => {
     expect(await profileOf(cv.expertId)).toMatchObject({
       headline: null,
       skills: [],
-      parsedCv: { stub: true },
+      parsedCv: null,
+      parsedCvAt: null,
     });
   });
 
@@ -745,21 +716,13 @@ describe('with ElasticMQ', () => {
 
       expect(deliveries.map((meta) => meta.jobId)).toEqual([jobId, jobId]);
       expect(deliveries[0]?.messageId).not.toBe(deliveries[1]?.messageId);
-      const applied = await db
-        .select()
-        .from(processedJobs)
-        .where(
-          and(
-            eq(processedJobs.jobId, jobId),
-            eq(processedJobs.effect, 'profile.parse/profile.write'),
-          ),
-        );
-      expect(applied).toHaveLength(1);
+      const applied = await db.select().from(processedJobs).where(eq(processedJobs.jobId, jobId));
+      expect(applied.map(({ effect }) => effect)).toEqual(['@delivery']);
       const parsed = await db
         .select()
         .from(events)
         .where(and(eq(events.expertId, expert.id), eq(events.type, 'profile.parsed')));
-      expect(parsed).toHaveLength(1);
+      expect(parsed).toHaveLength(0);
     } finally {
       stop.abort();
       await client.send(new DeleteQueueCommand({ QueueUrl }));

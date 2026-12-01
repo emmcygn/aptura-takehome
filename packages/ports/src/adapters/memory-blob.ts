@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   assertUploadAllowed,
   BlobNotFoundError,
+  BlobPutRejectedError,
   BlobTooLargeError,
   DEFAULT_DOWNLOAD_TTL_SECONDS,
   getBlobReadLimit,
@@ -52,23 +53,25 @@ export class MemoryBlobStore implements BlobStore {
   }
 
   put(key: string, body: Uint8Array, contentType: string, signal?: AbortSignal): Promise<void> {
-    signal?.throwIfAborted();
+    if (signal?.aborted) return Promise.reject(new BlobPutRejectedError());
     this.objects.set(key, { body: body.slice(), contentType });
     return Promise.resolve();
   }
 
-  head(key: string): Promise<{ sizeBytes: number; contentType: string } | undefined> {
+  async head(
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<{ sizeBytes: number; contentType: string } | undefined> {
+    signal?.throwIfAborted();
     const found = this.objects.get(key);
-    return Promise.resolve(
-      found === undefined
-        ? undefined
-        : { sizeBytes: found.body.byteLength, contentType: found.contentType },
-    );
+    return found === undefined
+      ? undefined
+      : { sizeBytes: found.body.byteLength, contentType: found.contentType };
   }
 
-  delete(key: string): Promise<void> {
+  async delete(key: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     this.objects.delete(key);
-    return Promise.resolve();
   }
 
   /**

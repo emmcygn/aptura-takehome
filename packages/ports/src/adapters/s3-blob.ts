@@ -15,6 +15,7 @@ import type { Env } from '@aptura/config';
 import {
   assertUploadAllowed,
   BlobNotFoundError,
+  BlobPutRejectedError,
   BlobReadAbortedError,
   BlobReadError,
   BlobTooLargeError,
@@ -226,15 +227,37 @@ export class S3BlobStore implements BlobStore {
   ): Promise<void> {
     const deadline = AbortSignal.timeout(IO_TIMEOUT_MS);
     const abortSignal = signal === undefined ? deadline : AbortSignal.any([deadline, signal]);
-    abortSignal.throwIfAborted();
-    await this.client.send(
-      new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: body, ContentType: contentType }),
-      { abortSignal },
-    );
+    if (abortSignal.aborted) throw new BlobPutRejectedError();
+    try {
+      await this.client.send(
+        new PutObjectCommand({
+          Bucket: this.bucket,
+          Key: key,
+          Body: body,
+          ContentType: contentType,
+        }),
+        { abortSignal },
+      );
+    } catch (error) {
+      // maxAttempts is one. A definite client rejection leaves no earlier PUT pending.
+      if (
+        error instanceof S3ServiceException &&
+        (['BadDigest', 'InvalidDigest', 'InvalidArgument', 'InvalidRequest'].includes(error.name) ||
+          [401, 403, 404, 411, 412, 413, 415].includes(error.$metadata.httpStatusCode ?? 0))
+      ) {
+        throw new BlobPutRejectedError();
+      }
+      throw error;
+    }
   }
 
-  async head(key: string): Promise<{ sizeBytes: number; contentType: string } | undefined> {
-    const abortSignal = AbortSignal.timeout(IO_TIMEOUT_MS);
+  async head(
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<{ sizeBytes: number; contentType: string } | undefined> {
+    const timeout = AbortSignal.timeout(IO_TIMEOUT_MS);
+    const abortSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+    abortSignal.throwIfAborted();
     try {
       const out = await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }), {
         abortSignal,
@@ -269,9 +292,12 @@ export class S3BlobStore implements BlobStore {
     );
   }
 
-  async delete(key: string): Promise<void> {
+  async delete(key: string, signal?: AbortSignal): Promise<void> {
+    const timeout = AbortSignal.timeout(IO_TIMEOUT_MS);
+    const abortSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+    abortSignal.throwIfAborted();
     await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }), {
-      abortSignal: AbortSignal.timeout(IO_TIMEOUT_MS),
+      abortSignal,
     });
   }
 }

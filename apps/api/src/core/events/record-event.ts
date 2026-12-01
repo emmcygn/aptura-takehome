@@ -85,7 +85,14 @@ export async function recordEvent<Type extends EventType>(
   const userIds = [parsed.actor?.id, parsed.expertId].filter((id) => id !== undefined);
   const locked = await lockUserRows(tx, [], userIds);
   for (const row of locked.values()) {
-    if (row.anonymizedAt !== null) throw new ExpertErasedError(row.id);
+    const retainedContractAudit =
+      parsed.type === 'file.viewed' &&
+      parsed.actor?.role === 'ops' &&
+      parsed.expertId === row.id &&
+      parsed.actor.id !== row.id &&
+      'purpose' in payload &&
+      payload.purpose === 'contract_review';
+    if (row.anonymizedAt !== null && !retainedContractAudit) throw new ExpertErasedError(row.id);
   }
   const [actor] =
     parsed.actor === null

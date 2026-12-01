@@ -1,6 +1,14 @@
 import { z } from 'zod';
-import { router, signedInProcedure } from '../../trpc.js';
-import { confirmUpload, createViewUrl, requestUpload, UPLOAD_PURPOSES } from './service.js';
+import { opsProcedure, router, signedInProcedure } from '../../trpc.js';
+import {
+  confirmUpload,
+  createViewUrl,
+  requestUpload,
+  UPLOAD_PURPOSES,
+  viewApplicationCv,
+  viewContractPdf,
+  viewCvOriginal,
+} from './service.js';
 
 const fileInput = z.strictObject({ fileId: z.uuid() });
 
@@ -34,4 +42,16 @@ export const filesRouter = router({
         ctx.user.role === 'expert' ? 'self_service' : 'document_review',
       ),
     ),
+
+  viewCvOriginal: signedInProcedure
+    .input(fileInput)
+    .mutation(({ ctx, input }) => viewCvOriginal(ctx, ctx.user, input.fileId)),
+
+  viewApplicationCv: opsProcedure
+    .input(z.strictObject({ applicationId: z.uuid() }))
+    .mutation(({ ctx, input }) => viewApplicationCv(ctx, ctx.user, input.applicationId)),
+
+  viewContractPdf: signedInProcedure
+    .input(z.strictObject({ contractId: z.uuid() }))
+    .mutation(({ ctx, input }) => viewContractPdf(ctx, ctx.user, input.contractId)),
 });

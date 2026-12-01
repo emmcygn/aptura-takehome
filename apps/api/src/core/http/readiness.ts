@@ -34,6 +34,9 @@ export async function checkReadiness(
         ) = ${migrations.entries.length}
           AND to_regclass('public.sessions') IS NOT NULL
           AND to_regclass('public.rate_limits') IS NOT NULL
+          AND to_regclass('public.upload_objects') IS NOT NULL
+          AND to_regclass('public.expert_cv_attachments') IS NOT NULL
+          AND to_regclass('public.fake_operations') IS NOT NULL
           AND to_regclass('public.fake_provider_states') IS NOT NULL
           AND to_regclass('public.fake_pdf_artifacts') IS NOT NULL
           AND to_regclass('public.processed_jobs') IS NOT NULL

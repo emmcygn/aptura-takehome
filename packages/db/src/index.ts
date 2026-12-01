@@ -23,3 +23,4 @@ export { lockUserRows } from './expert-lock.js';
 export * from './assessment-results.js';
 export * from './assessment-attempts.js';
 export { grantAssessmentAttempt } from './assessment-attempt-grants.js';
+export { getApplicationCv, listApplicationCvs, type ApplicationCv } from './application-cvs.js';
