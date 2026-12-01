@@ -76,10 +76,8 @@ export async function recordEvent<Type extends EventType>(
   if (definition === undefined) {
     throw new InvalidPayloadError('event type is not registered');
   }
-  if (definition.subjectType !== event.subjectType) {
-    throw new InvalidPayloadError(
-      `${event.type}: the subject type must be "${definition.subjectType}"`,
-    );
+  if (!definition.subjectTypes.includes(parsed.subjectType)) {
+    throw new InvalidPayloadError(`${event.type}: invalid subject type`);
   }
   const payload = parsePayload(parsed.type, definition.schema, parsed.payload);
   const userIds = [parsed.actor?.id, parsed.expertId].filter((id) => id !== undefined);

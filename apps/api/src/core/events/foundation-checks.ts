@@ -1,12 +1,4 @@
-import {
-  applicationSteps,
-  applications,
-  contracts,
-  files,
-  jobSteps,
-  sessions,
-  users,
-} from '@aptura/db';
+import { contracts, files, sessions, users } from '@aptura/db';
 import { and, eq, isNotNull, isNull } from 'drizzle-orm';
 import { coreEvents } from '../core-events.js';
 import { withEventChecks, type EventSubjectCheck } from '../registry/define-events.js';
@@ -66,29 +58,6 @@ export const checkedCoreEvents = withEventChecks(coreEvents, {
   'file.upload_requested': checkFile,
   'file.uploaded': checkFile,
   'file.viewed': checkFile,
-  'step.completed': async (tx, event, payload) => {
-    if (event.actor !== null) return false;
-    const [step] = await tx
-      .select({
-        expert: applications.expertId,
-        status: applicationSteps.status,
-        kind: jobSteps.kind,
-        score: applicationSteps.score,
-      })
-      .from(applicationSteps)
-      .innerJoin(applications, eq(applications.id, applicationSteps.applicationId))
-      .innerJoin(jobSteps, eq(jobSteps.id, applicationSteps.jobStepId))
-      .where(
-        and(eq(applicationSteps.id, event.subjectId), eq(applications.id, payload.applicationId)),
-      );
-    return (
-      step !== undefined &&
-      step.expert === event.expertId &&
-      step.kind === payload.kind &&
-      step.status === (payload.passed ? 'passed' : 'failed') &&
-      step.score === payload.score
-    );
-  },
 });
 
 async function checkSession(

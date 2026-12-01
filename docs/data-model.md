@@ -2204,12 +2204,27 @@ table locks before changing schema or data and reports the table, row ID and col
 If the platform snapshot changes, regenerate the new migration. Keep the marked timestamp
 preflight before generated DDL and the marked backfill and trigger block before the generated
 source and progress checks. Reapply roles before restarting writers.
-The legacy assessment stub wrote instant step completions through a different path.
-Connect the saved-attempt reconcile job before enabling new live assessment writes.
-The reset seed records explicit result sources, and the API and worker expose the
-assessment results reader through their seams. Connect Start and grants to the shared
-quota queries when their actions land. The Stage B project requirements and
-consent tables own the requirements join and the exact saved consent foreign key.
+The local practice quiz saves a version-pinned attempt, a due time and revisioned
+answers. Start and extra-attempt grants use the same quota query as the insert
+guard. A timed sitting closes at the saved due time plus five seconds. The
+delayed outbox job uses that cutoff even when a worker receives it late.
+Start, answer changes, hand-in, cutoff and void enqueue
+`pipeline.reconcile_attempt { attemptId }` in their write transactions.
+Each change has a distinct outbox mutation key. The worker locks the expert,
+re-reads the saved facts and only changes a projection or step when its values
+differ. Closed and waived steps retain their recorded state. Start checks live
+result validity even while a saved projection is catching up.
+
+Deploy workers with `pipeline.reconcile_attempt` before enabling its producers.
+Keep the compatibility `step.completed` job registered through the replay
+window so queued jobs are acknowledged. The practice routes and automatic
+practice cutoff are disabled in production.
+
+Stage B needs project requirements and a foreign key to the exact consent
+generation on both forms of project-backed attempt. Durable Start replay needs
+a request ID and input fingerprint bound to the saved outcome. The ops end
+action needs storage for its private reason and replay identity. Historical
+terminal attempts with unknown end times continue to have a null `ended_at`.
 
 The generic file route opens checked supporting documents only, with
 `document_review` for ops and `self_service` for the expert owner. The CV original
