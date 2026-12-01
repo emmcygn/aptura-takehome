@@ -48,9 +48,17 @@ describe('a real Vite build', () => {
     expect(css).not.toMatch(/(?:url\(|@import)\s*["']?(?:https?:)?\/\//);
   });
 
-  it('puts no database or domain code in the browser bundle', () => {
+  it('bundles UI and shared pay code without database or server modules', () => {
     expect(moduleIds.some((id) => id.includes('/packages/ui/src/status-badge.tsx'))).toBe(true);
-    expect(moduleIds.filter((id) => /\/packages\/(?!ui\/)/.test(id))).toEqual([]);
+    expect(moduleIds.some((id) => id.includes('/packages/domain/src/pay.ts'))).toBe(true);
+    expect(moduleIds.filter((id) => /\/packages\/(?!ui\/|domain\/)/.test(id))).toEqual([]);
+    expect(
+      moduleIds.filter((id) =>
+        /\/apps\/(?:api|worker)\/|browser-external|\/node_modules\/(?:drizzle-orm|pg|@aws-sdk|fastify)\//.test(
+          id,
+        ),
+      ),
+    ).toEqual([]);
   });
 });
 
@@ -59,10 +67,10 @@ describe('source rules', () => {
   const files = readdirSync(src).filter((n) => /\.tsx?$/.test(n) && !/\.test\.tsx?$/.test(n));
 
   it.each(files)(
-    '%s imports workspace packages as types only, and never reads process.env',
+    '%s uses only domain workspace code at runtime and never reads process.env',
     (n) => {
       const code = readFileSync(`${src}/${n}`, 'utf8');
-      for (const line of code.split('\n').filter((l) => /from '@aptura\//.test(l))) {
+      for (const line of code.split('\n').filter((l) => /from '@aptura\/(?!domain')/.test(l))) {
         expect(line).toMatch(/^(?:import|export) type /);
       }
       expect(code).not.toContain('process.env');

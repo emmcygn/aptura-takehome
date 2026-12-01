@@ -22,6 +22,19 @@ describe('formatPay', () => {
 
   it.each([
     ['hour', 'per hour'],
+    ['day', 'per day'],
+    ['task', 'per task'],
+    ['case', 'per case'],
+    ['fixed', 'fixed fee'],
+  ] as const)('preserves JPY and KWD precision for %s offers', (rateUnit, words) => {
+    expect(formatPay({ currency: 'JPY', rateMinor: 5_000, rateUnit })).toBe(`JP¥5,000 ${words}`);
+    expect(formatPay({ currency: 'KWD', rateMinor: 12_500, rateUnit })).toBe(
+      `KWD\u00a012.500 ${words}`,
+    );
+  });
+
+  it.each([
+    ['hour', 'per hour'],
     ['task', 'per task'],
     ['case', 'per case'],
   ] as const)('formats every listing shape per %s', (rateUnit, words) => {
@@ -36,17 +49,25 @@ describe('formatPay', () => {
     expect(formatPay(null)).toBe('Pay will be confirmed in your offer');
   });
 
-  it('keeps both range endpoints at the same precision', () => {
-    expect(formatPay({ currency: 'GBP', minMinor: 4_500, maxMinor: 6_050, rateUnit: 'hour' })).toBe(
-      '£45.00–£60.50 per hour',
-    );
-  });
-
-  it('keeps all three decimal places when only one range endpoint is fractional', () => {
-    expect(
-      formatPay({ currency: 'KWD', minMinor: 12_500, maxMinor: 20_000, rateUnit: 'task' }),
-    ).toBe('KWD\u00a012.500–KWD\u00a020.000 per task');
-  });
+  it.each([
+    ['hour', 'per hour'],
+    ['task', 'per task'],
+    ['case', 'per case'],
+  ] as const)(
+    'keeps both range endpoints at the same precision for %s listings',
+    (rateUnit, words) => {
+      const gbp = { currency: 'GBP', minMinor: 4_500, maxMinor: 6_000, rateUnit };
+      expect(formatPay({ ...gbp, maxMinor: 4_500 })).toBe(`£45 ${words}`);
+      expect(formatPay(gbp)).toBe(`£45–£60 ${words}`);
+      expect(formatPay({ ...gbp, maxMinor: 6_050 })).toBe(`£45.00–£60.50 ${words}`);
+      expect(formatPay({ currency: 'JPY', minMinor: 5_000, maxMinor: 7_500, rateUnit })).toBe(
+        `JP¥5,000–JP¥7,500 ${words}`,
+      );
+      expect(formatPay({ currency: 'KWD', minMinor: 12_500, maxMinor: 20_000, rateUnit })).toBe(
+        `KWD\u00a012.500–KWD\u00a020.000 ${words}`,
+      );
+    },
+  );
 
   it('uses zero as a bound or a fee', () => {
     expect(formatPay({ ...offer, rateMinor: 0, rateUnit: 'fixed' })).toBe('£0 fixed fee');
