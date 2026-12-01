@@ -5,32 +5,62 @@ import { createErasure, eraseExpert } from './erasure-hooks.js';
 const expertId = '018fc1b0-7c01-71d0-8000-000000000001';
 
 it.each([
-  ['a first erasure', { actorUserId: null }],
+  ['a first erasure', expertId, { actorUserId: null }],
   [
     'a signed-evidence release',
+    expertId,
     { actorUserId: null, keepSignedContracts: false, approvedSignedContractIds: [expertId] },
   ],
   [
-    'an invalid request',
+    'invalid approval input',
+    expertId,
     {
       actorUserId: null,
       keepSignedContracts: false,
       approvedSignedContractIds: ['private value'],
     },
   ],
-] as const)('refuses %s without using the database', async (_name, options) => {
-  const used = vi.fn();
-  const db = new Proxy({} as Db, {
-    get(_target, property) {
-      used(property);
-      throw new Error('The database was used');
-    },
-  });
-  await expect(eraseExpert(db, expertId, options)).rejects.toThrow(
-    new Error('Erasure is not available in this version'),
-  );
-  expect(used).not.toHaveBeenCalled();
-});
+  ['an invalid expert ID', 'private value', { actorUserId: null }],
+] as const)(
+  'refuses %s, and a repeat, before using the database, hooks or jobs',
+  async (_name, id, options) => {
+    const outbox = await import('./jobs/outbox.js');
+    const moduleHooks = await import('./module-hooks.js');
+    const enqueue = vi.spyOn(outbox, 'enqueueInTx').mockResolvedValue(expertId);
+    const validate = vi.spyOn(moduleHooks, 'validateModuleHooks');
+    const hook = {
+      name: 'test.refusal',
+      discoverUsers: vi.fn<() => Promise<Record<string, never>>>().mockResolvedValue({}),
+      beforeErase: vi.fn<() => Promise<void>>().mockResolvedValue(),
+      run: vi.fn<() => Promise<void>>().mockResolvedValue(),
+    };
+    moduleHooks.erasureHooks.push(hook);
+    const used = vi.fn();
+    const db = new Proxy({} as Db, {
+      get(_target, property) {
+        used(property);
+        throw new Error('The database was used');
+      },
+    });
+    try {
+      for (let call = 0; call < 2; call += 1) {
+        await expect(eraseExpert(db, id, options)).rejects.toThrow(
+          new Error('Erasure is not available in this version'),
+        );
+      }
+      expect(used).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(validate).not.toHaveBeenCalled();
+      for (const step of [hook.discoverUsers, hook.beforeErase, hook.run]) {
+        expect(step).not.toHaveBeenCalled();
+      }
+    } finally {
+      moduleHooks.erasureHooks.splice(moduleHooks.erasureHooks.indexOf(hook), 1);
+      validate.mockRestore();
+      enqueue.mockRestore();
+    }
+  },
+);
 
 it('rejects unsafe approval input before starting a transaction', async () => {
   const transaction = vi.fn();

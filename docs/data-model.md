@@ -1314,8 +1314,10 @@ tests, and the rules for module hooks. The app can't run them in this version. H
 rows are kept; personal data is removed. Application code will call
 `eraseExpert(db, expertId, options)` in `apps/api/src/core/erasure-hooks.ts` with the eraser
 connection. `createErasure` owns the READ COMMITTED transaction and calls
-the database primitive once inside it. The worker boundary test stops other app code from
-using either one. It doesn't stop manual SQL or code outside the API and worker. The
+the database primitive once inside it. The worker boundary test looks for either function's
+name in the API and worker `src` folders. It checks `.ts` files, except tests, `testing/`
+and `erasure-hooks.ts`. It can miss indirect names, other file types, code elsewhere and
+raw SQL, so it doesn't prove there's no way around the refusal. The
 database test seeds the database,
 erases an expert and then searches **every column of every table** for the expert's name,
 email and phone. It finds nothing in the seeded data. That includes `events` only because
@@ -1537,7 +1539,10 @@ WHERE id = $1::uuid AND storage_key = $2::text
 ```
 
 **Retention defaults** (to be confirmed with legal before launch; enforced by scheduled jobs
-the platform team owns). File actions use the object deletion procedure above:
+the platform team owns). **This version can't erase an expert or release signed evidence.**
+Don't schedule anything below that needs either one, and don't use the database function
+instead. Escalate those cases until full erasure is ready. Other file actions use the
+object deletion procedure above:
 
 | Data                                        | Keep                                                                | Then                                                                                           |
 | ------------------------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
@@ -1721,11 +1726,11 @@ Notes for whoever builds search and runs the database:
 | `23001`, `contracts_signed_file_available` or `expert_profiles_cv_file_available`                                                               | Use a file that is still available for signing or CV attachment.                                                                                                                                                                                                                                                         |
 | `23001`, `files_deleted_on_insert`, `files_deleted_immutable`, `files_purge_order` or `files_no_truncate`                                       | Insert with null deletion markers. Retire by updating the existing row, and acknowledge the purge once in a later update. Keep every tombstone.                                                                                                                                                                          |
 | `23001`, `files_signed_pdf_held`                                                                                                                | Keep the PDF. Every signed contract referencing it needs a saved release.                                                                                                                                                                                                                                                |
-| `23001`, `contracts_hold_release_immutable` or `contracts_no_truncate`                                                                          | Use the approved release workflow and retain signed records.                                                                                                                                                                                                                                                             |
+| `23001`, `contracts_hold_release_immutable` or `contracts_no_truncate`                                                                          | Keep the signed records. This version can't release a hold, so escalate.                                                                                                                                                                                                                                                 |
 | `23505`, `files_storage_key_unique`                                                                                                             | Allocate a fresh opaque key for a new file. Keep the old row and key reserved.                                                                                                                                                                                                                                           |
 | Other `23001`                                                                                                                                   | Respect the frozen-record protections, including `contracts_signed_frozen`, `contracts_signed_erasure_only` and `application_steps_identity_frozen`.                                                                                                                                                                     |
 | `25000`, `assessment_attempts_read_committed`, `users_erasure_read_committed` or `files_hold_read_committed`                                    | Correct the caller to use READ COMMITTED.                                                                                                                                                                                                                                                                                |
-| `55000`, `contracts_signed_erasure_only`                                                                                                        | The expert must be erased before the clear function can run. Use the erasure workflow to release a hold.                                                                                                                                                                                                                 |
+| `55000`, `contracts_signed_erasure_only`                                                                                                        | The expert must be erased before the clear function can run. This version can't release a hold. Escalate.                                                                                                                                                                                                                |
 | `40P01` or `40001`                                                                                                                              | Retry from the start of the transaction. Hand off external side effects after commit.                                                                                                                                                                                                                                    |
 
 ## Migrations
@@ -1742,13 +1747,14 @@ Notes for whoever builds search and runs the database:
   `integrity_rules_existing_rows`, lists row ids (never personal data) and rolls the file
   back. It blocks writes to the tables it adds triggers to while it checks, so run it
   off-peak on a large database. The attempt-limit check only reports attempts that no
-  version's limit could have allowed. Fix the rows by hand, then run it again. If it lists
-  erased experts, run `eraseExpertPersonalData` again **from the version that is still
-  deployed**, because the new version needs a function this migration creates.
+  version's limit could have allowed. If it lists erased experts, stop the upgrade and
+  escalate. This version has no supported way to erase them again, so don't run
+  `eraseExpertPersonalData`, which clears only the core data. Fix any other rows by hand,
+  then run it again.
 - `20261201022857_contract_pdf_holds` follows the five integrity and file-ownership
   migrations. Existing releases have no durable proof, so the new column starts null on
-  every contract. Reapply a verified historical approval through the erasure workflow
-  with its exact contract IDs if it needs to be recorded.
+  every contract. This version can't record a historical release. If one needs to be
+  recorded, keep its approval and exact contract IDs, stop the upgrade and escalate.
 - After `20261201045045_assessment_results`, apply `20261201060106_cv_attachments` and
   then `20261201060107_fake_operations`. Run them with existing writers paused and verify that the newly reserved
   `staging/` namespace is unused outside pending uploads before enabling its lifecycle. CV DDL
@@ -2014,11 +2020,12 @@ app update. If any step fails, keep the pause in place through recovery and depl
    evidence with legal before recording any release.
 
 6. Deploy the unit-aware ops and expert apps, API and workers together with their
-   intended roles and exact hold approval IDs. Once migration, grants, reconciliation
-   and app deployment are complete, resume readers, writers and consumers. Restart
-   signing, erasure and hold release jobs with the updated app. Resume file cleanup
-   using the [object deletion procedure](#object-deletion), including the wait for
-   upload expiry and in-flight uploads.
+   intended roles. Once migration, grants, reconciliation and app deployment are
+   complete, resume readers, writers and consumers. Restart signing jobs with the
+   updated app. Keep erasure and hold release jobs stopped, because this version can't
+   run either. Keep exact hold approval IDs, and escalate if any job is waiting. Resume
+   file cleanup using the [object deletion procedure](#object-deletion), including the
+   wait for upload expiry and in-flight uploads.
    If deployment cannot proceed, recover the checked pre-upgrade database with the
    matching app version and preserve external work for replay.
 

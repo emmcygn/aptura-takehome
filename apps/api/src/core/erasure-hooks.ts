@@ -18,8 +18,9 @@ const optionsSchema = z.union([
 ]);
 
 /**
- * Builds the erasure transaction from its module hooks. Only tests use it while
- * `eraseExpert` refuses. A test stops other app code from calling it.
+ * Builds the erasure transaction from its module hooks. Only tests should use
+ * it while `eraseExpert` refuses. The worker boundary test looks for its name
+ * in other API and worker code. It can miss indirect uses.
  */
 export function createErasure(hooks: readonly NamedErasureHook[]) {
   const earlyHook = validateErasureHooks(hooks);
