@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { DeleteObjectCommand, ListObjectsV2Command, S3Client } from '@aws-sdk/client-s3';
 import { afterAll, describe, expect, it } from 'vitest';
-import { UPLOAD_LIMITS, UploadRejectedError, type BlobStore } from './blob.js';
+import { BlobTooLargeError, UPLOAD_LIMITS, UploadRejectedError, type BlobStore } from './blob.js';
 import { MemoryBlobStore } from './adapters/memory-blob.js';
 import { S3BlobStore } from './adapters/s3-blob.js';
 import { AWS_TARGET, awsTestEnv, testEnv } from './test-env.js';
@@ -111,7 +111,44 @@ describe.each(harnesses)('BlobStore contract: %s', (_name, make) => {
 
   it('rejects get for a missing key', async () => {
     const { blob } = make();
-    await expect(blob.get(`${run}/missing.pdf`)).rejects.toThrow();
+    await expect(blob.get(`${run}/missing.pdf`, { maxBytes: 0 })).rejects.toMatchObject({
+      name: 'BlobNotFoundError',
+      message: 'Blob not found.',
+    });
+  });
+
+  it('allows exactly the requested read limit, including zero for an empty blob', async () => {
+    const { blob } = make();
+    const key = `${run}/limited.pdf`;
+    const body = new Uint8Array([1, 2, 3]);
+    await blob.put(key, body, PDF);
+    await blob.put(`${run}/empty.pdf`, new Uint8Array(), PDF);
+
+    await expect(blob.get(key, { maxBytes: 3 })).resolves.toEqual(body);
+    await expect(blob.get(`${run}/empty.pdf`, { maxBytes: 0 })).resolves.toEqual(new Uint8Array());
+    const overflow = blob.get(key, { maxBytes: 2 });
+    await expect(overflow).rejects.toBeInstanceOf(BlobTooLargeError);
+    await expect(overflow).rejects.toMatchObject({
+      name: 'BlobTooLargeError',
+      message: 'Blob exceeds the read limit.',
+    });
+  });
+
+  it.each([-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])(
+    'rejects invalid read limit %s before looking for the key',
+    async (maxBytes) => {
+      const { blob } = make();
+      await expect(blob.get(`${run}/missing.pdf`, { maxBytes })).rejects.toThrow(RangeError);
+    },
+  );
+
+  it('rejects a pre-aborted read without exposing the abort reason', async () => {
+    const { blob } = make();
+    const signal = AbortSignal.abort(new Error('private cancellation reason'));
+    await expect(blob.get(`${run}/missing.pdf`, { signal })).rejects.toMatchObject({
+      name: 'AbortError',
+      message: 'Blob read aborted.',
+    });
   });
 
   it('head reports size and type without the body, and undefined for a missing key', async () => {

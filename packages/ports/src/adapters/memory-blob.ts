@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import {
   assertUploadAllowed,
+  BlobNotFoundError,
+  BlobTooLargeError,
   DEFAULT_DOWNLOAD_TTL_SECONDS,
+  getBlobReadLimit,
   UploadRejectedError,
+  type BlobReadOptions,
   type BlobStore,
 } from '../blob.js';
 
@@ -39,10 +43,12 @@ export class MemoryBlobStore implements BlobStore {
     return Promise.resolve(`memory://blob/${key}?download=${randomUUID()}&ttl=${ttlSeconds}`);
   }
 
-  get(key: string): Promise<Uint8Array> {
+  async get(key: string, options?: BlobReadOptions): Promise<Uint8Array> {
+    const maxBytes = getBlobReadLimit(options);
     const found = this.objects.get(key);
-    if (found === undefined) return Promise.reject(new Error(`blob not found: ${key}`));
-    return Promise.resolve(found.body.slice());
+    if (found === undefined) throw new BlobNotFoundError();
+    if (found.body.byteLength > maxBytes) throw new BlobTooLargeError();
+    return new Uint8Array(found.body);
   }
 
   put(key: string, body: Uint8Array, contentType: string, signal?: AbortSignal): Promise<void> {

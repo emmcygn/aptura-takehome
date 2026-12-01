@@ -1,3 +1,9 @@
+export interface BlobReadOptions {
+  /** Inclusive limit on the actual bytes read. Must be a non-negative safe integer. */
+  maxBytes?: number;
+  signal?: AbortSignal;
+}
+
 export interface BlobStore {
   /**
    * Returns a presigned PUT. The URL signs `Content-Type` and `Content-Length`,
@@ -11,12 +17,50 @@ export interface BlobStore {
     maxBytes: number;
   }): Promise<{ url: string; headers: Record<string, string> }>;
   presignDownload(key: string, ttlSeconds?: number): Promise<string>;
-  get(key: string): Promise<Uint8Array>;
+  get(key: string, options?: BlobReadOptions): Promise<Uint8Array>;
   put(key: string, body: Uint8Array, contentType: string, signal?: AbortSignal): Promise<void>;
   /** Size and declared media type, without checking bytes. Undefined when missing. */
   head(key: string): Promise<{ sizeBytes: number; contentType: string } | undefined>;
   /** Deletes the current key. On versioned storage, retained versions require a separate purge. */
   delete(key: string): Promise<void>;
+}
+
+export class BlobTooLargeError extends Error {
+  constructor() {
+    super('Blob exceeds the read limit.');
+    this.name = 'BlobTooLargeError';
+  }
+}
+
+export class BlobNotFoundError extends Error {
+  constructor() {
+    super('Blob not found.');
+    this.name = 'BlobNotFoundError';
+  }
+}
+
+export class BlobReadAbortedError extends Error {
+  constructor() {
+    super('Blob read aborted.');
+    this.name = 'AbortError';
+  }
+}
+
+export class BlobReadError extends Error {
+  constructor() {
+    super('Blob read failed.');
+    this.name = 'BlobReadError';
+  }
+}
+
+/** Validates the byte limit and rejects cancellation before opening the blob. */
+export function getBlobReadLimit({ maxBytes, signal }: BlobReadOptions = {}): number {
+  if (signal?.aborted) throw new BlobReadAbortedError();
+  if (maxBytes === undefined) return Infinity;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new RangeError('Blob read limit must be a non-negative safe integer.');
+  }
+  return maxBytes;
 }
 
 const MB = 1024 * 1024;
