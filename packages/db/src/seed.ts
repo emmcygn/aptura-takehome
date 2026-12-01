@@ -1,5 +1,6 @@
 import { hash } from '@node-rs/argon2';
 import { eq, sql } from 'drizzle-orm';
+import { isReservedAccountEmail } from './account-email.js';
 import { assessmentResults } from './assessment-results.js';
 import type { Db, Tx } from './client.js';
 import type {
@@ -327,6 +328,9 @@ const isOnboardingKind = (kind: StepKind): boolean => kind === 'identity' || kin
  * Does nothing when the seed accounts already exist, so running it twice is safe.
  */
 export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
+  if ([...OPS, ...EXPERTS].some(({ email }) => isReservedAccountEmail(email))) {
+    throw new Error('Seed accounts cannot use a reserved email address.');
+  }
   const now = options.now ?? new Date();
   const passwordHash = await hash(options.password);
 

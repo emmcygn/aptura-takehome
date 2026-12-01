@@ -1,12 +1,17 @@
 import net, { type NetConnectOpts } from 'node:net';
+import { finished } from 'node:stream/promises';
 import { Duplex } from 'node:stream';
 import tls, { type TLSSocket } from 'node:tls';
-import { createDb, type Tx } from '@aptura/db';
+import { createDb, newId, type Tx } from '@aptura/db';
 import { loadEnv } from '@aptura/config';
+import { FakeESign, MemoryBlobStore } from '@aptura/ports';
 import { sql } from 'drizzle-orm';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { signUp } from './core/auth/service.js';
+import { PgFakeStateStore } from './core/fake-providers/store.js';
 import { claimDue } from './core/jobs/relay.js';
 import { createDeps, createRuntimeDb } from './deps.js';
+import { createTestApp } from './testing/app.js';
 import { socketWithWireDeadline } from '../../../packages/db/src/wire-deadline.js';
 
 const env = loadEnv({
@@ -38,8 +43,8 @@ class DatabaseSocket extends Duplex {
   bufferWrites = false;
   setNoDelay() {}
   setKeepAlive() {}
-  ref() {}
-  unref() {}
+  ref = vi.fn(() => this);
+  unref = vi.fn(() => this);
   override _read() {}
   override _write(bytes: Buffer, _encoding: BufferEncoding, done: () => void) {
     this.writes.push(Buffer.from(bytes));
@@ -94,6 +99,32 @@ afterEach(async () => {
   await Promise.all(dbs.splice(0).map((db) => db.$client.end()));
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+it('uploads a fake signature to the blob store supplied to the test app', async () => {
+  const db = createDb(env.DATABASE_URL);
+  dbs.push(db);
+  const blob = new MemoryBlobStore();
+  // Stub persistence so this exercises the real PDF upload without PostgreSQL.
+  vi.spyOn(PgFakeStateStore.prototype, 'get').mockResolvedValue({
+    contractId: newId(),
+    html: '<p>Test terms</p>',
+    signer: { name: 'Test Signer', email: 'signer@example.test' },
+    returnUrl: `${env.EXPERT_APP_URL}/onboarding`,
+    status: 'sent',
+  });
+  vi.spyOn(PgFakeStateStore.prototype, 'reserveArtifact').mockResolvedValue(true);
+  vi.spyOn(PgFakeStateStore.prototype, 'replace').mockResolvedValue(true);
+  const { app, deps } = createTestApp(db, { env, ports: { blob } });
+  try {
+    const { esign } = deps.ports;
+    if (!(esign instanceof FakeESign)) throw new Error('Expected the fake e-sign adapter');
+    const { signedPdfKey } = await esign.resolve('fake-env-test', 'signed');
+    if (signedPdfKey === undefined) throw new Error('Signature returned no PDF key');
+    expect(await blob.head(signedPdfKey)).toMatchObject({ contentType: 'application/pdf' });
+  } finally {
+    await app.close();
+  }
 });
 
 async function startConnection(index: number) {
@@ -630,5 +661,122 @@ it.each(['timeout', 'destroy'] as const)(
     expect(socket.listenerCount('end')).toBe(0);
     expect(socket.listenerCount('finish')).toBe(0);
     expect(socket.listenerCount('close')).toBe(0);
+  },
+);
+
+it('rejects a reserved address at the account service before doing work', async () => {
+  const deps = createDeps('api', env);
+  dbs.push(deps.db);
+  const deadline = AbortSignal.abort(new Error('sign-up reached account work'));
+  await expect(
+    signUp(
+      {
+        ...deps,
+        user: null,
+        requestId: 'test',
+        site: 'expert',
+        wrongSite: false,
+        deadline,
+        http: { ip: '127.0.0.1', token: null, userAgent: null, setToken: vi.fn() },
+      },
+      { email: '  Claim@Erased.Invalid  ', fullName: 'Test Person', password: 'test password' },
+    ),
+  ).rejects.toMatchObject({ name: 'ZodError', issues: [{ path: ['email'] }] });
+  expect(sockets).toHaveLength(0);
+});
+
+it('lets COPY FROM complete without leaving an idle deadline on the real driver', async () => {
+  const db = createDb(env.DATABASE_URL, { max: 1, wireTimeoutMs: 1_000 });
+  dbs.push(db);
+  const copy = db.$client.unsafe('copy example from stdin').writable();
+  const socket = await startConnection(0);
+  socket.reply(frame('G', Buffer.from([0, 0, 1, 0, 0])));
+  const stream = await copy;
+  const done = finished(stream);
+  stream.end('copy payload\n');
+  await tick();
+  const written = Buffer.concat(socket.writes.slice(2));
+  expect(written.includes(frame('d', 'copy payload\n'))).toBe(true);
+  expect(written.includes(frame('c', ''))).toBe(true);
+  socket.complete('COPY 1');
+  await done;
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(socket.destroyed).toBe(false);
+
+  const next = db.$client.unsafe('select 1').execute();
+  await tick();
+  socket.complete('SELECT 0');
+  await expect(next).resolves.toEqual([]);
+});
+
+it.each([true, false])(
+  'matches driver socket liveness during retirement (unref_sockets=%s)',
+  async (unref) => {
+    const timeout = vi.spyOn(globalThis, 'setTimeout');
+    const url = new URL(env.DATABASE_URL);
+    url.searchParams.set('max_lifetime', '1');
+    url.searchParams.set('fetch_types', 'false');
+    const db = createRuntimeDb(url.href, 1);
+    db.$client.options.unref_sockets = unref;
+    dbs.push(db);
+    const query = db.$client.unsafe('select 1').execute();
+    const socket = await startConnection(0);
+    socket.closeOnFinish = false;
+    socket.complete('SELECT 0');
+    await query;
+    expect(socket.unref.mock.calls.length > 0).toBe(unref);
+
+    timeout.mockClear();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(socket.writes.at(-1)).toEqual(frame('X', ''));
+    const close = timeout.mock.results.find((_, i) => timeout.mock.calls[i]?.[1] === 1_000);
+    expect(close?.value.hasRef()).toBe(!unref);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(socket.destroyed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(socket.destroyed).toBe(true);
+  },
+);
+
+it('updates the close timer when a closing socket is unreferenced or referenced again', async () => {
+  const { socket, watched } = await watchTestSocket();
+  socket.closeOnFinish = false;
+  const timeout = vi.spyOn(globalThis, 'setTimeout');
+  watched.end();
+  const timer = timeout.mock.results.at(-1)?.value;
+  expect(timer?.hasRef()).toBe(true);
+  if (!('unref' in watched) || typeof watched.unref !== 'function')
+    throw new Error('Missing unref');
+  watched.unref();
+  expect(timer?.hasRef()).toBe(false);
+  if (!('ref' in watched) || typeof watched.ref !== 'function') throw new Error('Missing ref');
+  watched.ref();
+  expect(timer?.hasRef()).toBe(true);
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(socket.destroyed).toBe(true);
+});
+
+it.each(['c', 'f'])(
+  'ignores split COPY continuation frames after the query starts (%s)',
+  async (end) => {
+    const { socket, watched } = await watchTestSocket();
+    socket.start();
+    watched.write(frame('Q', 'copy example from stdin\0'));
+    await vi.advanceTimersByTimeAsync(6_999);
+    const data = frame('d', 'some bytes');
+    watched.write(data.subarray(0, 1));
+    watched.write(data.subarray(1));
+    watched.write(frame(end, end === 'f' ? 'copy failed\0' : ''));
+    if (end === 'f') socket.reply(frame('E', 'SERROR\0C57014\0Mtest\0\0'), frame('Z', 'I'));
+    else socket.complete('COPY 1');
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(socket.destroyed).toBe(false);
+
+    watched.write(frame('Q', 'copy example from stdin\0'));
+    await vi.advanceTimersByTimeAsync(6_999);
+    watched.write(frame('d', 'more bytes'));
+    expect(socket.destroyed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(socket.destroyed).toBe(true);
   },
 );

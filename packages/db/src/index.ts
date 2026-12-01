@@ -1,3 +1,4 @@
+export { isReservedAccountEmail } from './account-email.js';
 export * from './schema/index.js';
 export { createDb, type CreateDbOptions, type Db, type Tx } from './client.js';
 export { newId } from './ids.js';

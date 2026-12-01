@@ -253,8 +253,9 @@ async function lockFileUsers(tx: Tx, actor: User, owner: User): Promise<void> {
   const expertIds = [
     ...new Set(participants.filter(({ role }) => role === 'expert').map(({ id }) => id)),
   ];
-  const staffIds = participants.filter(({ role }) => role === 'ops').map(({ id }) => id);
-  await lockExpertsForPersonalData(tx, expertIds, staffIds);
+  const staffOwner = owner.role === 'ops' ? [owner.id] : [];
+  const staffActor = actor.role === 'ops' ? [actor.id] : [];
+  await lockExpertsForPersonalData(tx, expertIds, staffOwner, staffActor);
   const [current] = await tx
     .select({ role: users.role, status: users.status })
     .from(users)

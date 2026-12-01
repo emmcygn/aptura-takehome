@@ -1,4 +1,5 @@
 import { and, eq, inArray, isNotNull, isNull, notExists, or, sql } from 'drizzle-orm';
+import { ERASED_EMAIL_DOMAIN } from './account-email.js';
 import { appendEventRow } from './append-event.js';
 import { eraseFakeProviderStates } from './erasure-fake-providers.js';
 import type { Tx } from './client.js';
@@ -123,7 +124,7 @@ export async function eraseCoreExpertPersonalData(
     .set({
       // No "+": normalize_email drops a +tag, which would give every erased
       // user the same email_normalized and flag them as duplicates of each other.
-      email: `erased-${expertId}@erased.invalid`,
+      email: `erased-${expertId}${ERASED_EMAIL_DOMAIN}`,
       fullName: 'Erased user',
       passwordHash: '!erased',
       status: 'deactivated',

@@ -2,6 +2,14 @@ import { readFileSync } from 'node:fs';
 import { App } from 'aws-cdk-lib';
 import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { createDeps } from '../../apps/api/src/deps.js';
+import { loadEnv } from '../../packages/config/src/index.js';
+import {
+  registerAdapter,
+  FakeIdentity,
+  FakeESign,
+  FakeLlm,
+} from '../../packages/ports/src/index.js';
 import { createInfra, type InfraStacks } from '../lib/infra.js';
 import { loadConfig, PLACEHOLDER_CERT_ARN, type InfraConfig } from '../lib/config.js';
 
@@ -42,6 +50,58 @@ const prodContext = {
   cloudfrontCertificateArn: REAL_CERT,
   opsAllowedCidrs: ['198.51.100.0/24'],
 };
+
+const hostedProviders = [
+  ['llmProvider', 'LLM_PROVIDER', 'anthropic'],
+  ['embeddingProvider', 'EMBEDDING_PROVIDER', 'fake'],
+  ['identityProvider', 'IDENTITY_PROVIDER', 'infra-test'],
+  ['esignProvider', 'ESIGN_PROVIDER', 'infra-test'],
+  ['transcriptionProvider', 'TRANSCRIPTION_PROVIDER', 'fake'],
+] as const;
+
+registerAdapter('llm', 'anthropic', () => new FakeLlm());
+registerAdapter(
+  'identity',
+  'infra-test',
+  ({ env, fakeState }) => new FakeIdentity({ expertAppUrl: env.EXPERT_APP_URL, store: fakeState }),
+);
+registerAdapter(
+  'esign',
+  'infra-test',
+  ({ env, fakeState, blob }) =>
+    new FakeESign({ expertAppUrl: env.EXPERT_APP_URL, blob, store: fakeState }),
+);
+
+describe.each([undefined, '', '  '] as const)('provider context %j', (missing) => {
+  it.each(hostedProviders)('fails startup for %s in both containers', (key, setting) => {
+    const providers = Object.fromEntries(hostedProviders.map(([key, , value]) => [key, value]));
+    const { services } = synth({ ...prodContext, ...providers, [key]: missing });
+    const containers = Object.values(services.findResources('AWS::ECS::TaskDefinition')).flatMap(
+      (resource) => asJson(resource['Properties'])['ContainerDefinitions'] as Json[],
+    );
+    for (const name of ['api', 'worker'] as const) {
+      const container = containers.find((item) => item['Name'] === name);
+      expect(container).toBeDefined();
+      const environment = Object.fromEntries(
+        (container?.['Environment'] as Json[]).map((entry) => [entry['Name'], entry['Value']]),
+      );
+      expect(environment['NODE_ENV']).toBe('production');
+      // Supply stand-ins for CloudFormation tokens and injected secrets.
+      const env = loadEnv({
+        ...environment,
+        S3_BUCKET: 'infra-test-bucket',
+        SQS_QUEUE_URL: 'https://sqs.us-east-1.amazonaws.com/000000000000/infra-test',
+        DATABASE_URL: 'postgres://test:test@database.test/test',
+        SMTP_URL: 'smtp://smtp.test:25',
+        SESSION_SECRET: 'infra test secret at least 32 characters',
+        SEED_PASSWORD: 'infra test password',
+        ANTHROPIC_API_KEY: 'infra-test-key',
+      });
+      expect(() => createDeps(name, env)).toThrow(`${setting} must select a registered adapter.`);
+      expect(environment[setting]).toBe('unconfigured');
+    }
+  });
+});
 
 type Json = Record<string, unknown>;
 const asJson = (value: unknown): Json => value as Json;
