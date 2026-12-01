@@ -71,9 +71,10 @@ export function buildJobHandlers(
           log.info({ durationMs: durationMs() }, 'job done');
         } catch (error) {
           log.error({ err: error, durationMs: durationMs() }, 'job failed');
-          // The queue logs the message of what it catches, and the original
-          // message may quote data. Throwing is what makes it deliver again.
-          throw new Error(`job failed: ${errorLabel(error)}`);
+          // Throwing makes the queue deliver the job again. The queue logs the
+          // message of what it catches (never the cause), and the original
+          // message may quote data.
+          throw new Error(`job failed: ${errorLabel(error)}`, { cause: error });
         }
       });
   }

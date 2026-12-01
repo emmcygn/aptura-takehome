@@ -70,6 +70,17 @@ export function buildServer(deps: AppDeps): FastifyInstance {
     }
   });
 
+  // Closing the server only ends connections that are idle at that moment. One
+  // that is still answering would stay open for the whole keep-alive time and
+  // hold up the shutdown, so its response ends it.
+  let closing = false;
+  app.addHook('preClose', async () => {
+    closing = true;
+  });
+  app.addHook('onSend', async (_req, reply) => {
+    if (closing) void reply.header('connection', 'close');
+  });
+
   // After the body is read, which is when Node starts a new async context.
   app.addHook('preHandler', (req, _reply, done) => {
     runWithRequestId(req.id, done);

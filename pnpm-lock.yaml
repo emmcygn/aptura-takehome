@@ -98,6 +98,12 @@ importers:
         specifier: workspace:*
         version: link:../../packages/ports
     devDependencies:
+      '@aws-sdk/client-sqs':
+        specifier: 3.1181.0
+        version: 3.1181.0
+      drizzle-orm:
+        specifier: ^0.45.4
+        version: 0.45.4(postgres@4.2.0)
       esbuild:
         specifier: 0.28.2
         version: 0.28.2
