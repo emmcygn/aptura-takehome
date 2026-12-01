@@ -43,6 +43,8 @@ export interface ErasureCoordination {
     share?: readonly string[];
     keyShare?: readonly string[];
   }>;
+  /** First erasure only, after user locks and validation and before core touches other rows. */
+  beforeErase?(tx: Tx, actorUserId: string | null): Promise<void>;
   /** Inside the erasure transaction, after core data changes and before the audit event. */
   eraseModuleData?(tx: Tx): Promise<void>;
 }
@@ -72,8 +74,7 @@ export interface EraseExpertResult {
  * stays. Nothing in the database keeps personal data out of payloads; the
  * API's `recordEvent` does. One `user.erased` event is added.
  *
- * Feature teams: if your tables hold personal data, erase it in the same
- * transaction, right after calling this.
+ * Feature teams scrub their data through eraseModuleData in the same transaction.
  */
 export async function eraseExpertPersonalData(
   tx: Tx,
@@ -153,6 +154,8 @@ export async function eraseCoreExpertPersonalData(
   if (settings?.isolation !== 'read committed' && settings?.isolation !== 'read uncommitted') {
     throw new Error('Erasure must run at READ COMMITTED to see rows committed while it waited');
   }
+
+  if (expert.anonymizedAt === null) await coordination?.beforeErase?.(tx, options.actorUserId);
 
   await tx
     .update(users)

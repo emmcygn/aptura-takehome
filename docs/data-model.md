@@ -1187,7 +1187,24 @@ checks every function in `public`; add
    `expert_step_results` → `identity_verifications` → `integrity_signals` →
    `project_assignments` → `sessions` → `fake_operations` → `fake_provider_states` →
    `fake_pdf_artifacts` → `events` → `notifications`. Erasure locks shared integrity signals
-   by ID and records the event after the CV, fake-provider retirement and module erasure writes.
+   by ID and records `user.erased` after the CV, fake-provider retirement and module scrub writes.
+
+   During erasure, the advice to take shared parent locks before writing children
+   applies to `beforeErase`. Before its first write, plan and lock every non-null
+   FK parent of any row updated more than once in the transaction, including by core
+   or `run`, even when the key stays the same. PostgreSQL can recheck unchanged FKs
+   on a later update. Put parent users in `discoverUsers` and take at least `FOR KEY SHARE` at each
+   parent's place in the order, using the mode needed by the whole transaction.
+   Lock the expert's profile `FOR NO KEY UPDATE` before applications. Lock repeated
+   rows by ID and leave integrity signals to core. Core scrubs the expert's rows
+   under its exclusive user lock. A file-only lock holder must finish without
+   going back for projects or other earlier rows.
+
+   By the time `run` executes, core holds the integrity-signal locks. No module's
+   `run` may acquire locks on shared rows earlier in the order, including locks
+   taken by FKs or triggers. This includes unchanged FKs rechecked when a row is
+   updated again, even on repeat erasure. Do that work in `beforeErase` or in a
+   separate transaction, such as a queued job.
 
 Grant and limited Start serialize on the expert's `FOR NO KEY UPDATE` lock.
 Grant takes `FOR SHARE` on the active ops actor in ascending user-ID order so the
@@ -1301,6 +1318,10 @@ A `Tx` whose callback has already returned cannot be detected. The transaction m
 COMMITTED: with an older snapshot, erasure would miss rows committed while it waited for the
 lock, so it throws. The function performs these steps in one transaction.
 
+0. Discover and lock all planned users, then check the expert, actor and isolation
+   level. If the locked expert has no anonymization timestamp, run the registered
+   `beforeErase` step before the first core write or non-user lock. The step receives
+   the normal erasure input and the verified `actorUserId` (null for the system).
 1. `users`: `email` → `erased-<id>@erased.invalid`, `full_name` → `Erased user`,
    `password_hash` → an unusable value, `status` → `deactivated`, `anonymized_at` → now (a
    second run keeps the first date). (No `+` in the address: `normalize_email` drops a `+tag`, which would give every erased
@@ -1332,7 +1353,8 @@ lock, so it throws. The function performs these steps in one transaction.
 11. `sessions` deletes the expert's sessions.
 12. `fake_provider_states` deletes provider data and fences unfiled PDF reservations. Its
     operation records remain opaque, and filed PDFs follow the hold and tombstone rules.
-13. Registered module hooks scrub module rows with the supplied transaction.
+13. Registered `run` hooks scrub module rows and queue cleanup with the supplied
+    transaction. They run for every erasure, including signed-contract releases.
 14. `events` appends one `user.erased` event on the first erasure. Retries and later hold
     releases keep the original event.
 15. `notifications` deletes the expert's notifications. The erasure entry point flushes
@@ -1340,13 +1362,27 @@ lock, so it throws. The function performs these steps in one transaction.
 
 Declare extra user locks with the hook's read-only `discoverUsers` callback. Declare the
 strongest required mode for each user, including users reached by a guard or foreign key.
-The core merges those requirements with the expert and actor and locks them in UUID order.
-The hook rechecks mutable relationships with its parent rows locked before changing module
-data. Outside work runs in the job handler. Queue stable, lowercase UUIDs through
-`enqueueCleanup`; the handler rereads committed state and rechecks deletion eligibility.
-An exception aborts core changes, module changes, the event and outbox inserts. The
-entry point retries only deadlocks and serialization failures that rolled back, with the
-same approved signed-contract IDs. Hooks must be safe to repeat for later hold releases.
+The callback receives no `actorUserId`. Core includes the actor with `FOR KEY SHARE`,
+merges the expert and declared user locks, and takes them in UUID order. Include every
+user named by `beforeErase` events in that initial plan. Neither step may use helpers
+that lock a late user or strengthen an existing user lock. Recheck the discovered
+links after taking all planned locks and before writing. If a link changed, abort.
+A normal error is not retried automatically. The hook owner must arrange to retry the
+entire erasure in a fresh transaction with rediscovery.
+Strand 1 (applications and staffing) owns `beforeErase` for state transitions that
+must precede anonymization and record events on the expert's timeline. Registration
+allows one owner because separate hooks can each obey the row order and still reverse
+it across hooks. Repeat erasures skip the step, including for experts erased before
+the hook was added. Before release, check already-erased experts for active staffing
+or open applications. Use `run` for repeat-safe scrubbing and cleanup, subject to the
+shared-row lock restriction above. The event writer continues to refuse ordinary
+events naming an erased expert. Event payloads contain only IDs and fixed values.
+Keep outside work in queued handlers. Queue stable, lowercase UUIDs through
+`enqueueCleanup`. The handler rereads committed state and rechecks whether the expert
+has been erased and whether deletion is eligible.
+An exception aborts core changes, both module steps, events and outbox inserts. The
+entry point retries only deadlocks and serialization failures that rolled back. Each
+retry uses a fresh transaction and the same approved signed-contract IDs.
 
 Recordings and other large objects are covered by the file retirement step. Fake provider
 state is deleted in the same transaction, and unfiled PDFs retain key-only cleanup records.
