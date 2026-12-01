@@ -22,9 +22,10 @@ import {
   withTestReplica,
 } from '../../testing/app.js';
 import { useTestDatabase } from '../../testing/database.js';
-import { lockRace, userForUpdate } from '../../testing/lock-race.js';
+import { latch, lockRace, userForUpdate } from '../../testing/lock-race.js';
 import type { Site } from '../http/site.js';
 import { consumeRateLimit } from '../rate-limit.js';
+import { verifyPassword } from './passwords.js';
 
 vi.mock('@node-rs/argon2', async (importOriginal) => {
   const actual = await importOriginal<typeof Argon2>();
@@ -286,6 +287,31 @@ describe('sign-in and sign-out', () => {
     expect(known).toEqual([{ cost: 'argon2id$v=19$m=19456,t=2,p=1', password: 'wrong password' }]);
     expect(await verified('nobody@example.test')).toEqual(known);
     expect(await verified(erased.email)).toEqual(known);
+  });
+
+  it.each([
+    ['an unknown email', undefined],
+    ['an erased account', '!erased'],
+  ])('waits for the password work to finish for %s', async (_, storedHash) => {
+    const started = latch();
+    const release = latch();
+    vi.mocked(verify).mockImplementationOnce(async () => {
+      started.resolve();
+      await release.promise;
+      return true;
+    });
+    let finished = false;
+    const result = verifyPassword(storedHash, 'wrong password').finally(() => {
+      finished = true;
+    });
+
+    await started.promise;
+    // Lets every queued promise step run, so an unawaited check would show up here.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(finished).toBe(false);
+
+    release.resolve();
+    expect(await result).toBe(false);
   });
 
   it('ends at once when the account is no longer active', async () => {
