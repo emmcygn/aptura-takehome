@@ -51,6 +51,12 @@ export const assessmentAttempts = pgTable(
     dueAt: timestamptz('due_at'),
     submittedAt: timestamptz('submitted_at'),
     gradedAt: timestamptz('graded_at'),
+    awaiting: text('awaiting', { enum: ['expert', 'system', 'ops'] }),
+    endReason: text('end_reason', {
+      enum: ['handed_in', 'time_limit', 'access_ended', 'ops_ended', 'consent_withdrawn', 'erased'],
+    }),
+    endedAt: timestamptz('ended_at'),
+    failureCode: text('failure_code', { enum: ['marking_failed', 'recording_failed'] }),
     /** Machine grade. */
     autoScore: score('auto_score'),
     /** Grade after ops review; equals `auto_score` when nobody overrides it. */
@@ -99,6 +105,27 @@ export const assessmentAttempts = pgTable(
     check(
       'assessment_attempts_graded_check',
       sql`status <> 'graded' OR (final_score IS NOT NULL AND passed IS NOT NULL AND graded_at IS NOT NULL)`,
+    ),
+    check(
+      'assessment_attempts_progress_check',
+      sql`CASE
+        WHEN status = 'in_progress' THEN
+          awaiting IS NOT NULL AND awaiting IN ('expert', 'system') AND end_reason IS NULL
+          AND ended_at IS NULL AND failure_code IS NULL
+        WHEN status = 'submitted' THEN
+          awaiting IS NOT NULL AND awaiting IN ('system', 'ops') AND end_reason IS NOT NULL
+          AND end_reason IN ('handed_in', 'time_limit') AND ended_at IS NOT NULL
+          AND (failure_code IS NULL OR (awaiting = 'ops' AND failure_code IN ('marking_failed', 'recording_failed')))
+        WHEN status = 'graded' OR (status = 'expired' AND passed IS NOT NULL AND graded_at IS NOT NULL) THEN
+          awaiting IS NULL AND end_reason IS NOT NULL AND end_reason IN ('handed_in', 'time_limit')
+          AND ended_at IS NOT NULL AND failure_code IS NULL
+        WHEN status = 'expired' THEN
+          awaiting IS NULL AND end_reason IS NOT NULL
+          AND end_reason IN ('time_limit', 'access_ended', 'ops_ended', 'consent_withdrawn', 'erased')
+          AND ended_at IS NOT NULL AND failure_code IS NULL
+        ELSE awaiting IS NULL AND ended_at IS NOT NULL AND failure_code IS NULL
+          AND (end_reason IS NULL OR end_reason IN ('handed_in', 'time_limit', 'access_ended', 'ops_ended', 'consent_withdrawn', 'erased'))
+      END`,
     ),
     index('assessment_attempts_version_idx').on(t.assessmentVersionId, t.assessmentId),
     check(

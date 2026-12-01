@@ -367,13 +367,38 @@ makes one-click re-apply work: a new application copies passed, unexpired result
 | `decided_at`            | timestamptz  |                                                                             |
 | `expires_at`            | timestamptz  | Null = never. CK after `decided_at`.                                        |
 | `source_application_id` | uuid         | FK `applications` **SET NULL**. Where the result was earned. Partial index. |
+| `source_attempt_id`     | uuid         | FK to the exact attempt for a live assessment decision.                     |
+| `source_baseline_id`    | uuid         | FK to the retained origin for an imported assessment decision.              |
 
-- UQ `(expert_id, kind, assessment_id) NULLS NOT DISTINCT`: exactly one current result per
-  expert per step key. The key is the kind for `cv`/`details`/`identity`/`contract`, and
-  kind + assessment for assessments. Writers upsert. History of earlier results is in
-  `assessment_attempts` and `events`.
-- Partial index `(assessment_id, score DESC) WHERE status = 'passed'` answers "experts who
-  scored at least X on assessment Y" for pool search.
+- UQ `(expert_id, kind, assessment_id) NULLS NOT DISTINCT` identifies the saved projection
+  per expert and step key. Assessment results require exactly one source. Only the
+  reconciliation writer updates live projections. The reset seed records the source of
+  each fixture. Earlier sources stay in `assessment_attempts` and
+  `assessment_result_baselines`. The migration imports the original IDs, application
+  links and timestamps of legacy test projections as explicit baselines.
+- Reconciliation selects the highest attempt number among decided, non-voided attempts for
+  the same expert, assessment and kind. A decision at or after the baseline's decision
+  time supersedes the baseline. If voiding exposes an earlier decision or baseline,
+  reconcile projects it. With neither source, reconcile deletes the projection. It can
+  remove the projection independently of the source or a closed application step.
+- `currentAssessmentResultsSql` is a single composable SELECT. It validates the
+  projection against its exact source, excludes anonymized experts, and returns decisions
+  at or before `asOf` whose expiry is null or strictly beyond `asOf`. This applies to
+  both outcomes and keeps null scores. The read can join rank and staffing facts in the
+  same statement snapshot. On the first page use `statement_timestamp()`; subsequent
+  pages use the saved `asOf`. `rankedAssessmentResultsSql` selects the newest valid row
+  across kinds per expert and assessment, preferring `project_test` on a tie and then
+  the greatest result ID.
+- `getPassState` looks up the exact source even after the projection moves, so Start and
+  open application steps can distinguish an expired pass from a missing result. A void
+  or corrected fail is never a current pass. Use `result_attempt_id` or
+  `result_baseline_id` on an application step to keep its exact source. Closed steps
+  retain the decision they used. The legacy schema did not identify the exact source of
+  closed steps, so their source columns remain empty on upgrade.
+- `assessment_result_baselines` retains outcome and provenance only, under the same
+  erasure policy as assessment scores. Its rows are append-only, and writes for erased
+  experts are refused. Its `source_application_id` records the historical ID even if the
+  application link is later removed from the projection.
 
 ### `assessments` and `assessment_versions`
 
@@ -438,16 +463,17 @@ One sitting of one assessment version by one expert.
 | `grading`                                           | jsonb             | Per-question grading detail and model feedback.                                                                                                                                                                                                       |
 | `reviewed_by`, `reviewed_at`                        | uuid, timestamptz | FK `users` **RESTRICT**. Partial index.                                                                                                                                                                                                               |
 
-- **The attempt limit is enforced by the database** (`enforce_attempt_rules()`). It runs on
-  every write that makes an attempt count: an insert that is not `voided`, an update that
-  un-voids, and an update that moves a counted attempt to another expert, assessment or
-  version. It takes the [shared per-expert lock](#lock-order), counts that expert's other
-  attempts on the assessment that are not `voided` (never the row being changed), and
-  rejects the write with SQLSTATE `23514`, constraint `assessment_attempts_max_attempts`,
-  when the count has reached the version's `max_attempts`. The lock is a row lock, not an
-  advisory lock, so a bulk import cannot exhaust the server's lock table. The limit spans
-  versions on purpose: a new version of a quiz does not hand out fresh tries. `voided` is
-  how ops gives a try back.
+- **The attempt limit is enforced by the database** (`enforce_attempt_rules()`). The
+  insert and quota-changing update triggers preserve their published-version check, expert
+  row lock, and exclusion of the row being updated. The update trigger runs before the
+  immutability guard. For finite limits the shared function
+  `assessment_attempts_remaining(expert_id, assessment_version_id)` returns
+  `max(0, greatest(max_attempts + grant_count, highest_quota_floor) - nonvoided_attempts)`.
+  The overload with an excluded row implements the same count and supplies the totals for
+  the grant floor. A bucket spans both step kinds and all versions. With no grants the floor
+  is ignored. Null means unlimited. A missing or uncommitted version and a draft fail with
+  `assessment_attempts_published_version`. A full quota fails with
+  `assessment_attempts_max_attempts` (`23514`).
 - **These writes need READ COMMITTED** (the default). At REPEATABLE READ or SERIALIZABLE the
   count would use a snapshot older than the lock, so a write the limit applies to fails with
   SQLSTATE `25000`, constraint `assessment_attempts_read_committed`. Retrying at the same
@@ -466,6 +492,31 @@ One sitting of one assessment version by one expert.
 - **JSONB `responses` / `grading`**: shaped by the version's `content` (see above), written
   once, read whole. Recordings are `files` rows; the assessments team links them from its own
   table.
+
+The attempt row stores `awaiting`, `end_reason`, `ended_at` and `failure_code`.
+A decision is a `graded` or `expired` row with both `passed` and `graded_at`. Only
+`graded` requires a score. A correction retains the first decision time. Pass validity
+uses the pinned version and counts UTC days from that instant. An undecided
+`expired` row consumes a try. `voided` is terminal and returns the try while retaining
+the record. New writers supply progress explicitly. The migration initializes historical
+progress from the saved state, submission and decision times, with one normalization instant
+where neither an end nor a decision time survived. Use the stored end time and the pinned cooldown
+for retakes. Use the maximum historical attempt number, including voids, for numbering.
+The cutoff is the saved due time plus 5,000 milliseconds, inclusive at equality.
+
+### `assessment_attempt_grants`
+
+One audit record per extra attempt, scoped to an expert and assessment. The grant stores
+an active ops actor, a request UUID, the SHA-256 digest of the canonical request, a private
+10–1,000 character reason, and a fixed `quota_floor`. Under the expert lock, grant only
+against a finite, exhausted latest published version with no open or waiting attempt.
+The caller validates the target and checks for a current pass or pending projection.
+The ledger enforces a cap of three grants per expert and assessment. Each grant sets
+`quota_floor = nonvoided_attempts + 1` and preserves that floor through later version
+changes and voids. Grants leave cooldown in force. Erasure clears the private reason and
+hash and retains the quota record. Grant replay checks the authorized actor and original
+request before re-evaluating target access. The audit event payload contains only
+`assessmentId`.
 
 ### `offers`
 
@@ -937,10 +988,16 @@ checks every function in `public`; add
    `users` → `projects` → `jobs` → `assessments` → `assessment_versions` →
    `contract_templates` → `contract_template_versions` → `job_steps` →
    `expert_profiles` → `applications` → `application_steps` → `offers` →
-   `contracts` → `files` → `notes` → `assessment_attempts` → `expert_step_results` →
+   `contracts` → `files` → `notes` → `assessment_attempts` → `assessment_attempt_grants` → `assessment_result_baselines` → `expert_step_results` →
    `identity_verifications` → `events` → `integrity_signals` → `project_assignments` →
    `sessions` → `fake_provider_states` → `fake_pdf_artifacts` → `notifications`. Erasure already locks any shared integrity
    signal rows by ID and inserts its new event after the other writes.
+
+Grant and void writes serialize on the expert's `FOR NO KEY UPDATE` lock. Grant takes
+`FOR SHARE` on the active ops actor in the same ascending user-ID order so the role/status
+check survives the write. A transaction assigning an attempt as a step's source locks
+the existing step first under this order. When creating a new step and its attempt,
+insert the step, insert the attempt, and then set the step's source.
 
 3. Insert new parents before their children, for example a new event before its
    notification. When a new parent needs another existing row, prelock that existing
@@ -1052,7 +1109,7 @@ lock, so it throws. The function performs these steps in one transaction.
    tombstone candidates once this transaction succeeds, including earlier pending keys
    that still qualify. Follow the [object deletion procedure](#object-deletion).
 6. `notes` blanks `body` and sets `deleted_at`.
-7. `assessment_attempts` clears `responses` and `grading`. Scores stay.
+7. `assessment_attempts` clears `responses` and `grading`. `assessment_attempt_grants` clears the private `reason` and `input_hash`. Scores, result origins and quota records stay.
 8. `identity_verifications` clears document type, country, failure reason and result
    summary. It returns vendor references for the deletion request.
 9. `integrity_signals` clears evidence and resolution notes when either expert matches.
@@ -1693,7 +1750,11 @@ REVOKE ALL ON SCHEMA drizzle FROM PUBLIC, aptura_app, aptura_eraser, aptura_read
 GRANT USAGE ON SCHEMA public TO aptura_app, aptura_eraser, aptura_readonly;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO aptura_app, aptura_eraser;
 REVOKE UPDATE, DELETE, TRUNCATE ON events FROM aptura_app, aptura_eraser;
-REVOKE TRUNCATE ON files, contracts FROM aptura_app, aptura_eraser;
+REVOKE TRUNCATE ON files, contracts, assessment_attempts FROM aptura_app, aptura_eraser;
+REVOKE DELETE ON assessment_attempts FROM aptura_app, aptura_eraser;
+REVOKE UPDATE, DELETE, TRUNCATE ON assessment_result_baselines FROM aptura_app, aptura_eraser;
+REVOKE UPDATE, DELETE, TRUNCATE ON assessment_attempt_grants FROM aptura_app, aptura_eraser;
+GRANT UPDATE (reason, input_hash) ON assessment_attempt_grants TO aptura_eraser;
 -- The app may change accounts but not mark one as erased. It needs UPDATE on at
 -- least one column of users: the guard triggers lock rows there as the caller.
 REVOKE UPDATE ON users FROM aptura_app;
@@ -1907,3 +1968,14 @@ is usable while its 60-second signature remains valid and the object is availabl
 The generic ops file route uses `document_review` for opening a file as a document.
 The expert's own-file route uses `self_service`. The reader normalizes historical kind-based
 payloads using the recorded actor role.
+
+### Assessment results migration
+
+Run `assessment_results` after the reviewed `platform_tables` migration. If the platform
+snapshot changes, regenerate the new migration and place its marked hand-written block
+before the generated source and progress checks. Reapply roles before restarting writers.
+The legacy assessment stub wrote instant step completions through a different path.
+Connect the saved-attempt reconcile job before enabling new live assessment writes.
+The integration must seed explicit result sources, bind the new read seams, and connect
+Start and grants to the shared quota queries. The Stage B project requirements and
+consent tables own the requirements join and the exact saved consent foreign key.

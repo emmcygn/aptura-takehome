@@ -202,49 +202,39 @@ describe('the limit covers updates, not only inserts', () => {
     expect(rejection).toEqual(OVER_LIMIT);
   });
 
-  it('does not count the row being changed, and leaves ordinary updates alone', async () => {
+  it('excludes the row being changed before rejecting an immutable version change', async () => {
     const { bucket, opsId } = await setUp(1);
     const sameLimit = await addVersion(bucket, opsId, 2, 1);
     const id = await addAttempt(bucket, 1, 'expired');
     const where = eq(assessmentAttempts.id, id);
 
-    // Moves within the bucket, changes status between counted states, gives
-    // the try back and takes it again. None of these adds an attempt.
-    await observer.update(assessmentAttempts).set({ assessmentVersionId: sameLimit }).where(where);
-    await observer
-      .update(assessmentAttempts)
-      .set({ status: 'submitted', submittedAt: new Date() })
-      .where(where);
-    await observer.update(assessmentAttempts).set({ status: 'voided' }).where(where);
-    await observer.update(assessmentAttempts).set({ status: 'expired' }).where(where);
-
+    expect(
+      await rejectionOf(
+        observer.update(assessmentAttempts).set({ assessmentVersionId: sameLimit }).where(where),
+      ),
+    ).toEqual({
+      code: SQLSTATE.restrictViolation,
+      constraint: 'assessment_attempts_identity',
+    });
+    await observer.update(assessmentAttempts).set({ autoScore: 10 }).where(where);
     expect(await countedAttempts(bucket)).toBe(1);
   });
 
-  it('lets only one of two racing un-voids through', async () => {
+  it('never revives a void even with available quota', async () => {
     const { bucket } = await setUp(1);
-    const ids = [await addAttempt(bucket, 1, 'voided'), await addAttempt(bucket, 2, 'voided')];
-    const first = await openTransaction(db);
-    const second = await openTransaction(db);
-    try {
-      const unvoid = (tx: typeof first.tx, id: string | undefined) =>
-        tx
+    const id = await addAttempt(bucket, 1, 'voided');
+    expect(
+      await rejectionOf(
+        observer
           .update(assessmentAttempts)
           .set({ status: 'expired' })
-          .where(eq(assessmentAttempts.id, id ?? ''))
-          .execute();
-      await unvoid(first.tx, ids[0]);
-      const late = rejectionOf(unvoid(second.tx, ids[1]));
-      await settledOrBlocked(late, observer, second.pid, first.pid);
-      await first.commit();
-
-      expect(await late).toEqual(OVER_LIMIT);
-      await second.rollback();
-      expect(await countedAttempts(bucket)).toBe(1);
-    } finally {
-      await first.rollback();
-      await second.rollback();
-    }
+          .where(eq(assessmentAttempts.id, id)),
+      ),
+    ).toEqual({
+      code: SQLSTATE.restrictViolation,
+      constraint: 'assessment_attempts_decision',
+    });
+    expect(await countedAttempts(bucket)).toBe(0);
   });
 });
 

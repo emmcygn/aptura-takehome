@@ -7,6 +7,7 @@ import { newId } from './ids.js';
 import {
   applications,
   assessmentAttempts,
+  assessmentAttemptGrants,
   contracts,
   expertProfiles,
   files,
@@ -65,7 +66,20 @@ export async function eraseExpertPersonalData(
   requestedExpertId: string,
   options: EraseExpertOptions,
 ): Promise<EraseExpertResult> {
-  return eraseCoreExpertPersonalData(tx, requestedExpertId, options, eraseFakeProviderStates);
+  return eraseCoreExpertPersonalData(tx, requestedExpertId, options, {
+    eraseProviderStates: eraseFakeProviderStates,
+    async eraseGrantDetails(tx, expertId) {
+      await tx
+        .update(assessmentAttemptGrants)
+        .set({ reason: null, inputHash: null })
+        .where(
+          and(
+            eq(assessmentAttemptGrants.expertId, expertId),
+            isNotNull(assessmentAttemptGrants.reason),
+          ),
+        );
+    },
+  });
 }
 
 /** Historical upgrade fixtures use the core path before platform tables exist. */
@@ -73,7 +87,10 @@ export async function eraseCoreExpertPersonalData(
   tx: Tx,
   requestedExpertId: string,
   options: EraseExpertOptions,
-  eraseProviderStates?: typeof eraseFakeProviderStates,
+  additionalErasure?: {
+    eraseProviderStates: typeof eraseFakeProviderStates;
+    eraseGrantDetails(tx: Tx, expertId: string): Promise<void>;
+  },
 ): Promise<EraseExpertResult> {
   const approvedIds =
     options.keepSignedContracts === false ? options.approvedSignedContractIds : [];
@@ -217,6 +234,8 @@ export async function eraseCoreExpertPersonalData(
     .set({ responses: {}, grading: null })
     .where(eq(assessmentAttempts.expertId, expertId));
 
+  await additionalErasure?.eraseGrantDetails(tx, expertId);
+
   const identityChecks = await tx
     .update(identityVerifications)
     .set({ documentType: null, documentCountry: null, failureReason: null, resultSummary: null })
@@ -247,7 +266,7 @@ export async function eraseCoreExpertPersonalData(
 
   await tx.delete(sessions).where(eq(sessions.userId, expertId));
 
-  const fakePdfKeys = eraseProviderStates ? await eraseProviderStates(tx, expertId) : [];
+  const fakePdfKeys = (await additionalErasure?.eraseProviderStates(tx, expertId)) ?? [];
 
   const [held] = await tx.execute<{ kept: boolean }>(sql`SELECT EXISTS (
     SELECT 1 FROM ${contracts}

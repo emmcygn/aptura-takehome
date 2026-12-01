@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  type AnyPgColumn,
   boolean,
   check,
   foreignKey,
@@ -15,6 +16,7 @@ import {
   STEP_KINDS,
   STEP_RESULT_STATUSES,
 } from '../enums.js';
+import { assessmentAttempts } from './assessment-attempts.js';
 import { assessments } from './assessments.js';
 import {
   assessmentIffAssessmentKind,
@@ -99,6 +101,16 @@ export const applicationSteps = pgTable(
     statusChangedAt: timestamptz('status_changed_at').notNull().defaultNow(),
     /** True when an earlier result (expert_step_results) satisfied the step. */
     carriedOver: boolean('carried_over').notNull().default(false),
+    // Preserve the decision a closed step used, even after projection replacement.
+    resultAttemptId: uuid('result_attempt_id').references(
+      (): AnyPgColumn => assessmentAttempts.id,
+      {
+        onDelete: 'restrict',
+      },
+    ),
+    resultBaselineId: uuid('result_baseline_id').references(() => assessmentResultBaselines.id, {
+      onDelete: 'restrict',
+    }),
     score: score('score'),
     startedAt: timestamptz('started_at'),
     /** Set while `in_progress` when the expert is done and ops must review. */
@@ -128,6 +140,16 @@ export const applicationSteps = pgTable(
     check('application_steps_status_check', inList('status', APPLICATION_STEP_STATES)),
     check('application_steps_score_check', scoreRange('score')),
     check('application_steps_carried_over_check', sql`NOT carried_over OR status = 'passed'`),
+    check(
+      'application_steps_result_source_check',
+      sql`num_nonnulls(result_attempt_id, result_baseline_id) <= 1`,
+    ),
+    index('application_steps_result_attempt_idx')
+      .on(t.resultAttemptId)
+      .where(sql`result_attempt_id IS NOT NULL`),
+    index('application_steps_result_baseline_idx')
+      .on(t.resultBaselineId)
+      .where(sql`result_baseline_id IS NOT NULL`),
     index('application_steps_job_step_idx').on(t.jobStepId, t.jobId),
     // "Who is stuck": the oldest steps waiting on the expert or on ops.
     index('application_steps_waiting_idx')
@@ -164,6 +186,15 @@ export const expertStepResults = pgTable(
     decidedAt: timestamptz('decided_at').notNull().defaultNow(),
     /** Null means the result never expires. */
     expiresAt: timestamptz('expires_at'),
+    sourceAttemptId: uuid('source_attempt_id').references(
+      (): AnyPgColumn => assessmentAttempts.id,
+      {
+        onDelete: 'restrict',
+      },
+    ),
+    sourceBaselineId: uuid('source_baseline_id').references(() => assessmentResultBaselines.id, {
+      onDelete: 'restrict',
+    }),
     /** The application in which the result was earned. */
     sourceApplicationId: uuid('source_application_id').references(() => applications.id, {
       onDelete: 'set null',
@@ -180,6 +211,16 @@ export const expertStepResults = pgTable(
     check('expert_step_results_assessment_check', assessmentIffAssessmentKind()),
     check('expert_step_results_score_check', scoreRange('score')),
     check('expert_step_results_expiry_check', sql`expires_at IS NULL OR expires_at > decided_at`),
+    check(
+      'expert_step_results_source_check',
+      sql`num_nonnulls(source_attempt_id, source_baseline_id) = CASE WHEN assessment_id IS NULL THEN 0 ELSE 1 END`,
+    ),
+    index('expert_step_results_attempt_idx')
+      .on(t.sourceAttemptId)
+      .where(sql`source_attempt_id IS NOT NULL`),
+    index('expert_step_results_baseline_idx')
+      .on(t.sourceBaselineId)
+      .where(sql`source_baseline_id IS NOT NULL`),
     index('expert_step_results_assessment_score_idx')
       .on(t.assessmentId, t.score.desc().nullsFirst())
       .where(sql`status = 'passed' AND assessment_id IS NOT NULL`),
@@ -194,3 +235,36 @@ export const expertStepResults = pgTable(
 
 export type ExpertStepResult = typeof expertStepResults.$inferSelect;
 export type NewExpertStepResult = typeof expertStepResults.$inferInsert;
+
+/** A pre-attempt-origin result, retained even when its projection is replaced. */
+export const assessmentResultBaselines = pgTable(
+  'assessment_result_baselines',
+  {
+    id: id(),
+    expertId: uuid('expert_id')
+      .notNull()
+      .references(() => expertProfiles.userId, { onDelete: 'restrict' }),
+    assessmentId: uuid('assessment_id')
+      .notNull()
+      .references(() => assessments.id, { onDelete: 'restrict' }),
+    kind: text('kind', { enum: ['assessment', 'project_test'] }).notNull(),
+    status: text('status', { enum: STEP_RESULT_STATUSES }).notNull(),
+    score: score('score'),
+    decidedAt: timestamptz('decided_at').notNull(),
+    expiresAt: timestamptz('expires_at'),
+    sourceApplicationId: uuid('source_application_id'),
+    createdAt: createdAt(),
+    updatedAt: timestamptz('updated_at').notNull(),
+  },
+  (t) => [
+    unique('assessment_result_baselines_key_unique').on(t.expertId, t.assessmentId, t.kind),
+    check('assessment_result_baselines_kind_check', inList('kind', ['assessment', 'project_test'])),
+    check('assessment_result_baselines_status_check', inList('status', STEP_RESULT_STATUSES)),
+    check('assessment_result_baselines_score_check', scoreRange('score')),
+    check(
+      'assessment_result_baselines_expiry_check',
+      sql`expires_at IS NULL OR expires_at > decided_at`,
+    ),
+    index('assessment_result_baselines_assessment_idx').on(t.assessmentId),
+  ],
+);
