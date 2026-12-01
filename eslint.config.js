@@ -53,4 +53,10 @@ export default tseslint.config(
       ],
     },
   },
+  {
+    files: ['packages/ui/**', 'apps/expert/**', 'apps/ops/**'],
+    languageOptions: {
+      globals: { ...globals.browser },
+    },
+  },
 );
