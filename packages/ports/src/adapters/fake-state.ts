@@ -1,44 +1,77 @@
 import { isDeepStrictEqual } from 'node:util';
 
-/**
- * Where the fake providers keep what they know about each session or
- * envelope, keyed by provider ref (`fake-idv-...`, `fake-env-...`; the
- * prefixes keep the two apart, so one store serves both). Values are
- * JSON-serializable. In-memory by default; the API passes a database-backed
- * one (`buildContainer(env, { fakeState })`) so the fake pages, API instances
- * and the worker all agree.
- */
+/** JSON state shared by the fake adapters, keyed by provider reference. */
 export interface FakeStateStore {
   get(ref: string): Promise<unknown>;
-  /** Creates the entry. */
   set(ref: string, value: unknown): Promise<void>;
-  /**
-   * Atomically changes the entry from `expected` to `next`. False, with
-   * nothing written, if it holds anything else or no longer exists. So of two
-   * answers the first one wins, and a late one cannot bring back an entry that
-   * erasure deleted.
-   */
+  /** Conditionally saves a provider answer, preserving any other PDF reservations. */
   replace(ref: string, expected: unknown, next: unknown): Promise<boolean>;
+  /** Records a PDF key before any bytes are written. */
+  reserveArtifact(ref: string, key: string): Promise<boolean>;
+  /** Fences a reserved artifact against promotion before deleting its bytes. */
+  abandonArtifact(ref: string, key: string): Promise<boolean>;
+  /** Forgets a reservation only after its temporary object is deleted. */
+  releaseArtifact(ref: string, key: string): Promise<void>;
 }
 
 export class MemoryFakeStateStore implements FakeStateStore {
   private readonly values = new Map<string, unknown>();
 
   get(ref: string): Promise<unknown> {
-    return Promise.resolve(this.values.get(ref));
+    return Promise.resolve(structuredClone(this.values.get(ref)));
   }
 
   set(ref: string, value: unknown): Promise<void> {
-    this.values.set(ref, value);
+    this.values.set(ref, structuredClone(value));
     return Promise.resolve();
   }
 
   replace(ref: string, expected: unknown, next: unknown): Promise<boolean> {
-    if (!this.values.has(ref) || !isDeepStrictEqual(this.values.get(ref), expected)) {
+    const current = this.values.get(ref);
+    if (current === undefined || !isDeepStrictEqual(current, expected))
       return Promise.resolve(false);
+    const key = isRecord(next) ? next.signedPdfKey : undefined;
+    if (typeof key === 'string') {
+      const reservation = this.values.get(artifactRef(key));
+      if (
+        !isRecord(reservation) ||
+        reservation.envelopeRef !== ref ||
+        reservation.discarded === true
+      )
+        return Promise.resolve(false);
+      this.values.delete(artifactRef(key));
     }
-    this.values.set(ref, next);
+    this.values.set(ref, structuredClone(next));
     return Promise.resolve(true);
+  }
+
+  reserveArtifact(ref: string, key: string): Promise<boolean> {
+    const value = this.values.get(ref);
+    if (!isRecord(value) || value.status !== 'sent') return Promise.resolve(false);
+    const count = [...this.values.values()].filter(
+      (entry) => isRecord(entry) && entry.kind === 'esign-artifact' && entry.envelopeRef === ref,
+    ).length;
+    if (count >= 16 || this.values.has(artifactRef(key))) return Promise.resolve(false);
+    this.values.set(artifactRef(key), {
+      kind: 'esign-artifact',
+      envelopeRef: ref,
+      signedPdfKey: key,
+    });
+    return Promise.resolve(true);
+  }
+
+  abandonArtifact(ref: string, key: string): Promise<boolean> {
+    const value = this.values.get(artifactRef(key));
+    if (!isRecord(value) || value.envelopeRef !== ref) return Promise.resolve(false);
+    this.values.set(artifactRef(key), { ...value, discarded: true });
+    return Promise.resolve(true);
+  }
+
+  releaseArtifact(ref: string, key: string): Promise<void> {
+    const value = this.values.get(artifactRef(key));
+    if (isRecord(value) && value.envelopeRef === ref && value.discarded === true)
+      this.values.delete(artifactRef(key));
+    return Promise.resolve();
   }
 
   delete(ref: string): void {
@@ -46,6 +79,30 @@ export class MemoryFakeStateStore implements FakeStateStore {
   }
 }
 
+const artifactRef = (key: string) => `fake-artifact-${key}`;
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function safeReturnUrl(value: string, expertAppUrl: string): string {
+  const origin = new URL(expertAppUrl).origin;
+  const url = URL.parse(value, origin);
+  if (
+    url === null ||
+    url.origin !== origin ||
+    !['https:', 'http:'].includes(url.protocol) ||
+    url.username !== '' ||
+    url.password !== ''
+  ) {
+    throw new Error('The return URL must belong to the expert app.');
+  }
+  return url.href;
+}
+
+export class FakeStateUnavailable extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'FakeStateUnavailable';
+  }
 }

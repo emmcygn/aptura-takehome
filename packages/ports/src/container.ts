@@ -94,20 +94,33 @@ registerAdapter(
 );
 registerAdapter('transcription', 'fake', () => new FakeTranscription());
 
+type ProviderSetting = (typeof PROVIDER_VARS)[AdapterKind];
+
+class ProviderConfigurationError extends Error {
+  constructor(
+    readonly setting: ProviderSetting,
+    readonly problem: 'fake' | 'unregistered' | 'initialization',
+  ) {
+    super(
+      problem === 'fake'
+        ? `${setting} cannot be fake in production.`
+        : problem === 'unregistered'
+          ? `${setting} must select a registered adapter.`
+          : `The adapter selected by ${setting} could not start.`,
+    );
+    this.name = setting;
+  }
+}
+
 function resolveAdapter<K extends AdapterKind>(kind: K, ctx: AdapterContext): AdapterKinds[K] {
   const variable = PROVIDER_VARS[kind];
-  const name = ctx.env[variable];
-  const factory = registry.get(registryKey(kind, name ?? ''));
-  if (factory === undefined) {
-    const known = [...registry.keys()]
-      .filter((k) => k.startsWith(`${kind}:`))
-      .map((k) => k.slice(kind.length + 1));
-    throw new Error(
-      `${variable}="${name}" is not available: no ${kind} adapter is registered under that name ` +
-        `(registered: ${known.join(', ')}). Set ${variable}=fake or call registerAdapter('${kind}', '${name}', ...) at startup.`,
-    );
+  const factory = registry.get(registryKey(kind, ctx.env[variable] ?? ''));
+  if (factory === undefined) throw new ProviderConfigurationError(variable, 'unregistered');
+  try {
+    return factory(ctx) as AdapterKinds[K];
+  } catch {
+    throw new ProviderConfigurationError(variable, 'initialization');
   }
-  return factory(ctx) as AdapterKinds[K];
 }
 
 export interface ContainerOptions {
@@ -124,6 +137,11 @@ export interface ContainerOptions {
 
 /** Wires every port from env: real S3/SQS/SMTP, and the provider-selected adapters. */
 export function buildContainer(env: Env, opts: ContainerOptions = {}): Ports {
+  if (env.NODE_ENV === 'production') {
+    for (const setting of ['IDENTITY_PROVIDER', 'ESIGN_PROVIDER'] as const) {
+      if (env[setting] === 'fake') throw new ProviderConfigurationError(setting, 'fake');
+    }
+  }
   const logger = opts.logger ?? consoleLogger;
   if (opts.dedupe === undefined && env.NODE_ENV === 'production') {
     logger.warn(

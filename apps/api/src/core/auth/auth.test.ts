@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { events, expertProfiles, rateLimits, sessions, users, type UserRole } from '@aptura/db';
 import { eq, sql } from 'drizzle-orm';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createTestApp,
   insertAccount,
@@ -11,6 +11,7 @@ import {
 } from '../../testing/app.js';
 import { useTestDatabase } from '../../testing/database.js';
 import type { Site } from '../http/site.js';
+import { consumeRateLimit } from '../rate-limit.js';
 
 const database = useTestDatabase();
 const PRODUCTION = {
@@ -442,7 +443,7 @@ describe('sign-in rate limit', () => {
     expect(results.filter((result) => result.status === 429)).toHaveLength(15);
   });
 
-  it('counts each sign-in of a batched request', async () => {
+  it('refuses a multi-sign-in batch before allocating rate-limit rows', async () => {
     const expert = await insertAccount(database.db, 'expert');
     const input = { email: expert.email, password: 'wrong password' };
     const response = await dev.app.inject({
@@ -456,10 +457,8 @@ describe('sign-in rate limit', () => {
       payload: JSON.stringify(Object.fromEntries(Array.from({ length: 12 }, (_, i) => [i, input]))),
     });
 
-    const codes = response
-      .json<{ error: { data: { httpStatus: number } } }[]>()
-      .map((item) => item.error.data.httpStatus);
-    expect(codes.filter((code) => code === 429)).toHaveLength(2);
+    expect(response.statusCode).toBe(400);
+    expect(await database.db.select().from(rateLimits)).toEqual([]);
   });
 
   it('slides: old attempts drop out one at a time, and blocked ones do not count', async () => {
@@ -554,4 +553,110 @@ describe('sign-in rate limit', () => {
 
     expect(statuses.at(-1)).toBe(429);
   });
+});
+
+it('allows just one replacement from a shared live cookie across different accounts', async () => {
+  const original = await insertAccount(database.db, 'expert');
+  const a = await insertAccount(database.db, 'expert');
+  const b = await insertAccount(database.db, 'expert');
+  const first = new TestBrowser(dev);
+  const second = new TestBrowser(createTestApp(database.db));
+  await first.signIn('expert', original.email);
+  for (const [name, token] of first.cookies) second.cookies.set(name, token);
+
+  const results = await Promise.all([
+    first.signIn('expert', a.email),
+    second.signIn('expert', b.email),
+  ]);
+  expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
+  expect(results.find((result) => result.status === 409)?.setCookies).toEqual([]);
+});
+
+it('never renews on a rejected method or a cross-site navigation', async () => {
+  const expert = await insertAccount(database.db, 'expert');
+  const browser = new TestBrowser(dev);
+  await browser.signIn('expert', expert.email);
+  await database.db.execute(sql`
+    UPDATE sessions SET last_seen_at = now() - interval '2 hours',
+        expires_at = now() + interval '1 day' WHERE user_id = ${expert.id}
+  `);
+  const expiry = async () =>
+    (await database.db.select().from(sessions).where(eq(sessions.userId, expert.id)))[0]?.expiresAt;
+  const before = await expiry();
+  expect((await browser.query('expert', 'auth.signOut')).status).toBe(405);
+  expect(
+    (
+      await browser.query('expert', 'auth.me', undefined, {
+        origin: undefined,
+        'sec-fetch-site': 'cross-site',
+      })
+    ).setCookies,
+  ).toEqual([]);
+  expect(await expiry()).toEqual(before);
+});
+
+it('keeps the rate-limit bucket expiry aligned with a hit after waiting for its lock', async () => {
+  const limit = { name: 'expiry-contention-test', limit: 10, windowSeconds: 60 };
+  await consumeRateLimit(dev.deps, limit, []);
+  let hit: Promise<void> | undefined;
+  await database.db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT 1 FROM rate_limits FOR UPDATE`);
+    hit = consumeRateLimit(dev.deps, limit, []);
+    await vi.waitFor(async () => {
+      const waiting = await tx.execute(sql`
+        SELECT 1 FROM pg_stat_activity
+        WHERE pid <> pg_backend_pid() AND wait_event_type = 'Lock'
+          AND query LIKE '%INSERT INTO rate_limits%'
+      `);
+      expect(waiting.length).toBeGreaterThan(0);
+    });
+  });
+  await hit;
+  const [row] = await database.db.execute<{ aligned: boolean }>(sql`
+    SELECT expires_at = hits[cardinality(hits)] + interval '1 minute' AS aligned
+    FROM rate_limits
+  `);
+  expect(row?.aligned).toBe(true);
+});
+
+it('applies a shared network budget before allocating a new pair bucket', async () => {
+  const browser = new TestBrowser(dev);
+  await browser.signIn('expert', 'nobody@example.test');
+  await database.db.execute(sql`
+    UPDATE rate_limits SET hits = array_fill(clock_timestamp(), ARRAY[60])
+    WHERE expires_at > clock_timestamp() + interval '2 minutes'
+  `);
+  const before = await database.db.select().from(rateLimits);
+  const replica = createTestApp(database.db);
+  const response = await new TestBrowser(replica).signIn('expert', 'another@example.test');
+  expect(response.status).toBe(429);
+  expect(await database.db.select().from(rateLimits)).toHaveLength(before.length);
+});
+
+it('keeps the committed session usable when resetting its pair limit fails', async () => {
+  const expert = await insertAccount(database.db, 'expert');
+  const browser = new TestBrowser(dev);
+  const reset = vi.spyOn(database.db, 'delete').mockImplementationOnce(() => {
+    throw new Error('reset unavailable');
+  });
+  try {
+    expect((await browser.signIn('expert', expert.email)).status).toBe(200);
+    expect(await browser.query('expert', 'auth.me')).toMatchObject({
+      data: { user: { id: expert.id } },
+    });
+  } finally {
+    reset.mockRestore();
+  }
+});
+
+it('allows signing in again with an old revoked cookie after the overlap window', async () => {
+  const expert = await insertAccount(database.db, 'expert');
+  const browser = new TestBrowser(dev);
+  await browser.signIn('expert', expert.email);
+  const token = browser.cookies.get('aptura_session_expert') ?? '';
+  await database.db.execute(sql`
+    UPDATE sessions SET revoked_at = now() - interval '1 minute' WHERE user_id = ${expert.id}
+  `);
+  expect((await browser.signIn('expert', expert.email)).status).toBe(200);
+  expect(browser.cookies.get('aptura_session_expert')).not.toBe(token);
 });

@@ -2,7 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { PDFDocument, StandardFonts, rgb, type PDFFont } from 'pdf-lib';
 import type { BlobStore } from '../blob.js';
 import type { ESignPort } from '../esign.js';
-import { MemoryFakeStateStore, isRecord, type FakeStateStore } from './fake-state.js';
+import {
+  FakeStateUnavailable,
+  MemoryFakeStateStore,
+  isRecord,
+  safeReturnUrl,
+  type FakeStateStore,
+} from './fake-state.js';
 
 export interface Envelope {
   contractId: string;
@@ -35,11 +41,12 @@ export class FakeESign implements ESignPort {
     signer: { name: string; email: string };
     returnUrl: string;
   }): Promise<{ providerRef: string; signUrl: string }> {
+    const returnUrl = safeReturnUrl(a.returnUrl, this.expertAppUrl);
     const providerRef = `fake-env-${randomUUID()}`;
-    await this.store.set(providerRef, { ...a, status: 'sent' });
+    await this.store.set(providerRef, { ...a, kind: 'esign', returnUrl, status: 'sent' });
     return {
       providerRef,
-      signUrl: `${this.expertAppUrl}/fake/sign/${providerRef}?return=${encodeURIComponent(a.returnUrl)}`,
+      signUrl: `${this.expertAppUrl}/fake/sign/${providerRef}?return=${encodeURIComponent(returnUrl)}`,
     };
   }
 
@@ -59,48 +66,65 @@ export class FakeESign implements ESignPort {
     if (outcome === 'declined') {
       const declined: Envelope = { ...envelope, status: 'declined' };
       const recorded = await this.store.replace(providerRef, envelope, declined);
-      return recorded ? declined : this.require(providerRef);
+      return recorded ? declined : this.requireAnswer(providerRef);
     }
     // A key of its own for every try, so cleaning up a failed one can never
     // delete the PDF of one that succeeded.
     const key = `document/contracts/${safeSegment(envelope.contractId)}/${providerRef}-${randomUUID()}-signed.pdf`;
     const pdf = await renderSignedPdf(envelope, new Date());
-    await this.blob.put(key, pdf, 'application/pdf');
+    if (!(await this.store.reserveArtifact(providerRef, key))) {
+      return this.requireAnswer(providerRef);
+    }
     const signed: Envelope = { ...envelope, status: 'signed', signedPdfKey: key };
-    let recorded: boolean;
     try {
-      recorded = await this.store.replace(providerRef, envelope, signed);
+      await this.blob.put(key, pdf, 'application/pdf');
     } catch (error) {
-      await this.deleteUnlessRecorded(providerRef, key);
+      // The PUT could still land. Fence promotion and leave the durable key
+      // for delayed deletion or erasure, even if an immediate delete could run.
+      await this.store.abandonArtifact(providerRef, key).catch(() => undefined);
       throw error;
     }
-    if (recorded) return signed;
-    // Someone else answered first, or the expert was erased.
-    await this.blob.delete(key);
-    return this.require(providerRef);
+    try {
+      if (await this.store.replace(providerRef, envelope, signed)) return signed;
+    } catch (error) {
+      // A failed state update may have committed. Fence before deleting.
+      await this.discardArtifact(providerRef, key).catch(() => undefined);
+      throw error;
+    }
+    await this.discardArtifact(providerRef, key);
+    return this.requireAnswer(providerRef);
+  }
+
+  private async requireAnswer(providerRef: string): Promise<Envelope> {
+    const current = await this.require(providerRef);
+    if (current.status === 'sent') throw new FakeStateUnavailable('e-sign envelope is unavailable');
+    return current;
   }
 
   /** What the fake signing page shows; undefined for an unknown ref. */
   async getEnvelope(providerRef: string): Promise<Envelope | undefined> {
     const envelope = await this.store.get(providerRef);
     if (envelope === undefined) return undefined;
-    if (!isEnvelope(envelope)) throw new Error(`corrupt e-sign envelope: ${providerRef}`);
-    return envelope;
+    if (!isEnvelope(envelope)) return undefined;
+    try {
+      safeReturnUrl(envelope.returnUrl, this.expertAppUrl);
+      return envelope;
+    } catch {
+      return undefined;
+    }
   }
 
-  /**
-   * After a write that failed: it may still have landed, so look before
-   * deleting. If the store cannot be read either, this throws and the PDF
-   * stays, because deleting the only signed copy would be worse.
-   */
-  private async deleteUnlessRecorded(providerRef: string, key: string): Promise<void> {
-    const current = await this.getEnvelope(providerRef);
-    if (current?.signedPdfKey !== key) await this.blob.delete(key);
+  private async discardArtifact(providerRef: string, key: string): Promise<void> {
+    // An ambiguous write can have promoted the artifact. A missing reservation
+    // can mean promotion or erasure, so only delete after fencing promotion.
+    if (!(await this.store.abandonArtifact(providerRef, key))) return;
+    await this.blob.delete(key);
+    await this.store.releaseArtifact(providerRef, key);
   }
 
   private async require(providerRef: string): Promise<Envelope> {
     const envelope = await this.getEnvelope(providerRef);
-    if (envelope === undefined) throw new Error(`unknown e-sign envelope: ${providerRef}`);
+    if (envelope === undefined) throw new FakeStateUnavailable('unknown e-sign envelope');
     return envelope;
   }
 }
@@ -108,9 +132,13 @@ export class FakeESign implements ESignPort {
 function isEnvelope(value: unknown): value is Envelope {
   return (
     isRecord(value) &&
+    (value.kind === undefined || value.kind === 'esign') &&
     typeof value.contractId === 'string' &&
     typeof value.html === 'string' &&
     isRecord(value.signer) &&
+    typeof value.signer.name === 'string' &&
+    typeof value.signer.email === 'string' &&
+    (value.signedPdfKey === undefined || typeof value.signedPdfKey === 'string') &&
     typeof value.returnUrl === 'string' &&
     (value.status === 'sent' || value.status === 'signed' || value.status === 'declined')
   );

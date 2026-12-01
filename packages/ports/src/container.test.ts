@@ -23,7 +23,10 @@ describe('buildContainer', () => {
       ].sort(),
     );
     expect(ports.embedding.dimensions).toBe(1024);
-    const session = await ports.identity.createSession({ expertId: 'e1', returnUrl: 'http://x' });
+    const session = await ports.identity.createSession({
+      expertId: 'e1',
+      returnUrl: 'http://localhost:5173/apply',
+    });
     expect(session.url.startsWith('http://localhost:5173/fake/identity/')).toBe(true);
   });
 
@@ -34,7 +37,7 @@ describe('buildContainer', () => {
 
   it('fails at startup naming the env var when a provider has no adapter', () => {
     expect(() => buildContainer(testEnv({ IDENTITY_PROVIDER: 'persona' }))).toThrow(
-      /IDENTITY_PROVIDER="persona"/,
+      /IDENTITY_PROVIDER must select a registered adapter/,
     );
     expect(() => buildContainer(testEnv({ ESIGN_PROVIDER: 'docusign' }))).toThrow(/ESIGN_PROVIDER/);
     expect(() => buildContainer(testEnv({ TRANSCRIPTION_PROVIDER: 'whisper' }))).toThrow(
@@ -45,7 +48,7 @@ describe('buildContainer', () => {
     );
     expect(() =>
       buildContainer(testEnv({ LLM_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'sk-test' })),
-    ).toThrow(/LLM_PROVIDER="anthropic"/);
+    ).toThrow(/LLM_PROVIDER must select a registered adapter/);
   });
 
   it('lets a registered adapter be selected by env', () => {
@@ -61,14 +64,17 @@ describe('buildContainer', () => {
     const a = buildContainer(testEnv(), { fakeState });
     const b = buildContainer(testEnv(), { fakeState });
 
-    const session = await a.identity.createSession({ expertId: 'e1', returnUrl: 'http://x' });
+    const session = await a.identity.createSession({
+      expertId: 'e1',
+      returnUrl: 'http://localhost:5173/apply',
+    });
     expect(await b.identity.getResult(session.providerRef)).toEqual({ status: 'pending' });
 
     const envelope = await a.esign.createEnvelope({
       contractId: 'c1',
       html: '<p>hi</p>',
       signer: { name: 'A', email: 'a@example.test' },
-      returnUrl: 'http://x',
+      returnUrl: 'http://localhost:5173/apply',
     });
     expect(await b.esign.getStatus(envelope.providerRef)).toEqual({ status: 'sent' });
   });
@@ -76,17 +82,33 @@ describe('buildContainer', () => {
   it('keeps fake state private to a container when no store is passed', async () => {
     const a = buildContainer(testEnv());
     const b = buildContainer(testEnv());
-    const session = await a.identity.createSession({ expertId: 'e1', returnUrl: 'http://x' });
+    const session = await a.identity.createSession({
+      expertId: 'e1',
+      returnUrl: 'http://localhost:5173/apply',
+    });
     await expect(b.identity.getResult(session.providerRef)).rejects.toThrow(/unknown identity/);
   });
 
   it('warns in production when no dedupe store is passed', () => {
     const warnings: string[] = [];
     const logger = { warn: (m: string) => warnings.push(m), error: () => undefined };
-    buildContainer(testEnv({ NODE_ENV: 'production' }), { logger });
+    registerAdapter('identity', 'production-test', () => ({
+      createSession: () => Promise.reject(new Error('unused')),
+      getResult: () => Promise.resolve({ status: 'pending' }),
+    }));
+    registerAdapter('esign', 'production-test', () => ({
+      createEnvelope: () => Promise.reject(new Error('unused')),
+      getStatus: () => Promise.resolve({ status: 'sent' }),
+    }));
+    const env = testEnv({
+      NODE_ENV: 'production',
+      IDENTITY_PROVIDER: 'production-test',
+      ESIGN_PROVIDER: 'production-test',
+    });
+    buildContainer(env, { logger });
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toMatch(/DedupeStore/);
-    buildContainer(testEnv({ NODE_ENV: 'production' }), {
+    buildContainer(env, {
       logger,
       dedupe: new MemoryDedupeStore(),
     });
@@ -98,3 +120,16 @@ describe('buildContainer', () => {
     expect(() => registerAdapter('llm', 'fake', () => new FakeLlm())).toThrow(/already registered/);
   });
 });
+
+it.each(['IDENTITY_PROVIDER', 'ESIGN_PROVIDER'] as const)(
+  'refuses fake %s in production',
+  (setting) => {
+    const env = testEnv({
+      NODE_ENV: 'production',
+      IDENTITY_PROVIDER: 'unregistered',
+      ESIGN_PROVIDER: 'unregistered',
+      [setting]: 'fake',
+    });
+    expect(() => buildContainer(env)).toThrow(new RegExp(setting + '.*fake.*production'));
+  },
+);

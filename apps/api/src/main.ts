@@ -1,5 +1,8 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Env } from '@aptura/config';
 import { handleProcessEvents, loadEnvOrExit } from './core/run-process.js';
+import { checkReadiness } from './core/http/readiness.js';
+import { createLogger } from './core/logger.js';
 import { createDeps } from './deps.js';
 import { buildServer } from './server.js';
 
@@ -15,16 +18,56 @@ function listenOptions(env: Env): { host: string; port: number } {
   return { host: 'localhost', port: Number(new URL(env.API_URL).port || PRODUCTION_PORT) };
 }
 
-const env = loadEnvOrExit();
-const deps = createDeps('api', env);
-const app = buildServer(deps);
+const logger = createLogger('api');
 
-handleProcessEvents(deps.log, async () => {
-  // Stops accepting connections and waits for the requests in progress.
-  await app.close();
-  await deps.db.$client.end();
+async function start(): Promise<void> {
+  const env = loadEnvOrExit();
+  const deps = createDeps('api', env);
+  const app = buildServer(deps);
+  let queueDiagnostic: NodeJS.Timeout | undefined;
+
+  handleProcessEvents(deps.log, async () => {
+    clearTimeout(queueDiagnostic);
+    await app.close();
+    await deps.db.$client.end({ timeout: 5 });
+  });
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if ((await checkReadiness(deps)).ready) {
+      const { host, port } = listenOptions(env);
+      await app.listen({ host, port });
+      deps.log.info({ port, env: env.NODE_ENV }, 'api listening');
+      // A stalled diagnostic never starts another ping. Queue status does not
+      // affect either the startup gate or database readiness.
+      let checkingQueue = false;
+      queueDiagnostic = setInterval(() => {
+        if (checkingQueue) return;
+        checkingQueue = true;
+        const stalled = setTimeout(() => {
+          deps.log.warn({ check: 'queue' }, 'queue diagnostic timed out');
+        }, 2_000).unref();
+        void Promise.resolve()
+          .then(() => deps.ports.queue.ping())
+          .catch(() => {
+            deps.log.warn({ check: 'queue' }, 'queue diagnostic failed');
+          })
+          .finally(() => {
+            clearTimeout(stalled);
+            checkingQueue = false;
+          });
+      }, 60_000).unref();
+      return;
+    }
+    if (attempt < 3) await delay(1_000);
+  }
+  deps.log.fatal(
+    { check: 'database' },
+    'database unreachable or required schema migrations missing',
+  );
+  process.exit(1);
+}
+
+start().catch((error: unknown) => {
+  logger.fatal({ err: error }, 'api startup failed');
+  process.exit(1);
 });
-
-const { host, port } = listenOptions(env);
-await app.listen({ host, port });
-deps.log.info({ port, env: env.NODE_ENV }, 'api listening');

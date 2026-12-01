@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import type { Env } from '@aptura/config';
-import { rateLimits, type Db } from '@aptura/db';
+import { rateLimits, type Db, type Tx } from '@aptura/db';
 import { eq, sql } from 'drizzle-orm';
 import { AppError } from './errors/app-error.js';
 
@@ -12,7 +12,7 @@ export interface RateLimit {
   windowSeconds: number;
 }
 
-type Deps = { db: Db; env: Pick<Env, 'SESSION_SECRET'> };
+type Deps = { db: Db | Tx; env: Pick<Env, 'SESSION_SECRET'> };
 
 /** Keyed, because emails and IPs are easy to guess from a plain hash. */
 function keyHash(deps: Deps, limit: RateLimit, subject: readonly string[]): string {
@@ -40,12 +40,17 @@ export async function consumeRateLimit(
     INSERT INTO rate_limits (key_hash, hits, expires_at)
     VALUES (
       ${keyHash(deps, limit, subject)},
-      ARRAY[clock_timestamp()],
-      clock_timestamp() + ${window}
+      ARRAY[statement_timestamp()],
+      statement_timestamp() + ${window}
     )
     ON CONFLICT (key_hash) DO UPDATE
-    SET hits = ARRAY(SELECT hit ${recentHits}) || clock_timestamp(),
-        expires_at = excluded.expires_at
+    SET (hits, expires_at) = (
+      WITH tick AS MATERIALIZED (SELECT clock_timestamp() AS hit_at)
+      SELECT ARRAY(
+        SELECT hit FROM unnest(rate_limits.hits) AS hit WHERE hit > tick.hit_at - ${window}
+      ) || tick.hit_at, tick.hit_at + ${window}
+      FROM tick
+    )
     WHERE (SELECT count(*) ${recentHits}) < ${limit.limit}
     RETURNING key_hash
   `);

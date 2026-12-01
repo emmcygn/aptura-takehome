@@ -2,6 +2,8 @@ import type { Env } from '@aptura/config';
 import { users, type Db, type UserRole } from '@aptura/db';
 import { loadTestEnv } from '@aptura/db/testing';
 import {
+  buildContainer,
+  registerAdapter,
   FakeEmbedding,
   FakeESign,
   FakeIdentity,
@@ -46,6 +48,16 @@ export function createTestPorts(db: Db, env: Env): Ports & { blob: MemoryBlobSto
   };
 }
 
+const TEST_ADAPTER = 'test-adapter';
+registerAdapter('identity', TEST_ADAPTER, () => ({
+  createSession: () => Promise.reject(new Error('identity test adapter has no session flow')),
+  getResult: () => Promise.resolve({ status: 'pending' }),
+}));
+registerAdapter('esign', TEST_ADAPTER, () => ({
+  createEnvelope: () => Promise.reject(new Error('e-sign test adapter has no envelope flow')),
+  getStatus: () => Promise.resolve({ status: 'sent' }),
+}));
+
 export interface TestApp {
   app: FastifyInstance;
   deps: AppDeps & { ports: Ports & { blob: MemoryBlobStore } };
@@ -56,7 +68,21 @@ export function createTestApp(
   options: { env?: Partial<Env>; ports?: Partial<Ports>; log?: AppLogger } = {},
 ): TestApp {
   const env: Env = { ...loadTestEnv(), NODE_ENV: 'test', ...options.env };
-  const ports = { ...createTestPorts(db, env), ...options.ports } as TestApp['deps']['ports'];
+  const ports = createTestPorts(db, env);
+  if (
+    env.NODE_ENV === 'production' ||
+    env.IDENTITY_PROVIDER !== 'fake' ||
+    env.ESIGN_PROVIDER !== 'fake'
+  ) {
+    if (env.NODE_ENV === 'production' || env.IDENTITY_PROVIDER !== 'fake')
+      env.IDENTITY_PROVIDER = TEST_ADAPTER;
+    if (env.NODE_ENV === 'production' || env.ESIGN_PROVIDER !== 'fake')
+      env.ESIGN_PROVIDER = TEST_ADAPTER;
+    const registered = buildContainer(env, { dedupe: ports.dedupe });
+    if (env.IDENTITY_PROVIDER === TEST_ADAPTER) ports.identity = registered.identity;
+    if (env.ESIGN_PROVIDER === TEST_ADAPTER) ports.esign = registered.esign;
+  }
+  Object.assign(ports, options.ports);
   const deps = {
     db,
     env,

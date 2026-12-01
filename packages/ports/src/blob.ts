@@ -13,9 +13,9 @@ export interface BlobStore {
   presignDownload(key: string, ttlSeconds?: number): Promise<string>;
   get(key: string): Promise<Uint8Array>;
   put(key: string, body: Uint8Array, contentType: string): Promise<void>;
-  /** Size and type without downloading the object; undefined when it is missing. */
+  /** Size and declared media type, without checking bytes. Undefined when missing. */
   head(key: string): Promise<{ sizeBytes: number; contentType: string } | undefined>;
-  /** Deletes the object. Succeeds when there is nothing to delete. */
+  /** Deletes the current key. On versioned storage, retained versions require a separate purge. */
   delete(key: string): Promise<void>;
 }
 

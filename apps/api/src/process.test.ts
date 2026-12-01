@@ -83,3 +83,45 @@ it('finishes the request in progress on SIGTERM, refuses new ones and exits with
     await exited;
   }
 });
+
+it('exits without listening when the database migration history is unavailable', async () => {
+  const env = loadTestEnv();
+  const url = `http://localhost:${await freePort()}`;
+  await database.db.execute(sql`
+    ALTER TABLE drizzle.__drizzle_migrations RENAME TO unavailable_migration_history
+  `);
+  try {
+    const child = spawn(process.execPath, ['--import', 'tsx', 'src/main.ts'], {
+      cwd: fileURLToPath(new URL('..', import.meta.url)),
+      env: {
+        PATH: dirname(process.execPath),
+        ...Object.fromEntries(
+          Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined),
+        ),
+        NODE_ENV: 'test',
+        DATABASE_URL: database.url,
+        API_URL: url,
+      },
+    });
+    let output = '';
+    child.stdout.on('data', (chunk: Buffer) => (output += chunk.toString()));
+    child.stderr.on('data', (chunk: Buffer) => (output += chunk.toString()));
+    const closed = new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    const stop = setTimeout(() => child.kill('SIGKILL'), 12_000);
+    try {
+      expect(await closed).toBe(1);
+      expect(output).toContain('database unreachable or required schema migrations missing');
+      expect(output).not.toContain('api listening');
+      expect(output).not.toContain(database.url);
+    } finally {
+      clearTimeout(stop);
+    }
+  } finally {
+    await database.db.execute(sql`
+      ALTER TABLE drizzle.unavailable_migration_history RENAME TO __drizzle_migrations
+    `);
+  }
+}, 15_000);

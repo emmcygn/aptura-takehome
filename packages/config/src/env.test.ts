@@ -54,3 +54,11 @@ describe('loadEnv', () => {
     expect(loadEnv({ ...example, SQS_REGION: 'eu-west-1' }).SQS_REGION).toBe('eu-west-1');
   });
 });
+
+it.each(['javascript:alert(1)', 'https://name:secret@experts.example.test'])(
+  'rejects an unsafe expert app URL without echoing it',
+  (value) => {
+    expect(() => loadEnv({ ...example, EXPERT_APP_URL: value })).toThrow(/EXPERT_APP_URL/);
+    expect(() => loadEnv({ ...example, EXPERT_APP_URL: value })).not.toThrow(value);
+  },
+);

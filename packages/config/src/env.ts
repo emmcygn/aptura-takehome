@@ -6,6 +6,16 @@ const emptyToUndefined = (value: unknown): unknown => (value === '' ? undefined 
 
 const optionalString = z.preprocess(emptyToUndefined, z.string().min(1).optional());
 
+const appUrl = z.url().refine((value) => {
+  const url = URL.parse(value);
+  return (
+    url !== null &&
+    ['http:', 'https:'].includes(url.protocol) &&
+    url.username === '' &&
+    url.password === ''
+  );
+}, 'must be an HTTP or HTTPS URL without credentials');
+
 const envSchema = z
   .object({
     NODE_ENV: z.enum(['development', 'test', 'production']),
@@ -25,9 +35,9 @@ const envSchema = z
     SMTP_URL: z.string().min(1),
     EMAIL_FROM: z.string().min(1),
 
-    API_URL: z.url(),
-    EXPERT_APP_URL: z.url(),
-    OPS_APP_URL: z.url(),
+    API_URL: appUrl,
+    EXPERT_APP_URL: appUrl,
+    OPS_APP_URL: appUrl,
 
     SESSION_SECRET: z.string().min(32, 'must be at least 32 characters'),
     SEED_PASSWORD: z.string().min(1),

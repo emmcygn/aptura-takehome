@@ -75,3 +75,10 @@ describe('resolveEnvSource', () => {
     expect(() => loadEnv(source)).toThrow(/NODE_ENV/);
   });
 });
+
+it('preserves an explicitly empty NODE_ENV so validation rejects it', () => {
+  write('.env', 'NODE_ENV=development\nS3_BUCKET=from-file\n');
+  const source = resolveEnvSource({ NODE_ENV: '' }, root);
+  expect(source).toEqual({ NODE_ENV: '' });
+  expect(() => loadEnv(source)).toThrow(/NODE_ENV/);
+});

@@ -1,16 +1,23 @@
 import type { UserRole } from '@aptura/db';
-import { initTRPC } from '@trpc/server';
+import { getTRPCErrorFromUnknown, initTRPC } from '@trpc/server';
 import type { Context } from './context.js';
 import { AppError } from './core/errors/app-error.js';
+import { checkRequestDeadline } from './core/http/deadline.js';
 import type { Site } from './core/http/site.js';
-import { runWithRequestId } from './core/request-context.js';
+import { registeredRequestProcedure, runWithRequestId } from './core/request-context.js';
 import { formatTrpcError, toTrpcError } from './errors.js';
 
 const t = initTRPC.context<Context>().create({
   // Never adds stack traces, whatever NODE_ENV is.
   isDev: false,
-  errorFormatter: ({ shape, error, ctx }) =>
-    formatTrpcError({ shape, error, requestId: ctx?.requestId }),
+  sse: { enabled: false },
+  errorFormatter: ({ shape, error, ctx, path }) =>
+    formatTrpcError({
+      shape,
+      error,
+      requestId: ctx?.requestId,
+      path: registeredRequestProcedure(path),
+    }),
 });
 
 export const router = t.router;
@@ -18,8 +25,16 @@ export const createCallerFactory = t.createCallerFactory;
 
 /** Anyone. Validate every input with zod: `.input(z.strictObject({ ... }))`. */
 export const publicProcedure = t.procedure.use(async ({ ctx, next }) => {
+  try {
+    checkRequestDeadline(ctx.deadline);
+  } catch (error) {
+    throw toTrpcError(getTRPCErrorFromUnknown(error));
+  }
   const result = await runWithRequestId(ctx.requestId, () => next());
   if (!result.ok) throw toTrpcError(result.error);
+  await ctx.renewSession?.().catch((error: unknown) => {
+    throw toTrpcError(getTRPCErrorFromUnknown(error));
+  });
   return result;
 });
 

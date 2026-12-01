@@ -1,8 +1,10 @@
 import { files, newId, users, type File, type Tx, type UserRole } from '@aptura/db';
 import { assertUploadAllowed } from '@aptura/ports';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Context } from '../../context.js';
+import { rethrowDatabaseError } from '../../errors.js';
 import { AppError } from '../errors/app-error.js';
+import { checkRequestDeadline } from '../http/deadline.js';
 import { recordEvent } from '../events/record-event.js';
 import { consumeRateLimit, type RateLimit } from '../rate-limit.js';
 import { retryableTransaction } from '../transaction.js';
@@ -43,7 +45,8 @@ const fileNotFound = () =>
 
 /**
  * Reserves a file and returns a presigned PUT for it. The signature covers the
- * type and the exact size, so nothing else can be uploaded with it.
+ * declared media type and the exact size. It does not validate the content.
+ * The client can replay this PUT until expiry, including after confirmation.
  */
 export async function requestUpload(
   ctx: Context,
@@ -67,8 +70,10 @@ export async function requestUpload(
   assertUploadAllowed(upload);
   await consumeRateLimit(ctx, UPLOAD_REQUEST_LIMIT, [user.id]);
   const presigned = await ctx.ports.blob.presignUpload(upload);
+  checkRequestDeadline(ctx.deadline);
 
   await retryableTransaction(ctx.db, async (tx) => {
+    await lockFileUsers(tx, [user.id], user);
     await tx.insert(files).values({
       id: fileId,
       ownerUserId: user.id,
@@ -85,13 +90,15 @@ export async function requestUpload(
       expertId: expertIdOf(user),
       payload: { kind: input.purpose },
     });
-  });
+    checkRequestDeadline(ctx.deadline);
+  }).catch(rethrowDatabaseError);
   return { fileId, ...presigned };
 }
 
 /**
  * Marks the caller's own file as uploaded, once the stored object exists with
- * the declared size and type. Safe to call again.
+ * the declared size and media type. Safe to call again. T5b will validate
+ * bytes and publish an immutable final copy before treating them as evidence.
  */
 export async function confirmUpload(ctx: Context, user: User, fileId: string): Promise<void> {
   const [file] = await ctx.db
@@ -116,24 +123,39 @@ export async function confirmUpload(ctx: Context, user: User, fileId: string): P
       message: 'The uploaded file is not the one that was announced. Please upload it again.',
     });
   }
-  await retryableTransaction(ctx.db, (tx) => markUploaded(tx, user, file));
+  checkRequestDeadline(ctx.deadline);
+  await retryableTransaction(ctx.db, async (tx) => {
+    await markUploaded(tx, user, file);
+    checkRequestDeadline(ctx.deadline);
+  }).catch(rethrowDatabaseError);
 }
 
 /** Changes nothing if another request confirmed the file first. */
 async function markUploaded(tx: Tx, user: User, file: File): Promise<void> {
+  await lockFileUsers(tx, [user.id], user);
   const [updated] = await tx
     .update(files)
     .set({ uploadedAt: sql`now()` })
-    .where(and(eq(files.id, file.id), isNull(files.uploadedAt), isNull(files.deletedAt)))
+    .where(
+      and(
+        eq(files.id, file.id),
+        eq(files.ownerUserId, user.id),
+        eq(files.storageKey, file.storageKey),
+        eq(files.contentType, file.contentType),
+        eq(files.sizeBytes, file.sizeBytes),
+        isNull(files.uploadedAt),
+        isNull(files.deletedAt),
+      ),
+    )
     .returning({ id: files.id });
   if (updated === undefined) {
     const [current] = await tx
-      .select({ deletedAt: files.deletedAt })
+      .select({ deletedAt: files.deletedAt, uploadedAt: files.uploadedAt })
       .from(files)
       .where(eq(files.id, file.id));
-    // Deleted while the object was being checked. Deleting a file also removes
-    // its object, so there is nothing to clean up here.
-    if (current === undefined || current.deletedAt !== null) throw fileNotFound();
+    // The file may have been deleted or changed while storage was checked.
+    if (current === undefined || current.deletedAt !== null || current.uploadedAt === null)
+      throw fileNotFound();
     return;
   }
   await recordEvent(tx, {
@@ -176,17 +198,49 @@ export async function createViewUrl(
   }
 
   const url = await ctx.ports.blob.presignDownload(file.storageKey, VIEW_TTL_SECONDS);
-  if (user.role === 'ops') {
-    await retryableTransaction(ctx.db, (tx) =>
-      recordEvent(tx, {
-        actor: user,
-        type: 'file.viewed',
-        subjectType: 'file',
-        subjectId: file.id,
-        expertId: file.ownerRole === 'expert' ? file.ownerId : undefined,
-        payload: { kind: file.kind },
-      }),
-    );
-  }
+  checkRequestDeadline(ctx.deadline);
+  // Sign first, keeping the link local. Order authorization and the audit
+  // against logical deletion before releasing the link to the caller.
+  await retryableTransaction(ctx.db, async (tx) => {
+    const lockedUsers = await lockFileUsers(tx, [user.id, file.ownerId], user);
+    const owner = lockedUsers.find(({ id }) => id === file.ownerId);
+    const [current] = await tx
+      .select()
+      .from(files)
+      .where(and(eq(files.id, fileId), isNull(files.deletedAt)))
+      .for('update');
+    if (
+      current === undefined ||
+      current.uploadedAt === null ||
+      current.ownerUserId !== file.ownerId ||
+      current.storageKey !== file.storageKey ||
+      owner === undefined
+    ) {
+      throw fileNotFound();
+    }
+    await recordEvent(tx, {
+      actor: user,
+      type: 'file.viewed',
+      subjectType: 'file',
+      subjectId: fileId,
+      expertId: owner.role === 'expert' ? owner.id : undefined,
+      payload: { fileId, purpose: current.kind },
+    });
+    checkRequestDeadline(ctx.deadline);
+  }).catch(rethrowDatabaseError);
   return { url, expiresInSeconds: VIEW_TTL_SECONDS };
+}
+
+async function lockFileUsers(tx: Tx, ids: string[], actor: User) {
+  const locked = await tx
+    .select({ id: users.id, role: users.role, status: users.status })
+    .from(users)
+    .where(inArray(users.id, ids))
+    .orderBy(asc(users.id))
+    .for('update');
+  const current = locked.find(({ id }) => id === actor.id);
+  if (current?.status !== 'active' || current.role !== actor.role) {
+    throw fileNotFound();
+  }
+  return locked;
 }

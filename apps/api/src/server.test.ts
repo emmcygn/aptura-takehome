@@ -1,3 +1,4 @@
+import { createConnection } from 'node:net';
 import { Writable } from 'node:stream';
 import { createTRPCClient, httpBatchLink, TRPCClientError } from '@trpc/client';
 import { sql } from 'drizzle-orm';
@@ -41,14 +42,14 @@ describe('health checks', () => {
     expect((await target.app.inject('/healthz')).statusCode).toBe(200);
   });
 
-  it('/readyz is 200 when both can be reached', async () => {
+  it('/readyz is 200 when the required database schema exists', async () => {
     const response = await createTestApp(database.db).app.inject('/readyz');
 
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ ok: true, checks: { database: true, queue: true } });
+    expect(response.json()).toEqual({ ok: true, checks: { database: true } });
   });
 
-  it('/readyz is 503 when one is down or hangs, and says which without details', async () => {
+  it('/readyz ignores a stalled queue and reports database failure without details', async () => {
     const target = createTestApp(database.db);
     vi.spyOn(target.deps.ports.queue, 'ping').mockReturnValue(new Promise(() => undefined));
     const hanging = await target.app.inject('/readyz');
@@ -56,9 +57,9 @@ describe('health checks', () => {
     vi.spyOn(target.deps.db, 'execute').mockRejectedValue(new Error('password=hunter2'));
     const failing = await target.app.inject('/readyz');
 
-    expect([hanging.statusCode, failing.statusCode]).toEqual([503, 503]);
-    expect(hanging.json()).toEqual({ ok: false, checks: { database: true, queue: false } });
-    expect(failing.json()).toEqual({ ok: false, checks: { database: false, queue: true } });
+    expect([hanging.statusCode, failing.statusCode]).toEqual([200, 503]);
+    expect(hanging.json()).toEqual({ ok: true, checks: { database: true } });
+    expect(failing.json()).toEqual({ ok: false, checks: { database: false } });
   });
 });
 
@@ -245,7 +246,7 @@ describe('logs', () => {
 
     const logged = text();
     expect(upload.data?.url).toContain('upload=');
-    expect(logged).toContain('"path":"/api/trpc/auth.signIn"');
+    expect(logged).toContain('"path":"/api/trpc/:path"');
     for (const secret of [
       TEST_PASSWORD,
       'the-wrong-password',
@@ -266,7 +267,7 @@ describe('logs', () => {
     }
   });
 
-  it('keep the code, constraint and stack of a real database error, but none of its data', async () => {
+  it('keep the database code while omitting the stack and query data', async () => {
     const { log, text } = capturingLogger();
     const cvText = 'Ines Castillo, born in Seville';
     const error: unknown = await database.db
@@ -276,7 +277,7 @@ describe('logs', () => {
     log.error({ err: error }, 'it failed');
 
     expect(text()).toContain('"sqlState":"23');
-    expect(text()).toMatch(/"stack":\["at /);
+    expect(text()).not.toContain('"stack"');
     expect(text()).not.toMatch(/Ines|Castillo|Seville|INSERT/);
   });
 
@@ -303,4 +304,44 @@ describe('logs', () => {
     expect(text()).toContain('"name":"SyntaxError"');
     expect(text()).toContain('"job":"profile.parse"');
   });
+});
+
+it('omits canaries from socket HTTP parser, router, and input errors and from every captured log', async () => {
+  const { log, text } = capturingLogger();
+  const { app, deps } = createTestApp(database.db, { log });
+  const url = new URL(await app.listen({ host: '127.0.0.1', port: 0 }));
+  const marker = 'private-http-canary-31cb';
+  try {
+    const unknown = await fetch(new URL('/api/trpc/' + marker, url));
+    const invalidUrl = await fetch(new URL('/api/trpc/' + marker + '%ZZ', url));
+    const invalidField = await fetch(new URL('/api/trpc/auth.signIn', url), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: deps.env.EXPERT_APP_URL },
+      body: JSON.stringify({ email: 'test@example.test', password: 'test', [marker]: true }),
+    });
+    const malformed = await new Promise<string>((resolve, reject) => {
+      const socket = createConnection({ host: url.hostname, port: Number(url.port) });
+      let response = '';
+      socket.once('connect', () => {
+        socket.write(`GET / HTTP/1.1\r\nHost: localhost\r\n[${marker}]: yes\r\n\r\n`);
+      });
+      socket.setTimeout(2_000, () => socket.destroy(new Error('HTTP parser did not respond')));
+      socket.on('data', (chunk: Buffer) => {
+        response += chunk.toString();
+      });
+      socket.once('error', reject);
+      socket.once('close', () => resolve(response));
+    });
+
+    expect([unknown.status, invalidUrl.status, invalidField.status]).toEqual([404, 400, 400]);
+    expect(malformed).toMatch(/^HTTP\/1\.1 400 /);
+    expect(malformed).toContain('x-request-id:');
+    expect(malformed).toContain('cache-control: no-store');
+    const bodies = await Promise.all(
+      [unknown, invalidUrl, invalidField].map((response) => response.text()),
+    );
+    expect([...bodies, malformed, text()].join('')).not.toContain(marker);
+  } finally {
+    await app.close();
+  }
 });

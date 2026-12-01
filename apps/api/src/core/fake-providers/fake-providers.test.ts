@@ -5,12 +5,14 @@ import {
   contractTemplateVersions,
   eraseExpertPersonalData,
   fakeProviderStates,
+  identityVerifications,
+  rateLimits,
   newId,
   type UserRole,
 } from '@aptura/db';
 import { FakeIdentity } from '@aptura/ports';
 import { eq } from 'drizzle-orm';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestApp, insertAccount, TestBrowser, type TestApp } from '../../testing/app.js';
 import { insertUser, useTestDatabase } from '../../testing/database.js';
 import { PgFakeStateStore } from './store.js';
@@ -21,8 +23,9 @@ const SIGNER = { name: 'Ada Lovelace', email: 'ada@example.test' };
 
 let target: TestApp;
 
-beforeEach(() => {
+beforeEach(async () => {
   target = createTestApp(database.db);
+  await database.db.delete(rateLimits);
 });
 
 async function signedIn(role: UserRole, on: TestApp = target) {
@@ -56,16 +59,31 @@ async function makeContract(expertId: string): Promise<string> {
 
 async function startIdentity(expertId: string, on: TestApp = target): Promise<string> {
   const session = await on.deps.ports.identity.createSession({ expertId, returnUrl: RETURN_URL });
+  await database.db.insert(identityVerifications).values({
+    expertId,
+    provider: 'fake',
+    providerReference: session.providerRef,
+  });
   return session.providerRef;
 }
 
 async function startContract(expertId: string, on: TestApp = target): Promise<string> {
+  const contractId = await makeContract(expertId);
   const envelope = await on.deps.ports.esign.createEnvelope({
-    contractId: await makeContract(expertId),
+    contractId,
     html: '<p>Terms</p>',
     signer: SIGNER,
     returnUrl: RETURN_URL,
   });
+  await database.db
+    .update(contracts)
+    .set({
+      status: 'sent',
+      esignProvider: 'fake',
+      esignReference: envelope.providerRef,
+      sentAt: new Date(),
+    })
+    .where(eq(contracts.id, contractId));
   return envelope.providerRef;
 }
 
@@ -207,7 +225,7 @@ describe('access to the fake providers', () => {
 
     const result = await statuses([...swapped.identity, ...swapped.esign]);
 
-    expect(result.every((status) => status !== 200)).toBe(true);
+    expect(result).toEqual([404, 404, 404, 404, 404]);
     expect(await target.deps.ports.identity.getResult(identity)).toEqual({ status: 'pending' });
     expect(await target.deps.ports.esign.getStatus(esign)).toEqual({ status: 'sent' });
   });
@@ -229,8 +247,8 @@ describe('access to the fake providers', () => {
     const app = createTestApp(database.db, { env });
     const owner = await signedIn('expert', app);
     const list = calls(owner.browser, {
-      identity: await startIdentity(owner.id, app),
-      esign: await startContract(owner.id, app),
+      identity: await startIdentity(owner.id),
+      esign: await startContract(owner.id),
     });
 
     expect({
@@ -254,6 +272,11 @@ describe('PgFakeStateStore', () => {
     const ref = `fake-idv-${newId()}`;
     const value = { expertId: expert.id, result: { status: 'pending' } };
     await store.set(ref, value);
+    await database.db.insert(identityVerifications).values({
+      expertId: expert.id,
+      provider: 'fake',
+      providerReference: ref,
+    });
 
     expect(await store.replace(ref, { expertId: expert.id }, {})).toBe(false);
     expect(
@@ -280,4 +303,89 @@ describe('PgFakeStateStore', () => {
       .where(eq(fakeProviderStates.expertId, expert.id));
     expect(rows).toEqual([]);
   });
+});
+
+it.each(['expired', 'cancelled', 'elapsed'] as const)(
+  'refuses a %s verification without saving an answer',
+  async (status) => {
+    const owner = await signedIn('expert');
+    const ref = await startIdentity(owner.id);
+    await database.db
+      .update(identityVerifications)
+      .set(status === 'elapsed' ? { expiresAt: new Date(0) } : { status })
+      .where(eq(identityVerifications.providerReference, ref));
+
+    const result = await owner.browser.mutate('expert', 'fakeProviders.identity.resolve', {
+      ref,
+      outcome: 'approved',
+    });
+
+    expect(result.status).toBe(404);
+    expect(await target.deps.ports.identity.getResult(ref)).toEqual({ status: 'pending' });
+  },
+);
+
+it('refuses a void contract and leaves its envelope unanswered', async () => {
+  const owner = await signedIn('expert');
+  const ref = await startContract(owner.id);
+  await database.db
+    .update(contracts)
+    .set({ status: 'voided', voidedAt: new Date() })
+    .where(eq(contracts.esignReference, ref));
+  const result = await owner.browser.mutate('expert', 'fakeProviders.esign.sign', {
+    ref,
+    signature: SIGNER.name,
+  });
+
+  expect(result.status).toBe(404);
+  expect(await target.deps.ports.esign.getStatus(ref)).toEqual({ status: 'sent' });
+});
+
+it('cannot finalize a signature if the contract is voided during storage I/O', async () => {
+  const owner = await signedIn('expert');
+  const ref = await startContract(owner.id);
+  const put = target.deps.ports.blob.put.bind(target.deps.ports.blob);
+  let key = '';
+  vi.spyOn(target.deps.ports.blob, 'put').mockImplementationOnce(async (objectKey, bytes, type) => {
+    key = objectKey;
+    await put(objectKey, bytes, type);
+    await database.db
+      .update(contracts)
+      .set({ status: 'voided', voidedAt: new Date() })
+      .where(eq(contracts.esignReference, ref));
+  });
+
+  const result = await owner.browser.mutate('expert', 'fakeProviders.esign.sign', {
+    ref,
+    signature: SIGNER.name,
+  });
+  expect(result.status).toBe(404);
+  expect(key).not.toBe('');
+  expect(await target.deps.ports.blob.head(key)).toBeUndefined();
+  expect(await target.deps.ports.esign.getStatus(ref)).toEqual({ status: 'sent' });
+});
+
+it('gives the existing erasure helper the PDF key when erasure wins during PUT', async () => {
+  const owner = await signedIn('expert');
+  const ref = await startContract(owner.id);
+  const put = target.deps.ports.blob.put.bind(target.deps.ports.blob);
+  let key = '';
+  let collected: string[] = [];
+  vi.spyOn(target.deps.ports.blob, 'put').mockImplementationOnce(async (objectKey, bytes, type) => {
+    key = objectKey;
+    await put(objectKey, bytes, type);
+    const erased = await database.db.transaction((tx) =>
+      eraseExpertPersonalData(tx, owner.id, { actorUserId: null }),
+    );
+    collected = erased.storageKeys;
+    await Promise.all(collected.map((key) => target.deps.ports.blob.delete(key)));
+  });
+  const result = await owner.browser.mutate('expert', 'fakeProviders.esign.sign', {
+    ref,
+    signature: SIGNER.name,
+  });
+  expect(result.status).toBe(404);
+  expect(key).not.toBe('');
+  expect(collected).toContain(key);
+  expect(await target.deps.ports.blob.head(key)).toBeUndefined();
 });

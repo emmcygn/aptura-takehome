@@ -234,7 +234,7 @@ describe('confirmUpload', () => {
 });
 
 describe('createViewUrl', () => {
-  it('gives an expert a short link to their own file only, and records nothing', async () => {
+  it('gives an expert a short link to their own file only and records their view', async () => {
     const owner = await signedIn('expert');
     const fileId = await uploaded(owner);
 
@@ -243,8 +243,10 @@ describe('createViewUrl', () => {
     expect(own.data?.expiresInSeconds).toBe(60);
     expect(own.data?.url).toContain('ttl=60');
     expect((await view(await signedIn('expert'), fileId)).status).toBe(404);
-    const types = (await fileEvents(fileId)).map((event) => event.type);
-    expect(types).not.toContain('file.viewed');
+    const views = (await fileEvents(fileId)).filter((event) => event.type === 'file.viewed');
+    expect(views).toHaveLength(1);
+    expect(views[0]).toMatchObject({ actorUserId: owner.id, expertId: owner.id });
+    expect(views[0]?.payload).toEqual({ fileId, purpose: 'cv' });
   });
 
   it('records every time ops opens an expert file, without the link', async () => {
@@ -261,19 +263,28 @@ describe('createViewUrl', () => {
       actorUserId: ops.id,
       actorRole: 'ops',
       expertId: owner.id,
-      payload: { kind: 'cv' },
+      payload: { fileId, purpose: 'cv' },
     });
   });
 
   it('gives ops no link when the view cannot be recorded', async () => {
     const ops = await signedIn('ops');
     const fileId = await uploaded(await signedIn('expert'));
-    vi.spyOn(database.db, 'transaction').mockRejectedValueOnce(new Error('database down'));
-
-    const result = await view(ops, fileId);
-
-    expect(result.status).toBe(500);
-    expect(result.raw).not.toContain('memory://');
+    const transaction = database.db.transaction.bind(database.db);
+    const rollback = vi.spyOn(database.db, 'transaction').mockImplementationOnce((work, config) =>
+      transaction(async (tx) => {
+        await work(tx);
+        throw new Error('audit transaction cannot commit');
+      }, config),
+    );
+    try {
+      const result = await view(ops, fileId);
+      expect(result.status).toBe(500);
+      expect(result.raw).not.toContain('memory://');
+      expect((await fileEvents(fileId)).map((event) => event.type)).not.toContain('file.viewed');
+    } finally {
+      rollback.mockRestore();
+    }
   });
 
   it('hides files that are not uploaded yet or deleted, from both roles', async () => {
@@ -315,4 +326,17 @@ describe('with MinIO', () => {
       await blob.delete(storageKey);
     }
   });
+});
+
+it('does not record or return a view when deletion happened during signing', async () => {
+  const owner = await signedIn('expert');
+  const fileId = await uploaded(owner);
+  vi.spyOn(target.deps.ports.blob, 'presignDownload').mockImplementationOnce(async () => {
+    await database.db.update(files).set({ deletedAt: new Date() }).where(eq(files.id, fileId));
+    return 'https://example.test/stale-link';
+  });
+  const result = await view(owner, fileId);
+  expect(result.status).toBe(404);
+  expect(result.raw).not.toContain('stale-link');
+  expect((await fileEvents(fileId)).map((event) => event.type)).not.toContain('file.viewed');
 });

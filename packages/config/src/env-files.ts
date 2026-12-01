@@ -18,7 +18,7 @@ const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
  * ends up with no `NODE_ENV`, which `loadEnv` rejects.
  */
 export function resolveEnvSource(environment: EnvSource, root: string = REPO_ROOT): EnvSource {
-  const nodeEnv = environment.NODE_ENV || undefined;
+  const nodeEnv = environment.NODE_ENV;
   if (nodeEnv !== undefined && nodeEnv !== 'development') return { ...environment };
 
   const path = ['.env', '.env.example'].map((name) => join(root, name)).find(existsSync);

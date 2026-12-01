@@ -16,7 +16,10 @@ describe('FakeIdentity', () => {
 
   it('starts pending and becomes approved on resolve', async () => {
     const idv = make();
-    const { providerRef } = await idv.createSession({ expertId: 'e1', returnUrl: 'http://x' });
+    const { providerRef } = await idv.createSession({
+      expertId: 'e1',
+      returnUrl: 'http://localhost:5173/apply',
+    });
     expect(await idv.getResult(providerRef)).toEqual({ status: 'pending' });
     await idv.resolve(providerRef, { status: 'approved' });
     expect(await idv.getResult(providerRef)).toEqual({ status: 'approved' });
@@ -24,7 +27,10 @@ describe('FakeIdentity', () => {
 
   it('records a rejection reason', async () => {
     const idv = make();
-    const { providerRef } = await idv.createSession({ expertId: 'e1', returnUrl: 'http://x' });
+    const { providerRef } = await idv.createSession({
+      expertId: 'e1',
+      returnUrl: 'http://localhost:5173/apply',
+    });
     await idv.resolve(providerRef, { status: 'rejected', reason: 'blurry photo' });
     expect(await idv.getResult(providerRef)).toEqual({
       status: 'rejected',
@@ -34,7 +40,10 @@ describe('FakeIdentity', () => {
 
   it('keeps the first final result', async () => {
     const idv = make();
-    const { providerRef } = await idv.createSession({ expertId: 'e1', returnUrl: 'http://x' });
+    const { providerRef } = await idv.createSession({
+      expertId: 'e1',
+      returnUrl: 'http://localhost:5173/apply',
+    });
     await idv.resolve(providerRef, { status: 'rejected', reason: 'first' });
     await idv.resolve(providerRef, { status: 'approved' });
     expect(await idv.getResult(providerRef)).toEqual({ status: 'rejected', reason: 'first' });
@@ -42,7 +51,10 @@ describe('FakeIdentity', () => {
 
   it('keeps exactly one result when two arrive together', async () => {
     const idv = make();
-    const { providerRef } = await idv.createSession({ expertId: 'e1', returnUrl: 'http://x' });
+    const { providerRef } = await idv.createSession({
+      expertId: 'e1',
+      returnUrl: 'http://localhost:5173/apply',
+    });
 
     const [a, b] = await Promise.all([
       idv.resolve(providerRef, { status: 'approved' }),
@@ -55,7 +67,10 @@ describe('FakeIdentity', () => {
 
   it('getSession returns the session, or undefined when there is none', async () => {
     const idv = make();
-    const { providerRef } = await idv.createSession({ expertId: 'e1', returnUrl: 'http://x' });
+    const { providerRef } = await idv.createSession({
+      expertId: 'e1',
+      returnUrl: 'http://localhost:5173/apply',
+    });
 
     expect(await idv.getSession(providerRef)).toMatchObject({ expertId: 'e1' });
     expect(await idv.getSession('nope')).toBeUndefined();
@@ -63,10 +78,18 @@ describe('FakeIdentity', () => {
 
   it('gives each session its own ref and errors on unknown refs', async () => {
     const idv = make();
-    const a = await idv.createSession({ expertId: 'e1', returnUrl: 'http://x' });
-    const b = await idv.createSession({ expertId: 'e1', returnUrl: 'http://x' });
+    const a = await idv.createSession({ expertId: 'e1', returnUrl: 'http://localhost:5173/apply' });
+    const b = await idv.createSession({ expertId: 'e1', returnUrl: 'http://localhost:5173/apply' });
     expect(a.providerRef).not.toBe(b.providerRef);
     await expect(idv.getResult('nope')).rejects.toThrow(/unknown identity session/);
     await expect(idv.resolve('nope', { status: 'approved' })).rejects.toThrow();
   });
 });
+
+it.each(['https://other.example/', '//other.example/', '/\\other.example/', 'javascript:alert(1)'])(
+  'refuses an unsafe expert return destination %s',
+  async (returnUrl) => {
+    const idv = new FakeIdentity({ expertAppUrl: 'http://localhost:5173' });
+    await expect(idv.createSession({ expertId: 'e1', returnUrl })).rejects.toThrow(/return URL/);
+  },
+);
