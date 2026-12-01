@@ -89,6 +89,8 @@ erDiagram
 
     events ||--o{ notifications : triggers
     events ||--o{ integrity_signals : "detected from"
+
+    expert_profiles ||--o{ fake_provider_states : "is checked or signs in (fakes only)"
 ```
 
 ## Tables
@@ -672,6 +674,93 @@ A reason to doubt an expert's account, waiting for a human decision.
   detection is a stated requirement and its result needs a home that the expert record and
   staffing can both read. Detectors and extra signal kinds belong to the feature team.
 
+### `outbox_messages`
+
+The transactional outbox for background jobs. `enqueueInTx` (`apps/api/src/core/jobs/outbox.ts`)
+writes a row in the same transaction as the change that caused the job. The relay in the
+worker sends it to the queue. It has no FKs: job payloads are ids, and the rows are transport.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | uuid | PK. Also the job id that handlers de-duplicate on; it stays the same however often the row is sent. |
+| `job_name` | text | `<entity>.<verb>`, same format CK as `events.type`. |
+| `payload` | jsonb | CK: a JSON object, at most 8 kB as text. Same rule as `events.payload`: ids and non-personal facts only. |
+| `request_id` | text | The API request or job that queued it. |
+| `next_attempt_at` | timestamptz | When the row may next be claimed. A claim moves it 30 seconds ahead; that is the lease. |
+| `lease_token` | uuid | New for each claim. Only its holder can mark the row sent or failed. |
+| `attempts` | integer | CK ≥ 0. Counted when claimed, so crashes count too. |
+| `last_error` | text | Error class and code only. Never a message: those can quote data. |
+| `sent_at` | timestamptz | Null until sent. |
+
+- **One column is both the due time and the lease.** A relay that crashes needs no cleanup:
+  its rows simply become due again. One partial index `(next_attempt_at, id) WHERE sent_at IS
+  NULL` serves the claim and holds only unsent rows, so it stays tiny.
+- Rows are claimed in one `UPDATE` over `FOR UPDATE SKIP LOCKED`, so several relays never
+  wait for each other, and no transaction is open while a row is being sent.
+- **An unsent row is never deleted and never given up on.** Failures back off from 1 second
+  to 5 minutes. From the fifth attempt they are logged as errors (`outbox: send failed`),
+  which is the line to alarm on.
+- Delivery is at least once. A crash after the send, before `sent_at` is set, sends the job
+  again with the same id, and `processed_jobs` drops the second one. Sends use no dedupe
+  key: a key claimed just before a crash would make the retry look like a duplicate, and the
+  row would be marked sent although nothing was.
+- Partial index `(sent_at) WHERE sent_at IS NOT NULL`: the cleanup.
+
+### `processed_jobs`
+
+Which job effects have been applied. `applyOnce` inserts the row in the same transaction as
+the effect, so both are saved or neither is. A duplicate that runs at the same time waits
+for the first one, and applies the effect itself if that one rolls back.
+
+| Column | Type | Notes |
+|---|---|---|
+| `job_id`, `effect` | text | PK. `job_id` is text because a job sent without the outbox uses the queue's message id. `effect` is `<job>/<effect>`; one job can have several. |
+| `processed_at` | timestamptz | Indexed for the cleanup. |
+
+### `job_dedupe_keys`
+
+The `DedupeStore` of the queue port, and the `dedupeKey` option of `enqueueInTx`, where the
+claim is part of the caller's transaction and is undone if that rolls back.
+
+| Column | Type | Notes |
+|---|---|---|
+| `key_hash` | text | PK. SHA-256 of the key, CK 64 hex characters. Callers choose the key, so the key itself is not stored. |
+| `expires_at` | timestamptz | An expired key can be claimed again. Indexed for the cleanup. |
+
+### `rate_limits`
+
+Sliding-window limits (sign-in, sign-up, upload requests) that hold across API processes.
+
+| Column | Type | Notes |
+|---|---|---|
+| `key_hash` | text | PK. HMAC-SHA256, keyed with `SESSION_SECRET`, of the limit's name and subject. CK 64 hex characters. |
+| `hits` | timestamptz[] | The allowed attempts inside the window. CK 1 to 1000 entries. |
+| `expires_at` | timestamptz | When the newest hit leaves the window. Indexed for the cleanup. |
+
+- Checking and counting are one `INSERT ... ON CONFLICT DO UPDATE ... WHERE`. Postgres locks
+  the row, so requests that arrive together cannot get past the limit.
+- An array instead of a counter, because a fixed window allows twice the limit around its
+  edge. Blocked attempts are not added, so the array never grows past the limit.
+- The hash is keyed because emails and IPs are easy to guess from a plain hash.
+
+### `fake_provider_states`
+
+What the fake identity and e-sign providers remember, so that the API and the worker agree.
+It stands in for the vendor's own database and is empty when real providers are configured.
+
+| Column | Type | Notes |
+|---|---|---|
+| `ref` | text | PK. The provider reference. |
+| `expert_id` | uuid | FK `expert_profiles` **CASCADE**. Indexed. The only person who may open the fake page. |
+| `value` | jsonb | CK: a JSON object. Each fake adapter has its own shape and validates it on read. **Holds personal data** (signer, contract text). |
+
+- `expert_id` is required, because both access and erasure depend on it. For e-sign it is the
+  contract's expert, so the `contracts` row must be committed before the envelope is created.
+- Answers only ever update a row, and only if it still holds what was read. The first answer
+  wins, and a late one cannot bring back a row that erasure deleted.
+- `CASCADE`: like `sessions`, it is worthless without its owner.
+- Index `(created_at)`: the cleanup.
+
 ## Database functions and triggers
 
 | Object                          | On                                                  | What it does                                                                                                    | Why in the database                                                           |
@@ -734,9 +823,16 @@ email and phone; it must find nothing. In one transaction the function:
    `resolution_note` → null.
 9. Free text about the person: `applications.decline_reason`, `offers.message`,
    `project_assignments.removal_note` and `role_title` → null.
-10. `sessions`, `notifications`: deleted.
+10. `sessions`, `notifications`, `fake_provider_states`: deleted. A signed PDF that only the
+    fake provider knows about (it has no `files` row yet) is added to the returned storage
+    keys. One that has a row follows step 3 and the legal hold in step 5.
 11. `events`: untouched (ids only, which no longer resolve to a person), plus one new
     `user.erased` event so the erasure itself is on the record.
+
+`outbox_messages`, `processed_jobs`, `job_dedupe_keys` and `rate_limits` need no step: they
+hold ids, keyed or plain hashes and error codes, and each has a retention limit below. A job
+that is still waiting when its expert is erased must finish without writing personal data;
+`writeParsedProfile` shows how.
 
 A feature team whose tables hold personal data erases it in the same transaction, right
 after calling the function. Recordings and other large objects are `files` rows, so step 3
@@ -756,15 +852,24 @@ the platform team owns, not by the schema):
 | `assessment_attempts.responses`, recordings | 24 months                                       | null the JSON, purge files, keep scores |
 | `events`                                    | 7 years                                         | convert to yearly partitions before the first purge, then drop the oldest (see `events`) |
 | Soft-deleted `files`                        | S3 object purged within 30 days of `deleted_at` | row stays as a tombstone                |
+| `outbox_messages`                           | 30 days after `sent_at`; unsent rows forever    | delete                                  |
+| `processed_jobs`                            | 30 days, and as long as the job's outbox row exists | delete                              |
+| `job_dedupe_keys`, `rate_limits`            | until `expires_at`                              | delete                                  |
+| `fake_provider_states`                      | 90 days; with a signed PDF, until erasure       | delete                                  |
+
+The last four rows and `sessions` are enforced today: the worker runs
+`apps/api/src/core/cleanup.ts` when it starts and then every hour, in small batches.
+`processed_jobs` must outlive every possible redelivery. A message can spend 4 days in the
+queue and 14 more in the dead-letter queue, hence 30 days. Raise it if those grow.
 
 ## PII map
 
 | Sensitivity | Where |
 |---|---|
 | **High** (identity, legal, credentials) | `users.password_hash`, `sessions.token_hash`, the S3 objects behind `files` of kind `identity_document` / `contract` / `cv` / `video`, `contracts.merge_data`, `contracts.signer_name`, `contracts.signer_ip`, `contracts.esign_reference`, `identity_verifications.*` (including `provider_reference`, the key to the vendor's copy of the document) |
-| **Medium** (contact, professional, opinions about a person) | `users.email`, `users.email_normalized`, `users.full_name`, `expert_profiles.legal_name`, `phone`, `phone_normalized`, `country_code`, `timezone`, `linkedin_url`, `headline`, `summary`, `parsed_cv`, `hourly_rate_minor`, `embedding` (derived from the CV), `files.original_filename`, `files.sha256` (fingerprint of a personal document), `sessions.ip`, `sessions.user_agent`, `notes.body`, `assessment_attempts.responses`, `assessment_attempts.grading`, `applications.decline_reason`, `offers.message`, `project_assignments.removal_note`, `integrity_signals.evidence`, `integrity_signals.resolution_note`, `notifications.title/body/data` |
-| **Pseudonymous** (an id that points at a person until erasure) | every `expert_id`, `*_user_id`, `*_by` column, `files.storage_key` (contains the expert id), `events.subject_id` |
-| **None by rule** | `events.payload` (ids and non-personal facts only; capped at 8 kB) |
+| **Medium** (contact, professional, opinions about a person) | `users.email`, `users.email_normalized`, `users.full_name`, `expert_profiles.legal_name`, `phone`, `phone_normalized`, `country_code`, `timezone`, `linkedin_url`, `headline`, `summary`, `parsed_cv`, `hourly_rate_minor`, `embedding` (derived from the CV), `files.original_filename`, `files.sha256` (fingerprint of a personal document), `sessions.ip`, `sessions.user_agent`, `notes.body`, `assessment_attempts.responses`, `assessment_attempts.grading`, `applications.decline_reason`, `offers.message`, `project_assignments.removal_note`, `integrity_signals.evidence`, `integrity_signals.resolution_note`, `notifications.title/body/data`, `fake_provider_states.value` |
+| **Pseudonymous** (an id that points at a person until erasure) | every `expert_id`, `*_user_id`, `*_by` column, `files.storage_key` (contains the expert id), `events.subject_id`, ids inside `events.payload` and `outbox_messages.payload`, `rate_limits.key_hash` (keyed hash of an email and network; gone after the window) |
+| **None by rule** | any other content of `events.payload` and `outbox_messages.payload` (both capped at 8 kB). `recordEvent` and `enqueueInTx` only accept registered payloads made of ids, enums, numbers, booleans and dates. |
 
 Every column in the first two rows is cleared by `eraseExpertPersonalData`, and the test
 described above fails if one is missed for seeded data.
@@ -856,8 +961,7 @@ Notes for whoever builds search and runs the database:
 - **Per-kind settings** go in the existing JSONB columns (`job_steps.config`,
   `assessment_versions.content`, `notifications.data`) with a zod schema in your module.
 - **Things deliberately left to you:** notification preferences, assessment media links,
-  proctoring events, skill taxonomy, project embeddings and rank caches, login rate limits,
-  queue dedupe store.
+  proctoring events, skill taxonomy, project embeddings and rank caches.
 - Every FK you add needs an index and an explicit `ON DELETE`.
 - **Tests that check your tables for you** (they read the catalog, so they cover every table
   in `public`, not only the core ones): every FK has an index and an explicit delete rule;
@@ -921,6 +1025,38 @@ Notes for whoever builds search and runs the database:
   - New `NOT NULL` column: add nullable, backfill in batches, add a `CHECK (col IS NOT NULL)
     NOT VALID`, validate, then `SET NOT NULL` (Postgres uses the check to skip the scan).
   - Never edit an applied migration; the runner refuses to continue.
+
+### Running migrations on AWS
+
+The services never migrate when they start. Several tasks start together, a failed migration
+would look like a crash loop, and it would mean giving the running app the right to change
+tables. Instead each deployment runs them once, as its own task, before the new version starts.
+The API image contains the migrations and the runner (`node migrate.js`).
+
+1. Before the first deployment only: run the three `CREATE EXTENSION` statements (above).
+2. Push both images with the new tag.
+3. Copy the current `api` task definition into a separate family (`aptura-<stage>-migrate`),
+   change only the image to the new tag, and register it. A one-off task cannot override its
+   image, and reusing the `api` family would create a revision that CDK does not know about.
+4. Run it once (`aws ecs run-task`) in the private subnets with the API's security group and
+   the command `["node", "migrate.js"]`. Wait for it to stop.
+5. **Continue only if the container's exit code is 0.** If it is not, stop here: the old version is
+   still running. Files that were already applied stay applied; the one that failed is rolled
+   back, unless it is marked `aptura:no-transaction`. The logs show the SQLSTATE.
+6. Deploy the services stack with the new `imageTag`.
+
+On the very first deployment there is no `api` task to copy yet. Deploy the services stack,
+run steps 3 to 5 from its task definition, and only then send it users: `/readyz` checks that
+the database answers, not that it has tables.
+
+The old version keeps running during and after step 4, and a rollback brings it back without
+undoing the migration. **So every migration must work with both the old and the new code.**
+Add first, and remove in a later deployment, once nothing uses the old shape. Two deployments
+at once are safe: the second waits for the advisory lock and then finds nothing to do.
+
+Still to do in `infra`: a dedicated migration task definition that connects as `aptura_owner`
+(see [Roles and grants](#roles-and-grants)). Until then the task uses the same database user as
+the app.
 
 ## Roles and grants
 

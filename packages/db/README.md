@@ -5,7 +5,10 @@ in [`docs/data-model.md`](../../docs/data-model.md).
 
 ## Commands
 
-Run from the repository root. They read `DATABASE_URL` and `SEED_PASSWORD` from `.env`.
+Run from the repository root. Like the apps, they get their settings from `loadEnv()` in
+`@aptura/config`. In development that reads `.env`, or `.env.example` if there is no `.env`,
+and never overrides a variable that is already set. In production it reads no file, and
+`NODE_ENV=production` must be set.
 
 | Command            | What it does                                                                                               |
 | ------------------ | ---------------------------------------------------------------------------------------------------------- |
