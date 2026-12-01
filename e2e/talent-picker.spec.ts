@@ -25,6 +25,9 @@ async function expectNoSidewaysScroll(page: Page) {
 const rowFor = (page: Page, name: string): Locator =>
   page.getByRole('listitem').filter({ has: page.getByRole('link', { name, exact: true }) });
 
+// The first try changes saved data, so a retry would start from different data.
+test.describe.configure({ retries: 0 });
+
 test('only a skill the expert adds reaches ops, and removing it hides it again', async ({
   browser,
   context,
@@ -46,9 +49,13 @@ test('only a skill the expert adds reaches ops, and removing it hides it again',
   const row = rowFor(ops, 'Ines Castillo');
   const why = row.getByRole('button', { name: 'Why? for Ines Castillo' });
   const reasons = row.getByRole('region', { name: "Reasons for Ines Castillo's score" });
+  // Leaving or refreshing cancels a staffing check that's still running. Its result shows it's done.
+  const staffingLoaded = () =>
+    expect(row.getByRole('group', { name: 'Staffing status' })).toBeVisible();
   await why.click();
   await expect(reasons.getByText('No matching skill')).toHaveCount(2);
   await expect(reasons).not.toContainText('Added by the expert');
+  await staffingLoaded();
   await row.getByRole('link', { name: 'Ines Castillo', exact: true }).click();
   await expect(ops.getByText(EMPTY)).toHaveCount(2);
 
@@ -70,7 +77,7 @@ test('only a skill the expert adds reaches ops, and removing it hides it again',
   await expect(reasons).toContainText(
     'Financial modelling. Added by the expert, not checked by Aptura',
   );
-  await expect(row.getByRole('group', { name: 'Staffing status' })).toBeVisible();
+  await staffingLoaded();
 
   // Save rules, then check that a refresh shows what was saved.
   await ops.getByRole('button', { name: 'Edit rules' }).click();
@@ -81,22 +88,28 @@ test('only a skill the expert adds reaches ops, and removing it hides it again',
   await expect(dialog).toBeVisible();
   await dialog.getByRole('button', { name: 'Save rules' }).click();
   await expect(ops.getByText('Rules saved.', { exact: false })).toBeVisible();
-  await ops.reload();
   const rules = ops.getByRole('region', { name: 'Rules in use' });
+  await expect(rules).toContainText('Saved for this project.');
+  await staffingLoaded();
+  await ops.reload();
   await expect(rules).toContainText('Saved for this project.');
   await expect(rules).toContainText(`Skills: ${SKILL} (required)`);
   await expect(rules).not.toContainText('valuation');
 
   await expert.getByRole('button', { name: `Remove ${SKILL}` }).click();
   await expect(expert.getByText(`Removed ${SKILL}.`)).toBeVisible();
-  await expert.reload();
   const removed = expert.getByRole('region', { name: 'Skills you removed' });
+  // The message comes first, so wait for the profile to load again.
+  await expect(removed.getByText(SKILL, { exact: true })).toBeVisible();
+  await expert.reload();
   await expect(removed.getByText(SKILL, { exact: true })).toBeVisible();
 
+  await staffingLoaded();
   await ops.getByRole('button', { name: 'Refresh' }).click();
   await why.click();
   await expect(reasons).toContainText('No matching skill');
   await expect(reasons).not.toContainText('Added by the expert');
+  await staffingLoaded();
 
   // A narrow phone. At 200% zoom, a 750px window has the same 375px of space.
   for (const page of [expert, ops]) {

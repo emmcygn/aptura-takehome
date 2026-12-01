@@ -591,7 +591,8 @@ it('starts and cancels requests without AbortSignal.any', async () => {
     await expect(
       createApi().auth.me.query(undefined, { signal: controller.signal }),
     ).rejects.toThrow();
-    expect(fetch).toHaveBeenCalledTimes(1);
+    // The page makes its own requests. The cancelled one is auth.me, so it must not be sent.
+    expect(fetch.mock.calls.filter(([url]) => url.includes('/auth.me'))).toHaveLength(1);
   } finally {
     if (original) Object.defineProperty(AbortSignal, 'any', original);
     else Reflect.deleteProperty(AbortSignal, 'any');
