@@ -11,5 +11,29 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
     "dev": "echo \"ops dev: not implemented yet (lands in a later task)\""
+  },
+  "dependencies": {
+    "@aptura/ui": "workspace:*",
+    "@tanstack/react-query": "^5.108.4",
+    "@tanstack/react-router": "^1.170.46",
+    "@trpc/client": "11.35.1",
+    "@trpc/tanstack-react-query": "^11.35.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@aptura/api": "workspace:*",
+    "@aptura/db": "workspace:*",
+    "@tailwindcss/vite": "^4.3.5",
+    "@testing-library/jest-dom": "^8.0.0",
+    "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "^14.6.13",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "jsdom": "^31.0.1",
+    "tailwindcss": "^4.3.5",
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2"
   }
 }
