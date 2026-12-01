@@ -1,7 +1,7 @@
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { randomBytes } from 'node:crypto';
-import { eq, sql } from 'drizzle-orm';
+import { eq, isNull, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDb, type Db } from './client.js';
 import { eraseExpertPersonalData } from './erasure.js';
@@ -50,6 +50,7 @@ let admin: Db;
 let owner: Db;
 let app: Db;
 let eraser: Db;
+let readonly: Db;
 let ownerRole: string;
 
 interface Login {
@@ -93,6 +94,7 @@ beforeAll(async () => {
     const ownerLogin = await createRole('owner');
     const appLogin = await createRole('app');
     const eraserLogin = await createRole('eraser');
+    const readonlyLogin = await createRole('readonly');
     ownerRole = ownerLogin.role;
     const database = await createScratchDatabase(SERVER_URL, { owner: ownerRole });
     cleanups.push(() => database.drop());
@@ -105,7 +107,7 @@ beforeAll(async () => {
     }
     owner = connect(database.url, ownerLogin);
     expect(await rejectionOf(runMigrations(owner))).toEqual({ code: '42704', constraint: null });
-    for (const { role } of [ownerLogin, appLogin, eraserLogin]) {
+    for (const { role } of [ownerLogin, appLogin, eraserLogin, readonlyLogin]) {
       const name = sql.identifier(role);
       await admin.execute(sql`GRANT USAGE ON SCHEMA ${extensions} TO ${name}`);
       await admin.execute(sql`
@@ -116,9 +118,12 @@ beforeAll(async () => {
     // LOGIN settings only apply to newly opened connections.
     owner = connect(database.url, ownerLogin);
     await runMigrations(owner);
-    await seed(owner, { password: 'plain-owner-test-password' });
 
     // The grants from "Roles and grants".
+    await owner.execute(sql`
+      REVOKE ALL ON SCHEMA drizzle FROM PUBLIC, ${sql.identifier(appLogin.role)},
+        ${sql.identifier(eraserLogin.role)}, ${sql.identifier(readonlyLogin.role)}
+    `);
     for (const { role } of [appLogin, eraserLogin]) {
       const name = sql.identifier(role);
       await owner.execute(sql`GRANT USAGE ON SCHEMA public TO ${name}`);
@@ -126,6 +131,9 @@ beforeAll(async () => {
         sql`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${name}`,
       );
       await owner.execute(sql`REVOKE UPDATE, DELETE, TRUNCATE ON events FROM ${name}`);
+      await owner.execute(sql`REVOKE TRUNCATE ON files, contracts FROM ${name}`);
+      await owner.execute(sql`ALTER DEFAULT PRIVILEGES FOR ROLE ${sql.identifier(ownerRole)}
+        IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${name}`);
     }
     const appName = sql.identifier(appLogin.role);
     await owner.execute(sql`REVOKE UPDATE ON users FROM ${appName}`);
@@ -136,8 +144,15 @@ beforeAll(async () => {
       GRANT EXECUTE ON FUNCTION public.clear_signed_contract_personal_data(uuid, uuid[])
       TO ${sql.identifier(eraserLogin.role)}
     `);
+    const reader = sql.identifier(readonlyLogin.role);
+    await owner.execute(sql`GRANT USAGE ON SCHEMA public TO ${reader}`);
+    await owner.execute(sql`GRANT SELECT ON ALL TABLES IN SCHEMA public TO ${reader}`);
+    await owner.execute(sql`ALTER DEFAULT PRIVILEGES FOR ROLE ${sql.identifier(ownerRole)}
+      IN SCHEMA public GRANT SELECT ON TABLES TO ${reader}`);
+    await seed(owner, { password: 'plain-owner-test-password' });
     app = connect(database.url, appLogin);
     eraser = connect(database.url, eraserLogin);
+    readonly = connect(database.url, readonlyLogin);
   } catch (error) {
     await cleanUp();
     throw error;
@@ -180,11 +195,24 @@ describe('a plain database owner', () => {
 });
 
 describe('once the application no longer connects as the owner', () => {
-  async function signedContract() {
+  async function signedContract(withPdf = false) {
     const ops = await makeUser(owner, 'ops');
     const expert = await makeUser(owner, 'expert');
     const { template, version } = await makeContractTemplate(owner, ops.id);
     const id = newId();
+    const fileId = withPdf ? newId() : null;
+    const storageKey = newId();
+    if (fileId) {
+      await owner.insert(files).values({
+        id: fileId,
+        ownerUserId: expert.id,
+        kind: 'contract',
+        storageKey,
+        originalFilename: 'Signed agreement.pdf',
+        contentType: 'application/pdf',
+        sizeBytes: 1,
+      });
+    }
     await owner.insert(contracts).values({
       id,
       expertId: expert.id,
@@ -193,8 +221,9 @@ describe('once the application no longer connects as the owner', () => {
       status: 'signed',
       signedAt: new Date(),
       signerName: 'Test Person',
+      signedFileId: fileId,
     });
-    return { id, expertId: expert.id };
+    return { id, expertId: expert.id, fileId, storageKey };
   }
 
   it('the app role can still work: attempts, notes and other guarded writes', async () => {
@@ -255,7 +284,7 @@ describe('once the application no longer connects as the owner', () => {
     );
     expect(job.storageKeys).toEqual([file.storageKey]);
 
-    // Model the old job delivering after an intervening upload and signature.
+    // All upload grants have expired. Model late delivery after an intervening upload and signature.
     const objects = new Map([[file.storageKey, 'original']]);
     const removed = await rejectionOrSuccess(
       app.delete(files).where(eq(files.id, file.id)).execute(),
@@ -281,7 +310,10 @@ describe('once the application no longer connects as the owner', () => {
     expect(removed).toEqual({ code: '23001', constraint: 'files_deleted_immutable' });
     expect(reused).toEqual({ code: '23505', constraint: 'files_storage_key_unique' });
 
-    await app.update(files).set({ purgedAt: new Date() }).where(eq(files.id, file.id));
+    await app
+      .update(files)
+      .set({ purgedAt: new Date() })
+      .where(sql`${eq(files.id, file.id)} AND ${isNull(files.purgedAt)}`);
     for (const connection of [app, eraser, owner]) {
       expect(await rejectionOf(connection.delete(files).where(eq(files.id, file.id)))).toEqual({
         code: '23001',
@@ -478,6 +510,167 @@ describe('once the application no longer connects as the owner', () => {
     );
     expect(remaining).toBe(1);
     expect(outcome).toEqual({ code: '23001', constraint: 'files_no_truncate' });
+  });
+
+  it.each(['app', 'eraser', 'owner'] as const)(
+    'keeps a signed or voided PDF out of the deletion queue for %s',
+    async (role) => {
+      const { id, expertId, fileId, storageKey } = await signedContract(true);
+      if (!fileId) throw new Error('missing PDF fixture');
+      const writer = { app, eraser, owner }[role];
+      const where = eq(files.id, fileId);
+      const held = { code: '23001', constraint: 'files_signed_pdf_held' };
+      const retire = () =>
+        rejectionOrSuccess(
+          writer.update(files).set({ deletedAt: new Date() }).where(where).execute(),
+        );
+      const active = await retire();
+      await owner
+        .update(contracts)
+        .set({ status: 'voided', voidedAt: new Date() })
+        .where(eq(contracts.id, id));
+      const voided = await retire();
+      const pending = await owner
+        .select({ id: files.id })
+        .from(files)
+        .where(sql`${where} AND ${files.deletedAt} IS NOT NULL`);
+      expect(pending).toEqual([]);
+      expect(active).toEqual(held);
+      expect(voided).toEqual(held);
+      expect(await rejectionOrSuccess(writer.delete(files).where(where).execute())).toEqual(held);
+      expect(
+        await rejectionOrSuccess(
+          writer.update(files).set({ purgedAt: new Date() }).where(where).execute(),
+        ),
+      ).toEqual(held);
+      expect(
+        await rejectionOrSuccess(
+          writer.update(files).set({ storageKey: newId() }).where(where).execute(),
+        ),
+      ).toEqual(held);
+      const next = await makeUser(owner, 'expert');
+      expect(
+        await rejectionOrSuccess(
+          writer.update(files).set({ ownerUserId: next.id }).where(where).execute(),
+        ),
+      ).toEqual(held);
+      const frozen = { code: '23001', constraint: 'contracts_signed_frozen' };
+      expect(
+        await rejectionOrSuccess(
+          writer.update(contracts).set({ expertId: next.id }).where(eq(contracts.id, id)).execute(),
+        ),
+      ).toEqual(frozen);
+      expect(
+        await rejectionOrSuccess(writer.delete(contracts).where(eq(contracts.id, id)).execute()),
+      ).toEqual(frozen);
+      const [file] = await owner.select().from(files).where(where);
+      expect(file).toMatchObject({
+        storageKey,
+        deletedAt: null,
+        purgedAt: null,
+        originalFilename: 'Signed agreement.pdf',
+      });
+      const result = await eraser.transaction((tx) =>
+        eraseExpertPersonalData(tx, expertId, { actorUserId: null }),
+      );
+      expect(result.storageKeys).toEqual([]);
+    },
+  );
+
+  it('prevents the owner from truncating the signed contracts that protect a PDF', async () => {
+    const { id, expertId, storageKey } = await signedContract(true);
+    const rollback = new Error('discard truncate attempt');
+    let stillHeld = true;
+    const outcome = await rejectionOrSuccess(
+      owner
+        .transaction(async (tx) => {
+          await tx.execute(sql`TRUNCATE public.contracts`);
+          stillHeld = (await tx.$count(contracts, eq(contracts.id, id))) === 1;
+          throw rollback;
+        })
+        .catch((error: unknown) => {
+          if (error !== rollback) throw error;
+        }),
+    );
+    expect(stillHeld).toBe(true);
+    expect(outcome).toEqual({ code: '23001', constraint: 'contracts_no_truncate' });
+    expect(await owner.$count(contracts, eq(contracts.id, id))).toBe(1);
+    const result = await eraser.transaction((tx) =>
+      eraseExpertPersonalData(tx, expertId, { actorUserId: null }),
+    );
+    expect(result.storageKeys).not.toContain(storageKey);
+  });
+
+  it('rejects direct hold release writes and reserves release execution for the eraser and owner', async () => {
+    const { id, expertId, fileId } = await signedContract(true);
+    if (!fileId) throw new Error('missing PDF fixture');
+    const where = eq(contracts.id, id);
+    const record = (connection: Db, value: Date | null) =>
+      rejectionOrSuccess(
+        connection.update(contracts).set({ holdReleasedAt: value }).where(where).execute(),
+      );
+    const immutable = { code: '23001', constraint: 'contracts_hold_release_immutable' };
+    const [signed] = await owner.select().from(contracts).where(where);
+    if (!signed) throw new Error('missing contract fixture');
+    for (const writer of [app, eraser, owner]) {
+      expect(await record(writer, new Date())).toEqual(immutable);
+      expect(
+        await rejectionOrSuccess(
+          writer
+            .insert(contracts)
+            .values({ ...signed, id: newId(), holdReleasedAt: new Date() })
+            .execute(),
+        ),
+      ).toEqual(immutable);
+    }
+    expect(await record(readonly, new Date())).toEqual(NO_PRIVILEGE);
+    expect(
+      await rejectionOrSuccess(
+        readonly.update(files).set({ deletedAt: new Date() }).where(eq(files.id, fileId)).execute(),
+      ),
+    ).toEqual(NO_PRIVILEGE);
+    for (const writer of [app, eraser, readonly]) {
+      expect(
+        await rejectionOrSuccess(
+          writer.execute(sql`
+        INSERT INTO drizzle.contract_hold_release (expert_id, contract_ids)
+        VALUES (${expertId}::uuid, ARRAY[${id}::uuid])
+      `),
+        ),
+      ).toEqual(NO_PRIVILEGE);
+    }
+
+    await eraser.transaction((tx) => eraseExpertPersonalData(tx, expertId, { actorUserId: null }));
+    expect(await record(owner, new Date())).toEqual(immutable);
+    const release = (writer: Db) =>
+      writer.execute(sql`
+      SELECT public.clear_signed_contract_personal_data(${expertId}::uuid, ARRAY[${id}::uuid])
+    `);
+    expect(await rejectionOrSuccess(release(app))).toEqual(NO_PRIVILEGE);
+    expect(await rejectionOrSuccess(release(readonly))).toEqual(NO_PRIVILEGE);
+    expect((await owner.select().from(contracts).where(where))[0]?.holdReleasedAt).toBeNull();
+    const result = await eraser.transaction((tx) =>
+      eraseExpertPersonalData(tx, expertId, {
+        actorUserId: null,
+        keepSignedContracts: false,
+        approvedSignedContractIds: [id],
+      }),
+    );
+    const [released] = await readonly.select().from(contracts).where(where);
+    expect(result.storageKeys).toEqual([
+      (await owner.select().from(files).where(eq(files.id, fileId)))[0]?.storageKey,
+    ]);
+    expect(released).toMatchObject({
+      holdReleasedAt: expect.any(Date),
+      signerName: null,
+      signedFileId: fileId,
+    });
+    for (const writer of [app, eraser, owner]) {
+      expect(await record(writer, null)).toEqual(immutable);
+      expect(await record(writer, new Date(0))).toEqual(immutable);
+    }
+    expect(await release(eraser)).toEqual([]);
+    expect((await owner.select().from(contracts).where(where))[0]).toEqual(released);
   });
 
   it('the app role cannot pose as erasure: no flag, no function call, no marker gets past', async () => {

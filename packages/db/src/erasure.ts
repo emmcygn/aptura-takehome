@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, isNull, notExists, notInArray, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, notExists, or, sql } from 'drizzle-orm';
 import type { Tx } from './client.js';
 import { lockUserRows } from './expert-lock.js';
 import { newId } from './ids.js';
@@ -32,7 +32,7 @@ export type EraseExpertOptions = {
 );
 
 export interface EraseExpertResult {
-  /** S3 objects to delete. Set `files.purged_at` when each one is gone. */
+  /** Pending tombstone keys. After commit and upload expiry, delete and acknowledge each purge once. */
   storageKeys: string[];
   /** Checks the identity vendor must be asked to delete on its side. */
   identityChecks: { provider: string; providerReference: string }[];
@@ -46,8 +46,9 @@ export interface EraseExpertResult {
  * row written before it got the lock. Erase one expert per transaction and
  * call this before locking or writing any non-user rows. It locks the expert
  * and event actor in ID order. It waits for this expert's active writers and
- * clears their data. Later writers are refused. Delete the returned
- * S3 objects only after the transaction has committed.
+ * clears their data. Later writers are refused. Delete returned objects only
+ * from committed tombstones after every upload grant for the file has expired.
+ * After success, set `purged_at` only where it is still null.
  *
  * `events` is not touched: it is append-only, so whatever a payload holds
  * stays. Nothing in the database keeps personal data out of payloads; the
@@ -153,21 +154,17 @@ export async function eraseExpertPersonalData(
     .set({ mergeData: {}, signerName: null, signerIp: null, voidReason: null })
     .where(and(eq(contracts.expertId, expertId), isNull(contracts.signedAt)));
   const approvedLockedIds = lockedContracts.filter(({ id }) => approved.has(id));
-  const releasedIds =
-    approvedLockedIds.length === 0
-      ? []
-      : (
-          await tx.execute<{ id: string }>(sql`
-        SELECT released.id
-        FROM public.clear_signed_contract_personal_data(
-          ${expertId}::uuid,
-          ARRAY[${sql.join(
-            approvedLockedIds.map(({ id }) => sql`${id}::uuid`),
-            sql`, `,
-          )}]::uuid[]
-        ) AS released(id)
-      `)
-        ).map(({ id }) => id);
+  if (approvedLockedIds.length > 0) {
+    await tx.execute(sql`
+      SELECT public.clear_signed_contract_personal_data(
+        ${expertId}::uuid,
+        ARRAY[${sql.join(
+          approvedLockedIds.map(({ id }) => sql`${id}::uuid`),
+          sql`, `,
+        )}]::uuid[]
+      )
+    `);
+  }
 
   // Link writers take locks on these files. Check references in a separate
   // statement so READ COMMITTED sees a link committed while we waited here.
@@ -177,10 +174,7 @@ export async function eraseExpertPersonalData(
     .where(eq(files.ownerUserId, expertId))
     .orderBy(files.id)
     .for('update');
-  const remainsHeld = and(
-    isNotNull(contracts.signedAt),
-    releasedIds.length === 0 ? undefined : notInArray(contracts.id, releasedIds),
-  );
+  const remainsHeld = and(isNotNull(contracts.signedAt), isNull(contracts.holdReleasedAt));
   const heldPdf = tx
     .select({ id: contracts.id })
     .from(contracts)

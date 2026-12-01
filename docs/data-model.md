@@ -207,14 +207,15 @@ Metadata for every object in S3. The bytes never touch Postgres.
 
 UQ `(id, owner_user_id)` is the target of the composite FKs from `contracts` and
 `expert_profiles`, the only two tables that link to files. Erasure finds files by owner, so
-a linked file must belong to the expert it is linked to; a PDF uploaded under an ops
-account would never be purged. A linked file cannot change owner either.
+a linked file must belong to the expert it is linked to. A linked file cannot change owner.
+Several contracts for the same expert can reference one PDF. The validated composite FK
+prevents contracts for different experts from sharing a file row.
 
 Retirement sets `deleted_at` once and clears `original_filename` and `sha256`.
 Every other value is frozen, including the ID, owner, key, kind, MIME type, size and
-upload status. After successful object deletion, set `purged_at` once, at or after
-`deleted_at`. A retired row permanently reserves its storage key. Even a deletion job
-delivered again after the purge must address the same key. Create file rows with both
+upload status. Follow the [object deletion procedure](#object-deletion) for purge and
+acknowledgement. A retired row permanently reserves its storage key. A job delivered after the purge
+can skip the already acknowledged tombstone. Create file rows with both
 markers null. Never reuse a retired key or write directly to its object location.
 
 Use server-generated keys made from opaque IDs and fixed path components. The seed
@@ -505,6 +506,7 @@ One agreement sent to one expert.
 | `merge_data`                        | jsonb       | The values merged into the template.                                         |
 | `esign_provider`, `esign_reference` | text        | CK both-or-neither. Partial UQ on the pair: webhook lookups and idempotency. |
 | `sent_at`, `signed_at`, `voided_at` | timestamptz | CK `signed` requires `signed_at`; `voided` requires `voided_at`.             |
+| `hold_released_at`                   | timestamptz | Null until the approved erasure process permanently saves the exact contract’s release. |
 | `signer_name`, `signer_ip`          | text, inet  | Evidence of signature.                                                       |
 | `signed_file_id`                    | uuid        | The signed PDF. Composite FK `(signed_file_id, expert_id) → files(id, owner_user_id)` **RESTRICT**: this expert must own the file. Partial index. |
 | `signed_sha256`                     | text        | Hash of the signed PDF; proves the stored file is the one signed.            |
@@ -521,11 +523,11 @@ One agreement sent to one expert.
   `voided_at` and `void_reason` are written in that same update, and a voided contract can
   never become signed again. Breaking any of this raises `23001`, constraint
   `contracts_signed_frozen`.
-- **Its personal data** (`merge_data`, `signer_name`, `signer_ip`, and `void_reason` once
-  voided) can be cleared by erasure, and replaced by nobody. Anything else raises `23001`,
-  constraint `contracts_signed_erasure_only`. How far that protects against a writer who
-  poses as erasure depends on database roles: see
-  [What the guards can and cannot enforce](#what-the-guards-can-and-cannot-enforce).
+- A contract with `signed_at` set protects its PDF while `hold_released_at` is null,
+  including after voiding or erasure. The approved release clears `merge_data`,
+  `signer_name`, `signer_ip` and `void_reason` in the same update that records the release.
+  Every signed contract referencing a shared PDF must have a saved release before retirement.
+  The PDF link and signature hash remain as audit references.
 
 **JSONB `merge_data`** (CK: a JSON object): the merge fields depend on the template (an MSA needs name and
 address, a statement of work needs rate and dates). Stored so the exact document can be
@@ -722,9 +724,10 @@ A reason to doubt an expert's account, waiting for a human decision.
 | `forbid_change_after_publish()` | `assessment_versions`, `contract_template_versions` | `BEFORE UPDATE OR DELETE`: raises SQLSTATE `23001` when `OLD.published_at` is set.                              | Graded attempts and signed contracts must keep pointing at unchanged content. |
 | `enforce_attempt_rules()`       | `assessment_attempts`                               | Every insert, and every update that un-voids an attempt or changes its expert, assessment or version. The version must exist and be published (`23514`, `assessment_attempts_published_version`); then the limit, under the shared per-expert lock (`23514`, `assessment_attempts_max_attempts`), at READ COMMITTED only (`25000`, `assessment_attempts_read_committed`). | The limit must hold under concurrency and for every writer. |
 | `require_published_template_version()` | `contracts`                                  | `BEFORE INSERT OR UPDATE OF template_version_id`: raises `23514` (`contracts_published_template_version`) for a version that is a draft or does not exist. Leaving a missing version to the FK would let a draft be committed between the two checks; the same holds for attempts. | A contract must be rendered from text that can no longer change. |
-| `freeze_signed_contract()`, `forbid_signed_contract_delete()` | `contracts`           | `BEFORE UPDATE` / `BEFORE DELETE` on a signed contract. Evidence, un-voiding and void details: `23001`, `contracts_signed_frozen`. Personal data changed other than by erasure clearing it: `23001`, `contracts_signed_erasure_only`. Delete: `23001`. | A signed contract is legal evidence. |
-| `clear_signed_contract_personal_data(uuid, uuid[])` | called by `eraseExpertPersonalData` | `SECURITY DEFINER`, no `EXECUTE` for `PUBLIC`. Clears and returns the IDs of the given erased expert's approved signed contracts. Raises `55000` (`contracts_signed_erasure_only`) if the expert is not erased. | The supported path for the eraser role. The owner can bypass the trigger. |
-| `require_available_contract_pdf()` | `contracts` | Locks a newly attached or newly signed PDF `FOR SHARE`. Rejects a missing file (`23503`, `contracts_signed_file_fk`) or a deletion tombstone (`23001`, `contracts_signed_file_available`). | Signing and erasure serialize on the file even if the user guard is absent. |
+| `freeze_signed_contract()`, `forbid_signed_contract_delete()` | `contracts` | `ENABLE ALWAYS` protects signed evidence and prevents deletion of signed rows, truncation, and ordinary writes to `hold_released_at`. | Signed evidence and release records survive normal DML. |
+| `clear_signed_contract_personal_data(uuid, uuid[])` | called by `eraseExpertPersonalData` | `SECURITY DEFINER`, no `EXECUTE` for `PUBLIC`. Through the private `drizzle.contract_hold_release` command view, clears personal data and records the release of the given erased expert’s exact approved signed contracts. Returns newly released IDs. Raises `55000` (`contracts_signed_erasure_only`) if the expert is still active. | The supported path for the eraser role. |
+| `require_available_contract_pdf()` | `contracts` | `ENABLE ALWAYS` locks a newly attached or newly signed PDF `FOR SHARE`. Rejects a missing file (`23503`, `contracts_signed_file_fk`) or a deletion tombstone (`23001`, `contracts_signed_file_available`). | Linking and retirement serialize on the file, including when the signing guard is disabled. |
+| `guard_held_contract_pdf()` | `files` | `ENABLE ALWAYS` checks for unreleased signed contracts after acquiring the file lock for retirement, first purge acknowledgement, hard deletion of a live file or a live file identity change. | Every writer gets `23001` (`files_signed_pdf_held`) for a held PDF. |
 | `require_available_cv()` | `expert_profiles` | New or changed non-null CV links lock the file `FOR SHARE`. Rejects a missing file (`23503`, `expert_profiles_cv_file_fk`) or a retired file (`23001`, `expert_profiles_cv_file_available`). | Clearing the link, including FK `SET NULL`, still works. |
 | `preserve_file_tombstone()` | `files` | `ENABLE ALWAYS` row and truncate triggers protect retired rows, prevent pre-retired inserts and allow one purge acknowledgement. | A late deletion job can never target a replacement object via a reused database key. |
 | `freeze_application_step_identity()` | `application_steps` | `BEFORE UPDATE` when the application, job or job step changes: `23001`, `application_steps_identity_frozen`. | A result belongs to the requirement it was earned for. |
@@ -768,7 +771,7 @@ checks every function in `public`; add
 | User referenced only by an FK or by a personal-data guard | `FOR KEY SHARE` |
 | FK-only parent such as a project, job, template or version, profile, application, application step, offer, or event | `FOR KEY SHARE`. Use it for both direct and composite FK parents. The offer guard uses it to recheck application ownership. |
 | Available PDF or CV selected for new evidence | `FOR SHARE` on the file after the profile and any existing contract row. This conflicts with retirement and is stronger than the FK lock. |
-| Existing non-user row to update without changing an FK-target key, including a file's upload confirmation or purge acknowledgement | `FOR NO KEY UPDATE` |
+| Existing non-user row to update without changing an FK-target key, including a file's upload confirmation, soft retirement or purge acknowledgement | `FOR NO KEY UPDATE` |
 | Row to delete or change an FK-target key on, and file being locked by erasure before its reference scan | `FOR UPDATE`. A file's ID, owner and unique key are key columns for locking. |
 
 Before hard-deleting an active file, include each referencing profile's user
@@ -776,7 +779,12 @@ Before hard-deleting an active file, include each referencing profile's user
 guard. Prelock the referencing profiles `FOR NO KEY UPDATE` for `SET NULL`, or `FOR UPDATE` if the transaction also changes
 their key or deletes them. Prelock referencing contracts `FOR KEY SHARE` for the
 restrict check. Then take the file's `FOR UPDATE` lock. Retired files cannot be
-hard-deleted. Apply the same child-prelock principle when a parent delete can cause
+hard-deleted. Use READ COMMITTED for retirement, purge acknowledgement, hard deletion
+of a live file and changes to its ID, owner or storage key. The file UPDATE or DELETE
+locks the row before the guard checks holds in a fresh snapshot. Signing or linking uses
+`FOR SHARE` on the file, so signing first makes retirement see the hold and retirement
+first makes signing see the tombstone. File guards read contract rows without locking them.
+Apply the same child-prelock principle when a parent delete can cause
 FK actions on earlier groups, or do those operations in separate transactions.
 
 In `confirmUpload`, discover the file owner and the user making the change before
@@ -837,8 +845,7 @@ It takes a transaction (`Tx`). A plain `Db` is a type error, and also throws at 
 because a failure half-way would leave a partial erasure with no list of files to delete.
 A `Tx` whose callback has already returned cannot be detected. The transaction must be READ
 COMMITTED: with an older snapshot, erasure would miss rows committed while it waited for the
-lock, so it throws. Delete the S3 objects only after the commit. In one transaction the
-function:
+lock, so it throws. The function performs these steps in one transaction.
 
 1. `users`: `email` → `erased-<id>@erased.invalid`, `full_name` → `Erased user`,
    `password_hash` → an unusable value, `status` → `deactivated`, `anonymized_at` → now (a
@@ -849,18 +856,19 @@ function:
 3. `applications` and `offers` clear `decline_reason` and `message`.
 4. `contracts` locks existing rows and clears unsigned `merge_data`, `signer_name`,
    `signer_ip` and `void_reason`. Contracts with a signing timestamp, including voided
-   contracts, remain held by default. To release holds, supply `keepSignedContracts: false`
+   contracts, remain held until a release is saved. To approve new releases, supply `keepSignedContracts: false`
    with `approvedSignedContractIds` captured when those specific signed contracts were
    approved. Store that list with the request and reuse it across reruns and transaction
    retries. An empty list releases nothing. Hold existing expert-wide requests for
    review unless the original approval record identifies the exact signed contracts.
-5. `files` locks the expert's file rows, then checks for held contracts and CV links in a
-   fresh snapshot. Only the exact contracts whose approved data was cleared under the
-   lock are excluded from the hold check. Every other signed contract protects its PDF,
-   including another contract sharing the same PDF. Signed file IDs and hashes remain
-   audit references. Eligible files are scrubbed and marked deleted. The result includes
-   earlier pending keys that still qualify for deletion. Delete objects after commit
-   and record `purged_at` after successful deletion. Treat repeated deletes as idempotent.
+   Earlier committed releases carry forward automatically. A repeat keeps the original
+   release timestamp.
+5. `files` locks the expert’s file rows and then checks for held contracts and CV links in a
+   fresh snapshot. A contract protects its PDF when `signed_at` is set and
+   `hold_released_at` is null. A later contract with an unreleased hold protects the
+   PDF even when the caller repeats a prior approval. The result contains committed
+   tombstone candidates once this transaction succeeds, including earlier pending keys
+   that still qualify. Follow the [object deletion procedure](#object-deletion).
 6. `notes` blanks `body` and sets `deleted_at`.
 7. `assessment_attempts` clears `responses` and `grading`. Scores stay.
 8. `identity_verifications` clears document type, country, failure reason and result
@@ -909,23 +917,55 @@ still works. Tables covered:
 
 Not covered: `events` (see its payload rule); free text about an expert that has no link to
 them, such as a notification to ops that names them; feature-team tables, which need their
-own lock call or trigger; and S3. Erasure keeps existing `contracts.esign_reference` as an audit link. A presigned upload URL issued before the erasure keeps working until it
-expires, so list or delete the expert's keys again after that. Like any ordinary trigger,
-the guards do not run under `session_replication_role = replica`, and the table owner can
-drop them.
+own lock call or trigger; and S3. Erasure keeps existing `contracts.esign_reference` as
+an audit link. The personal-data guards are ordinary triggers. The file tombstone,
+held-PDF and signed-contract evidence protections use `ENABLE ALWAYS`.
+
+### Object deletion
+
+Use the same eligibility check for immediate jobs, retries and post-expiry sweeps. After
+the retirement transaction commits, select the specific file row for the job, or select
+pending tombstones for the sweep. Wait until every upload grant for that file has expired.
+Use the recorded latest expiry or, if expiry is bounded by design, wait out the full
+maximum lifetime from retirement. Issuers must check availability under a lock that
+conflicts with retirement and must never issue new grants for tombstones. Account for
+uploads started before expiry that can still complete before deleting the object. If an
+expiry or completion bound is unknown, keep the file out of the sweep until it is known.
+
+```sql
+SELECT f.id, f.storage_key
+FROM public.files AS f
+WHERE f.deleted_at IS NOT NULL AND f.purged_at IS NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM public.contracts AS c
+    WHERE c.signed_file_id = f.id AND c.signed_at IS NOT NULL AND c.hold_released_at IS NULL
+  );
+```
+
+Apply the per-file upload expiry check before using any selected key. Revalidate queued
+keys against these conditions, including keys returned by erasure. After the object
+delete succeeds, acknowledge it by ID and key. Keep the tombstone. Repeated object
+deletion is idempotent.
+
+```sql
+UPDATE public.files
+SET purged_at = clock_timestamp()
+WHERE id = $1::uuid AND storage_key = $2::text
+  AND deleted_at IS NOT NULL AND purged_at IS NULL;
+```
 
 **Retention defaults** (to be confirmed with legal before launch; enforced by scheduled jobs
-the platform team owns, not by the schema):
+the platform team owns). File actions use the object deletion procedure above:
 
 | Data                                        | Keep                                            | Then                                    |
 | ------------------------------------------- | ----------------------------------------------- | --------------------------------------- |
 | `sessions`                                  | 30 days after `expires_at`                      | delete                                  |
 | `notifications`                             | 180 days                                        | delete                                  |
 | CV files, profile                           | life of the account + 24 months inactive        | erase as above                          |
-| Identity documents (if stored)              | 30 days after the decision                      | purge the file, keep the outcome row    |
+| Identity documents (if stored)              | 30 days after the decision                      | queue object deletion, keep the outcome row    |
 | `identity_verifications`                    | 6 years after the last engagement               | delete                                  |
-| Signed contracts and their files            | 7 years after the contract ends                 | purge                                   |
-| `assessment_attempts.responses`, recordings | 24 months                                       | null the JSON, purge files, keep scores |
+| Signed contracts and their files            | 7 years after the contract ends                 | approve and save each exact hold release before queuing the PDF |
+| `assessment_attempts.responses`, recordings | 24 months                                       | null the JSON, queue object deletion, keep scores |
 | `events`                                    | 7 years                                         | convert to yearly partitions before the first purge, then drop the oldest (see `events`) |
 | Soft-deleted `files`                        | S3 object purged within 30 days of `deleted_at` | row stays as a tombstone                |
 
@@ -1089,9 +1129,11 @@ Notes for whoever builds search and runs the database:
 | `23001`, `users_anonymized_at_on_insert` | Create accounts with a null erasure marker. |
 | `23001`, `contracts_signed_file_available` or `expert_profiles_cv_file_available` | Use a file that is still available for signing or CV attachment. |
 | `23001`, `files_deleted_on_insert`, `files_deleted_immutable`, `files_purge_order` or `files_no_truncate` | Insert with null deletion markers. Retire by updating the existing row, and acknowledge the purge once in a later update. Keep every tombstone. |
+| `23001`, `files_signed_pdf_held` | Keep the PDF. Every signed contract referencing it needs a saved release. |
+| `23001`, `contracts_hold_release_immutable` or `contracts_no_truncate` | Use the approved release workflow and retain signed records. |
 | `23505`, `files_storage_key_unique` | Allocate a fresh opaque key for a new file. Keep the old row and key reserved. |
 | Other `23001` | Respect the frozen-record protections, including `contracts_signed_frozen`, `contracts_signed_erasure_only` and `application_steps_identity_frozen`.  |
-| `25000`, `assessment_attempts_read_committed` or `users_erasure_read_committed` | Correct the caller to use READ COMMITTED. |
+| `25000`, `assessment_attempts_read_committed`, `users_erasure_read_committed` or `files_hold_read_committed` | Correct the caller to use READ COMMITTED. |
 | `55000`, `contracts_signed_erasure_only` | The expert must be erased before the clear function can run. Use the erasure workflow to release a hold. |
 | `40P01` or `40001` | Retry from the start of the transaction. Hand off external side effects after commit. |
 
@@ -1112,6 +1154,10 @@ Notes for whoever builds search and runs the database:
   version's limit could have allowed. Fix the rows by hand, then run it again. If it lists
   erased experts, run `eraseExpertPersonalData` again **from the version that is still
   deployed**, because the new version needs a function this migration creates.
+- `20261201022857_contract_pdf_holds` follows the five integrity and file-ownership
+  migrations. Existing releases have no durable proof, so the new column starts null on
+  every contract. Reapply a verified historical approval through the erasure workflow
+  with its exact contract IDs if it needs to be recorded.
 - **Databases built from the first baseline (`6ca6500`)** cannot be migrated forward. The
   runner recognises them by their journal timestamps and stops before it changes anything.
   `pnpm db:reset` deletes the data and rebuilds the database.
@@ -1181,7 +1227,8 @@ Notes for whoever builds search and runs the database:
 app, worker, erasure runner, hold release and file deletion job, and any other
 database client that can write. Block new writer connections and drain in-flight
 transactions and old migration runners, including sessions queued on the migration
-lock. Keep them stopped until all five migrations and the app update are complete.
+lock. Keep them stopped through all migrations, role setup, deletion reconciliation
+and the app update.
 If any step fails, keep them stopped until recovery and deployment are complete.
 The locks and checks below provide extra protection during the window.
 
@@ -1276,11 +1323,31 @@ The locks and checks below provide extra protection during the window.
    For an interrupted concurrent index build, confirm it has stopped and follow
    the invalid-index recovery instructions before retrying. Keep writers stopped
    throughout these steps.
-5. Verify all five new journal entries and both validated FKs. Deploy the API
-   and workers with their intended roles and new hold approval inputs. End the
-   window only after the full schema and app update are ready. If deployment
-   cannot proceed, recover the checked pre-upgrade database with the matching
-   app version and preserve external work for replay.
+5. Verify the six upgrade journal entries and both validated FKs. Apply the grants below
+   after the last migration and before any writer restarts. Keep legacy deletion jobs and
+   consumers paused while auditing previously marked files.
+
+   ```sql
+   SELECT f.id AS file_id, f.deleted_at, f.purged_at, c.id AS contract_id
+   FROM public.files AS f
+   JOIN public.contracts AS c ON c.signed_file_id = f.id
+   WHERE f.deleted_at IS NOT NULL AND c.signed_at IS NOT NULL AND c.hold_released_at IS NULL
+   ORDER BY f.id, c.id;
+   ```
+
+   If the query returns rows, quarantine those file IDs and their queued jobs, including
+   retries and jobs with no purge acknowledgement. Verify object existence and integrity
+   against the signed evidence using authorized storage access. Preserve any object that
+   remains. Treat an absent or unverifiable object as a legal and data integrity incident.
+   Check authorized versions or backups with the incident owner before considering any
+   recovery. Keep tombstone markers and evidence intact. Resume cleanup only with the
+   deployed eligibility check and any unresolved files quarantined. Resolve misqueued
+   evidence with legal before recording any release.
+
+6. Deploy the API and workers with their intended roles and approval inputs. Resume
+   writers once migration, grants, reconciliation and app deployment are complete.
+   If deployment cannot proceed, recover the checked pre-upgrade database with the
+   matching app version and preserve external work for replay.
 
 ## Roles and grants
 
@@ -1296,11 +1363,12 @@ owner and could switch its own guard rails off with DDL.
 | `aptura_readonly` | analysts, support tooling | `SELECT`; consider column grants that leave out the **High** columns in the PII map |
 
 ```sql
--- run once as aptura_owner, after the first migration
+-- Run as aptura_owner after the last migration, before restarting any writer.
+REVOKE ALL ON SCHEMA drizzle FROM PUBLIC, aptura_app, aptura_eraser, aptura_readonly;
 GRANT USAGE ON SCHEMA public TO aptura_app, aptura_eraser, aptura_readonly;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO aptura_app, aptura_eraser;
 REVOKE UPDATE, DELETE, TRUNCATE ON events FROM aptura_app, aptura_eraser;
-REVOKE TRUNCATE ON files FROM aptura_app, aptura_eraser;
+REVOKE TRUNCATE ON files, contracts FROM aptura_app, aptura_eraser;
 -- The app may change accounts but not mark one as erased. It needs UPDATE on at
 -- least one column of users: the guard triggers lock rows there as the caller.
 REVOKE UPDATE ON users FROM aptura_app;
@@ -1317,32 +1385,28 @@ With that in place the append-only guarantee has two independent layers (no priv
 `ENABLE ALWAYS` triggers), and removing either takes owner DDL, which only the deploy
 pipeline can run and which shows up in the migration history.
 
-The same migration role must own the tables and `clear_signed_contract_personal_data`. If
-the owners differ, clearing signed contracts fails with `contracts_signed_erasure_only`.
+The same migration role owns the tables, the private `drizzle.contract_hold_release`
+view, and `clear_signed_contract_personal_data(uuid, uuid[])`. Keep the `drizzle` schema
+private to the migration role. The public-table grants above include SELECT on
+`contracts.hold_released_at` and the UPDATE privileges needed for row locks on
+`contracts`, `files` and `users`. The contract trigger enforces the narrower write rule
+for the release column, including when a Drizzle insert supplies DEFAULT.
 
 ### What the guards can and cannot enforce
 
-To clear a signed contract's personal data, an update must pass four checks: the new value
-is empty, the expert is erased, the setting `aptura.erasing_expert` names the expert,
-and the statement runs as the table owner. The function sets and clears the marker.
-Any session can set the marker directly.
+The eraser role calls the approved function with exact IDs. Its private command trigger
+checks that the signer is erased and that each signed row belongs to that signer. It saves
+a release only as it clears the personal columns. Direct app, eraser and owner writes
+cannot forge, overwrite or undo the saved release. Setting `aptura.erasing_expert` has
+no effect on this process.
 
-| | Today: the app connects as the owner | With the roles above |
-|---|---|---|
-| Ordinary update that clears or replaces this data | refused | refused |
-| **Replacing** it, including with a faked setting | refused | refused |
-| Clearing it for an expert who is **not** erased, with a faked setting | refused, but the same session can set `anonymized_at` first | refused; the app cannot set `anonymized_at` |
-| Clearing it for an **erased** expert under a legal hold, with a faked setting | **allowed.** Any session can set a setting, and the owner check passes for the app too | refused: the app is not the owner |
-| Calling `clear_signed_contract_personal_data` directly | **allowed** for an erased expert: the owner can always execute its own function | refused for the app (no `EXECUTE`); allowed for `aptura_eraser` |
-| Disabling or dropping a trigger, or replacing a function | **allowed**: the owner can run any DDL | refused for the app and `aptura_eraser` |
-
-So **today this stops mistakes, not a deliberate writer.** Nothing the database can check
-tells the erasure code from other code on the same owner connection. Protection against
-code posing as erasure starts only when the API and workers stop connecting as the owner.
-Even then, anyone who can use the `aptura_eraser` connection can erase an expert, and a
-superuser, the owner, or a role allowed to set `session_replication_role` can get around
-ordinary triggers. `plain-owner.test.ts` runs the right-hand column against local roles; it
-is a stand-in, not proof of how RDS behaves.
+The owner can execute the approved function or its private command directly, grant
+it to another role, change the trigger or function with DDL, drop objects, or restore an
+older database. Treat use of the owner connection as privileged. A caller with the eraser
+connection can supply approvals, so the system that authorizes those IDs must protect
+that connection. The deletion service needs separate storage access controls. PostgreSQL
+cannot stop a caller with object-delete rights from ignoring the queue and deleting a key
+directly. `plain-owner.test.ts` exercises the role setup after migration on stock PostgreSQL.
 
 The same test installs the extensions with a separate administrator, then runs every
 migration and the seed as a database owner without superuser rights. That shows stock

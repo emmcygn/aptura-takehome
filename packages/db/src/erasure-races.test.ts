@@ -1,4 +1,4 @@
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDb, type Db, type Tx } from './client.js';
 import { eraseExpertPersonalData } from './erasure.js';
@@ -539,7 +539,7 @@ describe('every table that holds personal data', () => {
     },
   };
 
-  it('refuses to take personal data back after erasure', async () => {
+  it('characterizes rejection of personal data writes after erasure', async () => {
     const context = await setUp();
     const results: Record<string, Rejection> = {};
 
@@ -572,7 +572,7 @@ describe('every table that holds personal data', () => {
     await observer
       .update(files)
       .set({ purgedAt: new Date() })
-      .where(eq(files.ownerUserId, expertId));
+      .where(and(eq(files.ownerUserId, expertId), isNull(files.purgedAt)));
     await observer
       .update(contracts)
       .set({ status: 'voided', voidedAt: new Date() })
@@ -1034,6 +1034,152 @@ describe('signing and erasure', () => {
     30_000,
   );
 
+  it.each([false, true])(
+    'retires a shared PDF after separate releases (reverse: %s)',
+    async (reverse) => {
+      const { contract, file, evidence, read } = await signingFixture();
+      const first = { ...contract, ...evidence, signerName: 'First signer' };
+      const second = { ...first, id: newId(), signerName: 'Second signer' };
+      await observer.insert(contracts).values([first, second]);
+      const [a, b] = reverse ? [second, first] : [first, second];
+      const release = (id: string) =>
+        db.transaction((tx) =>
+          eraseExpertPersonalData(tx, contract.expertId, {
+            actorUserId: null,
+            keepSignedContracts: false,
+            approvedSignedContractIds: [id],
+          }),
+        );
+      expect((await release(a.id)).storageKeys).toEqual([]);
+      expect((await read()).file?.deletedAt).toBeNull();
+      expect((await release(b.id)).storageKeys).toEqual([file.storageKey]);
+      expect((await read()).file).toMatchObject({ deletedAt: expect.any(Date), purgedAt: null });
+      const saved = () =>
+        observer.execute<{ id: string; released: string | null; signer: string | null }>(sql`
+      SELECT c.id, to_jsonb(c)->>'hold_released_at' AS released, c.signer_name AS signer
+      FROM contracts AS c WHERE c.expert_id = ${contract.expertId} ORDER BY c.id
+    `);
+      const released = await saved();
+      expect(released).toEqual(
+        [first.id, second.id].sort().map((id) => ({
+          id,
+          released: expect.any(String),
+          signer: null,
+        })),
+      );
+      expect((await db.transaction((tx) => erase(tx, contract.expertId))).storageKeys).toEqual([
+        file.storageKey,
+      ]);
+      expect((await release(b.id)).storageKeys).toEqual([file.storageKey]);
+      expect(await saved()).toEqual(released);
+    },
+  );
+
+  const HELD_FILE = { code: '23001', constraint: 'files_signed_pdf_held' };
+  for (const mode of ['insert', 'update'] as const) {
+    for (const guard of ['enabled', 'disabled'] as const) {
+      it.each(['signing', 'retirement'] as const)(
+        `serializes direct retirement with ${mode} signing (guard ${guard}, %s first)`,
+        async (first) => {
+          const { contract, file, evidence, read } = await signingFixture();
+          if (mode === 'update') await observer.insert(contracts).values(contract);
+          const trigger = sql.identifier(`contracts_refuse_after_erasure_${mode}`);
+          if (guard === 'disabled') {
+            await observer.execute(sql`ALTER TABLE contracts DISABLE TRIGGER ${trigger}`);
+          }
+          const signing = await openTransaction(db);
+          const retiring = await openTransaction(db);
+          const sign = () =>
+            mode === 'insert'
+              ? signing.tx
+                  .insert(contracts)
+                  .values({ ...contract, ...evidence })
+                  .execute()
+              : signing.tx
+                  .update(contracts)
+                  .set(evidence)
+                  .where(eq(contracts.id, contract.id))
+                  .execute();
+          const retire = () =>
+            retiring.tx
+              .update(files)
+              .set({ deletedAt: new Date() })
+              .where(eq(files.id, file.id))
+              .execute();
+          try {
+            if (first === 'signing') {
+              await sign();
+              const attempt = rejectionOrSuccess(retire());
+              await settledOrBlocked(attempt, observer, retiring.pid, signing.pid);
+              await signing.commit();
+              const outcome = await attempt;
+              if (outcome === 'succeeded') await retiring.commit();
+              else await retiring.rollback();
+              expect(await read()).toMatchObject({
+                contract: evidence,
+                file: { deletedAt: null, purgedAt: null },
+              });
+              expect(outcome).toEqual(HELD_FILE);
+              expect(
+                (await db.transaction((tx) => erase(tx, contract.expertId))).storageKeys,
+              ).toEqual([]);
+            } else {
+              await retire();
+              const attempt = rejectionOrSuccess(sign());
+              await settledOrBlocked(attempt, observer, signing.pid, retiring.pid);
+              await retiring.commit();
+              const outcome = await attempt;
+              if (outcome === 'succeeded') await signing.commit();
+              else await signing.rollback();
+              const final = await read();
+              if (mode === 'insert') expect(final.contract).toBeUndefined();
+              else expect(final.contract).toMatchObject({ signedAt: null, signedFileId: null });
+              expect(final.file).toMatchObject({ deletedAt: expect.any(Date), purgedAt: null });
+              expect(outcome).toEqual({
+                code: '23001',
+                constraint: 'contracts_signed_file_available',
+              });
+              expect(
+                (await db.transaction((tx) => erase(tx, contract.expertId))).storageKeys,
+              ).toEqual([file.storageKey]);
+            }
+          } finally {
+            await signing.rollback();
+            await retiring.rollback();
+            if (guard === 'disabled') {
+              await observer.execute(sql`ALTER TABLE contracts ENABLE TRIGGER ${trigger}`);
+            }
+          }
+        },
+        25_000,
+      );
+    }
+  }
+
+  it('refuses retirement with an older snapshot taken before the signature', async () => {
+    const { contract, file, evidence, read } = await signingFixture();
+    const retiring = await openTransaction(db, { isolationLevel: 'repeatable read' });
+    try {
+      await observer.insert(contracts).values({ ...contract, ...evidence });
+      const outcome = await rejectionOrSuccess(
+        retiring.tx
+          .update(files)
+          .set({ deletedAt: new Date() })
+          .where(eq(files.id, file.id))
+          .execute(),
+      );
+      if (outcome === 'succeeded') await retiring.commit();
+      else await retiring.rollback();
+      expect(await read()).toMatchObject({
+        contract: evidence,
+        file: { deletedAt: null, purgedAt: null },
+      });
+      expect(outcome).toEqual({ code: '25000', constraint: 'files_hold_read_committed' });
+    } finally {
+      await retiring.rollback();
+    }
+  });
+
   it('keeps a hold added after rollback when the whole release transaction is retried', async () => {
     const { contract, file, evidence, read } = await signingFixture();
     const approved = { ...contract, id: newId(), ...evidence };
@@ -1051,6 +1197,9 @@ describe('signing and erasure', () => {
         throw rollback;
       }),
     ).rejects.toBe(rollback);
+    const [restored] = await observer.select().from(contracts).where(eq(contracts.id, approved.id));
+    expect(restored?.holdReleasedAt ?? null).toBeNull();
+    expect((await read()).file?.deletedAt).toBeNull();
     await observer
       .insert(contracts)
       .values({ ...contract, ...evidence, signerName: 'Late signer' });
@@ -1133,7 +1282,10 @@ describe('signing and erasure', () => {
         [file.storageKey, tombstone.storageKey].sort(),
       );
     }
-    await observer.update(files).set({ purgedAt: new Date() }).where(eq(files.id, file.id));
+    await observer
+      .update(files)
+      .set({ purgedAt: new Date() })
+      .where(and(eq(files.id, file.id), isNull(files.purgedAt)));
     expect((await remove(false)).storageKeys).toEqual([tombstone.storageKey]);
     expect(await read()).toMatchObject({
       contract: { status: 'voided', signedFileId: file.id, signerName: null, voidReason: null },
