@@ -1,6 +1,6 @@
 import type { Db, Tx } from '@aptura/db';
 import { expect, it, vi } from 'vitest';
-import { eraseExpert } from './erasure-hooks.js';
+import { createErasure, eraseExpert } from './erasure-hooks.js';
 
 const expertId = '018fc1b0-7c01-71d0-8000-000000000001';
 
@@ -36,4 +36,19 @@ it('deduplicates opaque cleanup IDs within one erasure queue and scopes keys to 
   } finally {
     enqueue.mockRestore();
   }
+});
+
+it('rejects multiple beforeErase hooks during registration', () => {
+  const beforeErase = vi.fn<() => Promise<void>>();
+  const hooks = ['test.first', 'test.second'].map((name) => ({
+    name,
+    beforeErase,
+    run: beforeErase,
+  }));
+  expect(() => createErasure(hooks)).toThrow('Only one erasure hook may define beforeErase');
+  expect(beforeErase).not.toHaveBeenCalled();
+});
+
+it('accepts erasure hooks without a beforeErase step', () => {
+  expect(() => createErasure([{ name: 'test.cleanup', run: async () => {} }])).not.toThrow();
 });

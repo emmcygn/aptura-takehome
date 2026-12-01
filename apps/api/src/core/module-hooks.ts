@@ -15,6 +15,7 @@ import { hooks as search } from '../modules/search/hooks.js';
 import { hooks as staffing } from '../modules/staffing/hooks.js';
 import { OBJECT_CLEANUP_SCHEDULE, objectCleanupRun } from './cleanup.js';
 import {
+  validateErasureHooks,
   validateHookNames,
   validateRecoveryHooks,
   type DemoCv,
@@ -51,6 +52,7 @@ const demoHooks = parts.flatMap(({ demo }) => demo ?? []);
 export function validateModuleHooks() {
   validateHookNames([...recoveryHooks, ...erasureHooks, ...demoHooks]);
   validateRecoveryHooks(recoveryHooks);
+  validateErasureHooks(erasureHooks);
 }
 
 export function bindRecoveryHooks(deps: Pick<AppDeps, 'env' | 'ports' | 'seams'>) {

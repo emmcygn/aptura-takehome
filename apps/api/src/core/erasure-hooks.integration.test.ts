@@ -1,16 +1,30 @@
 import {
   acquireRecoveryLease,
+  createDb,
+  events,
+  ExpertErasedError,
+  expertProfiles,
+  files,
+  newId,
   outboxMessages,
+  projectAssignments,
+  projects,
   releaseRecoveryLease,
+  users,
   type Db,
   type Tx,
 } from '@aptura/db';
+import { createTestDatabase, loadTestEnv } from '@aptura/db/testing';
 import { MemoryQueue } from '@aptura/ports';
 import { eq, sql } from 'drizzle-orm';
 import { expect, it, vi } from 'vitest';
 import { buildJobHandlers } from '../job-handlers.js';
 import { createTestApp } from '../testing/app.js';
+import { lockRace, userForUpdate } from '../testing/lock-race.js';
 import { silentLogger } from '../testing/logger.js';
+import { createErasure } from './erasure-hooks.js';
+import { recordEvent } from './events/record-event.js';
+import type { NamedErasureHook } from './hooks.js';
 import { relayOnce } from './jobs/relay.js';
 import { recoveryFence } from './recovery/fence.js';
 
@@ -259,9 +273,11 @@ it('keeps signed evidence until its exact contract is approved and keeps one era
 
     // The existing ID-only job supplies a transport for the test hook. Both
     // transactions enqueue the same payload keyed to the signed contract.
+    const beforeErase = vi.fn(async () => {});
     const erase = createErasure([
       {
         name: 'test.signed_cleanup',
+        beforeErase,
         run: (_tx, { enqueueCleanup }) => {
           enqueueCleanup('notification.dispatch', { eventId: signed.id });
           return Promise.resolve();
@@ -293,6 +309,12 @@ it('keeps signed evidence until its exact contract is approved and keeps one era
     await deliverCleanup(db, releaseJob.id);
     await erase(db, signed.expertId, approval);
     expect(await read()).toEqual(retired);
+    expect(beforeErase).toHaveBeenCalledTimes(1);
+    expect(beforeErase).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ actorUserId: null }),
+    );
+    expect(await db.select().from(outboxMessages)).toHaveLength(3);
     expect(
       await db
         .select()
@@ -304,3 +326,359 @@ it('keeps signed evidence until its exact contract is approved and keeps one era
     await database.drop();
   }
 });
+
+async function withAssignment(
+  work: (db: Db, url: string, fixture: AssignmentFixture) => Promise<void>,
+) {
+  const database = await createTestDatabase(loadTestEnv().DATABASE_URL);
+  const db = createDb(database.url);
+  try {
+    await work(db, database.url, await seedAssignment(db));
+  } finally {
+    await db.$client.end();
+    await database.drop();
+  }
+}
+
+type AssignmentFixture = Awaited<ReturnType<typeof seedAssignment>>;
+
+async function seedAssignment(db: Db) {
+  const [expertId, actorUserId, otherUserId] = [newId(), newId(), newId()];
+  const [projectId, assignmentId, fileId] = [newId(), newId(), newId()];
+  await db.insert(users).values(
+    [expertId, actorUserId, otherUserId].map((id): typeof users.$inferInsert => ({
+      id,
+      role: id === actorUserId ? 'ops' : 'expert',
+      email: `${id}@example.test`,
+      fullName: 'Test User',
+      passwordHash: 'test',
+    })),
+  );
+  await db.insert(projects).values({ id: projectId, createdBy: actorUserId, name: 'Test project' });
+  await db.insert(projectAssignments).values({
+    id: assignmentId,
+    projectId,
+    expertId,
+    assignedBy: actorUserId,
+    roleTitle: 'Test role',
+  });
+  await db.insert(files).values({
+    id: fileId,
+    ownerUserId: expertId,
+    kind: 'document',
+    storageKey: `document/${expertId}/${fileId}`,
+    sizeBytes: 1,
+    contentType: 'application/pdf',
+    uploadedAt: new Date(),
+  });
+
+  const readAssignment = async () =>
+    (await db.select().from(projectAssignments).where(eq(projectAssignments.id, assignmentId)))[0];
+  const readUser = async () => (await db.select().from(users).where(eq(users.id, expertId)))[0];
+  const lockAssignment = async (tx: Tx) => {
+    await tx
+      .select({ id: projects.id })
+      .from(projects)
+      .where(eq(projects.id, projectId))
+      .for('no key update');
+    await tx
+      .select({ id: expertProfiles.userId })
+      .from(expertProfiles)
+      .where(eq(expertProfiles.userId, expertId))
+      .for('no key update');
+    await tx
+      .select({ id: projectAssignments.id })
+      .from(projectAssignments)
+      .where(eq(projectAssignments.id, assignmentId))
+      .for('no key update');
+  };
+  // The foundation has no assignment event. Exercise the real registry, actor,
+  // expert, subject and outbox checks using a registered expert-timeline event.
+  const record = (tx: Tx, verifiedActorId: string | null) =>
+    recordEvent(tx, {
+      actor: verifiedActorId === null ? null : { id: verifiedActorId, role: 'ops' },
+      type: 'file.viewed',
+      subjectType: 'file',
+      subjectId: fileId,
+      expertId,
+      payload: { fileId, purpose: 'document_review' },
+    });
+  const hook = {
+    name: 'test.assignment_erasure',
+    discoverUsers: async () => ({ share: [otherUserId] }),
+    async beforeErase(tx, input) {
+      await lockAssignment(tx);
+      await tx
+        .update(projectAssignments)
+        .set({ status: 'completed', endedAt: sql`now()` })
+        .where(eq(projectAssignments.id, assignmentId));
+      await record(tx, input.actorUserId);
+    },
+    async run() {},
+  } satisfies NamedErasureHook;
+  return {
+    expertId,
+    actorUserId,
+    otherUserId,
+    assignmentId,
+    readAssignment,
+    readUser,
+    lockAssignment,
+    record,
+    hook,
+  };
+}
+
+it('locks planned users, checks isolation, then runs beforeErase, core writes, run and the audit event', () =>
+  withAssignment(async (db, _url, fixture) => {
+    const trace: string[] = [];
+    const transaction = db.transaction.bind(db);
+    const spy = vi.spyOn(db, 'transaction').mockImplementation((work, options) =>
+      transaction(async (tx) => {
+        const session = tx._.session;
+        const prepare = session.prepareQuery.bind(session);
+        const statements = vi.spyOn(session, 'prepareQuery').mockImplementation((...args) => {
+          const query = prepare(...args);
+          const { sql, params } = query.getQuery();
+          if (!trace.includes('beforeErase')) {
+            if (/^select .* from "users" .* for /i.test(sql)) {
+              trace.push(...params.filter((value): value is string => typeof value === 'string'));
+            } else if (sql.includes('current_setting')) trace.push('isolation checked');
+            else if (
+              /^(update|insert|delete)\b|\bfor (?:no key update|update|share|key share)\b/i.test(
+                sql,
+              )
+            )
+              trace.push('unexpected early write or lock');
+          } else if (!trace.includes('core writes') && sql.endsWith(' for no key update')) {
+            const table = / from "([^"]+)"/.exec(sql)?.[1];
+            if (table !== undefined) trace.push(table);
+          }
+          if (sql.startsWith('update "users"')) trace.push('core writes');
+          if (sql.startsWith('insert into "events"') && params.includes('user.erased'))
+            trace.push('user.erased');
+          return query;
+        });
+        try {
+          return await work(tx);
+        } finally {
+          statements.mockRestore();
+        }
+      }, options),
+    );
+    const erase = createErasure([
+      {
+        ...fixture.hook,
+        async beforeErase(tx, input) {
+          expect(input).toEqual({
+            expertId: fixture.expertId,
+            actorUserId: fixture.actorUserId,
+            keepSignedContracts: true,
+            approvedSignedContractIds: [],
+          });
+          trace.push('beforeErase');
+          await fixture.hook.beforeErase(tx, input);
+        },
+        async run(tx) {
+          trace.push('run');
+          const [expert] = await tx.select().from(users).where(eq(users.id, fixture.expertId));
+          expect(expert?.anonymizedAt).toBeInstanceOf(Date);
+          await expect(fixture.record(tx, fixture.actorUserId)).rejects.toBeInstanceOf(
+            ExpertErasedError,
+          );
+        },
+      },
+    ]);
+    try {
+      await erase(db, fixture.expertId, { actorUserId: fixture.actorUserId });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(trace).toEqual([
+      ...[fixture.expertId, fixture.actorUserId, fixture.otherUserId].sort(),
+      'isolation checked',
+      'beforeErase',
+      'projects',
+      'expert_profiles',
+      'project_assignments',
+      'core writes',
+      'run',
+      'user.erased',
+    ]);
+    expect(await fixture.readAssignment()).toMatchObject({
+      status: 'completed',
+      endedAt: expect.any(Date),
+      roleTitle: null,
+    });
+    expect(await fixture.readUser()).toMatchObject({ anonymizedAt: expect.any(Date) });
+    const savedEvents = await db.select().from(events);
+    expect(savedEvents).toHaveLength(2);
+    const saved = savedEvents.find(({ type }) => type === 'file.viewed');
+    expect(saved).toMatchObject({ actorUserId: fixture.actorUserId, expertId: fixture.expertId });
+    expect(savedEvents).toContainEqual(expect.objectContaining({ type: 'user.erased' }));
+    expect(await db.select().from(outboxMessages)).toMatchObject([
+      { jobName: 'notification.dispatch', payload: { eventId: saved?.id } },
+    ]);
+  }));
+
+it.each(['beforeErase', 'core', 'run'] as const)(
+  'rolls back assignment, events and erasure after a %s failure',
+  (phase) =>
+    withAssignment(async (db, _url, fixture) => {
+      if (phase === 'core') {
+        await db.execute(sql`
+          CREATE FUNCTION test_fail_erasure() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN RAISE EXCEPTION 'private core failure'; END; $$
+        `);
+        await db.execute(sql`
+          CREATE TRIGGER test_fail_erasure BEFORE UPDATE ON expert_profiles
+          FOR EACH ROW EXECUTE FUNCTION test_fail_erasure()
+        `);
+      }
+      const beforeErase = vi.fn<NonNullable<NamedErasureHook['beforeErase']>>(async (tx, input) => {
+        await fixture.hook.beforeErase(tx, input);
+        if (phase === 'beforeErase') throw new Error('private hook failure');
+      });
+      const run = vi.fn<NamedErasureHook['run']>(async () => {
+        if (phase === 'run') throw new Error('private hook failure');
+      });
+      const erase = createErasure([{ ...fixture.hook, beforeErase, run }]);
+      await expect(
+        erase(db, fixture.expertId, { actorUserId: fixture.actorUserId }),
+      ).rejects.toThrow(/^Erasure could not be completed$/);
+      expect(beforeErase).toHaveBeenCalledTimes(1);
+      expect(run).toHaveBeenCalledTimes(phase === 'run' ? 1 : 0);
+      expect(await fixture.readAssignment()).toMatchObject({
+        status: 'active',
+        endedAt: null,
+        roleTitle: 'Test role',
+      });
+      expect(await fixture.readUser()).toMatchObject({ anonymizedAt: null });
+      expect(await db.select().from(events)).toEqual([]);
+      expect(await db.select().from(outboxMessages)).toEqual([]);
+    }),
+);
+
+it('reruns beforeErase in a fresh transaction after a database retry and skips it on repeat erasure', () =>
+  withAssignment(async (db, _url, fixture) => {
+    const beforeErase = vi.fn(fixture.hook.beforeErase);
+    const run = vi.fn(fixture.hook.run);
+    const erase = createErasure([{ ...fixture.hook, beforeErase, run }]);
+    const transaction = db.transaction.bind(db);
+    const retry = vi.spyOn(db, 'transaction').mockImplementationOnce((work, options) =>
+      transaction(async (tx) => {
+        await work(tx);
+        await tx.execute(sql`DO $$ BEGIN RAISE serialization_failure; END $$`);
+        throw new Error('Missing serialization failure');
+      }, options),
+    );
+    try {
+      await erase(db, fixture.expertId, { actorUserId: fixture.actorUserId });
+      expect(retry).toHaveBeenCalledTimes(2);
+    } finally {
+      retry.mockRestore();
+    }
+    await erase(db, fixture.expertId, { actorUserId: fixture.actorUserId });
+    expect(beforeErase).toHaveBeenCalledTimes(2);
+    expect(beforeErase.mock.calls[0]?.[0]).not.toBe(beforeErase.mock.calls[1]?.[0]);
+    expect(run).toHaveBeenCalledTimes(3);
+    expect(await fixture.readAssignment()).toMatchObject({ status: 'completed' });
+    expect((await db.select().from(events)).map(({ type }) => type).sort()).toEqual([
+      'file.viewed',
+      'user.erased',
+    ]);
+    expect(await db.select().from(outboxMessages)).toHaveLength(1);
+  }));
+
+it.each(['role', 'actor', 'isolation'] as const)(
+  'skips beforeErase when the %s check fails',
+  (check) =>
+    withAssignment(async (db, _url, fixture) => {
+      const beforeErase = vi.fn(async () => {});
+      const run = vi.fn(async () => {});
+      const erase = createErasure([{ ...fixture.hook, beforeErase, run }]);
+      const transaction = db.transaction.bind(db);
+      const spy = vi.spyOn(db, 'transaction');
+      if (check === 'isolation') {
+        spy.mockImplementation((work) => transaction(work, { isolationLevel: 'repeatable read' }));
+      }
+      try {
+        await expect(
+          erase(db, check === 'role' ? fixture.actorUserId : fixture.expertId, {
+            actorUserId: check === 'actor' ? fixture.otherUserId : fixture.actorUserId,
+          }),
+        ).rejects.toThrow(/^Erasure could not be completed$/);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(beforeErase).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+      expect(await fixture.readUser()).toMatchObject({ anonymizedAt: null });
+      expect(await db.select().from(events)).toEqual([]);
+    }),
+);
+
+it.each(['erasure', 'writer'] as const)(
+  'waits on the expert lock with %s first before taking project and assignment locks',
+  (first) =>
+    withAssignment(async (db, url, fixture) => {
+      const discoverUsers = vi.fn(fixture.hook.discoverUsers);
+      const erase = createErasure([{ ...fixture.hook, discoverUsers }]);
+      const eraseExpert = (db: Db) =>
+        erase(db, fixture.expertId, { actorUserId: fixture.actorUserId });
+      const writer = (db: Db) =>
+        db.transaction(
+          async (tx) => {
+            const [expert] = await tx
+              .select({ anonymizedAt: users.anonymizedAt })
+              .from(users)
+              .where(eq(users.id, fixture.expertId))
+              .for('no key update');
+            if (expert === undefined) throw new Error('Missing race expert');
+            if (expert.anonymizedAt !== null) return 'erased';
+            await fixture.lockAssignment(tx);
+            await tx
+              .update(projectAssignments)
+              .set({ roleTitle: 'Written before erasure' })
+              .where(eq(projectAssignments.id, fixture.assignmentId));
+            return 'written';
+          },
+          { isolationLevel: 'read committed' },
+        );
+
+      if (first === 'erasure') {
+        const [, result] = await lockRace(
+          { db, url },
+          {
+            first: eraseExpert,
+            pauseAfter: userForUpdate,
+            userId: fixture.expertId,
+            second: writer,
+            waitsOn: /select .* from "users" .* for no key update$/i,
+          },
+        );
+        expect(result).toBe('erased');
+      } else {
+        const [result] = await lockRace(
+          { db, url },
+          {
+            first: writer,
+            pauseAfter: /select .* from "project_assignments" .* for no key update$/i,
+            second: eraseExpert,
+            waitsOn: userForUpdate,
+          },
+        );
+        expect(result).toBe('written');
+      }
+      expect(discoverUsers).toHaveBeenCalledTimes(1);
+      expect(await fixture.readAssignment()).toMatchObject({
+        status: 'completed',
+        roleTitle: null,
+      });
+      expect(await fixture.readUser()).toMatchObject({ anonymizedAt: expect.any(Date) });
+      expect((await db.select().from(events)).map(({ type }) => type).sort()).toEqual([
+        'file.viewed',
+        'user.erased',
+      ]);
+    }),
+);

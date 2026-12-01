@@ -31,6 +31,18 @@ export type NamedErasureHook = {
     share?: readonly string[];
     keyShare?: readonly string[];
   }>;
+  /**
+   * Strand 1 owns this single slot. On first erasure, after user locks and
+   * validation, apply staffing and application transitions and record their
+   * events before core anonymizes the expert. Declare every event user in the
+   * initial lock plan and take non-user locks in the documented order. One
+   * owner keeps separate hooks from taking the same groups in reverse order.
+   */
+  beforeErase?(
+    tx: Tx,
+    input: ErasureInput & { readonly actorUserId: string | null },
+  ): Promise<void>;
+  /** Scrub module data and queue cleanup after core writes, including on repeat erasure. */
   run(tx: Tx, input: ErasureInput & { enqueueCleanup: EnqueueErasureCleanup }): Promise<void>;
 };
 
@@ -64,6 +76,13 @@ export function validateHookNames(hooks: readonly { name: string }[]) {
     if (names.has(name)) throw new Error('Duplicate recovery hook name');
     names.add(name);
   }
+}
+
+export function validateErasureHooks(hooks: readonly NamedErasureHook[]) {
+  validateHookNames(hooks);
+  const earlyHooks = hooks.filter((hook) => hook.beforeErase !== undefined);
+  if (earlyHooks.length > 1) throw new Error('Only one erasure hook may define beforeErase');
+  return earlyHooks[0];
 }
 
 export function validateRecoveryHooks(

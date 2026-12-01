@@ -1187,7 +1187,17 @@ checks every function in `public`; add
    `expert_step_results` → `identity_verifications` → `integrity_signals` →
    `project_assignments` → `sessions` → `fake_operations` → `fake_provider_states` →
    `fake_pdf_artifacts` → `events` → `notifications`. Erasure locks shared integrity signals
-   by ID and records the event after the CV, fake-provider retirement and module erasure writes.
+   by ID and records `user.erased` after the CV, fake-provider retirement and module scrub writes.
+
+   On first erasure, Strand 1's `beforeErase` can take project, job, application,
+   step, offer and assignment locks before core writes. Take any profile lock needed
+   for an event at its normal place, before applications and assignments, using the
+   strength needed by the whole transaction. After this step, core scrubs the expert's
+   rows, including contracts and files, under the existing exclusive user lock.
+   The expert lock serializes other writers of those rows even when core reaches them
+   after the early assignment transition. A file-only lock holder must finish without
+   going back for projects or other earlier rows. Keep shared parents in the normal
+   order and leave the core integrity-signal locks to core.
 
 Grant and limited Start serialize on the expert's `FOR NO KEY UPDATE` lock.
 Grant takes `FOR SHARE` on the active ops actor in ascending user-ID order so the
@@ -1301,6 +1311,10 @@ A `Tx` whose callback has already returned cannot be detected. The transaction m
 COMMITTED: with an older snapshot, erasure would miss rows committed while it waited for the
 lock, so it throws. The function performs these steps in one transaction.
 
+0. Discover and lock all planned users, then check the expert, actor and isolation
+   level. If the locked expert has no anonymization timestamp, run the registered
+   `beforeErase` step before the first core write or non-user lock. The step receives
+   the normal erasure input and the verified `actorUserId` (null for the system).
 1. `users`: `email` → `erased-<id>@erased.invalid`, `full_name` → `Erased user`,
    `password_hash` → an unusable value, `status` → `deactivated`, `anonymized_at` → now (a
    second run keeps the first date). (No `+` in the address: `normalize_email` drops a `+tag`, which would give every erased
@@ -1332,7 +1346,8 @@ lock, so it throws. The function performs these steps in one transaction.
 11. `sessions` deletes the expert's sessions.
 12. `fake_provider_states` deletes provider data and fences unfiled PDF reservations. Its
     operation records remain opaque, and filed PDFs follow the hold and tombstone rules.
-13. Registered module hooks scrub module rows with the supplied transaction.
+13. Registered `run` hooks scrub module rows and queue cleanup with the supplied
+    transaction. They run for every erasure, including signed-contract releases.
 14. `events` appends one `user.erased` event on the first erasure. Retries and later hold
     releases keep the original event.
 15. `notifications` deletes the expert's notifications. The erasure entry point flushes
@@ -1341,12 +1356,18 @@ lock, so it throws. The function performs these steps in one transaction.
 Declare extra user locks with the hook's read-only `discoverUsers` callback. Declare the
 strongest required mode for each user, including users reached by a guard or foreign key.
 The core merges those requirements with the expert and actor and locks them in UUID order.
-The hook rechecks mutable relationships with its parent rows locked before changing module
-data. Outside work runs in the job handler. Queue stable, lowercase UUIDs through
+Include every user named by `beforeErase` events in that initial plan. The hook rechecks
+mutable relationships with its parent rows locked before changing module data.
+Strand 1 (applications and staffing) owns `beforeErase` for state transitions that
+must precede anonymization and record events on the expert's timeline. Registration
+allows one owner because separate hooks can each obey the row order and still reverse
+it across hooks. Repeat erasures skip the step. Use `run` for repeat-safe scrubbing and
+cleanup. The event writer continues to refuse ordinary events naming an erased expert.
+Outside work runs in the job handler. Queue stable, lowercase UUIDs through
 `enqueueCleanup`; the handler rereads committed state and rechecks deletion eligibility.
-An exception aborts core changes, module changes, the event and outbox inserts. The
-entry point retries only deadlocks and serialization failures that rolled back, with the
-same approved signed-contract IDs. Hooks must be safe to repeat for later hold releases.
+An exception aborts core changes, both module steps, events and outbox inserts. The
+entry point retries only deadlocks and serialization failures that rolled back. Each
+retry uses a fresh transaction and the same approved signed-contract IDs.
 
 Recordings and other large objects are covered by the file retirement step. Fake provider
 state is deleted in the same transaction, and unfiled PDFs retain key-only cleanup records.

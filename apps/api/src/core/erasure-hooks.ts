@@ -1,7 +1,7 @@
 import { eraseExpertPersonalData, type Db, type EraseExpertOptions } from '@aptura/db';
 import { z } from 'zod';
 import { erasureCleanupQueue } from './erasure-cleanup.js';
-import { validateHookNames, type ErasureInput, type NamedErasureHook } from './hooks.js';
+import { validateErasureHooks, type ErasureInput, type NamedErasureHook } from './hooks.js';
 import { erasureHooks, validateModuleHooks } from './module-hooks.js';
 import { retryableTransaction } from './transaction.js';
 
@@ -20,7 +20,7 @@ const optionsSchema = z.union([
 
 /** Construct the sole application erasure transaction with its configured module hooks. */
 export function createErasure(hooks: readonly NamedErasureHook[]) {
-  validateHookNames(hooks);
+  const earlyHook = validateErasureHooks(hooks);
   return async (db: Db, expertId: string, options: EraseExpertOptions): Promise<void> => {
     const expert = userId.safeParse(expertId);
     const request = optionsSchema.safeParse(options);
@@ -56,6 +56,9 @@ export function createErasure(hooks: readonly NamedErasureHook[]) {
               keyShare.push(...(plan?.keyShare ?? []));
             }
             return { update, share, keyShare };
+          },
+          async beforeErase(tx, actorUserId) {
+            await earlyHook?.beforeErase?.(tx, Object.freeze({ ...input, actorUserId }));
           },
           async eraseModuleData(tx) {
             const hookInput = Object.freeze({ ...input, enqueueCleanup: cleanup.enqueue });
