@@ -46,6 +46,13 @@ function startWorker(
   return { child, exited, output: () => output };
 }
 
+/** Loading the source is slow on a busy machine, so start a test's own time limit after this. */
+async function untilStarted(worker: ReturnType<typeof startWorker>) {
+  await vi.waitFor(() => expect(worker.output()).toContain('"msg":"worker started"'), {
+    timeout: 30_000,
+  });
+}
+
 it('drains a blocked job delivery, acknowledges it and exits on SIGTERM', async () => {
   const env = loadTestEnv();
   const database = await createTestDatabase(env.DATABASE_URL);
@@ -292,6 +299,7 @@ it('closes a silent claim connection, keeps the monitor live and reclaims the jo
   });
 
   try {
+    await untilStarted(worker);
     await vi.waitFor(
       () => {
         expect(cut).toBeDefined();
@@ -358,6 +366,7 @@ it('starts another worker on the same database and takes over after a crashed le
       // Keep the first pass between acquisition and its first committed claim.
       await tx.execute(sql`LOCK TABLE fake_pdf_artifacts IN ACCESS EXCLUSIVE MODE`);
       first = start();
+      await untilStarted(first);
       await vi.waitFor(
         async () => {
           expect(await readLease()).toMatchObject({ token: expect.any(String), live: true });
@@ -373,6 +382,7 @@ it('starts another worker on the same database and takes over after a crashed le
 
     replacement = start();
     const worker = replacement;
+    await untilStarted(worker);
     await vi.waitFor(
       () => {
         expect(worker.output()).toMatch(

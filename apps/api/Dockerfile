@@ -27,7 +27,7 @@ RUN pnpm install --frozen-lockfile --filter '@aptura/api...'
 COPY tsconfig.base.json ./
 COPY packages packages
 COPY apps/api apps/api
-RUN pnpm --filter @aptura/api run build
+RUN pnpm --filter @aptura/api run build --production
 
 FROM base AS runtime
 # Must exist first: `ADD --chmod` also applies the file's mode to folders it

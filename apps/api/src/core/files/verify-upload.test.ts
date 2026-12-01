@@ -1,21 +1,42 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { createLogger as createAppLogger } from '../logger.js';
+import type { runWithRequestId } from '../request-context.js';
 import type { verifyUploadInWorker as verifyUpload } from './verify-upload.js';
 
 let verifyUploadInWorker: typeof verifyUpload;
 
-const { workers, context, rebuild, cancel, dispose, logError, start } = vi.hoisted(() => ({
-  workers: [] as TestWorker[],
-  context: vi.fn(),
-  rebuild: vi.fn(),
-  cancel: vi.fn(),
-  dispose: vi.fn(),
-  logError: vi.fn(),
-  start: vi.fn(),
-}));
+const { workers, context, rebuild, cancel, dispose, logError, start, requestContext } = vi.hoisted(
+  () => ({
+    workers: [] as TestWorker[],
+    context: vi.fn(),
+    rebuild: vi.fn(),
+    cancel: vi.fn(),
+    dispose: vi.fn(),
+    logError: vi.fn(),
+    start: vi.fn(),
+    requestContext: {} as { run?: typeof runWithRequestId },
+  }),
+);
 
 vi.mock('esbuild', () => ({ context }));
-vi.mock('../logger.js', () => ({ createLogger: () => ({ error: logError }) }));
+vi.mock('../logger.js', async (importOriginal) => {
+  const { createLogger } = await importOriginal<{ createLogger: typeof createAppLogger }>();
+  requestContext.run = (await import('../request-context.js')).runWithRequestId;
+  return {
+    createLogger: () =>
+      createLogger('api', {
+        write(line: string) {
+          const { code, msg, requestId } = JSON.parse(line) as {
+            code: string;
+            msg: string;
+            requestId?: string;
+          };
+          logError({ code }, msg, ...(requestId === undefined ? [] : [requestId]));
+        },
+      }),
+  };
+});
 
 class TestWorker extends EventEmitter {
   postMessage = vi.fn();
@@ -101,7 +122,7 @@ it('retries a failed source bundle on the next upload', async () => {
   expect(await first).toBe(unavailable);
   expect(logError).toHaveBeenCalledExactlyOnceWith(
     { code: 'SOURCE_BUNDLE_FAILED' },
-    'document check worker failed',
+    'document check source bundle failed',
   );
 
   const retry = check();
@@ -118,9 +139,11 @@ it('bounds a stalled bundle separately, and lets each upload cancel its wait', a
         cancel.mockImplementationOnce(async () => reject(new Error('Build cancelled')));
       }),
   );
+  const runWithRequestId = requestContext.run;
+  if (runWithRequestId === undefined) throw new Error('Missing request context');
   const request = new AbortController();
-  const aborted = check(request.signal);
-  const waiting = check();
+  const aborted = runWithRequestId('first-upload', () => check(request.signal));
+  const waiting = runWithRequestId('second-upload', () => check());
   await vi.advanceTimersByTimeAsync(1);
   expect(rebuild).toHaveBeenCalledOnce();
   request.abort();
@@ -135,7 +158,7 @@ it('bounds a stalled bundle separately, and lets each upload cancel its wait', a
   expect(start).not.toHaveBeenCalled();
   expect(logError).toHaveBeenCalledExactlyOnceWith(
     { code: 'SOURCE_BUNDLE_TIMEOUT' },
-    'document check worker failed',
+    'document check source bundle failed',
   );
   const retry = check();
   await vi.advanceTimersByTimeAsync(0);

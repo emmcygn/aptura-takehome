@@ -7,6 +7,7 @@ import { attachRecoveryFence, detachRecoveryFence, type RecoveryFence } from './
 
 const MAX_INTERVAL_MS = 2_147_483_647; // Node clamps larger intervals to 1 ms.
 const SHUTDOWN_MS = 10_000;
+const RELEASE_TIMEOUT_MS = 8_000;
 const STUCK_SAMPLE_MS = 5_000;
 const STUCK_GRACE_MS = 10_000;
 
@@ -39,6 +40,7 @@ interface Pass {
   stuckSample?: ReturnType<typeof setTimeout>;
   stuckDeadline?: ReturnType<typeof setTimeout>;
   pastStuckGrace?: boolean;
+  releasing?: boolean;
 }
 
 interface Schedule {
@@ -148,18 +150,28 @@ export function createRecoveryRunner(deps: {
     } finally {
       pass.lossListener?.[Symbol.dispose]();
       pass.lossListener = undefined;
-      if (lease !== null) {
-        try {
-          if ((await lease.release()) === false) failed = true;
-        } catch (error) {
-          failed = true;
-          if (!signal.aborted) warn(error, hookIndex, 'recovery lease release failed');
-        }
-      }
       clearTimeout(pass.deadline);
       clearInterval(pass.stuckSample);
       clearTimeout(pass.stuckDeadline);
       detachRecoveryFence(signal);
+      if (lease !== null) {
+        pass.releasing = true;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const deadline = new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error('Lease release timed out')),
+              RELEASE_TIMEOUT_MS,
+            );
+          });
+          if ((await Promise.race([lease.release(), deadline])) === false) failed = true;
+        } catch (error) {
+          failed = true;
+          if (!signal.aborted) warn(error, hookIndex, 'recovery lease release failed');
+        } finally {
+          clearTimeout(timer);
+        }
+      }
       if (!signal.aborted) {
         if (failed) schedule.failures += 1;
         if (completed && !failed && !lease?.lost.aborted) schedule.lastSuccess = Date.now();
@@ -212,7 +224,9 @@ export function createRecoveryRunner(deps: {
           clearTimeout(deadline);
           onPassFinished = undefined;
           const unfinished = active.filter(({ pass }) => pass !== undefined);
-          for (const schedule of waiting.filter(({ pass }) => pass !== undefined)) {
+          for (const schedule of waiting.filter(
+            ({ pass }) => pass !== undefined && !pass.releasing,
+          )) {
             sample(schedule, true);
           }
           resolve({ unfinished: unfinished.map(({ hook }) => hook.name) });

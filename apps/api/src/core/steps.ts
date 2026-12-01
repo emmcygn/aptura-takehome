@@ -52,10 +52,15 @@ export function isTestStep(kind: StepKind): kind is 'assessment' | 'project_test
   return kind === 'assessment' || kind === 'project_test';
 }
 
+const openTestPhases = {
+  assessment: ['submitted', 'in_assessment'],
+  project_test: ['onboarding'],
+} satisfies Record<'assessment' | 'project_test', ApplicationStatus[]>;
+
 export function isOpenTestPhase(status: ApplicationStatus, kind: StepKind): boolean {
-  return kind === 'assessment'
-    ? status === 'submitted' || status === 'in_assessment'
-    : kind === 'project_test' && status === 'onboarding';
+  if (!isTestStep(kind)) return false;
+  const phases: readonly ApplicationStatus[] = openTestPhases[kind];
+  return phases.includes(status);
 }
 
 export function readTestSteps(
@@ -63,7 +68,11 @@ export function readTestSteps(
   expertId: string,
   scope:
     | { stepId: string }
-    | { applicationIds: readonly string[]; includePrerequisites?: boolean }
+    | {
+        applicationIds: readonly string[];
+        includePrerequisites?: boolean;
+        openPhase?: 'assessment' | 'project_test';
+      }
     | {
         assessmentId: string;
         kind: 'assessment' | 'project_test';
@@ -90,11 +99,18 @@ export function readTestSteps(
           : 'applicationIds' in scope
             ? and(
                 inArray(applicationSteps.applicationId, scope.applicationIds),
+                scope.openPhase === undefined
+                  ? undefined
+                  : inArray(applications.status, openTestPhases[scope.openPhase]),
                 scope.includePrerequisites
                   ? undefined
                   : inArray(jobSteps.kind, ['assessment', 'project_test']),
               )
-            : and(eq(jobSteps.assessmentId, scope.assessmentId), eq(jobSteps.kind, scope.kind)),
+            : and(
+                eq(jobSteps.assessmentId, scope.assessmentId),
+                eq(jobSteps.kind, scope.kind),
+                inArray(applications.status, openTestPhases[scope.kind]),
+              ),
       ),
     )
     .orderBy(asc(applicationSteps.id));

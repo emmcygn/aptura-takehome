@@ -51,11 +51,11 @@ export function inspectUploadBytes(
   }
 }
 
-function hasTextControls(value: string): boolean {
+function hasTextControls(value: string, allowC1 = false): boolean {
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
     if (code < 32 && code !== 9 && code !== 10 && code !== 13) return true;
-    if (code >= 127 && code <= 159) return true;
+    if (code === 127 || (!allowC1 && code >= 128 && code <= 159)) return true;
   }
   return false;
 }
@@ -173,21 +173,27 @@ function decodeWordXml(bytes: Buffer): string {
 
 function checkWordXml(decoded: Buffer): string {
   const xml = decodeWordXml(decoded);
-  if (hasTextControls(xml)) throw new Error('Unsafe Word XML');
+  if (hasTextControls(xml, true)) throw new Error('Unsafe Word XML');
   return xml;
 }
 
 function wordPartName(name: string): string | undefined {
   if (name === '[Content_Types].xml') return name.toLowerCase();
-  if (!/^[a-z0-9._~!$&'()+,;:=@%/-]+$/i.test(name)) return undefined;
+  const trash = /^\[trash\](?:\/|$)/i.exec(name)?.[0] ?? '';
+  if (
+    trash.length !== name.length &&
+    !/^[a-z0-9._~!$&'()+,;:=@%/-]+$/i.test(name.slice(trash.length))
+  )
+    return undefined;
   const segments = name.split('/').map((part) => decodeURIComponent(part));
   const path = segments.join('/').toLowerCase();
-  const embedding = segments.findIndex((part) => part.toLowerCase() === 'embeddings');
+  const embedding = segments.some((part) => part.toLowerCase() === 'embeddings');
   if (
     /^[a-z]:/i.test(path) ||
-    (embedding !== -1 &&
-      path !== 'word/embeddings' &&
-      !/^word\/embeddings\/[^/]+\.(?:docx|dotx|pptx|potx|ppsx|xlsx|xltx)$/.test(path)) ||
+    (embedding &&
+      !/^word\/(?:glossary\/)?embeddings(?:\/[^/]+\.(?:docx|dotx|pptx|potx|ppsx|sldx|xlsx|xltx))?$/.test(
+        path,
+      )) ||
     segments.some(
       (part) =>
         part === '' ||
@@ -236,7 +242,8 @@ function hasWordManifests(parts: Map<string, Buffer>): boolean {
     mainPart = wordPartName(target);
     return mainPart !== undefined;
   });
-  if (!hasMain || mainPart === undefined || mainPart.startsWith('word/embeddings/')) return false;
+  if (!hasMain || mainPart === undefined || /^word\/(?:glossary\/)?embeddings\//.test(mainPart))
+    return false;
   const part = mainPart;
   const overrides: string[] = [];
   const defaults: string[] = [];
