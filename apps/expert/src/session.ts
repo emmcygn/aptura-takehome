@@ -13,12 +13,13 @@ type Status =
   | { state: 'checking' | 'changing' | 'suspended' | 'signed-out' }
   | { state: 'ready' }
   | { state: 'recovering'; minutes: number }
-  | { state: 'error'; error: unknown; signOutMarker?: string };
+  | { state: 'error'; error: unknown; signOutMarker?: string; verifyingSignOut?: boolean };
 type Snapshot = Status & {
   account?: Account;
   scope: ApiScope;
   revision: number;
   notice?: string;
+  connectionProblem?: boolean;
 };
 type AuthIntent = { kind: 'sign-in' | 'sign-up'; email: string } | { kind: 'sign-out' };
 
@@ -85,11 +86,12 @@ export function createSession() {
   const listeners = new Set<() => void>();
   let channel: BroadcastChannel | undefined;
   let checking: AbortController | undefined;
-  let checkResult: Promise<void> | undefined;
+  let checkResult: Promise<boolean> | undefined;
+  let passiveFailures = 0;
   let retry: number | undefined;
   let writing: AbortController | undefined;
   let changing = false;
-  let suspended = false;
+  let documentLifetime = new AbortController();
   let intent: AuthIntent | undefined;
   let sessionProblem: { userId: string; message: string } | undefined;
   let version = 0;
@@ -127,7 +129,7 @@ export function createSession() {
             started !== version ||
             snapshot.scope !== scope ||
             !snapshot.account ||
-            (snapshot.state !== 'ready' && snapshot.state !== 'checking')
+            snapshot.state !== 'ready'
           ) {
             throw abort();
           }
@@ -138,12 +140,14 @@ export function createSession() {
           signal,
           assertCurrent,
           async confirmCurrent() {
+            const pending = checkResult;
             await navigator.locks.request(channelName, { mode: 'shared', signal }, assertCurrent);
-            // During a private check, wait for the same session to be
-            // verified before dispatching a request or accepting its reply.
-            if (snapshot.state === 'checking') await checkResult;
+            // Verification can finish while this request waits for the lock.
+            // Keep its outcome through both dispatch and reply acceptance.
+            const verification = pending ?? checkResult;
+            const success = verification ? await verification : true;
             assertCurrent();
-            if (snapshot.state !== 'ready') throw abort();
+            if (!success || passiveFailures) throw new ConnectionError();
           },
         };
       },
@@ -201,6 +205,7 @@ export function createSession() {
   function discard(status: Status, account?: Account, notice?: string) {
     pauseRequests();
     snapshot.scope.dispose();
+    passiveFailures = 0;
     snapshot = { ...status, account, notice, scope: newScope(), revision: version };
     notify();
   }
@@ -213,33 +218,49 @@ export function createSession() {
   }
 
   function check() {
-    if (changing || suspended || checking) return Promise.resolve();
-    const operation = new AbortController();
-    checking = operation;
-    checkResult = verifySession(operation);
-    return checkResult;
-  }
-
-  async function verifySession(operation: AbortController) {
-    window.clearTimeout(retry);
+    if (changing || documentLifetime.signal.aborted) return;
     const initial = readFence();
-    if (initial?.stamp !== observed || !initial) {
+    if (
+      !initial ||
+      initial.stamp !== observed ||
+      (initial.phase !== 'settled' &&
+        (snapshot.state === 'ready' || snapshot.state === 'signed-out'))
+    ) {
+      cancelCheck();
       observed = initial?.stamp;
       discard({ state: 'checking' });
     }
-    const passivePublic = snapshot.state === 'signed-out' && initial?.phase === 'settled';
-    const passivePrivate = snapshot.state === 'ready' && initial?.phase === 'settled';
-    if (passivePrivate) {
-      void snapshot.scope.queryClient.cancelQueries();
-      show({ state: 'checking' });
-    } else if (!passivePublic) {
-      pause({ state: initial?.phase === 'settled' ? 'checking' : 'changing' });
+    if (!initial) {
+      show({ state: 'error', error: new SessionFenceError('unavailable') });
+      return;
     }
-    let signOutMarker: string | undefined;
+    if (!checking) {
+      const operation = new AbortController();
+      checking = operation;
+      checkResult = verifySession(operation, initial);
+    }
+    return checkResult;
+  }
+
+  async function verifySession(operation: AbortController, initial: Fence) {
+    window.clearTimeout(retry);
+    const passivePublic = snapshot.state === 'signed-out' && initial.phase === 'settled';
+    const passivePrivate = snapshot.state === 'ready' && initial.phase === 'settled';
+    const signOutRecovery =
+      snapshot.state === 'error' &&
+      snapshot.signOutMarker === initial.stamp &&
+      snapshot.signOutMarker
+        ? snapshot
+        : undefined;
+    if (signOutRecovery) {
+      show({ ...signOutRecovery, verifyingSignOut: true });
+    } else if (!passivePublic && !passivePrivate) {
+      pause({ state: initial.phase === 'settled' ? 'checking' : 'changing' });
+    }
+    let signOutMarker = signOutRecovery?.signOutMarker;
     const timeout = window.setTimeout(() => operation.abort(), requestTimeout);
     let lockResponded = false;
     try {
-      if (!initial) throw new SessionFenceError('unavailable');
       const result = await navigator.locks.request(
         channelName,
         passivePrivate ? { signal: operation.signal } : { ifAvailable: true },
@@ -268,7 +289,6 @@ export function createSession() {
           }
           if (fence.phase === 'signing-out') signOutMarker = fence.stamp ?? undefined;
           const reply = await api.auth.me.query(undefined, { signal: operation.signal });
-          const account = verified(reply);
           operation.signal.throwIfAborted();
           const current = readFence();
           if (
@@ -279,6 +299,7 @@ export function createSession() {
           ) {
             throw new SessionFenceError('unavailable');
           }
+          const account = verified(reply);
           // Sign-out cannot set a cookie. A null account confirms revocation.
           if (fence.phase === 'signing-out' && reply.user !== null)
             throw new SessionFenceError('unsettled');
@@ -287,30 +308,31 @@ export function createSession() {
           return { account, stamp };
         },
       );
-      if (checking !== operation) return;
+      if (checking !== operation) return false;
       if (!result) {
         const current = readFence();
         if (
-          !passivePublic ||
           !current ||
-          current.phase !== 'settled' ||
-          current.stamp !== observed
+          current.stamp !== observed ||
+          (passivePublic && current.phase !== 'settled')
         ) {
-          pause({ state: 'changing' });
+          discard({ state: 'changing' });
+        } else if (!passivePublic && !signOutRecovery) {
+          show({ state: 'changing' });
         }
         retry = window.setTimeout(() => void check(), lockRetryDelay);
-        return;
+        return false;
       }
       if ('delay' in result && result.delay !== undefined) {
         pause({ state: 'recovering', minutes: Math.ceil(result.delay / 60_000) });
         retry = window.setTimeout(() => void check(), result.delay % 60_000 || 60_000);
-        return;
+        return false;
       }
       const current = readFence();
       if (!current || result.stamp !== current.stamp || current.phase !== 'settled') {
         discard({ state: 'checking' });
         retry = window.setTimeout(() => void check(), 0);
-        return;
+        return false;
       }
       const { account } = result;
       if (observed !== result.stamp) {
@@ -326,19 +348,41 @@ export function createSession() {
             : undefined;
       if (!account || sessionProblem?.userId !== account.user.id) sessionProblem = undefined;
       intent = undefined;
+      passiveFailures = 0;
       if (!account) {
         if (snapshot.state !== 'signed-out') discard({ state: 'signed-out' });
       } else if (previous?.user.id === account.user.id) {
-        snapshot = { ...snapshot, state: 'ready', account, notice };
+        snapshot = { ...snapshot, state: 'ready', account, notice, connectionProblem: false };
         notify();
       } else {
         discard({ state: 'ready' }, account, notice);
       }
+      return true;
     } catch (error) {
-      if (checking === operation) {
+      if (checking !== operation) return false;
+      const current = readFence();
+      if (
+        passivePrivate &&
+        snapshot.state === 'ready' &&
+        current?.phase === 'settled' &&
+        current.stamp === initial.stamp &&
+        (operation.signal.aborted || (lockResponded && !(error instanceof SessionFenceError)))
+      ) {
+        if (++passiveFailures === 2) {
+          snapshot = { ...snapshot, connectionProblem: true };
+          notify();
+        }
+      } else {
+        if (
+          !current ||
+          current.stamp !== observed ||
+          (passivePrivate && current.phase !== 'settled')
+        ) {
+          discard({ state: 'checking' });
+        }
         pause({
           state: 'error',
-          signOutMarker,
+          signOutMarker: current?.stamp === signOutMarker ? signOutMarker : undefined,
           error: operation.signal.aborted
             ? new ConnectionError()
             : lockResponded
@@ -346,6 +390,7 @@ export function createSession() {
               : new SessionFenceError('unavailable'),
         });
       }
+      return false;
     } finally {
       window.clearTimeout(timeout);
       if (checking === operation) {
@@ -419,24 +464,35 @@ export function createSession() {
     action: (client: Api) => Promise<boolean>,
     interruptedSignOut?: string,
   ) {
-    if (changing || suspended) return;
+    if (changing || documentLifetime.signal.aborted) return;
     const stamp = interruptedSignOut ?? observed;
     const phase = interruptedSignOut === undefined ? 'settled' : 'signing-out';
-    while (checking) {
-      if (snapshot.state !== 'signed-out' && interruptedSignOut === undefined) return;
-      await checkResult;
-      if (
-        changing ||
-        suspended ||
-        (snapshot.state !== 'signed-out' && interruptedSignOut === undefined)
-      ) {
-        throw new SessionFenceError('superseded');
+    const previousAccount = snapshot.account?.user.id;
+    const previousState = snapshot.state;
+    const documentSignal = documentLifetime.signal;
+    if (expected.kind === 'sign-out' && checkResult && previousState === 'ready') {
+      pause({ state: 'checking' });
+    }
+    while (checkResult || (expected.kind !== 'sign-out' && document.visibilityState === 'hidden')) {
+      if (changing || documentSignal.aborted) throw new SessionFenceError('superseded');
+      if (expected.kind !== 'sign-out' && document.visibilityState === 'hidden') {
+        await waitForForeground(documentSignal);
+      } else {
+        await checkResult;
       }
+    }
+    if (
+      changing ||
+      documentSignal.aborted ||
+      (interruptedSignOut === undefined &&
+        (snapshot.state !== previousState || snapshot.account?.user.id !== previousAccount))
+    ) {
+      throw new SessionFenceError('superseded');
     }
     const fence = readFence();
     if (!fence || fence.stamp !== stamp || fence.phase !== phase) {
       await check();
-      throw new SessionFenceError(interruptedSignOut === undefined ? 'unavailable' : 'superseded');
+      throw new SessionFenceError(fence ? 'superseded' : 'unavailable');
     }
     const hadAccount = Boolean(snapshot.account);
     changing = true;
@@ -514,32 +570,28 @@ export function createSession() {
         listeners.delete(notify);
       };
     },
-    check,
+    async check() {
+      await check();
+    },
     connect() {
       const onReturn = () => {
         if (document.visibilityState === 'hidden') return;
-        suspended = false;
+        if (documentLifetime.signal.aborted) documentLifetime = new AbortController();
         void check();
       };
-      const onHide = () => {
-        suspended = true;
+      const onPageHide = () => {
+        writing?.abort();
+        documentLifetime.abort();
         window.clearTimeout(retry);
         cancelCheck();
         if (snapshot.state !== 'signed-out') pause({ state: 'suspended' });
       };
-      const onPageHide = () => {
-        writing?.abort();
-        onHide();
-      };
-      const onVisibility = () => {
-        if (document.visibilityState === 'hidden') onHide();
-        else onReturn();
-      };
       const onChange = () => {
         // Rendered content is covered on notification delivery. A paused tab
         // can receive it late, so reply acceptance also checks the lock and marker.
-        const fence = readFence();
-        if (!fence || fence.stamp !== observed || fence.phase !== 'settled') void check();
+        cancelCheck();
+        if (snapshot.state === 'ready') pause({ state: 'checking' });
+        void check();
       };
       const onStorage = (event: StorageEvent) => {
         if (
@@ -551,7 +603,8 @@ export function createSession() {
         }
       };
       const onRestore = (event: PageTransitionEvent) => {
-        if (event.persisted || suspended) {
+        if (event.persisted && snapshot.state === 'ready') pause({ state: 'suspended' });
+        if (event.persisted || documentLifetime.signal.aborted) {
           cancelCheck();
           onReturn();
         }
@@ -569,7 +622,7 @@ export function createSession() {
       window.addEventListener('pagehide', onPageHide);
       window.addEventListener('pageshow', onRestore);
       window.addEventListener('popstate', onReturn);
-      document.addEventListener('visibilitychange', onVisibility);
+      document.addEventListener('visibilitychange', onReturn);
       const poll = window.setInterval(() => {
         if (
           document.visibilityState !== 'hidden' &&
@@ -580,8 +633,7 @@ export function createSession() {
           void check();
         }
       }, 60_000);
-      if (document.visibilityState === 'hidden') onHide();
-      else onReturn();
+      onReturn();
       return () => {
         window.clearInterval(poll);
         channel?.close();
@@ -591,7 +643,7 @@ export function createSession() {
         window.removeEventListener('pagehide', onPageHide);
         window.removeEventListener('pageshow', onRestore);
         window.removeEventListener('popstate', onReturn);
-        document.removeEventListener('visibilitychange', onVisibility);
+        document.removeEventListener('visibilitychange', onReturn);
         onPageHide();
       };
     },
@@ -614,6 +666,19 @@ export function createSession() {
       return change({ kind: 'sign-out' }, revoke, marker);
     },
   };
+}
+
+function waitForForeground(signal: AbortSignal) {
+  return new Promise<void>((resolve) => {
+    const resume = () => {
+      if (!signal.aborted && document.visibilityState === 'hidden') return;
+      document.removeEventListener('visibilitychange', resume);
+      signal.removeEventListener('abort', resume);
+      resolve();
+    };
+    document.addEventListener('visibilitychange', resume);
+    signal.addEventListener('abort', resume, { once: true });
+  });
 }
 
 async function revoke(client: Api) {
