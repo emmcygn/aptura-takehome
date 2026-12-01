@@ -1,6 +1,8 @@
 import { eventRegistry } from '../../registry.js';
+import type { Tx } from '@aptura/db';
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import { z } from 'zod';
+import { recordEvent } from '../events/record-event.js';
 import { defineEvents } from './define-events.js';
 import { defineJobs } from './define-jobs.js';
 import { f, parsePayload, payloadSchema, type PayloadField, type PayloadInput } from './fields.js';
@@ -161,4 +163,36 @@ it('accepts every route purpose in the file view audit contract', () => {
     expect(schema?.safeParse({ fileId: ID, purpose }).success, purpose).toBe(true);
   }
   expect(schema?.safeParse({ fileId: ID, purpose: 'cv' }).success).toBe(false);
+});
+
+it('registers a single event payload for two distinct subject types', () => {
+  const { 'step.completed': definition } = defineEvents({
+    'step.completed': {
+      subjectType: ['application_step', 'project'],
+      payload: { attemptId: f.id() },
+    },
+  });
+  expect(definition.subjectTypes).toEqual(['application_step', 'project']);
+  expectTypeOf<typeof definition.subjectType>().toEqualTypeOf<'application_step' | 'project'>();
+  expect(parsePayload('step.completed', definition.schema, { attemptId: ID })).toEqual({
+    attemptId: ID,
+  });
+  expect(() =>
+    defineEvents({
+      'step.completed': { subjectType: ['project', 'project'], payload: {} },
+    }),
+  ).toThrow(/subjectType/);
+});
+
+it('validates the payload of a project-subject step event at the writer boundary', async () => {
+  // The invalid payload must be rejected before the writer touches the transaction.
+  await expect(
+    recordEvent({} as Tx, {
+      actor: null,
+      type: 'step.reopened',
+      subjectType: 'project',
+      subjectId: ID,
+      payload: { stepKind: 'project_test', attemptId: 'invalid', cause: 'attempt_voided' },
+    }),
+  ).rejects.toThrow(/attemptId/);
 });

@@ -3,7 +3,7 @@ import { ERASED_EMAIL_DOMAIN } from './account-email.js';
 import { appendEventRow } from './append-event.js';
 import { eraseFakeProviderStates } from './erasure-fake-providers.js';
 import type { Tx } from './client.js';
-import { lockUserRows } from './expert-lock.js';
+import { assertTransaction, lockUserRows } from './expert-lock.js';
 import { newId } from './ids.js';
 import {
   applications,
@@ -12,6 +12,7 @@ import {
   contracts,
   expertProfiles,
   files,
+  isWorkerOwnedFileKey,
   identityVerifications,
   integritySignals,
   notes,
@@ -19,6 +20,7 @@ import {
   offers,
   projectAssignments,
   sessions,
+  uploadObjects,
   users,
 } from './schema/index.js';
 
@@ -34,10 +36,21 @@ export type EraseExpertOptions = {
     }
 );
 
+export interface ErasureCoordination {
+  /** Read-only discovery, before any user is locked. */
+  discoverUsers?(tx: Pick<Tx, 'select' | 'selectDistinct'>): Promise<{
+    update?: readonly string[];
+    share?: readonly string[];
+    keyShare?: readonly string[];
+  }>;
+  /** Inside the erasure transaction, after core data changes and before the audit event. */
+  eraseModuleData?(tx: Tx): Promise<void>;
+}
+
 export interface EraseExpertResult {
-  /** Pending tombstone keys. After commit and upload expiry, delete and acknowledge each purge once. */
+  /** Caller-owned pending tombstone keys. Delete after commit and upload expiry, then acknowledge the purge. */
   storageKeys: string[];
-  /** Unfiled fake PDFs with durable cleanup records. These are not file tombstones. */
+  /** Unfiled fake PDF keys already scheduled for the fake PDF worker. */
   fakePdfKeys: string[];
   /** Checks the identity vendor must be asked to delete on its side. */
   identityChecks: { provider: string; providerReference: string }[];
@@ -66,21 +79,28 @@ export async function eraseExpertPersonalData(
   tx: Tx,
   requestedExpertId: string,
   options: EraseExpertOptions,
+  coordination?: ErasureCoordination,
 ): Promise<EraseExpertResult> {
-  return eraseCoreExpertPersonalData(tx, requestedExpertId, options, {
-    eraseProviderStates: eraseFakeProviderStates,
-    async eraseGrantDetails(tx, expertId) {
-      await tx
-        .update(assessmentAttemptGrants)
-        .set({ reason: null, inputHash: null })
-        .where(
-          and(
-            eq(assessmentAttemptGrants.expertId, expertId),
-            isNotNull(assessmentAttemptGrants.reason),
-          ),
-        );
+  return eraseCoreExpertPersonalData(
+    tx,
+    requestedExpertId,
+    options,
+    {
+      eraseProviderStates: eraseFakeProviderStates,
+      async eraseGrantDetails(tx, expertId) {
+        await tx
+          .update(assessmentAttemptGrants)
+          .set({ reason: null, inputHash: null })
+          .where(
+            and(
+              eq(assessmentAttemptGrants.expertId, expertId),
+              isNotNull(assessmentAttemptGrants.reason),
+            ),
+          );
+      },
     },
-  });
+    coordination,
+  );
 }
 
 /** Historical upgrade fixtures use the core path before platform tables exist. */
@@ -92,7 +112,9 @@ export async function eraseCoreExpertPersonalData(
     eraseProviderStates: typeof eraseFakeProviderStates;
     eraseGrantDetails(tx: Tx, expertId: string): Promise<void>;
   },
+  coordination?: ErasureCoordination,
 ): Promise<EraseExpertResult> {
+  assertTransaction(tx);
   const approvedIds =
     options.keepSignedContracts === false ? options.approvedSignedContractIds : [];
   if (!Array.isArray(approvedIds)) throw new Error('Invalid approved signed contract IDs');
@@ -104,7 +126,20 @@ export async function eraseCoreExpertPersonalData(
     approved.add(id.toLowerCase());
   }
   const actorIds = options.actorUserId === null ? [] : [options.actorUserId];
-  const usersById = await lockUserRows(tx, [requestedExpertId], actorIds);
+  const planned = await coordination?.discoverUsers?.(tx);
+  const usersById = await lockUserRows(
+    tx,
+    [requestedExpertId, ...(planned?.update ?? [])],
+    [...actorIds, ...(planned?.keyShare ?? [])],
+    planned?.share,
+  );
+  for (const id of [
+    ...(planned?.update ?? []),
+    ...(planned?.share ?? []),
+    ...(planned?.keyShare ?? []),
+  ]) {
+    if (!usersById.has(id.toLowerCase())) throw new Error('A referenced user does not exist');
+  }
   const expert = usersById.get(requestedExpertId.toLowerCase());
   if (expert?.role !== 'expert') throw new Error('No expert with the requested ID');
   for (const actorId of actorIds) {
@@ -215,6 +250,10 @@ export async function eraseCoreExpertPersonalData(
     .select({ id: expertProfiles.userId })
     .from(expertProfiles)
     .where(eq(expertProfiles.cvFileId, files.id));
+  const managedUpload = tx
+    .select({ key: uploadObjects.storageKey })
+    .from(uploadObjects)
+    .where(and(eq(uploadObjects.fileId, files.id), eq(uploadObjects.storageKey, files.storageKey)));
   const erasedFiles = await tx
     .update(files)
     .set({
@@ -223,7 +262,14 @@ export async function eraseCoreExpertPersonalData(
       sha256: null,
     })
     .where(and(eq(files.ownerUserId, expertId), notExists(heldPdf), notExists(linkedCv)))
-    .returning({ storageKey: files.storageKey, purgedAt: files.purgedAt });
+    .returning({
+      storageKey: files.storageKey,
+      purgedAt: files.purgedAt,
+      callerOwned: (additionalErasure === undefined
+        ? sql`true`
+        : sql`NOT (${isWorkerOwnedFileKey()}) AND NOT EXISTS (${managedUpload})`
+      ).mapWith(Boolean),
+    });
 
   await tx
     .update(notes)
@@ -269,26 +315,29 @@ export async function eraseCoreExpertPersonalData(
 
   const fakePdfKeys = (await additionalErasure?.eraseProviderStates(tx, expertId)) ?? [];
 
+  await coordination?.eraseModuleData?.(tx);
+
   const [held] = await tx.execute<{ kept: boolean }>(sql`SELECT EXISTS (
     SELECT 1 FROM ${contracts}
     WHERE ${and(eq(contracts.expertId, expertId), isNotNull(contracts.signedFileId), remainsHeld)}
   ) AS kept`);
-  await appendEventRow(tx, {
-    id: newId(),
-    actorUserId: options.actorUserId,
-    actorRole: options.actorUserId === null ? 'system' : 'ops',
-    type: 'user.erased',
-    subjectType: 'user',
-    subjectId: expertId,
-    expertId,
-    payload: { keptSignedContracts: held?.kept === true },
-  });
+  if (expert.anonymizedAt === null)
+    await appendEventRow(tx, {
+      id: newId(),
+      actorUserId: options.actorUserId,
+      actorRole: options.actorUserId === null ? 'system' : 'ops',
+      type: 'user.erased',
+      subjectType: 'user',
+      subjectId: expertId,
+      expertId,
+      payload: { keptSignedContracts: held?.kept === true },
+    });
 
   await tx.delete(notifications).where(eq(notifications.recipientUserId, expertId));
 
   return {
     storageKeys: erasedFiles
-      .filter((file) => file.purgedAt === null)
+      .filter((file) => file.purgedAt === null && file.callerOwned)
       .map((file) => file.storageKey),
     fakePdfKeys,
     identityChecks,

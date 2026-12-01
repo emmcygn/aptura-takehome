@@ -435,7 +435,7 @@ describe('every table that holds personal data', () => {
       .insert(integritySignals)
       .values({ expertId: other.id, relatedExpertId: expertId, kind: 'duplicate_email' });
     await db.transaction((tx) => erase(tx, expertId));
-    return { ops, expertId, other, project, application, contract, offer, file };
+    return { ops, expertId, other, project, application, contract, offer, file, fileId };
   }
 
   type Context = Awaited<ReturnType<typeof setUp>>;
@@ -511,6 +511,11 @@ describe('every table that holds personal data', () => {
         .update(applications)
         .set({ declineReason: 'Jane' })
         .where(eq(applications.id, application.id)),
+    'applications (submit with a CV)': ({ application, fileId }) =>
+      observer
+        .update(applications)
+        .set({ status: 'submitted', submittedAt: new Date(), cvFileId: fileId })
+        .where(eq(applications.id, application.id)),
     'offers (insert)': ({ offer }) =>
       observer.insert(offers).values({ ...offer, status: 'withdrawn', message: 'Dear Jane' }),
     'offers (update)': ({ application }) =>
@@ -577,7 +582,7 @@ describe('every table that holds personal data', () => {
       .update(contracts)
       .set({ status: 'voided', voidedAt: new Date() })
       .where(eq(contracts.expertId, expertId));
-    await observer
+    const [declined] = await observer
       .update(applications)
       .set({
         status: 'declined',
@@ -585,7 +590,9 @@ describe('every table that holds personal data', () => {
         decidedAt: new Date(),
         decidedBy: ops.id,
       })
-      .where(eq(applications.id, application.id));
+      .where(eq(applications.id, application.id))
+      .returning({ submittedAt: applications.submittedAt, cvFileId: applications.cvFileId });
+    expect(declined).toEqual({ submittedAt: expect.any(Date), cvFileId: null });
     await observer
       .update(integritySignals)
       .set({ status: 'dismissed', resolvedAt: new Date() })

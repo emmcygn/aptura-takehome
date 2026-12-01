@@ -854,3 +854,20 @@ it('polls a signed-out visible page without covering it', async () => {
     vi.useRealTimers();
   }
 });
+
+it('keeps a newer marker when an interrupted-session check replies', async () => {
+  localStorage.setItem(channelName, `${crypto.randomUUID()}:start`);
+  const pending = deferred<Response>();
+  const fetch = vi.fn(() => pending.promise);
+  vi.stubGlobal('fetch', fetch);
+  const session = createSession();
+  const verification = session.check();
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+  const newer = `${crypto.randomUUID()}:signing-out`;
+  localStorage.setItem(channelName, newer);
+  pending.resolve(wireReply('auth.me', { data: { user: account } }));
+  await verification;
+  expect(localStorage.getItem(channelName)).toBe(newer);
+  expect(session.getSnapshot().account).toBeUndefined();
+  expect(session.getSnapshot().state).not.toBe('ready');
+});

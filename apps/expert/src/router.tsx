@@ -74,12 +74,20 @@ const AppLink: LinkComponent = ({ href, ...props }) => {
     <Link {...props} to={url.pathname} search={parseSearch(url.search)} hash={url.hash.slice(1)} />
   );
 };
-const PrivateApi = createContext<ApiScope | undefined>(undefined);
+const PrivateApi = createContext<{ scope: ApiScope; accountId: string } | undefined>(undefined);
+
+function usePrivateSession() {
+  const session = useContext(PrivateApi);
+  if (!session) throw new Error('Private API requires a verified session');
+  return session;
+}
 
 export function usePrivateApi() {
-  const scope = useContext(PrivateApi);
-  if (!scope) throw new Error('Private API requires a verified session');
-  return scope;
+  return usePrivateSession().scope;
+}
+
+export function usePrivateAccountId() {
+  return usePrivateSession().accountId;
 }
 
 type RouterContext = { session: Session; pages: readonly Page[] };
@@ -129,13 +137,18 @@ function loadingOrError(status: ReturnType<Session['getSnapshot']>, session: Ses
           onRetry={marker ? undefined : session.check}
         />
         {marker && (
-          <Button
-            className="mt-4"
-            variant="primary"
-            onClick={() => session.finishSignOut(marker).catch(() => undefined)}
-          >
-            Finish signing out
-          </Button>
+          <>
+            <Button
+              className="mt-4"
+              variant="primary"
+              onClick={() => session.finishSignOut(marker).catch(() => undefined)}
+            >
+              Finish signing out
+            </Button>
+            <p role="status">
+              {status.verifyingSignOut ? 'Checking whether you’re signed out…' : ''}
+            </p>
+          </>
         )}
       </>
     );
@@ -195,7 +208,7 @@ function SignedInLayout() {
   useLayoutEffect(() => {
     return session.subscribe(() => {
       const next = session.getSnapshot();
-      if (next.state === 'ready') return;
+      if (next.state === 'ready' && next.revision === revealedRevision.current) return;
       const element = document.activeElement;
       if (
         revealedRevision.current !== undefined &&
@@ -266,7 +279,7 @@ function SignedInLayout() {
           inert={covered}
         >
           <Activity key={revision} mode={covered ? 'hidden' : 'visible'}>
-            <PrivateApi.Provider value={scope}>
+            <PrivateApi.Provider value={{ scope, accountId: account.user.id }}>
               <QueryClientProvider client={scope.queryClient}>
                 <UiProvider density={DENSITY} linkComponent={AppLink}>
                   <PrivateShell
@@ -292,6 +305,13 @@ function SignedInLayout() {
                         .finally(() => setSigningOut(false));
                     }}
                   >
+                    <p role="status" className="pointer-events-none fixed right-4 bottom-4 z-40">
+                      {status.connectionProblem && (
+                        <span className="rounded-md border border-line bg-canvas px-3 py-2 text-sm">
+                          Connection problem
+                        </span>
+                      )}
+                    </p>
                     {status.notice && <p role="status">{status.notice}</p>}
                     {signOutFailure?.accountId === account.user.id && (
                       <ProblemText problem={signOutFailure.problem} />

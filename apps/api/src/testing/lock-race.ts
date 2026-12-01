@@ -31,9 +31,10 @@ export async function lockRace<A, B>(
     userId?: string;
     skipMatches?: number;
     inspectFirst?: (tx: Tx) => Promise<void>;
+    inspectWhileBlocked?: (tx: Tx) => Promise<void>;
     second: (db: Db, firstPaused: Promise<void>) => Promise<B>;
     startSecondEarly?: boolean;
-    waitsOn: RegExp;
+    waitsOn: RegExp | null;
   },
 ): Promise<[A, B]> {
   const firstDb = createDb(database.url, { max: 1 });
@@ -47,11 +48,12 @@ export async function lockRace<A, B>(
   let firstPid: number | undefined;
   let secondFinished = false;
   let remainingMatches = options.skipMatches ?? 0;
-  const pause = async () => {
+  const pause = async (tx: Tx) => {
     firstPaused = true;
     paused.resolve();
     await release.promise;
     stop.signal.throwIfAborted();
+    await options.inspectWhileBlocked?.(tx);
   };
 
   const transaction = firstDb.transaction.bind(firstDb);
@@ -62,7 +64,7 @@ export async function lockRace<A, B>(
       const statement = options.pauseAfter;
       if (statement === undefined) {
         const result = await run(tx);
-        await pause();
+        await pause(tx);
         return result;
       }
       const session = tx._.session;
@@ -88,7 +90,7 @@ export async function lockRace<A, B>(
               expect(reachedProfile, 'Reached the expert profile before the user prelock').toBe(
                 false,
               );
-              await pause();
+              await pause(tx);
             }
             return result;
           });
@@ -133,6 +135,12 @@ export async function lockRace<A, B>(
       { timeout: 5_000 },
     );
     const competing = second ?? startSecond();
+    if (options.waitsOn === null) {
+      await vi.waitFor(() => expect(secondFinished).toBe(true), { timeout: 2_000 });
+      release.resolve();
+      return await Promise.all([first, competing]);
+    }
+    const waitsOn = options.waitsOn;
     await vi.waitFor(
       async () => {
         expect(
@@ -144,7 +152,7 @@ export async function lockRace<A, B>(
         from pg_stat_activity where pid = ${secondPid}
       `);
         expect(row?.blockers).toContain(firstPid);
-        expect(row?.query).toMatch(options.waitsOn);
+        expect(row?.query).toMatch(waitsOn);
       },
       { timeout: 5_000 },
     );

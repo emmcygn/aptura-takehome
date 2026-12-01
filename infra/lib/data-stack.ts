@@ -17,7 +17,8 @@ export interface DataStackProps extends StackProps {
 }
 
 /** Key prefixes the application writes under. The task roles are scoped to these. */
-export const UPLOAD_PREFIXES = ['cv/', 'document/', 'video/'] as const;
+export const FINAL_UPLOAD_PREFIXES = ['cv/', 'document/', 'video/'] as const;
+export const STAGING_UPLOAD_PREFIXES = ['staging/cv/', 'staging/document/'] as const;
 
 export const MAX_RECEIVE_COUNT = 5;
 
@@ -160,12 +161,24 @@ export class DataStack extends Stack {
           // Browsers PUT straight to S3 using presigned URLs.
           allowedMethods: [s3.HttpMethods.PUT, s3.HttpMethods.GET, s3.HttpMethods.HEAD],
           allowedOrigins: [`https://${config.expertDomain}`, `https://${config.opsDomain}`],
-          allowedHeaders: ['*'],
+          allowedHeaders: ['Content-Type', 'Content-Length'],
           exposedHeaders: ['ETag'],
           maxAge: 3000,
         },
       ],
       lifecycleRules: [
+        {
+          id: 'expire-staging-objects',
+          prefix: 'staging/',
+          expiration: Duration.days(2),
+          noncurrentVersionExpiration: Duration.days(2),
+          abortIncompleteMultipartUploadAfter: Duration.days(2),
+        },
+        {
+          id: 'expire-staging-delete-markers',
+          prefix: 'staging/',
+          expiredObjectDeleteMarker: true,
+        },
         {
           id: 'video-to-infrequent-access',
           prefix: 'video/',

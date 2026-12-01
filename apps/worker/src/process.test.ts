@@ -9,8 +9,17 @@ import {
   GetQueueAttributesCommand,
   SQSClient,
 } from '@aws-sdk/client-sqs';
-import { createDb, expertProfiles, files, newId, outboxMessages, users } from '@aptura/db';
+import {
+  createDb,
+  expertProfiles,
+  files,
+  newId,
+  outboxMessages,
+  processedJobs,
+  users,
+} from '@aptura/db';
 import { createTestDatabase, loadTestEnv } from '@aptura/db/testing';
+import { jobFingerprint } from '@aptura/ports';
 import { eq, sql } from 'drizzle-orm';
 import { expect, it, vi } from 'vitest';
 
@@ -37,7 +46,7 @@ function startWorker(
   return { child, exited, output: () => output };
 }
 
-it('drains a blocked handler, acknowledges its delivery and exits on SIGTERM', async () => {
+it('drains a blocked job delivery, acknowledges it and exits on SIGTERM', async () => {
   const env = loadTestEnv();
   const database = await createTestDatabase(env.DATABASE_URL);
   const db = createDb(database.url, { max: 2 });
@@ -78,14 +87,24 @@ it('drains a blocked handler, acknowledges its delivery and exits on SIGTERM', a
       .where(eq(expertProfiles.userId, expertId));
 
     await db.transaction(async (tx) => {
-      await tx.select({ id: users.id }).from(users).where(eq(users.id, expertId)).for('update');
-      await db
-        .insert(outboxMessages)
-        .values({ id, jobName: 'profile.parse', payload: { expertId, fileId } });
+      const jobName = 'profile.parse';
+      const payload = { expertId, fileId };
+      // Legacy parsing no longer locks the expert. Block the real delivery
+      // receipt on its unique key without blocking the relay or a cleanup scan.
+      await tx.insert(processedJobs).values({
+        jobId: id,
+        effect: '@delivery',
+        fingerprint: jobFingerprint(jobName, payload),
+      });
+      const [blocker] = await tx.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
+      if (blocker === undefined) throw new Error('Missing receipt lock holder');
+      await db.insert(outboxMessages).values({ id, jobName, payload });
       await vi.waitFor(
         async () => {
           const waiting = await db.execute(sql`SELECT 1 FROM pg_stat_activity
-          WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%for update%'`);
+          WHERE datname = current_database() AND wait_event_type = 'Lock'
+            AND ${blocker.pid} = ANY(pg_blocking_pids(pid))
+            AND query LIKE 'insert into "processed_jobs"%'`);
           expect(waiting).toHaveLength(1);
           const [row] = await db.select().from(outboxMessages).where(eq(outboxMessages.id, id));
           expect(row?.sentAt).toBeInstanceOf(Date);
@@ -99,6 +118,7 @@ it('drains a blocked handler, acknowledges its delivery and exits on SIGTERM', a
         timeout: 5_000,
       });
       expect(worker.output()).not.toContain('"msg":"job done"');
+      expect(worker.child.exitCode).toBeNull();
     });
 
     let code: number | null | undefined;
@@ -106,13 +126,17 @@ it('drains a blocked handler, acknowledges its delivery and exits on SIGTERM', a
       code = value;
     });
     await vi.waitFor(() => expect(code).toBe(0), { timeout: 10_000 });
-    expect(worker.output()).toContain(`"jobId":"${id}"`);
-    expect(worker.output()).toContain('"msg":"shut down"');
+    const output = worker.output();
+    expect(output).toContain(`"jobId":"${id}"`);
+    expect(output.indexOf('"msg":"job done"')).toBeGreaterThan(
+      output.indexOf('"msg":"shutting down"'),
+    );
+    expect(output.indexOf('"msg":"shut down"')).toBeGreaterThan(output.indexOf('"msg":"job done"'));
     const [profile] = await db
       .select()
       .from(expertProfiles)
       .where(eq(expertProfiles.userId, expertId));
-    expect(profile?.parsedCv).toEqual({ stub: true });
+    expect(profile?.parsedCv).toBeNull();
     const [completed] = await db.select().from(outboxMessages).where(eq(outboxMessages.id, id));
     expect(completed?.completedAt).toBeInstanceOf(Date);
     await vi.waitFor(
@@ -304,5 +328,85 @@ it('closes a silent claim connection, keeps the monitor live and reclaims the jo
     await new Promise<void>((resolve) => proxy.close(() => resolve()));
     await db.$client.end();
     await database.drop();
+  }
+});
+
+it('starts another worker on the same database and takes over after a crashed lease expires', async () => {
+  const env = loadTestEnv();
+  const database = await createTestDatabase(env.DATABASE_URL);
+  const db = createDb(database.url, { max: 2 });
+  const sqs = new SQSClient({
+    region: 'us-east-1',
+    endpoint: env.SQS_ENDPOINT,
+    credentials: { accessKeyId: 'local', secretAccessKey: 'local' },
+  });
+  const { QueueUrl = '' } = await sqs.send(
+    new CreateQueueCommand({ QueueName: `aptura-lease-${randomUUID()}` }),
+  );
+  const start = () =>
+    startWorker(env, { NODE_ENV: 'test', DATABASE_URL: database.url, SQS_QUEUE_URL: QueueUrl });
+  let first: ReturnType<typeof start> | undefined;
+  let replacement: ReturnType<typeof start> | undefined;
+  const readLease = async () =>
+    (
+      await db.execute<{ token: string; live: boolean }>(sql`
+    SELECT token, expires_at > clock_timestamp() AS live FROM recovery_leases WHERE name = 'objects.cleanup'
+  `)
+    )[0];
+  try {
+    const original = await db.transaction(async (tx) => {
+      // Keep the first pass between acquisition and its first committed claim.
+      await tx.execute(sql`LOCK TABLE fake_pdf_artifacts IN ACCESS EXCLUSIVE MODE`);
+      first = start();
+      await vi.waitFor(
+        async () => {
+          expect(await readLease()).toMatchObject({ token: expect.any(String), live: true });
+        },
+        { interval: 25, timeout: 7_000 },
+      );
+      const held = await readLease();
+      if (held === undefined) throw new Error('Worker lease disappeared before crash');
+      first.child.kill('SIGKILL');
+      await first.exited;
+      return held.token;
+    });
+
+    replacement = start();
+    const worker = replacement;
+    await vi.waitFor(
+      () => {
+        expect(worker.output()).toMatch(
+          /"hook":"objects\.cleanup","lastSuccess":null,"failures":0,"stuck":0/,
+        );
+      },
+      { timeout: 7_000 },
+    );
+    expect(await readLease()).toEqual({ token: original, live: true });
+    await db.execute(sql`UPDATE recovery_leases SET expires_at = clock_timestamp() - interval '1 second'
+      WHERE name = 'objects.cleanup' AND token = ${original}::uuid`);
+    await vi.waitFor(
+      () => {
+        expect(worker.output()).toMatch(
+          /"hook":"objects\.cleanup","lastSuccess":[0-9]+,"failures":0,"stuck":0/,
+        );
+      },
+      { timeout: 15_000 },
+    );
+    expect(await readLease()).toBeUndefined();
+    worker.child.kill('SIGTERM');
+    expect(await worker.exited).toBe(0);
+  } finally {
+    for (const worker of [first, replacement]) {
+      if (worker === undefined) continue;
+      worker.child.kill('SIGKILL');
+      await worker.exited;
+    }
+    try {
+      await sqs.send(new DeleteQueueCommand({ QueueUrl }));
+    } finally {
+      sqs.destroy();
+      await db.$client.end();
+      await database.drop();
+    }
   }
 });

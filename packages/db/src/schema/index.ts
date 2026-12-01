@@ -17,3 +17,4 @@ export * from './integrity.js';
 export * from './job-delivery.js';
 export * from './rate-limits.js';
 export * from './fake-providers.js';
+export * from './recovery-leases.js';

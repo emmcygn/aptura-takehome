@@ -1,25 +1,31 @@
 import { loadEnv } from '@aptura/config';
 import { registerAdapter } from '@aptura/ports';
 import { expect, it, vi } from 'vitest';
+import { registerProviderStandIns } from '../testing/provider-stand-ins.js';
 import { createDeps } from '../deps.js';
 import { createProcessDeps } from './run-process.js';
 
 it('allows registered production test adapters through API and worker startup validation', async () => {
   const identity = {
     createSession: () => Promise.reject(new Error('test only')),
+    cleanup: () => Promise.resolve(),
     getResult: () => Promise.resolve({ status: 'pending' as const }),
   };
   const esign = {
     createEnvelope: () => Promise.reject(new Error('test only')),
+    cleanup: () => Promise.resolve(),
     getStatus: () => Promise.resolve({ status: 'sent' as const }),
   };
-  registerAdapter('identity', 'process-test-identity', () => identity);
-  registerAdapter('esign', 'process-test-esign', () => esign);
+  registerAdapter('identity', 'process-test-identity', () => identity, {
+    productionApproved: true,
+  });
+  registerAdapter('esign', 'process-test-esign', () => esign, { productionApproved: true });
+  registerProviderStandIns('process-test');
   const env = loadEnv({
     NODE_ENV: 'production',
-    LLM_PROVIDER: 'fake',
-    EMBEDDING_PROVIDER: 'fake',
-    TRANSCRIPTION_PROVIDER: 'fake',
+    LLM_PROVIDER: 'process-test',
+    EMBEDDING_PROVIDER: 'process-test',
+    TRANSCRIPTION_PROVIDER: 'process-test',
     IDENTITY_PROVIDER: 'process-test-identity',
     ESIGN_PROVIDER: 'process-test-esign',
     DATABASE_URL: 'postgres://unit:test@localhost/unit',
@@ -37,7 +43,8 @@ it('allows registered production test adapters through API and worker startup va
   for (const service of ['api', 'worker'] as const) {
     const deps = createProcessDeps(service, () => createDeps(service, env));
     try {
-      expect(deps.ports).toMatchObject({ identity, esign });
+      expect(await deps.ports.identity.getResult('reference')).toEqual({ status: 'pending' });
+      expect(await deps.ports.esign.getStatus('reference')).toEqual({ status: 'sent' });
     } finally {
       await deps.db.$client.end();
     }

@@ -140,19 +140,43 @@ it('closes an oversized chunked JSON request before procedure execution', async 
   expect(response.headers.connection).toBe('close');
 });
 
-it.each([
-  ['api', 'ESIGN_PROVIDER', 'fake'],
-  ['api', 'IDENTITY_PROVIDER', 'private-provider-9b6e'],
-  ['worker', 'ESIGN_PROVIDER', 'fake'],
-  ['worker', 'IDENTITY_PROVIDER', 'private-provider-9b6e'],
-] as const)(
+const testedProviders = [
+  'LLM_PROVIDER',
+  'EMBEDDING_PROVIDER',
+  'TRANSCRIPTION_PROVIDER',
+  'IDENTITY_PROVIDER',
+  'ESIGN_PROVIDER',
+] as const;
+const providerRegistration = `
+  import { registerProviderStandIns } from ${JSON.stringify(new URL('./testing/provider-stand-ins.ts', import.meta.url).href)};
+  registerProviderStandIns('startup-stand-in');
+`;
+
+it.each(
+  (['api', 'worker'] as const).flatMap((service) =>
+    testedProviders.map(
+      (setting) =>
+        [
+          service,
+          setting,
+          setting === 'IDENTITY_PROVIDER' ? 'private-provider-9b6e' : 'fake',
+        ] as const,
+    ),
+  ),
+)(
   '%s logs the setting and exits before serving when %s is invalid',
   async (service, setting, selected) => {
     const result = await new Promise<{ code: number | string | null | undefined; output: string }>(
       (resolve) => {
         execFile(
           process.execPath,
-          ['--import', 'tsx', 'src/main.ts'],
+          [
+            '--import',
+            'tsx',
+            '--import',
+            `data:text/javascript,${encodeURIComponent(providerRegistration)}`,
+            'src/main.ts',
+          ],
           {
             cwd: new URL(`../../${service}/`, import.meta.url),
             env: {
@@ -162,8 +186,9 @@ it.each([
                 ),
               ),
               NODE_ENV: 'production',
-              IDENTITY_PROVIDER: 'unknown-identity',
-              ESIGN_PROVIDER: 'unknown-esign',
+              ...Object.fromEntries(
+                testedProviders.map((setting) => [setting, 'startup-stand-in']),
+              ),
               [setting]: selected,
             },
             timeout: 5000,
@@ -187,6 +212,7 @@ it('rejects an invalid job before delivery tracking or handler execution, with a
       'notification.dispatch': dispatch,
       'profile.parse': () => Promise.resolve(),
       'step.completed': () => Promise.resolve(),
+      'pipeline.reconcile_attempt': () => Promise.resolve(),
     }),
   ]);
   const handle = handlers['notification.dispatch'];
@@ -267,6 +293,7 @@ it('does not start a handler or write delivery completion after the delivery dea
         'notification.dispatch': dispatch,
         'profile.parse': () => Promise.resolve(),
         'step.completed': () => Promise.resolve(),
+        'pipeline.reconcile_attempt': () => Promise.resolve(),
       }),
     ],
     stalled,

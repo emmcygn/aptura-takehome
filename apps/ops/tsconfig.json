@@ -6,6 +6,6 @@
     "allowImportingTsExtensions": true,
     "types": ["node", "vite/client"]
   },
-  "include": ["src", "vite.config.ts", "build.test.ts"],
+  "include": ["src", "vite.config.ts", "build.ts", "build.test.ts"],
   "files": ["../api/node_modules/@fastify/cookie/types/index.d.ts"]
 }

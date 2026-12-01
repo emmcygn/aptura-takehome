@@ -102,7 +102,7 @@ const expectedListings = [
   },
   {
     title: 'Financial model auditor',
-    status: 'published',
+    status: 'draft',
     rateMinMinor: 32000,
     rateMaxMinor: 58000,
     currency: 'JPY',
@@ -179,6 +179,7 @@ async function readSeedPay() {
       id: jobs.id,
       title: jobs.title,
       status: jobs.status,
+      publishedAt: jobs.publishedAt,
       projectId: jobs.projectId,
       rateMinMinor: jobs.rateMinMinor,
       rateMaxMinor: jobs.rateMaxMinor,
@@ -187,7 +188,11 @@ async function readSeedPay() {
     })
     .from(jobs)
     .orderBy(sql`${jobs.title} COLLATE "C"`);
-  const listingPay = listings.map(({ id: _id, projectId: _projectId, ...terms }) => terms);
+  const listingPay = listings.map(({ id: _id, projectId: _projectId, publishedAt, ...terms }) => {
+    if (terms.status === 'published') expect(publishedAt).toBeInstanceOf(Date);
+    else expect(publishedAt).toBeNull();
+    return terms;
+  });
   expect(listingPay).toEqual(expectedListings);
 
   const offerRows = await db
@@ -573,11 +578,19 @@ describe('seed', () => {
       SELECT email_normalized, count(*)::int AS accounts
       FROM users GROUP BY email_normalized HAVING count(*) > 1
     `);
+    const nonReserved = await db.execute(sql`
+      SELECT id FROM public.users WHERE email::text !~ '@(example[.]com|aptura[.]test)$'
+    `);
+    const privatePayloads = await db.execute(sql`
+      SELECT id FROM public.events WHERE type = 'integrity_signal.raised' AND payload ? 'relatedExpertId'
+    `);
+    expect(nonReserved).toEqual([]);
+    expect(privatePayloads).toEqual([]);
     const signals = await db.select().from(integritySignals);
     const [eventCount] = await db.select({ value: count() }).from(events);
 
     expect(withoutEvents).toEqual([]);
-    expect(duplicates).toEqual([{ email_normalized: 'faridhaddad@gmail.com', accounts: 2 }]);
+    expect(duplicates).toEqual([{ email_normalized: 'farid.haddad@example.com', accounts: 2 }]);
     expect(signals.map((signal) => signal.kind).sort()).toEqual([
       'duplicate_email',
       'duplicate_phone',

@@ -29,4 +29,5 @@ export {
   FAKE_PDF_RESERVATION_MS,
   MemoryFakeStateStore,
   type FakeStateStore,
+  type FakePdfClaim,
 } from './adapters/fake-state.js';

@@ -39,6 +39,7 @@ export function createApi(
     beforeFetch: () => void;
     onHeaders: (response: Response) => void;
   },
+  onDispatch?: () => void,
 ) {
   return createTRPCClient<AppRouter>({
     links: [
@@ -61,6 +62,7 @@ export function createApi(
             authWrite?.beforeFetch();
             let response: Response;
             try {
+              onDispatch?.();
               response = await fetch(url, {
                 ...init,
                 signal,
@@ -113,6 +115,9 @@ export function createApiScope(authorize: Authorize, onProblem: (failure: HttpFa
   return {
     rpc,
     queryClient,
+    forWrite(onDispatch: () => void) {
+      return createApi(authorize, onProblem, undefined, onDispatch);
+    },
     query<T>(
       key: readonly unknown[],
       read: (client: typeof rpc, signal: AbortSignal) => Promise<T>,

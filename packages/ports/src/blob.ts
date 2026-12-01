@@ -20,9 +20,20 @@ export interface BlobStore {
   get(key: string, options?: BlobReadOptions): Promise<Uint8Array>;
   put(key: string, body: Uint8Array, contentType: string, signal?: AbortSignal): Promise<void>;
   /** Size and declared media type, without checking bytes. Undefined when missing. */
-  head(key: string): Promise<{ sizeBytes: number; contentType: string } | undefined>;
+  head(
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<{ sizeBytes: number; contentType: string } | undefined>;
   /** Deletes the current key. On versioned storage, retained versions require a separate purge. */
-  delete(key: string): Promise<void>;
+  delete(key: string, signal?: AbortSignal): Promise<void>;
+}
+
+/** The storage adapter can guarantee that this PUT will not publish bytes. */
+export class BlobPutRejectedError extends Error {
+  constructor() {
+    super('Blob write was rejected.');
+    this.name = 'BlobPutRejectedError';
+  }
 }
 
 export class BlobTooLargeError extends Error {
@@ -72,7 +83,7 @@ export interface UploadLimit {
 
 /** Per-purpose upload limits, chosen by the key prefix. Shown by the API. */
 export const UPLOAD_LIMITS = {
-  'cv/': {
+  'staging/cv/': {
     maxBytes: 10 * MB,
     contentTypes: [
       'application/pdf',
@@ -80,8 +91,8 @@ export const UPLOAD_LIMITS = {
       'text/plain',
     ],
   },
-  'document/': { maxBytes: 10 * MB, contentTypes: ['application/pdf'] },
-  'video/': { maxBytes: 500 * MB, contentTypes: ['video/webm', 'video/mp4'] },
+  'staging/document/': { maxBytes: 10 * MB, contentTypes: ['application/pdf'] },
+  'staging/video/': { maxBytes: 500 * MB, contentTypes: ['video/webm', 'video/mp4'] },
 } as const satisfies Record<string, UploadLimit>;
 
 export type UploadPrefix = keyof typeof UPLOAD_LIMITS;
@@ -102,8 +113,8 @@ export function assertUploadAllowed(a: {
   contentType: string;
   maxBytes: number;
 }): UploadLimit {
-  if (a.key.startsWith('/') || a.key.split('/').some((part) => part === '..' || part === '')) {
-    throw new UploadRejectedError('bad_key', `invalid blob key "${a.key}"`);
+  if (a.key.split('/').some((part) => !/^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(part))) {
+    throw new UploadRejectedError('bad_key', 'Invalid upload key.');
   }
   const prefix = (Object.keys(UPLOAD_LIMITS) as UploadPrefix[]).find((p) => a.key.startsWith(p));
   if (prefix === undefined) {

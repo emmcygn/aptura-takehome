@@ -1,4 +1,4 @@
-import { FILE_KINDS, STEP_KINDS, USER_ROLES } from '@aptura/db/enums';
+import { FILE_KINDS, USER_ROLES } from '@aptura/db/enums';
 import { defineEvents } from './registry/define-events.js';
 import { f } from './registry/fields.js';
 
@@ -25,16 +25,5 @@ export const coreEvents = defineEvents({
   'file.viewed': {
     subjectType: 'file',
     payload: { fileId: f.id(), purpose: f.enum(FILE_VIEW_PURPOSES) },
-  },
-
-  /** How a step runner reports its result. The stub writes it through `completeStubStep`. */
-  'step.completed': {
-    subjectType: 'application_step',
-    payload: {
-      applicationId: f.id(),
-      kind: f.enum(STEP_KINDS),
-      passed: f.boolean(),
-      score: f.nullable(f.number()),
-    },
   },
 });

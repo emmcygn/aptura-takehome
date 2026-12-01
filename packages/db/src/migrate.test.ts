@@ -333,6 +333,27 @@ USING CASE WHEN type = 'offer.sent' THEN payload || '{"rateUnit":"task"}'::jsonb
 });
 
 describe('migrations folder', () => {
+  it('ships results, CV attachments, fake operations and recovery leases in that order', () => {
+    const meta = join(MIGRATIONS_FOLDER, 'meta');
+    const journal = JSON.parse(readFileSync(join(meta, '_journal.json'), 'utf8')) as {
+      entries: { idx: number; tag: string; when: number }[];
+    };
+    const required = ['assessment_results', 'cv_attachments', 'fake_operations', 'recovery_leases'];
+    const relevant = journal.entries.filter(({ tag }) =>
+      required.includes(tag.replace(/^\d{14}_/, '')),
+    );
+    expect(relevant.map(({ tag }) => tag.replace(/^\d{14}_/, ''))).toEqual(required);
+    expect(journal.entries.map(({ idx }) => idx)).toEqual(journal.entries.map((_, idx) => idx));
+    expect(journal.entries.map(({ tag }) => `${tag}.sql`).sort()).toEqual(
+      readdirSync(MIGRATIONS_FOLDER)
+        .filter((name) => name.endsWith('.sql'))
+        .sort(),
+    );
+    for (const { tag } of relevant) {
+      expect(readdirSync(meta)).toContain(`${tag.split('_')[0]}_snapshot.json`);
+    }
+  });
+
   it('is in step with the schema files: drizzle-kit generate would write nothing', async () => {
     const meta = join(MIGRATIONS_FOLDER, 'meta');
     const latest = readdirSync(meta)

@@ -21,11 +21,11 @@ MinIO and ElasticMQ are forgiving. Real AWS is not. This run checks that:
 
 ## What exists in the account (eu-west-2)
 
-- S3 bucket `aptura-test-000000000000-euw2`: private, objects expire after 1
-  day, CORS for `localhost:5173` and `localhost:5174`. Override with
-  `APTURA_AWS_TEST_BUCKET`.
+- Your own S3 test bucket (`<your-test-bucket>` below): private, objects expire after 1
+  day, CORS for `localhost:5173` and `localhost:5174`. Set
+  `APTURA_AWS_TEST_BUCKET` to its name. There's no default.
 - IAM user `aptura-test`: `s3:GetObject/PutObject/DeleteObject/ListBucket` on
-  that bucket, and `sqs:*` on `arn:aws:sqs:eu-west-2:000000000000:aptura-test-*`.
+  that bucket, and `sqs:*` on `arn:aws:sqs:eu-west-2:<account-id>:aptura-test-*`.
   Every queue the tests create is therefore named `aptura-test-...`.
 
 ## Add the profile
@@ -43,7 +43,7 @@ aws_secret_access_key = ...
 region = eu-west-2
 ```
 
-Then run `pnpm test:aws`. The command forces `AWS_PROFILE=aptura-test` and
+Then run `APTURA_AWS_TEST_BUCKET=<your-test-bucket> pnpm test:aws`. The command forces `AWS_PROFILE=aptura-test` and
 ignores `AWS_ACCESS_KEY_ID` and `AWS_ENDPOINT_URL*` from your shell. If the
 profile is missing it stops straight away with one message saying so.
 
@@ -68,5 +68,5 @@ with an admin identity and delete them with
 Stray objects expire after 1 day, or remove them now:
 
 ```sh
-aws --profile aptura-test s3 rm s3://aptura-test-000000000000-euw2/cv/ --recursive
+aws --profile aptura-test s3 rm "s3://$APTURA_AWS_TEST_BUCKET/cv/" --recursive
 ```
