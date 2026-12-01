@@ -183,6 +183,7 @@ class SmtpSession extends Duplex {
   private endOfReply = false;
   private lineOffset = 0;
   private replyCode?: string;
+  private enhancedCode?: string;
   private resolveResult!: (result: EmailSendResult) => void;
   private readonly result = new Promise<EmailSendResult>((resolve) => {
     this.resolveResult = resolve;
@@ -262,10 +263,7 @@ class SmtpSession extends Duplex {
       this.watch(socket);
       socket.once(security === 'tls' ? 'secureConnect' : 'connect', () => {
         if (!this.active()) return;
-        this.greetingTimer = setTimeout(
-          () => this.fail('timeout', true),
-          this.limits.greetingTimeoutMs,
-        );
+        this.greetingTimer = setTimeout(this.inactive, this.limits.greetingTimeoutMs);
         if (security === 'starttls') socket.on('data', this.receive);
         else this.startSmtp();
       });
@@ -467,18 +465,37 @@ class SmtpSession extends Duplex {
       end = this.reply.indexOf('\n', this.lineOffset)
     ) {
       const line = this.reply.slice(this.lineOffset, end + 1);
-      const match =
-        /^([2-5][0-5][0-9])(?:-[\t\x20-\x7e\x80-\xff]*| [\t\x20-\x7e\x80-\xff]+)?\r\n$/.exec(line);
+      const code =
+        /^([2-5][0-5][0-9])(?:-[\t\x20-\x7e\x80-\xff]*| [\t\x20-\x7e\x80-\xff]+)?\r\n$/.exec(
+          line,
+        )?.[1];
       if (
-        !match ||
+        !code ||
         line.length > 512 ||
-        (this.replyCode && this.replyCode !== match[1]) ||
+        (this.replyCode && this.replyCode !== code) ||
         !isUtf8(Buffer.from(line, 'latin1'))
       ) {
         this.fail('smtp_failure', false);
         return;
       }
-      this.replyCode = match[1];
+      const stage = this.expected;
+      // RFC 2034 places enhanced codes at the start of 2xx, 4xx and 5xx
+      // reply text, except in the greeting and HELO/EHLO replies.
+      const enhancedCode =
+        code[0] !== '3' && stage !== 'greeting' && stage !== 'ehlo' && stage !== 'helo'
+          ? /^(\d\.[\d.]*\.[\d.]*)(?=[ \t\r])/.exec(line.slice(4))?.[1]
+          : undefined;
+      if (
+        (enhancedCode &&
+          (!/^[245]\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})$/.test(enhancedCode) ||
+            enhancedCode[0] !== code[0])) ||
+        (this.replyCode && this.enhancedCode !== enhancedCode)
+      ) {
+        this.fail('smtp_failure', false);
+        return;
+      }
+      this.enhancedCode = enhancedCode;
+      this.replyCode = code;
       this.lineOffset = end + 1;
       if (line[3] !== '-') {
         if (this.lineOffset !== this.reply.length) {
@@ -507,8 +524,15 @@ class SmtpSession extends Duplex {
     this.endOfReply = false;
     this.lineOffset = 0;
     this.replyCode = undefined;
+    this.enhancedCode = undefined;
     if (stage === 'greeting') clearTimeout(this.greetingTimer);
+    if (stage === 'helo' && successCodes.helo.includes(code)) this.fallbackRejection = undefined;
     if (ending && stage !== 'final' && code < 400) return;
+
+    if (code === 421 && this.dataIssued) {
+      this.fail('smtp_failure', false);
+      return;
+    }
 
     if (code >= 400) {
       const rejection = {
@@ -532,7 +556,6 @@ class SmtpSession extends Duplex {
       this.fail('smtp_failure', false);
       return;
     }
-    if (stage === 'helo') this.fallbackRejection = undefined;
     if (stage === 'final') {
       this.finish({ status: 'accepted' });
       return;

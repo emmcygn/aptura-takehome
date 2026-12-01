@@ -12,6 +12,11 @@ export interface EmailMessage {
 
 type SmtpFailureReason = 'smtp_rejected' | 'connection_failed' | 'timeout' | 'smtp_failure';
 
+/**
+ * SMTP results rely on the configured server sending one final reply after
+ * receiving the terminating dot. An early reply delivered after the dot write
+ * or a contradictory reply delivered after settlement can escape detection.
+ */
 export type EmailSendResult =
   /** The server accepted the message for processing. Delivery is separate. */
   | { status: 'accepted' }

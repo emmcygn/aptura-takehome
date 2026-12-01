@@ -713,6 +713,113 @@ it.each([
   );
 });
 
+const temporaryRejection = { status: 'not_accepted', retryable: true, reason: 'smtp_rejected' };
+const permanentRejection = { ...temporaryRejection, retryable: false };
+const accepted = { status: 'accepted' };
+
+it.each([
+  ['451 2.0.0 Queued', unclear],
+  ['250 5.0.0 Failed', unclear],
+  ['250 3.0.0 Invalid class', unclear],
+  ['250 2.1234.0 Invalid subject', unclear],
+  ['250 2.00.0 Invalid subject', unclear],
+  ['250 2.0. Incomplete code', unclear],
+  ['451-4.3.0 Temporary\r\n451 4.4.0 Deferred', unclear],
+  ['451-4.3.0 Temporary\r\n451 Deferred', unclear],
+  ['451-Temporary\r\n451 4.3.0 Deferred', unclear],
+  ['451 4.3.0 Deferred', temporaryRejection],
+  ['250 2.0.0 Queued', accepted],
+  ['550 5.1.1 Denied', permanentRejection],
+  ['451-4.3.0 Temporary\r\n451 4.3.0 Deferred', temporaryRejection],
+  ['250-2.0.0 Queued\r\n250 2.0.0 Ready', accepted],
+  ['250-Queued by relay 5.0.0\r\n250 2026.12.1 relay build', accepted],
+] as const)('validates an enhanced final reply (%s)', async (reply, result) => {
+  const socket = server((stage, peer) => {
+    if (stage === 'EHLO') peer.push('250-fake.example.test\r\n250 ENHANCEDSTATUSCODES\r\n');
+    else if (stage === 'dot') peer.push(`${reply}\r\n`);
+    else return false;
+    return true;
+  });
+  await expect(new SmtpEmail(env).send(message)).resolves.toEqual(result);
+  expect(socket.dots).toBe(1);
+});
+
+it.each([
+  ['451 2.0.0 Queued', { ...unclear, status: 'not_accepted' }],
+  ['450 4.1.0 Deferred', temporaryRejection],
+  ['550 5.1.1 Denied', permanentRejection],
+] as const)('validates an enhanced RCPT reply (%s) before DATA', async (reply, result) => {
+  const socket = server((stage, peer) => {
+    if (stage !== 'RCPT') return;
+    peer.push(`${reply}\r\n`);
+    return true;
+  });
+  await expect(new SmtpEmail(env).send(message)).resolves.toEqual(result);
+  expect(socket.commands).toEqual(['EHLO', 'MAIL', 'RCPT']);
+  expect(socket.dots).toBe(0);
+});
+
+it('allows dotted text in the greeting, HELO/EHLO and the 354 reply', async () => {
+  const socket = server((stage, peer) => {
+    if (stage === 'greeting') peer.push('220 5.0.0 relay ready\r\n');
+    else if (stage === 'EHLO') peer.push('502 4.0.0 unsupported\r\n');
+    else if (stage === 'HELO') peer.push('250 5.0.0 relay ready\r\n');
+    else if (stage === 'DATA') peer.push('354 5.0.0 send message\r\n');
+    else return false;
+    return true;
+  });
+  await expect(new SmtpEmail(env).send(message)).resolves.toEqual(accepted);
+  expect(socket.commands).toEqual(['EHLO', 'HELO', 'MAIL', 'RCPT', 'DATA']);
+  expect(socket.dots).toBe(1);
+});
+
+it.each(['RCPT', 'DATA', 'dot'] as const)('classifies a 421 shutdown at %s', async (at) => {
+  const socket = server((stage, peer) => {
+    if (stage !== at) return;
+    peer.push('421 4.3.2 Shutting down\r\n');
+    peer.push(null);
+    return true;
+  });
+  await expect(new SmtpEmail(env).send(message)).resolves.toEqual(
+    at === 'RCPT' ? temporaryRejection : unclear,
+  );
+  expect(socket.dots).toBe(at === 'dot' ? 1 : 0);
+});
+
+it('clears the EHLO rejection when HELO succeeds immediately before FIN', async () => {
+  const socket = server((stage, peer) => {
+    if (stage === 'EHLO') peer.push('502 Unsupported\r\n');
+    else if (stage === 'HELO') {
+      peer.emit('data', Buffer.from('250 Ready\r\n'));
+      peer.emit('end');
+    } else return false;
+    return true;
+  });
+  await expect(new SmtpEmail(env).send(message)).resolves.toEqual({
+    status: 'not_accepted',
+    retryable: true,
+    reason: 'connection_failed',
+  });
+  expect(socket.commands).toEqual(['EHLO', 'HELO']);
+});
+
+it('processes a complete 554 greeting before the greeting deadline reports a timeout', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const reached = barrier();
+  const socket = server((stage) => {
+    if (stage !== 'greeting') return;
+    reached.resolve();
+    return true;
+  });
+  const sent = new SmtpEmail(env, { greetingTimeoutMs: 50 }).send(message);
+  await reached.promise;
+  socket.emit('data', Buffer.from('554 Service unavailable\r\n'));
+  vi.advanceTimersByTime(50);
+  await expect(sent).resolves.toEqual(permanentRejection);
+  expect(socket.commands).toEqual([]);
+  expect(socket.destroyed).toBe(true);
+});
+
 it('rejects an extra final reply split into separate chunks before dispatch', async () => {
   const socket = server((stage, peer) => {
     if (stage === 'dot') {
