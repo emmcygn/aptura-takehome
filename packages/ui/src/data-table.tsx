@@ -4,7 +4,7 @@ import { cn } from './cn.js';
 import { NarrowList, WideTable } from './data-table-layouts.js';
 import type { MenuItem } from './dropdown-menu.js';
 import { EmptyState, ErrorState, type EmptyStateProps } from './feedback.js';
-import { useKeepRowFocus } from './use-keep-row-focus.js';
+import { KeepRowFocus } from './use-keep-row-focus.js';
 import { useMediaQuery } from './use-media-query.js';
 
 export type SortState = { columnId: string; direction: 'asc' | 'desc' };
@@ -13,6 +13,7 @@ export type DataTableColumn<Row> = {
   id: string;
   /** Also shown beside each value on narrow screens, except in the first column. */
   header: string;
+  /** Give controls without a stable DOM identifier a `data-focus-id` unique within the cell. */
   cell: (row: Row) => ReactNode;
   /** Only has an effect when the table has `onSortChange`. */
   sortable?: boolean;
@@ -78,7 +79,6 @@ export function DataTable<Row>({
   className,
 }: DataTableProps<Row>) {
   const isWide = useMediaQuery(WIDE_ENOUGH_FOR_TABLE, true);
-  const keepFocus = useKeepRowFocus(isWide);
   const loading = status === 'loading';
   const hasRows = rows.length > 0;
 
@@ -129,8 +129,9 @@ export function DataTable<Row>({
   }
 
   return (
-    <div
-      {...keepFocus}
+    <KeepRowFocus
+      layout={isWide}
+      label={label}
       className={cn('relative min-w-0 rounded-lg border border-line bg-canvas', className)}
     >
       {/* Always in the page, so screen readers notice when its text changes. It sits over the top
@@ -148,7 +149,7 @@ export function DataTable<Row>({
       {pagination && pagination.totalRows > 0 && !pastLastPage && status !== 'error' && (
         <Pagination label={label} lastPage={lastPage} {...pagination} />
       )}
-    </div>
+    </KeepRowFocus>
   );
 }
 

@@ -161,6 +161,7 @@ describe('formatDate and formatDateTime', () => {
     '2026-12-01T25:00:00Z',
     '2026-12-01T12:60:00Z',
     '2026-12-01T12:00:00+99:99',
+    '2026-12-01T12:00:00+05:',
   ])('rejects the impossible time %s instead of moving it to another date', (value) => {
     const options = { timeZone: 'UTC' };
     expect(() => formatDate(value, options)).toThrow(RangeError);

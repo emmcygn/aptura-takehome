@@ -40,7 +40,7 @@ import {
 } from '@aptura/ui';
 import { Bell, Briefcase, FolderOpen, Inbox, Users } from 'lucide-react';
 import { useState } from 'react';
-import { DeclineDialog } from './decline-dialog.js';
+import { DeclineDialog, type SavedDecline } from './decline-dialog.js';
 
 // All names and numbers here are made up.
 type Status = StatusBadgeProps['status'];
@@ -148,6 +148,7 @@ function TableSection() {
   const [sort, setSort] = useState<SortState | null>({ columnId: 'name', direction: 'asc' });
   const [page, setPage] = useState(1);
   const [declining, setDeclining] = useState<Applicant | null>(null);
+  const [decline, setDecline] = useState<SavedDecline | null>(null);
   const [removing, setRemoving] = useState<Applicant | null>(null);
   const [refreshing, setRefreshing] = useState(true);
   const shared = {
@@ -230,7 +231,30 @@ function TableSection() {
         ]}
       />
       {declining && (
-        <DeclineDialog key={declining.id} person={declining} onClose={() => setDeclining(null)} />
+        <DeclineDialog
+          key={declining.id}
+          person={declining}
+          onClose={() => setDeclining(null)}
+          onSaved={setDecline}
+        />
+      )}
+      {decline && (
+        <div className="grid gap-stack md:grid-cols-2">
+          <section
+            aria-label="Expert view"
+            className="rounded-lg border border-line bg-canvas p-card"
+          >
+            <h3 className="font-medium">Expert view</h3>
+            <p>{decline.person.name}, your application was declined.</p>
+            <p className="wrap-anywhere whitespace-pre-wrap">{decline.reason}</p>
+          </section>
+          <section aria-label="Ops view" className="rounded-lg border border-line bg-canvas p-card">
+            <h3 className="font-medium">Ops view</h3>
+            <p>{decline.person.name} was declined.</p>
+            <p className="font-medium">Private note</p>
+            <p className="wrap-anywhere whitespace-pre-wrap">{decline.note || 'No note added.'}</p>
+          </section>
+        </div>
       )}
       <ConfirmDialog
         open={removing !== null}

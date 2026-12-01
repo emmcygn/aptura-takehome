@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 /** Some query libraries show a server error slightly after the promise settles. */
 const LATE_ERRORS_MS = 500;
@@ -48,15 +48,27 @@ export function useFocusFirstInvalid(): {
     current.current?.ended.abort();
     const attempt = { form, focusedAtStart: document.activeElement, ended: new AbortController() };
     current.current = attempt;
-    form.addEventListener('input', () => attempt.ended.abort(), { signal: attempt.ended.signal });
+    const onInteraction = ({ target }: Event): void => {
+      if (!(target instanceof Element)) return;
+      // Native controls can belong to a form elsewhere in the document. Resolve ownership at
+      // the time of the event, so added controls and changes to the form attribute/ID work.
+      const owner = 'form' in target ? target.form : target.closest('form');
+      if (owner === form) attempt.ended.abort();
+    };
+    for (const type of ['input', 'change', 'focusin']) {
+      form.getRootNode().addEventListener(type, onInteraction, {
+        capture: true,
+        signal: attempt.ended.signal,
+      });
+    }
     return attempt;
   }, []);
 
-  useEffect(() => () => current.current?.ended.abort(), []);
+  useLayoutEffect(() => () => current.current?.ended.abort(), []);
 
   // Runs after React has put the errors on the page, so each one is already linked to its field.
   useEffect(() => {
-    if (!finished) return;
+    if (!finished || finished.ended.signal.aborted) return;
     const { form, focusedAtStart, ended } = finished;
 
     const tryToFocus = (): void => {
@@ -69,6 +81,7 @@ export function useFocusFirstInvalid(): {
     const observer = new MutationObserver(tryToFocus);
     const timer = setTimeout(() => ended.abort(), LATE_ERRORS_MS);
     const stop = (): void => {
+      ended.signal.removeEventListener('abort', stop);
       observer.disconnect();
       clearTimeout(timer);
     };
@@ -83,5 +96,10 @@ export function useFocusFirstInvalid(): {
     return stop;
   }, [finished]);
 
-  return { start, finish: setFinished };
+  return {
+    start,
+    finish: (attempt) => {
+      if (!attempt.ended.signal.aborted) setFinished(attempt);
+    },
+  };
 }

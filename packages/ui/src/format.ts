@@ -92,8 +92,8 @@ export function formatPay(
 // --- Dates -----------------------------------------------------------------
 
 /**
- * A `Date`, epoch milliseconds, or an ISO string with `Z` or an offset. Strings without an offset
- * are rejected, because the browser would silently read them in its own time zone.
+ * A `Date`, epoch milliseconds, or an ISO timestamp with a four-digit year and `Z` or an offset
+ * such as `+05`, `+0530` or `+05:30`. The time zone is required for timestamp strings.
  */
 export type Instant = Date | number | string;
 
@@ -105,16 +105,18 @@ export type DateOptions = LocaleOption & {
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 // The date, the time, then Z or an offset such as +05:30, +0530 or +05.
 const TIMESTAMP =
-  /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(?:Z|([+-]\d{2}):?(\d{2})?)$/i;
+  /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(?:Z|([+-]\d{2})(?::?(\d{2}))?)$/i;
 
 /** Reads a moment in time, and throws `RangeError` for anything unclear or impossible. */
 export function toInstant(value: Instant): Date {
   let parsed = value;
   if (typeof value === 'string') {
-    const [, day = '', time, offsetHours, offsetMinutes = '00'] = TIMESTAMP.exec(value) ?? [];
+    const timestamp = TIMESTAMP.exec(value);
+    if (!timestamp) throw new RangeError('Expected an ISO timestamp with a time zone');
+    const [, day = '', time, offsetHours, offsetMinutes = '00'] = timestamp;
     // Checked as written, before the offset is applied, because an offset can change the date.
-    if (day !== '') toCalendarDate(day);
-    // Not every browser reads every offset format, so always use +05:30.
+    toCalendarDate(day);
+    // Normalize offsets to +05:30 for consistent parsing across browsers.
     parsed = `${day}T${time}${offsetHours ? `${offsetHours}:${offsetMinutes}` : 'Z'}`;
   }
   const date = new Date(parsed);

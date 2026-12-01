@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState, type FormEvent } from 'react';
 import { describe, expect, it, vi } from 'vitest';
@@ -261,6 +261,113 @@ describe('focus after a failed submit', () => {
     expect(screen.getByLabelText('Name')).toBeInvalid();
     await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
     expect(screen.getByLabelText('Notes')).toHaveFocus();
+  });
+
+  describe('externally associated controls', () => {
+    function ExternalFields({
+      id = 'details',
+      extra = false,
+      error = false,
+      onSubmit,
+    }: Pick<FormProps, 'onSubmit'> & { id?: string; extra?: boolean; error?: boolean }) {
+      return (
+        <>
+          <Form id={id} onSubmit={onSubmit}>
+            <Field label="Name" error={error ? 'Already used' : undefined}>
+              <Input />
+            </Field>
+            <Button type="submit">Save</Button>
+          </Form>
+          <Input aria-label="Notes outside" form={id} />
+          {extra && (
+            <select aria-label="Country outside" form={id}>
+              <option>UK</option>
+              <option>France</option>
+            </select>
+          )}
+          <form id="other" />
+          <Input aria-label="Unrelated" form="other" />
+        </>
+      );
+    }
+
+    it('leaves focus in an associated field when typing after submit', async () => {
+      const work = deferred();
+      const onSubmit = vi.fn(() => work.promise);
+      const { rerender } = render(<ExternalFields onSubmit={onSubmit} />);
+      const notes = screen.getByLabelText('Notes outside');
+      await userEvent.type(notes, 'One{Enter} two');
+      expect(onSubmit).toHaveBeenCalledTimes(1);
+      rerender(<ExternalFields onSubmit={onSubmit} error />);
+      await act(async () => work.resolve());
+      expect(screen.getByLabelText('Name')).toBeInvalid();
+      expect(notes).toHaveFocus();
+    });
+
+    it.each([
+      ['added after submission', 'details', false],
+      ['reassociated after a form ID change', 'updated-details', true],
+    ] as const)('respects a change event on a field %s', async (_case, id, initiallyPresent) => {
+      const work = deferred();
+      const onSubmit = vi.fn(() => work.promise);
+      const { rerender } = render(<ExternalFields onSubmit={onSubmit} extra={initiallyPresent} />);
+      await save();
+      rerender(<ExternalFields onSubmit={onSubmit} id={id} extra />);
+      const country = screen.getByRole<HTMLSelectElement>('combobox');
+      expect(country.form).toBe(getForm());
+      // Some controls emit change without input. Keep focus on Save to isolate the change signal.
+      fireEvent.change(country, { target: { value: 'France' } });
+      rerender(<ExternalFields onSubmit={onSubmit} id={id} extra error />);
+      await act(async () => work.resolve());
+      expect(screen.getByLabelText('Name')).toBeInvalid();
+      expect(screen.getByRole('button', { name: 'Save' })).toHaveFocus();
+    });
+
+    it('respects moving to an associated field even if focus returns before errors appear', async () => {
+      const work = deferred();
+      const onSubmit = () => work.promise;
+      const { rerender } = render(<ExternalFields onSubmit={onSubmit} />);
+      await save();
+      await userEvent.tab();
+      expect(screen.getByLabelText('Notes outside')).toHaveFocus();
+      await userEvent.tab({ shift: true });
+      rerender(<ExternalFields onSubmit={onSubmit} error />);
+      await act(async () => work.resolve());
+      expect(screen.getByLabelText('Name')).toBeInvalid();
+      expect(screen.getByRole('button', { name: 'Save' })).toHaveFocus();
+    });
+
+    it('still focuses the error for events from controls that belong to a different form', async () => {
+      const work = deferred();
+      const onSubmit = () => work.promise;
+      const { rerender } = render(<ExternalFields onSubmit={onSubmit} />);
+      await save();
+      fireEvent.input(screen.getByLabelText('Unrelated'), { target: { value: 'Other' } });
+      rerender(<ExternalFields onSubmit={onSubmit} error />);
+      await act(async () => work.resolve());
+      expect(screen.getByLabelText('Name')).toHaveFocus();
+    });
+
+    it('aborts its interaction listeners on unmount during a submit', async () => {
+      const work = deferred();
+      const listen = vi.spyOn(document, 'addEventListener');
+      try {
+        const { unmount } = render(<ExternalFields onSubmit={() => work.promise} />);
+        act(() => getForm().requestSubmit());
+        const signals = listen.mock.calls
+          .filter(([type]) => ['input', 'change', 'focusin'].includes(type))
+          .flatMap(([, , options]) =>
+            typeof options === 'object' && options.signal ? [options.signal] : [],
+          );
+        expect(signals).toHaveLength(3);
+        expect(signals.every((signal) => !signal.aborted)).toBe(true);
+        unmount();
+        expect(signals.every((signal) => signal.aborted)).toBe(true);
+        await act(async () => work.resolve());
+      } finally {
+        listen.mockRestore();
+      }
+    });
   });
 
   it('ignores errors that change without a submit, or long after one', async () => {

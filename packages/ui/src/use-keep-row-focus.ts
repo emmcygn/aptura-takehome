@@ -1,44 +1,91 @@
-import { useLayoutEffect, useRef, type FocusEvent, type RefObject } from 'react';
+import { Component, createElement, createRef, type ReactNode } from 'react';
 
-/**
- * Changing layout replaces the focused element, for example when a tablet is rotated. This moves
- * focus to the matching link or button in the same row. Rows are found by `data-row-id`.
- */
-export function useKeepRowFocus(layout: unknown): {
-  ref: RefObject<HTMLDivElement | null>;
-  onFocus: (event: FocusEvent) => void;
-  onBlur: () => void;
-} {
-  const ref = useRef<HTMLDivElement>(null);
-  const focused = useRef<{ rowId: string | null; tag: string } | null>(null);
+const controlAttributes = ['data-focus-id', 'href', 'id', 'name', 'aria-label'] as const;
 
-  useLayoutEffect(() => {
-    const container = ref.current;
-    const last = focused.current;
-    if (!container || !last || document.activeElement !== document.body) return;
-    const row = [...container.querySelectorAll('[data-row-id]')].find(
-      (element) => element.getAttribute('data-row-id') === last.rowId,
+function identifyControl(control: Element): string {
+  for (const attribute of controlAttributes) {
+    const value = control.getAttribute(attribute);
+    if (value) return `${attribute}:${value}`;
+  }
+  const label = control.textContent?.trim();
+  return label ? `text:${label}` : '';
+}
+
+function getColumnId(control: Element): string | null {
+  return control.closest('[data-column-id]')?.getAttribute('data-column-id') ?? null;
+}
+
+type RowFocus = { rowId: string; columnId: string | null; controlId: string };
+type RowFocusProps = {
+  layout: boolean;
+  label: string;
+  className: string;
+  children: ReactNode;
+};
+
+/** Reads focus before React replaces the old layout, while the focused DOM still exists. */
+export class KeepRowFocus extends Component<RowFocusProps, object, RowFocus | null> {
+  private readonly container = createRef<HTMLDivElement>();
+
+  override getSnapshotBeforeUpdate(previous: RowFocusProps): RowFocus | null {
+    const container = this.container.current;
+    if (!container || previous.layout === this.props.layout) return null;
+    const active = container.ownerDocument.activeElement;
+    if (!active) return null;
+
+    // Radix labels the portaled menu with its trigger's ID. Treat menu focus as trigger focus.
+    const menu = active.closest('[role="menu"]');
+    const triggerId = menu?.getAttribute('aria-labelledby');
+    const control = triggerId ? container.ownerDocument.getElementById(triggerId) : active;
+    const row = control?.closest('[data-row-id]');
+    const rowId = row?.getAttribute('data-row-id');
+    if (!control || !row || rowId == null || !container.contains(row)) return null;
+    return { rowId, columnId: getColumnId(control), controlId: identifyControl(control) };
+  }
+
+  override componentDidUpdate(
+    _previous: RowFocusProps,
+    _state: object,
+    last: RowFocus | null,
+  ): void {
+    const container = this.container.current;
+    if (
+      !container ||
+      !last ||
+      container.ownerDocument.activeElement !== container.ownerDocument.body
+    )
+      return;
+
+    const row = [...container.querySelectorAll<HTMLElement>('[data-row-id]')].find(
+      (element) => element.dataset.rowId === last.rowId,
     );
-    const choices = [
-      ...(row ?? container).querySelectorAll<HTMLElement>('a[href], button, select'),
-    ];
-    (choices.find((element) => element.tagName === last.tag) ?? choices[0])?.focus();
-  }, [layout]);
+    if (!row) {
+      container.focus();
+      return;
+    }
 
-  return {
-    ref,
-    onFocus: (event) => {
-      // React also sends focus events from this table's open menus, which are elsewhere in the page.
-      focused.current = ref.current?.contains(event.target)
-        ? {
-            rowId: event.target.closest('[data-row-id]')?.getAttribute('data-row-id') ?? null,
-            tag: event.target.tagName,
-          }
-        : null;
-    },
-    // React does not send this when it removes the focused element, only when the person moves on.
-    onBlur: () => {
-      focused.current = null;
-    },
-  };
+    if (last.controlId) {
+      const matches = [
+        ...row.querySelectorAll<HTMLElement>(
+          'a[href], button, input, select, textarea, [tabindex], [contenteditable], [data-focus-id]',
+        ),
+      ].filter(
+        (element) =>
+          element.closest('[data-row-id]') === row &&
+          getColumnId(element) === last.columnId &&
+          identifyControl(element) === last.controlId,
+      );
+      if (matches.length === 1) matches[0]?.focus();
+    }
+    if (container.ownerDocument.activeElement === container.ownerDocument.body) row.focus();
+  }
+
+  override render(): ReactNode {
+    const { children, label, className } = this.props;
+    return createElement(
+      'div',
+      { ref: this.container, role: 'group', 'aria-label': label, tabIndex: -1, className },
+      children,
+    );
+  }
 }

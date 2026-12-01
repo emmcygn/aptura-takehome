@@ -1,5 +1,12 @@
 import { AlertDialog } from 'radix-ui';
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import { Button } from './button.js';
 import { useDensity } from './density.js';
 import { dialogStyles, overlayStyles } from './dialog.js';
@@ -84,7 +91,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
             </div>
             {/* Removed when the dialog closes, so each opening has its own reason, error and
                 busy state. */}
-            <ConfirmBody {...props} reasonRef={reasonRef} busyRef={busyRef} />
+            {open && <ConfirmBody {...props} reasonRef={reasonRef} busyRef={busyRef} />}
           </div>
         </AlertDialog.Content>
       </AlertDialog.Portal>
@@ -113,7 +120,7 @@ function ConfirmBody({
   const isCurrent = useRef(false);
 
   // This component lasts for one opening. Once that ends, a late result must change nothing.
-  useEffect(() => {
+  useLayoutEffect(() => {
     isCurrent.current = true;
     busyRef.current = false;
     return () => {

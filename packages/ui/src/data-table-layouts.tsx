@@ -60,12 +60,14 @@ export function WideTable<Row>({
             <tr
               key={getRowId(row)}
               data-row-id={getRowId(row)}
+              tabIndex={-1}
               className="border-b border-line last:border-b-0 hover:bg-subtle"
             >
               {columns.map((column, index) =>
                 index === 0 ? (
                   <th
                     key={column.id}
+                    data-column-id={column.id}
                     scope="row"
                     className={cn(cellStyles, 'font-medium wrap-break-word')}
                   >
@@ -74,6 +76,7 @@ export function WideTable<Row>({
                 ) : (
                   <td
                     key={column.id}
+                    data-column-id={column.id}
                     className={cn(
                       cellStyles,
                       'wrap-break-word',
@@ -150,12 +153,13 @@ export function NarrowList<Row>({
           <li
             key={getRowId(row)}
             data-row-id={getRowId(row)}
+            tabIndex={-1}
             className="flex flex-col gap-3 border-b border-line px-cell-x py-4 last:border-b-0"
           >
             <dl className="flex flex-col gap-2">
               {columns.map((column, index) =>
                 index === 0 ? (
-                  <div key={column.id}>
+                  <div key={column.id} data-column-id={column.id}>
                     {/* Looks like the card's title, so its column name is for screen readers only. */}
                     <dt className="sr-only">{column.header}</dt>
                     <dd className="font-medium wrap-anywhere">
@@ -163,7 +167,11 @@ export function NarrowList<Row>({
                     </dd>
                   </div>
                 ) : (
-                  <div key={column.id} className="flex justify-between gap-4">
+                  <div
+                    key={column.id}
+                    data-column-id={column.id}
+                    className="flex justify-between gap-4"
+                  >
                     <dt className="shrink-0 text-ink-muted">{column.header}</dt>
                     <dd
                       className={cn(
@@ -198,6 +206,7 @@ function RowName<Row>({
   return (
     <BaseLink
       href={getRowHref(row)}
+      data-focus-id="row-name"
       className="rounded-sm text-ink underline decoration-brand-grey underline-offset-4 hover:decoration-ink"
     >
       {column.cell(row)}
@@ -295,7 +304,12 @@ function RowActions({ actions, rowLabel }: { actions: readonly MenuItem[]; rowLa
       <DropdownMenu
         items={actions}
         trigger={
-          <Button size="sm" aria-label={`Actions for ${rowLabel}`} className="w-fit">
+          <Button
+            size="sm"
+            data-focus-id="row-menu"
+            aria-label={`Actions for ${rowLabel}`}
+            className="w-fit"
+          >
             Actions
             <ChevronDown aria-hidden="true" />
           </Button>
@@ -308,6 +322,7 @@ function RowActions({ actions, rowLabel }: { actions: readonly MenuItem[]; rowLa
     size: 'sm',
     icon: first.icon,
     'aria-label': `${first.label} ${rowLabel}`,
+    'data-focus-id': `row-action:${first.href ?? first.label}`,
     className: cn('w-fit', first.tone === 'danger' && 'text-danger'),
   } as const;
   if (first.href !== undefined && !first.disabled) {

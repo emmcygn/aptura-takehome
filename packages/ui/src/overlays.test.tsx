@@ -197,6 +197,9 @@ describe('ConfirmDialog when an old request finishes late', () => {
   const onOpenChange = vi.fn();
   afterEach(() => onOpenChange.mockReset());
 
+  const formatOldError = vi.fn(() => 'An old request failed');
+  afterEach(() => formatOldError.mockClear());
+
   function dialog(record: string, open: boolean, onConfirm: () => unknown) {
     return (
       <UiProvider>
@@ -208,6 +211,7 @@ describe('ConfirmDialog when an old request finishes late', () => {
           confirmLabel="Decline"
           reason={{ label: 'Reason' }}
           onConfirm={onConfirm}
+          getErrorMessage={record === 'Ada' ? formatOldError : undefined}
         />
       </UiProvider>
     );
@@ -215,13 +219,21 @@ describe('ConfirmDialog when an old request finishes late', () => {
   const confirmButton = () => screen.getByRole('button', { name: 'Decline' });
 
   /** Starts a request for Ada, then the app closes that dialog and opens one for Grace. */
-  async function startAdaThenOpenGrace(onConfirmGrace: () => unknown = () => {}) {
+  async function startAdaThenOpenGrace(onConfirmGrace: () => unknown = () => {}, animate = false) {
     const ada = deferred();
     const { rerender } = render(dialog('Ada', true, () => ada.promise));
+    await userEvent.type(screen.getByRole('textbox'), 'For Ada');
     await userEvent.click(confirmButton());
+    const shell = screen.getByRole('alertdialog');
     rerender(dialog('Ada', false, () => {}));
+    if (animate) {
+      expect(shell).toBeInTheDocument();
+      expect(shell).toHaveAttribute('data-state', 'closed');
+    }
     rerender(dialog('Grace', true, onConfirmGrace));
-    expect(screen.getByRole('alertdialog', { name: 'Decline Grace?' })).toBeInTheDocument();
+    const nextShell = screen.getByRole('alertdialog', { name: 'Decline Grace?' });
+    expect(nextShell).toBeInTheDocument();
+    if (animate) expect(nextShell).toBe(shell);
     return ada;
   }
   const finishers: [string, (work: Deferred) => void][] = [
@@ -232,10 +244,12 @@ describe('ConfirmDialog when an old request finishes late', () => {
   it.each(finishers)('leaves the new dialog alone when the old one %s', async (_name, finish) => {
     const ada = await startAdaThenOpenGrace();
     expect(confirmButton()).not.toHaveAttribute('aria-busy');
+    expect(screen.getByRole('textbox')).toHaveValue('');
     await userEvent.type(screen.getByRole('textbox'), 'For Grace');
 
     await act(async () => finish(ada));
     expect(onOpenChange).not.toHaveBeenCalled();
+    expect(formatOldError).not.toHaveBeenCalled();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByRole('textbox')).toHaveValue('For Grace');
 
@@ -257,6 +271,7 @@ describe('ConfirmDialog when an old request finishes late', () => {
     expect(confirmButton()).toHaveAttribute('aria-busy', 'true');
     await userEvent.keyboard('{Escape}');
     expect(onOpenChange).not.toHaveBeenCalled();
+    expect(formatOldError).not.toHaveBeenCalled();
 
     await act(async () => grace.resolve());
     expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
@@ -269,7 +284,48 @@ describe('ConfirmDialog when an old request finishes late', () => {
     unmount();
     await act(async () => finish(ada));
     expect(onOpenChange).not.toHaveBeenCalled();
+    expect(formatOldError).not.toHaveBeenCalled();
   });
+
+  it.each(finishers)(
+    'isolates a new request when the old one %s during the exit animation',
+    async (_name, finish) => {
+      const getComputedStyle = window.getComputedStyle.bind(window);
+      const styles = vi.spyOn(window, 'getComputedStyle').mockImplementation((element, pseudo) => {
+        const style = getComputedStyle(element, pseudo);
+        if (element.getAttribute('role') === 'alertdialog') {
+          Object.defineProperty(style, 'animationName', {
+            get: () => (element.getAttribute('data-state') === 'closed' ? 'fade-out' : 'none'),
+          });
+        }
+        return style;
+      });
+      try {
+        const grace = deferred();
+        const confirmGrace = vi.fn(() => grace.promise);
+        const ada = await startAdaThenOpenGrace(confirmGrace, true);
+        const reason = screen.getByRole('textbox');
+        expect(reason).toHaveValue('');
+        await userEvent.type(reason, 'For Grace');
+        await userEvent.click(confirmButton());
+        expect(confirmGrace).toHaveBeenCalledExactlyOnceWith('For Grace');
+
+        await act(async () => finish(ada));
+        expect(onOpenChange).not.toHaveBeenCalled();
+        expect(formatOldError).not.toHaveBeenCalled();
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+        expect(reason).toHaveValue('For Grace');
+        expect(confirmButton()).toHaveAttribute('aria-busy', 'true');
+        await userEvent.keyboard('{Escape}');
+        expect(onOpenChange).not.toHaveBeenCalled();
+
+        await act(async () => grace.resolve());
+        expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+      } finally {
+        styles.mockRestore();
+      }
+    },
+  );
 });
 
 describe('DropdownMenu', () => {
@@ -324,31 +380,48 @@ describe('DropdownMenu', () => {
 
   it('works with the keyboard inside a dialog, and Escape closes only the menu', async () => {
     const onEdit = vi.fn();
-    render(
-      <UiProvider>
-        <Dialog open onOpenChange={() => {}} title="Role">
-          <DropdownMenu
-            trigger={<Button>Actions</Button>}
-            items={[
-              { label: 'Copy', onSelect: () => {} },
-              { label: 'Edit', onSelect: onEdit },
-            ]}
-          />
-        </Dialog>
-      </UiProvider>,
-    );
+    const onOpenChange = vi.fn();
+    function Example() {
+      const [open, setOpen] = useState(true);
+      return (
+        <UiProvider>
+          <Dialog
+            open={open}
+            onOpenChange={(next) => {
+              onOpenChange(next);
+              setOpen(next);
+            }}
+            title="Role"
+          >
+            <DropdownMenu
+              trigger={<Button>Actions</Button>}
+              items={[
+                { label: 'Copy', onSelect: () => {} },
+                { label: 'Edit', onSelect: onEdit },
+              ]}
+            />
+          </Dialog>
+        </UiProvider>
+      );
+    }
+    render(<Example />);
     const trigger = screen.getByRole('button', { name: 'Actions' });
     trigger.focus();
+    await userEvent.keyboard('{Enter}{ArrowDown}{Enter}');
+    await waitFor(() => expect(onEdit).toHaveBeenCalledTimes(1));
+    expect(trigger).toHaveFocus();
+
     await userEvent.keyboard('{Enter}{ArrowDown}');
     expect(screen.getByRole('menuitem', { name: 'Edit' })).toHaveFocus();
     await userEvent.keyboard('{Escape}');
     expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    expect(onOpenChange).not.toHaveBeenCalled();
     expect(screen.getByRole('dialog')).toBeInTheDocument();
     await waitFor(() => expect(trigger).toHaveFocus());
 
-    await userEvent.keyboard('{Enter}{ArrowDown}{Enter}');
-    await waitFor(() => expect(onEdit).toHaveBeenCalledTimes(1));
-    expect(trigger).toHaveFocus();
+    await userEvent.keyboard('{Escape}');
+    expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
   it('opens, moves and selects with the keyboard, then returns focus', async () => {
