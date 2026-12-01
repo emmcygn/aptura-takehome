@@ -10,6 +10,19 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
-    "dev": "echo \"worker dev: not implemented yet (lands in a later task)\""
+    "test": "vitest run",
+    "dev": "tsx watch --clear-screen=false src/main.ts",
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-sqs": "3.1181.0",
+    "drizzle-orm": "^0.45.4",
+    "esbuild": "0.28.2"
+  },
+  "dependencies": {
+    "@aptura/api": "workspace:*",
+    "@aptura/config": "workspace:*",
+    "@aptura/db": "workspace:*",
+    "@aptura/ports": "workspace:*"
   }
 }

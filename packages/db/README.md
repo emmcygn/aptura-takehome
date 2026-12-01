@@ -5,7 +5,10 @@ in [`docs/data-model.md`](../../docs/data-model.md).
 
 ## Commands
 
-Run from the repository root. They read `DATABASE_URL` and `SEED_PASSWORD` from `.env`.
+Run from the repository root. Like the apps, they get their settings from `loadEnv()` in
+`@aptura/config`. In development that reads `.env`, or `.env.example` if there is no `.env`,
+and never overrides a variable that is already set. In production it reads no file, and
+`NODE_ENV=production` must be set.
 
 | Command            | What it does                                                                                               |
 | ------------------ | ---------------------------------------------------------------------------------------------------------- |
@@ -13,6 +16,11 @@ Run from the repository root. They read `DATABASE_URL` and `SEED_PASSWORD` from 
 | `pnpm db:migrate`  | Applies migrations that have not run yet.                                                                  |
 | `pnpm db:seed`     | Fills an empty database with demo data. Does nothing if it is already there.                               |
 | `pnpm db:reset`    | Drops every table, migrates and seeds. Safe to repeat. Refuses to run (as does `db:seed`) in `production`. |
+
+After replacing the API branch migration with `20261201031941_platform_tables`, developers with an
+existing **local development database** must run `pnpm db:reset`. Confirm the configured
+database is your own disposable local instance before running the command. Shared databases
+must use the deployment migration process.
 
 ## Seed logins
 

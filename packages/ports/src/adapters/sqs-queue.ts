@@ -1,5 +1,7 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import {
   DeleteMessageCommand,
+  GetQueueAttributesCommand,
   ReceiveMessageCommand,
   SQSClient,
   SendMessageCommand,
@@ -14,7 +16,10 @@ import {
   decodeJob,
   encodeJob,
   findHandler,
+  jobFingerprint,
+  type JobEnvelope,
   type DedupeStore,
+  type EnqueueOptions,
   type JobHandlers,
   type JobPayloads,
   type Queue,
@@ -33,6 +38,18 @@ export interface SqsQueueOptions {
 
 const MAX_BATCH = 10;
 const RETRY_BACKOFF_MS = 1000;
+const SEND_TIMEOUT_MS = 10_000;
+
+function withDeadline(ms: number, signal?: AbortSignal): AbortSignal {
+  const deadline = AbortSignal.timeout(ms);
+  return signal === undefined ? deadline : AbortSignal.any([signal, deadline]);
+}
+
+class QueueTransportStall extends Error {
+  constructor() {
+    super('queue transport did not settle');
+  }
+}
 
 export class SqsQueue implements Queue {
   private readonly client: SQSClient;
@@ -51,6 +68,12 @@ export class SqsQueue implements Queue {
     this.waitTimeSeconds = opts.waitTimeSeconds ?? 20;
     this.client = new SQSClient({
       region: env.SQS_REGION ?? env.S3_REGION,
+      maxAttempts: 1,
+      requestHandler: {
+        connectionTimeout: 3000,
+        requestTimeout: 25_000,
+        throwOnRequestTimeout: true,
+      },
       ...(env.SQS_ENDPOINT !== undefined
         ? {
             endpoint: env.SQS_ENDPOINT,
@@ -64,54 +87,86 @@ export class SqsQueue implements Queue {
   async enqueue<K extends keyof JobPayloads>(
     name: K,
     payload: JobPayloads[K],
-    opts: { delaySeconds?: number; dedupeKey?: string } = {},
+    opts: EnqueueOptions = {},
   ): Promise<void> {
     assertValidDelay(opts.delaySeconds);
-    if (opts.dedupeKey !== undefined) {
-      const claimed = await this.dedupe.claim(opts.dedupeKey, this.dedupeTtlSeconds);
-      if (!claimed) return;
-    }
+    const signal = withDeadline(SEND_TIMEOUT_MS, opts.signal);
+    signal.throwIfAborted();
+    const body = encodeJob(name, payload, opts.jobId);
+    const { dedupeKey, delaySeconds } = opts;
+    const token =
+      dedupeKey === undefined
+        ? false
+        : await this.dedupe.claim(
+            dedupeKey,
+            this.dedupeTtlSeconds,
+            jobFingerprint(name, payload, delaySeconds ?? 0, opts.jobId),
+          );
+    if (dedupeKey !== undefined && !token) return;
     try {
-      await this.client.send(
-        new SendMessageCommand({
-          QueueUrl: this.queueUrl,
-          MessageBody: encodeJob(name, payload),
-          ...(opts.delaySeconds !== undefined ? { DelaySeconds: opts.delaySeconds } : {}),
-        }),
-      );
+      await this.sendBody(body, signal, delaySeconds);
     } catch (error) {
-      // The job never reached the queue, so a retry must be allowed through.
-      if (opts.dedupeKey !== undefined) await this.dedupe.release(opts.dedupeKey);
+      if (dedupeKey !== undefined && token) await this.dedupe.release(dedupeKey, token);
       throw error;
     }
+  }
+
+  sendEnvelope(job: JobEnvelope & { jobId: string }, signal: AbortSignal): Promise<void> {
+    return this.sendBody(
+      encodeJob(job.name, job.payload, job.jobId),
+      withDeadline(SEND_TIMEOUT_MS, signal),
+    );
+  }
+
+  private async sendBody(body: string, signal: AbortSignal, delaySeconds?: number): Promise<void> {
+    signal.throwIfAborted();
+    await this.client.send(
+      new SendMessageCommand({
+        QueueUrl: this.queueUrl,
+        MessageBody: body,
+        ...(delaySeconds !== undefined ? { DelaySeconds: delaySeconds } : {}),
+      }),
+      { abortSignal: signal },
+    );
   }
 
   async consume(handlers: JobHandlers, signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
       let messages: Message[];
       try {
-        const out = await this.client.send(
-          new ReceiveMessageCommand({
-            QueueUrl: this.queueUrl,
-            MaxNumberOfMessages: MAX_BATCH,
-            WaitTimeSeconds: this.waitTimeSeconds,
-            MessageSystemAttributeNames: ['ApproximateReceiveCount'],
-          }),
-          { abortSignal: signal },
+        const pollMs = (this.waitTimeSeconds + 5) * 1000;
+        const out = await this.awaitTransport(pollMs, () =>
+          this.client.send(
+            new ReceiveMessageCommand({
+              QueueUrl: this.queueUrl,
+              MaxNumberOfMessages: MAX_BATCH,
+              WaitTimeSeconds: this.waitTimeSeconds,
+              MessageSystemAttributeNames: ['ApproximateReceiveCount'],
+            }),
+            { abortSignal: withDeadline(pollMs, signal) },
+          ),
         );
         messages = out.Messages ?? [];
       } catch (error) {
+        if (error instanceof QueueTransportStall) throw error;
         if (signal.aborted) break;
-        this.logger.error('queue: receive failed; retrying', {
-          error: error instanceof Error ? error.message : String(error),
-        });
-        await sleep(RETRY_BACKOFF_MS, signal);
+        this.logger.error('queue: receive failed; retrying');
+        await sleep(RETRY_BACKOFF_MS, undefined, { signal }).catch(() => undefined);
         continue;
       }
       // Batch handlers run together; the loop only continues once all settle,
       // which is also what makes shutdown wait for in-flight work.
-      await Promise.all(messages.map((m) => this.handle(m, handlers)));
+      const results = await Promise.allSettled(messages.map((m) => this.handle(m, handlers)));
+      const failure = results.find((result) => result.status === 'rejected');
+      if (failure !== undefined) throw failure.reason;
     }
+  }
+
+  async ping(): Promise<void> {
+    await this.client.send(
+      new GetQueueAttributesCommand({ QueueUrl: this.queueUrl, AttributeNames: ['QueueArn'] }),
+      { abortSignal: withDeadline(3000) },
+    );
   }
 
   private async handle(message: Message, handlers: JobHandlers): Promise<void> {
@@ -119,47 +174,46 @@ export class SqsQueue implements Queue {
     const job = decodeJob(message.Body ?? '');
     const handler = job === undefined ? undefined : findHandler(handlers, job.name);
     if (job === undefined || handler === undefined) {
-      this.logger.warn('queue: no handler for job; leaving it for redelivery/DLQ', {
-        messageId,
-        name: job?.name,
-      });
+      this.logger.warn('queue: no handler for job; leaving it for redelivery/DLQ');
       return;
     }
     const attempt = Number(message.Attributes?.ApproximateReceiveCount ?? '1');
     try {
-      await handler(job.payload, { messageId, attempt });
-    } catch (error) {
-      this.logger.error('queue: handler failed; message will be redelivered', {
-        messageId,
-        name: job.name,
-        attempt,
-        error: error instanceof Error ? error.message : String(error),
-      });
+      await handler(job.payload, { jobId: job.jobId ?? messageId, messageId, attempt });
+    } catch {
+      this.logger.error('queue: handler failed; message will be redelivered', { attempt });
       return;
     }
-    if (message.ReceiptHandle === undefined) return;
+    const receipt = message.ReceiptHandle;
+    if (receipt === undefined) return;
     try {
       // Not signal-bound: a finished handler must still be acknowledged on shutdown.
-      await this.client.send(
-        new DeleteMessageCommand({ QueueUrl: this.queueUrl, ReceiptHandle: message.ReceiptHandle }),
+      await this.awaitTransport(SEND_TIMEOUT_MS, () =>
+        this.client.send(
+          new DeleteMessageCommand({ QueueUrl: this.queueUrl, ReceiptHandle: receipt }),
+          { abortSignal: withDeadline(SEND_TIMEOUT_MS) },
+        ),
       );
     } catch (error) {
-      this.logger.error('queue: delete failed; job may run again', {
-        messageId,
-        error: error instanceof Error ? error.message : String(error),
-      });
+      if (error instanceof QueueTransportStall) throw error;
+      this.logger.error('queue: delete failed; job may run again');
     }
   }
-}
 
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(done, ms);
-    function done(): void {
+  private async awaitTransport<T>(ms: number, request: () => Promise<T>): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        request(),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(new QueueTransportStall());
+            this.client.destroy();
+          }, ms + 5_000);
+        }),
+      ]);
+    } finally {
       clearTimeout(timer);
-      signal.removeEventListener('abort', done);
-      resolve();
     }
-    signal.addEventListener('abort', done, { once: true });
-  });
+  }
 }

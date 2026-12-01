@@ -1,4 +1,4 @@
-import type { S3Client } from '@aws-sdk/client-s3';
+import { ListObjectsV2Command, S3ServiceException, type S3Client } from '@aws-sdk/client-s3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { awsTestEnv, testEnv } from '../test-env.js';
 import { S3BlobStore } from './s3-blob.js';
@@ -53,4 +53,52 @@ describe('S3BlobStore client config', () => {
     expect(url.hostname).toBe('localhost');
     expect(url.pathname.startsWith('/aptura-local/')).toBe(true);
   });
+});
+
+it('distinguishes a forbidden head from an absent object using the exact key prefix', async () => {
+  const blob = new S3BlobStore(testEnv());
+  const client = (blob as unknown as { client: S3Client }).client;
+  const denied = new S3ServiceException({
+    name: 'Forbidden',
+    $fault: 'client',
+    $metadata: { httpStatusCode: 403 },
+  });
+  const key = 'cv/test/document';
+  const send = vi.spyOn(client, 'send');
+  send
+    .mockRejectedValueOnce(denied)
+    .mockImplementationOnce(async () => ({ Contents: [{ Key: key }] }));
+  await expect(blob.head(key)).rejects.toBe(denied);
+  expect(send.mock.calls[1]?.[0]).toBeInstanceOf(ListObjectsV2Command);
+  expect(send.mock.calls[1]?.[0]).toMatchObject({ input: { Prefix: key, MaxKeys: 1 } });
+
+  send
+    .mockRejectedValueOnce(denied)
+    .mockImplementationOnce(async () => ({ Contents: [{ Key: key + '-other' }] }));
+  await expect(blob.head(key)).resolves.toBeUndefined();
+  send.mockRejectedValueOnce(denied).mockRejectedValueOnce(new Error('cannot list'));
+  await expect(blob.head(key)).rejects.toBe(denied);
+});
+
+it('bounds calls that are stalled waiting for signing credentials', async () => {
+  const blob = new S3BlobStore(testEnv());
+  const client = (blob as unknown as { client: S3Client }).client;
+  let release: () => void = () => undefined;
+  const credentials = new Promise<{ accessKeyId: string; secretAccessKey: string }>((resolve) => {
+    release = () => resolve({ accessKeyId: 'test', secretAccessKey: 'test' });
+  });
+  vi.spyOn(client.config, 'credentials').mockReturnValue(credentials);
+  vi.useFakeTimers();
+  try {
+    const waiting = blob.presignDownload('cv/test.pdf');
+    const status = vi.fn();
+    void waiting.then(status, status);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(status).toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'Storage signing timed out.' }),
+    );
+  } finally {
+    release();
+    vi.useRealTimers();
+  }
 });

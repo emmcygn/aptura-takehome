@@ -13,7 +13,6 @@ export default tseslint.config(
       '**/.turbo/**',
       '.claude/**',
       '.superpowers/**',
-      '.superpowers/**',
     ],
   },
   js.configs.recommended,
@@ -26,6 +25,31 @@ export default tseslint.config(
       '@typescript-eslint/no-explicit-any': 'error',
       '@typescript-eslint/consistent-type-imports': 'error',
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
+    },
+  },
+  {
+    // Only @aptura/config reads the environment; everything else gets an `Env`.
+    ignores: [
+      'packages/config/**',
+      // Reads CDK_DEFAULT_ACCOUNT, which the CDK command line sets.
+      'infra/lib/config.ts',
+      // The opt-in `pnpm test:aws` run is configured by its own variables.
+      'packages/ports/src/test-env.ts',
+      'packages/ports/scripts/test-aws.mjs',
+    ],
+    rules: {
+      'no-restricted-properties': [
+        'error',
+        { object: 'process', property: 'env', message: 'Use loadEnv() from @aptura/config.' },
+      ],
+      'no-restricted-imports': [
+        'error',
+        ...['process', 'node:process'].map((name) => ({
+          name,
+          importNames: ['env', 'default'],
+          message: 'Use loadEnv() from @aptura/config.',
+        })),
+      ],
     },
   },
   {

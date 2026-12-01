@@ -54,3 +54,31 @@ describe('loadEnv', () => {
     expect(loadEnv({ ...example, SQS_REGION: 'eu-west-1' }).SQS_REGION).toBe('eu-west-1');
   });
 });
+
+it.each(['javascript:alert(1)', 'https://name:secret@experts.example.test'])(
+  'rejects an unsafe expert app URL without echoing it',
+  (value) => {
+    expect(() => loadEnv({ ...example, EXPERT_APP_URL: value })).toThrow(/EXPERT_APP_URL/);
+    expect(() => loadEnv({ ...example, EXPERT_APP_URL: value })).not.toThrow(value);
+  },
+);
+
+it.each([
+  'LLM_PROVIDER',
+  'EMBEDDING_PROVIDER',
+  'IDENTITY_PROVIDER',
+  'ESIGN_PROVIDER',
+  'TRANSCRIPTION_PROVIDER',
+] as const)('requires an explicit %s in production', (setting) => {
+  const production = {
+    ...example,
+    NODE_ENV: 'production',
+    LLM_PROVIDER: 'registered',
+    EMBEDDING_PROVIDER: 'registered',
+    IDENTITY_PROVIDER: 'registered',
+    ESIGN_PROVIDER: 'registered',
+    TRANSCRIPTION_PROVIDER: 'registered',
+    [setting]: undefined,
+  };
+  expect(() => loadEnv(production)).toThrow(new RegExp(setting));
+});

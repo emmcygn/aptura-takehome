@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { eq, getTableColumns, inArray, sql } from 'drizzle-orm';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createDb, type Db } from './client.js';
-import { eraseExpertPersonalData } from './erasure.js';
+import { eraseCoreExpertPersonalData } from './erasure.js';
 import { newId } from './ids.js';
 import { NO_TRANSACTION_MARKER, runMigrations } from './migrate.js';
 import {
@@ -869,7 +869,7 @@ describe('file ownership upgrade', () => {
     expect(file).toMatchObject({ deletedAt, purgedAt: null });
     expect(attempt).toEqual({ code: '23001', constraint: 'files_signed_pdf_held' });
     const result = await writers.transaction((tx) =>
-      eraseExpertPersonalData(tx, contract.expertId, { actorUserId: null }),
+      eraseCoreExpertPersonalData(tx, contract.expertId, { actorUserId: null }),
     );
     expect(result.storageKeys).toEqual([]);
   }, 30_000);
@@ -914,7 +914,7 @@ describe('file ownership upgrade', () => {
     await addCv(writers);
 
     const result = await writers.transaction((tx) =>
-      eraseExpertPersonalData(tx, owner.id, {
+      eraseCoreExpertPersonalData(tx, owner.id, {
         actorUserId: null,
         keepSignedContracts: false,
         approvedSignedContractIds: [],

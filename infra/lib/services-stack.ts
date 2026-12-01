@@ -81,6 +81,15 @@ export class ServicesStack extends Stack {
 
     const objectArns = UPLOAD_PREFIXES.map((p) => data.uploadsBucket.arnForObjects(`${p}*`));
 
+    const serviceLogGroup = (name: 'Api' | 'Worker') =>
+      new logs.LogGroup(this, `${name}LogGroup`, {
+        logGroupName: `/aptura/${config.stage}/${name.toLowerCase()}`,
+        retention: logRetention,
+        removalPolicy: logRemoval,
+      });
+    const apiLogs = serviceLogGroup('Api');
+    const workerLogs = serviceLogGroup('Worker');
+
     const taskDefinition = (
       name: 'Api' | 'Worker',
       repository: DataStack['apiRepository'],
@@ -97,18 +106,14 @@ export class ServicesStack extends Stack {
           cpuArchitecture: ecs.CpuArchitecture.X86_64,
         },
       });
-      definition.addContainer(lower, {
+      const container = definition.addContainer(lower, {
         image: ecs.ContainerImage.fromEcrRepository(repository, config.imageTag),
         environment,
         secrets,
         stopTimeout: Duration.seconds(120),
         logging: ecs.LogDrivers.awsLogs({
           streamPrefix: lower,
-          logGroup: new logs.LogGroup(this, `${name}LogGroup`, {
-            logGroupName: `/aptura/${config.stage}/${lower}`,
-            retention: logRetention,
-            removalPolicy: logRemoval,
-          }),
+          logGroup: name === 'Api' ? apiLogs : workerLogs,
         }),
         ...(name === 'Api'
           ? {
@@ -116,16 +121,54 @@ export class ServicesStack extends Stack {
               healthCheck: {
                 command: [
                   'CMD-SHELL',
-                  `node -e "fetch('http://127.0.0.1:${API_PORT}/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"`,
+                  `node -e "fetch('http://127.0.0.1:${API_PORT}/healthz',{signal:AbortSignal.timeout(2500)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"`,
                 ],
                 interval: Duration.seconds(30),
                 timeout: Duration.seconds(5),
                 retries: 3,
-                startPeriod: Duration.seconds(30),
+                startPeriod: Duration.seconds(90),
               },
             }
-          : {}),
+          : {
+              healthCheck: {
+                command: [
+                  'CMD-SHELL',
+                  `node -e "process.exit(Date.now()-require('node:fs').statSync('/tmp/aptura-worker-heartbeat',{throwIfNoEntry:false})?.mtimeMs<45000?0:1)"`,
+                ],
+                interval: Duration.seconds(30),
+                timeout: Duration.seconds(5),
+                retries: 2,
+                startPeriod: Duration.seconds(30),
+              },
+            }),
       });
+
+      if (name === 'Api') {
+        // A diagnostic check in its own nonessential container. The ECS health
+        // check can never fail because readiness failed or timed out.
+        const sampler = definition.addContainer('readiness', {
+          image: ecs.ContainerImage.fromEcrRepository(repository, config.imageTag),
+          essential: false,
+          stopTimeout: Duration.seconds(2),
+          logging: ecs.LogDrivers.awsLogs({ streamPrefix: 'readiness', logGroup: apiLogs }),
+          command: [
+            'node',
+            '-e',
+            [
+              "const {setTimeout: sleep} = require('node:timers/promises'); process.on('SIGTERM', () => process.exit(0));",
+              '(async () => { while (true) {',
+              `const ready = await fetch('http://127.0.0.1:${API_PORT}/readyz', {signal: AbortSignal.timeout(2500)}).then(r => r.ok, () => false);`,
+              "if (!ready) console.log(JSON.stringify({msg: 'database readiness failed'}));",
+              'await sleep(30000);',
+              '} })();',
+            ].join(' '),
+          ],
+        });
+        sampler.addContainerDependencies({
+          container,
+          condition: ecs.ContainerDependencyCondition.HEALTHY,
+        });
+      }
 
       // Least privilege: object access only under the upload prefixes, and the one jobs queue.
       definition.addToTaskRolePolicy(
@@ -141,20 +184,31 @@ export class ServicesStack extends Stack {
       'Api',
       data.apiRepository,
       ['s3:GetObject', 's3:PutObject', 's3:DeleteObject'],
-      ['sqs:SendMessage', 'sqs:GetQueueUrl', 'sqs:GetQueueAttributes'],
+      ['sqs:GetQueueAttributes'],
+    );
+    // A HEAD 403 needs an existence probe scoped to one upload key.
+    apiTask.addToTaskRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['s3:ListBucket'],
+        resources: [data.uploadsBucket.bucketArn],
+        conditions: {
+          StringLike: { 's3:prefix': UPLOAD_PREFIXES.map((prefix) => `${prefix}*`) },
+          NumericEquals: { 's3:max-keys': 1 },
+        },
+      }),
     );
     const workerTask = taskDefinition(
       'Worker',
       data.workerRepository,
       ['s3:GetObject', 's3:PutObject'],
-      [
-        'sqs:ReceiveMessage',
-        'sqs:DeleteMessage',
-        'sqs:ChangeMessageVisibility',
-        'sqs:SendMessage',
-        'sqs:GetQueueUrl',
-        'sqs:GetQueueAttributes',
-      ],
+      ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:SendMessage'],
+    );
+
+    workerTask.addToTaskRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['s3:DeleteObject'],
+        resources: [data.uploadsBucket.arnForObjects('document/contracts/*')],
+      }),
     );
 
     const privateSubnets: ec2.SubnetSelection = {
@@ -175,7 +229,7 @@ export class ServicesStack extends Stack {
       cluster: this.cluster,
       taskDefinition: apiTask,
       securityGroups: [network.apiSecurityGroup],
-      healthCheckGracePeriod: Duration.seconds(60),
+      healthCheckGracePeriod: Duration.seconds(120),
     });
     this.workerService = new ecs.FargateService(this, 'WorkerService', {
       ...rollout,
@@ -225,10 +279,10 @@ export class ServicesStack extends Stack {
       port: API_PORT,
       targets: [this.apiService],
       deregistrationDelay: Duration.seconds(30),
-      // /readyz checks the database, so a task that cannot reach it fails the
-      // deployment (and rolls back) instead of taking traffic.
+      // Startup gates listening on schema readiness. After startup, shared DB
+      // outages leave the API running and are reported independently.
       healthCheck: {
-        path: '/readyz',
+        path: '/healthz',
         healthyHttpCodes: '200',
         interval: Duration.seconds(15),
         healthyThresholdCount: 2,
@@ -313,8 +367,7 @@ export class ServicesStack extends Stack {
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     }).addAlarmAction(notify);
 
-    // Outage alarms: a DB outage fails /readyz on every target, so the ALB answers
-    // 503 itself and the target-5xx alarm above never sees it.
+    // Track ALB-generated failures separately from the API's request-level 503s.
     new cloudwatch.Alarm(this, 'AlbServerErrorAlarm', {
       alarmName: `aptura-${config.stage}-alb-5xx`,
       alarmDescription: 'The load balancer itself returned 5xx (no healthy targets, or overload)',
@@ -330,7 +383,7 @@ export class ServicesStack extends Stack {
     }).addAlarmAction(notify);
     new cloudwatch.Alarm(this, 'ApiUnhealthyHostsAlarm', {
       alarmName: `aptura-${config.stage}-api-unhealthy-hosts`,
-      alarmDescription: 'At least one api target is failing its /readyz health check',
+      alarmDescription: 'At least one api target is failing its /healthz liveness check',
       metric: apiTargets.metrics.unhealthyHostCount({
         period: Duration.minutes(1),
         statistic: 'Maximum',
@@ -386,6 +439,101 @@ export class ServicesStack extends Stack {
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     }).addAlarmAction(notify);
+
+    const logAlarm = (id: string, name: string, logGroup: logs.ILogGroup, pattern: string) => {
+      const filter = new logs.MetricFilter(this, `${id}Filter`, {
+        logGroup,
+        filterPattern: logs.FilterPattern.literal(pattern),
+        metricNamespace: `Aptura/${config.stage}`,
+        metricName: id,
+      });
+      new cloudwatch.Alarm(this, `${id}Alarm`, {
+        alarmName: `aptura-${config.stage}-${name}`,
+        metric: filter.metric({ statistic: 'Sum', period: Duration.minutes(5) }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      }).addAlarmAction(notify);
+    };
+    logAlarm(
+      'DatabaseReadiness',
+      'database-readiness',
+      apiLogs,
+      '{ $.msg = "database readiness failed" }',
+    );
+    const workerMetric = (metricName: string, metricValue: string) =>
+      new logs.MetricFilter(this, `${metricName}Filter`, {
+        logGroup: workerLogs,
+        filterPattern: logs.FilterPattern.literal('{ $.msg = "outbox: state sampled" }'),
+        metricNamespace: `Aptura/${config.stage}`,
+        metricName,
+        metricValue,
+      }).metric({ statistic: 'Maximum', period: Duration.minutes(1) });
+
+    new cloudwatch.Alarm(this, 'OutboxMonitorMissingAlarm', {
+      alarmName: `aptura-${config.stage}-outbox-monitor-missing`,
+      metric: workerMetric('OutboxMonitorHeartbeat', '$.heartbeat'),
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      evaluationPeriods: 3,
+      datapointsToAlarm: 3,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    }).addAlarmAction(notify);
+
+    for (const [id, name, field, threshold, comparisonOperator] of [
+      [
+        'OldestUnsentOutbox',
+        'oldest-unsent-outbox',
+        '$.oldestUnsentSeconds',
+        300,
+        cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      ],
+      [
+        'QuarantinedOutbox',
+        'quarantined-outbox',
+        '$.quarantinedCount',
+        0,
+        cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      ],
+      [
+        'ExpiredSentOutbox',
+        'expired-sent-outbox',
+        '$.expiredSentCount',
+        0,
+        cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      ],
+    ] as const) {
+      new cloudwatch.Alarm(this, `${id}Alarm`, {
+        alarmName: `aptura-${config.stage}-${name}`,
+        metric: workerMetric(id, field),
+        threshold,
+        comparisonOperator,
+        evaluationPeriods: 1,
+        treatMissingData: cloudwatch.TreatMissingData.MISSING,
+      }).addAlarmAction(notify);
+    }
+    logAlarm(
+      'QueueIoFailure',
+      'queue-io-failure',
+      workerLogs,
+      '{ ($.msg = "outbox: send failed; will retry" && $.level = "error") || $.msg = "queue: receive failed; retrying" || $.msg = "queue: delete failed; job may run again" || $.msg = "outbox: age check failed" || $.msg = "outbox: relay failed; will retry" }',
+    );
+
+    for (const [label, queue] of [
+      ['source', data.queue],
+      ['dlq', data.deadLetterQueue],
+    ] as const) {
+      new cloudwatch.Alarm(this, `QueueAge-${label}`, {
+        alarmName: `aptura-${config.stage}-queue-age-${label}`,
+        metric: queue.metricApproximateAgeOfOldestMessage({
+          statistic: 'Maximum',
+          period: Duration.minutes(1),
+        }),
+        threshold: Duration.hours(1).toSeconds(),
+        evaluationPeriods: 2,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      }).addAlarmAction(notify);
+    }
 
     new cloudwatch.Alarm(this, 'DatabaseCpuAlarm', {
       alarmName: `aptura-${config.stage}-db-cpu`,

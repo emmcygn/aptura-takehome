@@ -1,22 +1,11 @@
-import { loadEnv } from '@aptura/config';
-import { createDb } from '../client.js';
 import { seed } from '../seed.js';
+import { runDbCommand } from './run-command.js';
 
-const env = loadEnv();
-if (env.NODE_ENV === 'production') {
-  throw new Error('db:seed refuses to run when NODE_ENV=production');
-}
-
-const db = createDb(env.DATABASE_URL, { max: 1 });
-try {
+await runDbCommand('seed', async (db, env) => {
   const summary = await seed(db, { password: env.SEED_PASSWORD });
-  console.log(
-    summary.seeded
-      ? `db:seed: created ${summary.opsUsers} ops users, ${summary.experts} experts, ` +
-          `${summary.projects} projects, ${summary.jobs} jobs, ${summary.assessments} assessments, ` +
-          `${summary.contractTemplates} contract template, ${summary.applications} applications`
-      : 'db:seed: seed data already present, nothing to do',
-  );
-} finally {
-  await db.$client.end();
-}
+  return summary.seeded
+    ? `db:seed: created ${summary.opsUsers} ops users, ${summary.experts} experts, ` +
+        `${summary.projects} projects, ${summary.jobs} jobs, ${summary.assessments} assessments, ` +
+        `${summary.contractTemplates} contract template, ${summary.applications} applications`
+    : 'db:seed: seed data already present, nothing to do';
+});

@@ -10,9 +10,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sql } from 'drizzle-orm';
 import { generateDrizzleJson, generateMigration } from 'drizzle-kit/api';
-import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDb, type Db } from './client.js';
-import { eraseExpertPersonalData } from './erasure.js';
+import { eraseCoreExpertPersonalData } from './erasure.js';
 import { newId } from './ids.js';
 import { MIGRATIONS_FOLDER, NO_TRANSACTION_MARKER, runMigrations } from './migrate.js';
 import * as schema from './schema/index.js';
@@ -197,7 +197,8 @@ describe('upgrading listing and offer pay', () => {
   ])('$name', async ({ corruptEvent }) => {
     const scratch = await createScratchDatabase(loadTestEnv().DATABASE_URL);
     const upgraded = createDb(scratch.url, { max: 1 });
-    const fresh = createDb(inject('databaseUrl'), { max: 1 });
+    const freshScratch = await createScratchDatabase(loadTestEnv().DATABASE_URL);
+    const fresh = createDb(freshScratch.url, { max: 1 });
     try {
       const applied = await runMigrations(upgraded, {
         migrationsFolder: migrationsUpTo(payMigration, { inclusive: false }),
@@ -246,7 +247,7 @@ describe('upgrading listing and offer pay', () => {
         FROM public.contracts
       `);
       await upgraded.transaction((tx) =>
-        eraseExpertPersonalData(tx, releasedSigner.id, {
+        eraseCoreExpertPersonalData(tx, releasedSigner.id, {
           actorUserId: null,
           keepSignedContracts: false,
           approvedSignedContractIds: [releasedContractId],
@@ -303,6 +304,7 @@ USING CASE WHEN type = 'offer.sent' THEN payload || '{"rateUnit":"task"}'::jsonb
         return;
       }
       assertContentsPreserved(expected, after);
+      await runMigrations(fresh, { migrationsFolder: migrationsUpTo(payMigration) });
       const freshSchema = await tableSchema(fresh);
       expect(await tableSchema(upgraded)).toEqual(freshSchema);
       expect(freshSchema).toEqual(
@@ -325,7 +327,7 @@ USING CASE WHEN type = 'offer.sent' THEN payload || '{"rateUnit":"task"}'::jsonb
       );
     } finally {
       await Promise.all([fresh.$client.end(), upgraded.$client.end()]);
-      await scratch.drop();
+      await Promise.all([scratch.drop(), freshScratch.drop()]);
     }
   });
 });

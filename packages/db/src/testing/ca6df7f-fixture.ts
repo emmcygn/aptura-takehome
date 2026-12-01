@@ -1,4 +1,5 @@
 import { sql } from 'drizzle-orm';
+import { appendEventRow } from '../append-event.js';
 import type { Db } from '../client.js';
 import { newId } from '../ids.js';
 
@@ -166,16 +167,17 @@ export async function populateCa6df7f(db: Db): Promise<void> {
         ${newId()}, ${project}, ${expert}, ${application}, ${offer}, 'Pilot reviewer', ${ops}, ${at}
       )
     `);
-    await tx.execute(sql`
-      INSERT INTO public.events (
-        id, actor_user_id, actor_role, type, subject_type, subject_id, expert_id, payload, occurred_at
-      )
-      VALUES (
-        ${event}, ${ops}, 'ops', 'offer.sent', 'offer', ${offer}, ${expert},
-        jsonb_build_object('applicationId', ${application}::uuid, 'rateMinor', 8500, 'currency', 'USD'),
-        ${at}
-      )
-    `);
+    await appendEventRow(tx, {
+      id: event,
+      actorUserId: ops,
+      actorRole: 'ops',
+      type: 'offer.sent',
+      subjectType: 'offer',
+      subjectId: offer,
+      expertId: expert,
+      payload: { applicationId: application, rateMinor: 8500, currency: 'USD' },
+      occurredAt: sql`${at}::timestamptz`,
+    });
     await tx.execute(sql`
       INSERT INTO public.notifications (id, recipient_user_id, event_id, type, channel, title)
       VALUES (${newId()}, ${expert}, ${event}, 'offer.sent', 'in_app', 'Historical offer')

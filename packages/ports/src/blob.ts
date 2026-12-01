@@ -12,7 +12,11 @@ export interface BlobStore {
   }): Promise<{ url: string; headers: Record<string, string> }>;
   presignDownload(key: string, ttlSeconds?: number): Promise<string>;
   get(key: string): Promise<Uint8Array>;
-  put(key: string, body: Uint8Array, contentType: string): Promise<void>;
+  put(key: string, body: Uint8Array, contentType: string, signal?: AbortSignal): Promise<void>;
+  /** Size and declared media type, without checking bytes. Undefined when missing. */
+  head(key: string): Promise<{ sizeBytes: number; contentType: string } | undefined>;
+  /** Deletes the current key. On versioned storage, retained versions require a separate purge. */
+  delete(key: string): Promise<void>;
 }
 
 const MB = 1024 * 1024;

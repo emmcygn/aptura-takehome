@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { consoleLogger, type Logger } from '../logger.js';
 import {
@@ -7,7 +8,10 @@ import {
   decodeJob,
   encodeJob,
   findHandler,
+  jobFingerprint,
+  type JobEnvelope,
   type DedupeStore,
+  type EnqueueOptions,
   type JobHandlers,
   type JobPayloads,
   type Queue,
@@ -55,33 +59,58 @@ export class MemoryQueue implements Queue {
   async enqueue<K extends keyof JobPayloads>(
     name: K,
     payload: JobPayloads[K],
-    opts: { delaySeconds?: number; dedupeKey?: string } = {},
+    opts: EnqueueOptions = {},
   ): Promise<void> {
     assertValidDelay(opts.delaySeconds);
-    if (opts.dedupeKey !== undefined) {
-      const claimed = await this.dedupe.claim(opts.dedupeKey, this.dedupeTtlSeconds);
-      if (!claimed) return;
+    opts.signal?.throwIfAborted();
+    const body = encodeJob(name, payload, opts.jobId);
+    const { dedupeKey } = opts;
+    if (dedupeKey !== undefined) {
+      const token = await this.dedupe.claim(
+        dedupeKey,
+        this.dedupeTtlSeconds,
+        jobFingerprint(name, payload, opts.delaySeconds ?? 0, opts.jobId),
+      );
+      if (!token) return;
+      if (opts.signal?.aborted === true) {
+        await this.dedupe.release(dedupeKey, token);
+        opts.signal.throwIfAborted();
+      }
     }
+    this.push(body, opts.delaySeconds);
+  }
+
+  async sendEnvelope(job: JobEnvelope & { jobId: string }, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    this.push(encodeJob(job.name, job.payload, job.jobId));
+  }
+
+  private push(body: string, delaySeconds = 0): void {
     this.messages.push({
       id: randomUUID(),
-      body: encodeJob(name, payload),
-      visibleAt: Date.now() + (opts.delaySeconds ?? 0) * 1000,
+      body,
+      visibleAt: Date.now() + delaySeconds * 1000,
       receiveCount: 0,
     });
   }
 
   async consume(handlers: JobHandlers, signal: AbortSignal): Promise<void> {
-    const inFlight = new Set<Promise<void>>();
     while (!signal.aborted) {
-      const message = this.receive();
-      if (message === undefined) {
-        await sleep(this.pollIntervalMs, signal);
-        continue;
+      const batch: Promise<void>[] = [];
+      for (let i = 0; i < 10; i += 1) {
+        const message = this.receive();
+        if (message === undefined) break;
+        batch.push(this.handle(message, handlers, message.receiveCount));
       }
-      const task = this.handle(message, handlers).finally(() => inFlight.delete(task));
-      inFlight.add(task);
+      if (batch.length === 0) {
+        await sleep(this.pollIntervalMs, undefined, { signal }).catch(() => undefined);
+      }
+      await Promise.allSettled(batch);
     }
-    await Promise.all(inFlight);
+  }
+
+  ping(): Promise<void> {
+    return Promise.resolve();
   }
 
   /** Messages that exhausted their receive count. */
@@ -108,40 +137,28 @@ export class MemoryQueue implements Queue {
     return undefined;
   }
 
-  private async handle(message: StoredMessage, handlers: JobHandlers): Promise<void> {
+  private async handle(
+    message: StoredMessage,
+    handlers: JobHandlers,
+    attempt: number,
+  ): Promise<void> {
     const job = decodeJob(message.body);
     const handler = job === undefined ? undefined : findHandler(handlers, job.name);
     if (job === undefined || handler === undefined) {
-      this.logger.warn('queue: no handler for job; leaving it for redelivery/DLQ', {
-        messageId: message.id,
-        name: job?.name,
-      });
+      this.logger.warn('queue: no handler for job; leaving it for redelivery/DLQ');
       return;
     }
     try {
-      await handler(job.payload, { messageId: message.id, attempt: message.receiveCount });
-    } catch (error) {
-      this.logger.error('queue: handler failed; message will be redelivered', {
+      await handler(job.payload, {
+        jobId: job.jobId ?? message.id,
         messageId: message.id,
-        name: job.name,
-        attempt: message.receiveCount,
-        error: error instanceof Error ? error.message : String(error),
+        attempt,
       });
+    } catch {
+      this.logger.error('queue: handler failed; message will be redelivered', { attempt });
       return;
     }
     const index = this.messages.indexOf(message);
-    if (index >= 0) this.messages.splice(index, 1);
+    if (index >= 0 && message.receiveCount === attempt) this.messages.splice(index, 1);
   }
-}
-
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(done, ms);
-    function done(): void {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', done);
-      resolve();
-    }
-    signal.addEventListener('abort', done, { once: true });
-  });
 }

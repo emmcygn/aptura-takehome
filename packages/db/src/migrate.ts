@@ -63,13 +63,13 @@ export async function runMigrations(db: Db, options: RunMigrationsOptions = {}):
     migrationsFolder: options.migrationsFolder ?? MIGRATIONS_FOLDER,
   });
   const connection = await db.$client.reserve();
-  try {
-    return await withMigrationLock(connection, () =>
-      withSettingsRestored(connection, () => applyPending(connection, migrations)),
-    );
-  } finally {
-    connection.release();
-  }
+  return runThenCleanUp(
+    () =>
+      withMigrationLock(connection, () =>
+        withSettingsRestored(connection, () => applyPending(connection, migrations)),
+      ),
+    async () => connection.release(),
+  );
 }
 
 /**
@@ -118,7 +118,11 @@ async function runThenCleanUp<T>(work: () => Promise<T>, cleanUp: () => Promise<
   try {
     result = await work();
   } catch (error) {
-    await cleanUp().catch(() => {});
+    try {
+      await cleanUp();
+    } catch {
+      // Preserve the original failure even if cleanup throws synchronously.
+    }
     throw error;
   }
   await cleanUp();
@@ -196,7 +200,11 @@ async function applyMigration(connection: ReservedSql, migration: MigrationMeta)
     try {
       for (const statement of statements) await connection.unsafe(statement);
     } catch (error) {
-      await connection.unsafe('ROLLBACK');
+      try {
+        await connection.unsafe('ROLLBACK');
+      } catch {
+        throw error;
+      }
       await refuseInvalidIndexes(connection, migration, error);
       throw error;
     }
@@ -213,7 +221,11 @@ async function applyMigration(connection: ReservedSql, migration: MigrationMeta)
     await record();
     await connection.unsafe('COMMIT');
   } catch (error) {
-    await connection.unsafe('ROLLBACK');
+    try {
+      await connection.unsafe('ROLLBACK');
+    } catch {
+      // Preserve the migration failure if the connection was lost.
+    }
     throw error;
   }
 }

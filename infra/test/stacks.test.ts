@@ -2,6 +2,14 @@ import { readFileSync } from 'node:fs';
 import { App } from 'aws-cdk-lib';
 import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { createDeps } from '../../apps/api/src/deps.js';
+import { loadEnv } from '../../packages/config/src/index.js';
+import {
+  registerAdapter,
+  FakeIdentity,
+  FakeESign,
+  FakeLlm,
+} from '../../packages/ports/src/index.js';
 import { createInfra, type InfraStacks } from '../lib/infra.js';
 import { loadConfig, PLACEHOLDER_CERT_ARN, type InfraConfig } from '../lib/config.js';
 
@@ -42,6 +50,58 @@ const prodContext = {
   cloudfrontCertificateArn: REAL_CERT,
   opsAllowedCidrs: ['198.51.100.0/24'],
 };
+
+const hostedProviders = [
+  ['llmProvider', 'LLM_PROVIDER', 'anthropic'],
+  ['embeddingProvider', 'EMBEDDING_PROVIDER', 'fake'],
+  ['identityProvider', 'IDENTITY_PROVIDER', 'infra-test'],
+  ['esignProvider', 'ESIGN_PROVIDER', 'infra-test'],
+  ['transcriptionProvider', 'TRANSCRIPTION_PROVIDER', 'fake'],
+] as const;
+
+registerAdapter('llm', 'anthropic', () => new FakeLlm());
+registerAdapter(
+  'identity',
+  'infra-test',
+  ({ env, fakeState }) => new FakeIdentity({ expertAppUrl: env.EXPERT_APP_URL, store: fakeState }),
+);
+registerAdapter(
+  'esign',
+  'infra-test',
+  ({ env, fakeState, blob }) =>
+    new FakeESign({ expertAppUrl: env.EXPERT_APP_URL, blob, store: fakeState }),
+);
+
+describe.each([undefined, '', '  '] as const)('provider context %j', (missing) => {
+  it.each(hostedProviders)('fails startup for %s in both containers', (key, setting) => {
+    const providers = Object.fromEntries(hostedProviders.map(([key, , value]) => [key, value]));
+    const { services } = synth({ ...prodContext, ...providers, [key]: missing });
+    const containers = Object.values(services.findResources('AWS::ECS::TaskDefinition')).flatMap(
+      (resource) => asJson(resource['Properties'])['ContainerDefinitions'] as Json[],
+    );
+    for (const name of ['api', 'worker'] as const) {
+      const container = containers.find((item) => item['Name'] === name);
+      expect(container).toBeDefined();
+      const environment = Object.fromEntries(
+        (container?.['Environment'] as Json[]).map((entry) => [entry['Name'], entry['Value']]),
+      );
+      expect(environment['NODE_ENV']).toBe('production');
+      // Supply stand-ins for CloudFormation tokens and injected secrets.
+      const env = loadEnv({
+        ...environment,
+        S3_BUCKET: 'infra-test-bucket',
+        SQS_QUEUE_URL: 'https://sqs.us-east-1.amazonaws.com/000000000000/infra-test',
+        DATABASE_URL: 'postgres://test:test@database.test/test',
+        SMTP_URL: 'smtp://smtp.test:25',
+        SESSION_SECRET: 'infra test secret at least 32 characters',
+        SEED_PASSWORD: 'infra test password',
+        ANTHROPIC_API_KEY: 'infra-test-key',
+      });
+      expect(() => createDeps(name, env)).toThrow(`${setting} must select a registered adapter.`);
+      expect(environment[setting]).toBe('unconfigured');
+    }
+  });
+});
 
 type Json = Record<string, unknown>;
 const asJson = (value: unknown): Json => value as Json;
@@ -93,8 +153,8 @@ describe('infrastructure (dev defaults)', () => {
           expect(asJson(bucket['Properties'])['BucketEncryption']).toBeDefined();
         }
       }
-      // uploads + access-logs (data) and expert + ops (web).
-      expect(buckets).toBe(4);
+      // Uploads (data), expert and ops (web).
+      expect(buckets).toBe(3);
     });
 
     it('denies non-TLS requests on every bucket', () => {
@@ -297,7 +357,33 @@ describe('infrastructure (dev defaults)', () => {
           }
           expect(JSON.stringify(statement['Resource'])).not.toBe('"*"');
         }
-        for (const statement of s3) {
+        const list = s3.filter((statement) =>
+          asArray(statement['Action']).includes('s3:ListBucket'),
+        );
+        expect(list).toEqual(
+          service === 'api'
+            ? [
+                {
+                  Action: 's3:ListBucket',
+                  Effect: 'Allow',
+                  Resource: { 'Fn::ImportValue': expect.stringMatching(/Uploads/) },
+                  Condition: {
+                    StringLike: { 's3:prefix': ['cv/*', 'document/*', 'video/*'] },
+                    NumericEquals: { 's3:max-keys': 1 },
+                  },
+                },
+              ]
+            : [],
+        );
+        const cleanup = s3.filter((statement) => statement['Action'] === 's3:DeleteObject');
+        expect(cleanup).toHaveLength(service === 'worker' ? 1 : 0);
+        if (service === 'worker') {
+          expect(JSON.stringify(cleanup[0]?.['Resource'])).toContain('/document/contracts/*');
+          expect(asArray(cleanup[0]?.['Resource'])).toHaveLength(1);
+        }
+        for (const statement of s3.filter(
+          (statement) => !list.includes(statement) && !cleanup.includes(statement),
+        )) {
           const resources = JSON.stringify(statement['Resource']);
           expect(resources).toContain('/cv/*');
           expect(resources).toContain('/document/*');
@@ -305,6 +391,12 @@ describe('infrastructure (dev defaults)', () => {
           // bucket-wide ARN (no object path) would allow ListBucket etc.
           expect(asArray(statement['Resource'])).toHaveLength(3);
         }
+        const queueActions = sqs.flatMap((statement) => asArray(statement['Action'])).sort();
+        expect(queueActions).toEqual(
+          service === 'api'
+            ? ['sqs:GetQueueAttributes']
+            : ['sqs:DeleteMessage', 'sqs:ReceiveMessage', 'sqs:SendMessage'],
+        );
         for (const statement of sqs) {
           expect(asArray(statement['Resource'])).toHaveLength(1);
           expect(JSON.stringify(statement['Resource'])).not.toContain('dlq');
@@ -340,10 +432,10 @@ describe('infrastructure (dev defaults)', () => {
       });
     });
 
-    it('gates readiness on /readyz', () => {
+    it('uses process liveness for target health', () => {
       dev.services.hasResourceProperties('AWS::ElasticLoadBalancingV2::TargetGroup', {
         Port: 4000,
-        HealthCheckPath: '/readyz',
+        HealthCheckPath: '/healthz',
         TargetType: 'ip',
       });
     });
@@ -375,6 +467,119 @@ describe('infrastructure (dev defaults)', () => {
         Namespace: 'AWS/RDS',
         MetricName: 'CPUUtilization',
         Threshold: 80,
+      });
+    });
+
+    it('monitors readiness independently of health and queue recovery windows', () => {
+      dev.services.hasResourceProperties('AWS::Logs::MetricFilter', {
+        FilterPattern: '{ $.msg = "database readiness failed" }',
+      });
+      for (const suffix of [
+        'database-readiness',
+        'queue-age-source',
+        'queue-age-dlq',
+        'oldest-unsent-outbox',
+        'quarantined-outbox',
+        'queue-io-failure',
+      ]) {
+        dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+          AlarmName: `aptura-dev-${suffix}`,
+          AlarmActions: Match.anyValue(),
+        });
+      }
+      dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        AlarmName: 'aptura-dev-outbox-monitor-missing',
+        TreatMissingData: 'breaching',
+        DatapointsToAlarm: 3,
+        Threshold: 1,
+      });
+      dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        AlarmName: 'aptura-dev-quarantined-outbox',
+        MetricName: 'QuarantinedOutbox',
+        Statistic: 'Maximum',
+        Threshold: 0,
+      });
+      dev.services.hasResourceProperties('AWS::ECS::TaskDefinition', {
+        ContainerDefinitions: Match.arrayWith([
+          Match.objectLike({
+            Name: 'worker',
+            HealthCheck: Match.objectLike({
+              Command: ['CMD-SHELL', Match.stringLikeRegexp('/tmp/aptura-worker-heartbeat')],
+              Retries: 2,
+            }),
+          }),
+        ]),
+      });
+      dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        AlarmName: 'aptura-dev-expired-sent-outbox',
+        Threshold: 0,
+        TreatMissingData: 'missing',
+      });
+      for (const queueName of ['aptura-dev-jobs', 'aptura-dev-jobs-dlq']) {
+        dev.data.hasResourceProperties('AWS::SQS::Queue', {
+          QueueName: queueName,
+          MessageRetentionPeriod: 1_209_600,
+        });
+      }
+      dev.services.hasResourceProperties('AWS::ECS::TaskDefinition', {
+        ContainerDefinitions: Match.arrayWith([
+          Match.objectLike({
+            Name: 'api',
+            HealthCheck: Match.objectLike({
+              Command: ['CMD-SHELL', Match.stringLikeRegexp('/healthz')],
+              StartPeriod: 90,
+            }),
+          }),
+          Match.objectLike({
+            Name: 'readiness',
+            Essential: false,
+            DependsOn: [{ ContainerName: 'api', Condition: 'HEALTHY' }],
+            Command: ['node', '-e', Match.stringLikeRegexp('/readyz')],
+          }),
+        ]),
+      });
+    });
+
+    it('sets an explicit unusable hosted default for both onboarding providers', () => {
+      for (const name of ['api', 'worker']) {
+        dev.services.hasResourceProperties('AWS::ECS::TaskDefinition', {
+          ContainerDefinitions: Match.arrayWith([
+            Match.objectLike({
+              Name: name,
+              Environment: Match.arrayWith([
+                { Name: 'NODE_ENV', Value: 'production' },
+                { Name: 'IDENTITY_PROVIDER', Value: 'unconfigured' },
+                { Name: 'ESIGN_PROVIDER', Value: 'unconfigured' },
+              ]),
+            }),
+          ]),
+        });
+      }
+      const chosen = configFor({ identityProvider: 'real-id', esignProvider: 'real-sign' });
+      expect([chosen.identityProvider, chosen.esignProvider]).toEqual(['real-id', 'real-sign']);
+    });
+
+    it('suppresses sampled requests, query data and upload access logging', () => {
+      for (const item of Object.values(dev.web.findResources('AWS::WAFv2::WebACL'))) {
+        const properties = asJson(item['Properties']);
+        expect(asJson(properties['VisibilityConfig'])['SampledRequestsEnabled']).toBe(false);
+        for (const rule of properties['Rules'] as Json[]) {
+          expect(asJson(rule['VisibilityConfig'])['SampledRequestsEnabled']).toBe(false);
+        }
+      }
+      dev.data.hasResourceProperties('AWS::RDS::DBParameterGroup', {
+        Parameters: Match.objectLike({
+          log_error_verbosity: 'terse',
+          log_min_error_statement: 'panic',
+          log_min_messages: 'log',
+          log_parameter_max_length: '0',
+          log_parameter_max_length_on_error: '0',
+          log_statement: 'none',
+        }),
+      });
+      dev.data.hasResourceProperties('AWS::S3::Bucket', {
+        VersioningConfiguration: { Status: 'Enabled' },
+        LoggingConfiguration: Match.absent(),
       });
     });
 

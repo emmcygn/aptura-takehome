@@ -50,8 +50,19 @@ export class DataStack extends Stack {
     // ---- Postgres 16 (pgvector is enabled by `CREATE EXTENSION vector` in a migration)
     const parameterGroup = new rds.ParameterGroup(this, 'DbParameters', {
       engine: rds.DatabaseInstanceEngine.postgres({ version: rds.PostgresEngineVersion.VER_16 }),
-      description: 'Aptura Postgres 16: TLS required',
-      parameters: { 'rds.force_ssl': '1' },
+      description: 'Aptura Postgres 16: TLS and operational logging',
+      parameters: {
+        'rds.force_ssl': '1',
+        log_statement: 'none',
+        log_min_error_statement: 'panic',
+        log_min_messages: 'log',
+        log_error_verbosity: 'terse',
+        log_parameter_max_length: '0',
+        log_parameter_max_length_on_error: '0',
+        log_min_duration_statement: '-1',
+        log_min_duration_sample: '-1',
+        log_transaction_sample_rate: '0',
+      },
     });
 
     this.database = new rds.DatabaseInstance(this, 'Database', {
@@ -83,8 +94,8 @@ export class DataStack extends Stack {
       removalPolicy: prod ? RemovalPolicy.RETAIN : RemovalPolicy.SNAPSHOT,
       autoMinorVersionUpgrade: true,
       monitoringInterval: Duration.seconds(60),
-      enablePerformanceInsights: true,
-      cloudwatchLogsExports: ['postgresql', 'upgrade'],
+      enablePerformanceInsights: false,
+      cloudwatchLogsExports: ['postgresql'],
       cloudwatchLogsRetention: prod
         ? logs.RetentionDays.THREE_MONTHS
         : logs.RetentionDays.ONE_MONTH,
@@ -138,22 +149,12 @@ export class DataStack extends Stack {
     });
 
     // ---- S3
-    const accessLogs = new s3.Bucket(this, 'AccessLogsBucket', {
-      encryption: s3.BucketEncryption.S3_MANAGED,
-      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
-      enforceSSL: true,
-      objectOwnership: s3.ObjectOwnership.BUCKET_OWNER_PREFERRED,
-      lifecycleRules: [{ id: 'expire-logs', expiration: Duration.days(365) }],
-      removalPolicy: retain,
-    });
-
+    // S3 access log request URIs may include presigned query parameters.
     this.uploadsBucket = new s3.Bucket(this, 'UploadsBucket', {
       encryption: s3.BucketEncryption.S3_MANAGED,
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       enforceSSL: true,
       versioned: true,
-      serverAccessLogsBucket: accessLogs,
-      serverAccessLogsPrefix: 'uploads/',
       cors: [
         {
           // Browsers PUT straight to S3 using presigned URLs.
@@ -194,7 +195,7 @@ export class DataStack extends Stack {
       enforceSSL: true,
       visibilityTimeout: Duration.minutes(5),
       receiveMessageWaitTime: Duration.seconds(20),
-      retentionPeriod: Duration.days(4),
+      retentionPeriod: Duration.days(14),
       deadLetterQueue: { queue: this.deadLetterQueue, maxReceiveCount: MAX_RECEIVE_COUNT },
     });
 

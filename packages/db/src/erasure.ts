@@ -1,4 +1,7 @@
 import { and, eq, inArray, isNotNull, isNull, notExists, or, sql } from 'drizzle-orm';
+import { ERASED_EMAIL_DOMAIN } from './account-email.js';
+import { appendEventRow } from './append-event.js';
+import { eraseFakeProviderStates } from './erasure-fake-providers.js';
 import type { Tx } from './client.js';
 import { lockUserRows } from './expert-lock.js';
 import { newId } from './ids.js';
@@ -6,7 +9,6 @@ import {
   applications,
   assessmentAttempts,
   contracts,
-  events,
   expertProfiles,
   files,
   identityVerifications,
@@ -34,6 +36,8 @@ export type EraseExpertOptions = {
 export interface EraseExpertResult {
   /** Pending tombstone keys. After commit and upload expiry, delete and acknowledge each purge once. */
   storageKeys: string[];
+  /** Unfiled fake PDFs with durable cleanup records. These are not file tombstones. */
+  fakePdfKeys: string[];
   /** Checks the identity vendor must be asked to delete on its side. */
   identityChecks: { provider: string; providerReference: string }[];
 }
@@ -62,6 +66,16 @@ export async function eraseExpertPersonalData(
   requestedExpertId: string,
   options: EraseExpertOptions,
 ): Promise<EraseExpertResult> {
+  return eraseCoreExpertPersonalData(tx, requestedExpertId, options, eraseFakeProviderStates);
+}
+
+/** Historical upgrade fixtures use the core path before platform tables exist. */
+export async function eraseCoreExpertPersonalData(
+  tx: Tx,
+  requestedExpertId: string,
+  options: EraseExpertOptions,
+  eraseProviderStates?: typeof eraseFakeProviderStates,
+): Promise<EraseExpertResult> {
   const approvedIds =
     options.keepSignedContracts === false ? options.approvedSignedContractIds : [];
   if (!Array.isArray(approvedIds)) throw new Error('Invalid approved signed contract IDs');
@@ -77,7 +91,8 @@ export async function eraseExpertPersonalData(
   const expert = usersById.get(requestedExpertId.toLowerCase());
   if (expert?.role !== 'expert') throw new Error('No expert with the requested ID');
   for (const actorId of actorIds) {
-    if (!usersById.has(actorId.toLowerCase())) throw new Error('The erasure actor does not exist');
+    if (usersById.get(actorId.toLowerCase())?.role !== 'ops')
+      throw new Error('Invalid erasure actor');
   }
   const expertId = expert.id;
   const [settings] = await tx.execute<{ isolation: string }>(
@@ -92,7 +107,7 @@ export async function eraseExpertPersonalData(
     .set({
       // No "+": normalize_email drops a +tag, which would give every erased
       // user the same email_normalized and flag them as duplicates of each other.
-      email: `erased-${expertId}@erased.invalid`,
+      email: `erased-${expertId}${ERASED_EMAIL_DOMAIN}`,
       fullName: 'Erased user',
       passwordHash: '!erased',
       status: 'deactivated',
@@ -233,7 +248,13 @@ export async function eraseExpertPersonalData(
 
   await tx.delete(sessions).where(eq(sessions.userId, expertId));
 
-  await tx.insert(events).values({
+  const fakePdfKeys = eraseProviderStates ? await eraseProviderStates(tx, expertId) : [];
+
+  const [held] = await tx.execute<{ kept: boolean }>(sql`SELECT EXISTS (
+    SELECT 1 FROM ${contracts}
+    WHERE ${and(eq(contracts.expertId, expertId), isNotNull(contracts.signedFileId), remainsHeld)}
+  ) AS kept`);
+  await appendEventRow(tx, {
     id: newId(),
     actorUserId: options.actorUserId,
     actorRole: options.actorUserId === null ? 'system' : 'ops',
@@ -241,10 +262,7 @@ export async function eraseExpertPersonalData(
     subjectType: 'user',
     subjectId: expertId,
     expertId,
-    payload: sql`jsonb_build_object('keptSignedContracts', EXISTS (
-      SELECT 1 FROM ${contracts}
-      WHERE ${and(eq(contracts.expertId, expertId), isNotNull(contracts.signedFileId), remainsHeld)}
-    ))`,
+    payload: { keptSignedContracts: held?.kept === true },
   });
 
   await tx.delete(notifications).where(eq(notifications.recipientUserId, expertId));
@@ -253,6 +271,7 @@ export async function eraseExpertPersonalData(
     storageKeys: erasedFiles
       .filter((file) => file.purgedAt === null)
       .map((file) => file.storageKey),
+    fakePdfKeys,
     identityChecks,
   };
 }

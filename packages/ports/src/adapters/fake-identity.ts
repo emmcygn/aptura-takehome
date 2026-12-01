@@ -1,6 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { IdentityPort } from '../identity.js';
-import { MemoryFakeStateStore, isRecord, type FakeStateStore } from './fake-state.js';
+import {
+  FakeStateUnavailable,
+  MemoryFakeStateStore,
+  isRecord,
+  safeReturnUrl,
+  type FakeStateStore,
+} from './fake-state.js';
 
 export type IdentityResult = { status: 'pending' | 'approved' | 'rejected'; reason?: string };
 
@@ -29,15 +35,17 @@ export class FakeIdentity implements IdentityPort {
     expertId: string;
     returnUrl: string;
   }): Promise<{ providerRef: string; url: string }> {
+    const returnUrl = safeReturnUrl(a.returnUrl, this.expertAppUrl);
     const providerRef = `fake-idv-${randomUUID()}`;
     await this.store.set(providerRef, {
+      kind: 'identity',
       expertId: a.expertId,
-      returnUrl: a.returnUrl,
+      returnUrl,
       result: { status: 'pending' },
     });
     return {
       providerRef,
-      url: `${this.expertAppUrl}/fake/identity/${providerRef}?return=${encodeURIComponent(a.returnUrl)}`,
+      url: `${this.expertAppUrl}/fake/identity/${providerRef}?return=${encodeURIComponent(returnUrl)}`,
     };
   }
 
@@ -55,14 +63,30 @@ export class FakeIdentity implements IdentityPort {
         ? { status: 'rejected', reason: outcome.reason }
         : { status: outcome.status };
     const updated = { ...session, result };
-    await this.store.set(providerRef, updated);
-    return updated;
+    const recorded = await this.store.replace(providerRef, session, updated);
+    if (recorded) return updated;
+    const current = await this.require(providerRef);
+    if (current.result.status === 'pending')
+      throw new FakeStateUnavailable('identity check is closed');
+    return current;
+  }
+
+  /** What the fake identity page shows; undefined for an unknown ref. */
+  async getSession(providerRef: string): Promise<IdentitySession | undefined> {
+    const session = await this.store.get(providerRef);
+    if (session === undefined) return undefined;
+    if (!isIdentitySession(session)) return undefined;
+    try {
+      safeReturnUrl(session.returnUrl, this.expertAppUrl);
+      return session;
+    } catch {
+      return undefined;
+    }
   }
 
   private async require(providerRef: string): Promise<IdentitySession> {
-    const session = await this.store.get(providerRef);
-    if (session === undefined) throw new Error(`unknown identity session: ${providerRef}`);
-    if (!isIdentitySession(session)) throw new Error(`corrupt identity session: ${providerRef}`);
+    const session = await this.getSession(providerRef);
+    if (session === undefined) throw new FakeStateUnavailable('unknown identity session');
     return session;
   }
 }
@@ -70,9 +94,13 @@ export class FakeIdentity implements IdentityPort {
 function isIdentitySession(value: unknown): value is IdentitySession {
   return (
     isRecord(value) &&
+    (value.kind === undefined || value.kind === 'identity') &&
     typeof value.expertId === 'string' &&
     typeof value.returnUrl === 'string' &&
     isRecord(value.result) &&
-    typeof value.result.status === 'string'
+    (value.result.status === 'pending' ||
+      value.result.status === 'approved' ||
+      value.result.status === 'rejected') &&
+    (value.result.reason === undefined || typeof value.result.reason === 'string')
   );
 }

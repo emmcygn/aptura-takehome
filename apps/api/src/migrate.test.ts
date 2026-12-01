@@ -1,0 +1,90 @@
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { expect, it } from 'vitest';
+
+const canary = 'private-migration-canary';
+const env = {
+  NODE_ENV: 'test',
+  DATABASE_URL: 'postgres://unit:test@localhost/unit',
+  S3_REGION: 'us-east-1',
+  S3_BUCKET: 'unit-test',
+  SQS_QUEUE_URL: 'https://queue.example.test',
+  SMTP_URL: 'smtp://mail.example.test',
+  EMAIL_FROM: 'test@example.test',
+  API_URL: 'https://api.example.test',
+  EXPERT_APP_URL: 'https://expert.example.test',
+  OPS_APP_URL: 'https://ops.example.test',
+  SESSION_SECRET: 'unit-test-only-value-000000000000000',
+  SEED_PASSWORD: 'unit-testing-only',
+};
+
+function migrate(variables = env, dependency?: string) {
+  const loader =
+    dependency === undefined
+      ? []
+      : [
+          '--import',
+          `data:text/javascript,${encodeURIComponent(
+            `import { registerHooks } from 'node:module';
+      registerHooks({
+        resolve(specifier, context, nextResolve) {
+          if (specifier === '@aptura/db' && context.parentURL?.endsWith('/src/migrate.ts')) {
+            return { url: ${JSON.stringify(`data:text/javascript,${encodeURIComponent(dependency)}`)}, shortCircuit: true };
+          }
+          return nextResolve(specifier, context);
+        }
+      });`,
+          )}`,
+        ];
+  return spawnSync(process.execPath, ['--import', 'tsx', ...loader, 'src/migrate.ts'], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    env: variables,
+    encoding: 'utf8',
+    timeout: 5_000,
+  });
+}
+
+it('reports invalid driver setup without printing the rejected setting', () => {
+  const result = migrate({ ...env, DATABASE_URL: `${env.DATABASE_URL}?channel_binding=${canary}` });
+  expect(result.status).toBe(1);
+  expect(result.stdout).toBe('');
+  expect(result.stderr).toBe('migration failed\n');
+});
+
+it.each([false, true])(
+  'reports rejected close without printing either error, with migration failure=%s',
+  (migrationFails) => {
+    const result = migrate(
+      env,
+      `
+      export function createDb() {
+        return { $client: { end: async () => { throw new Error('${canary}-close'); } } };
+      }
+      export async function runMigrations() {
+        if (${migrationFails}) throw new Error('${canary}-connection');
+        return [];
+      }
+    `,
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toBe(
+      (migrationFails ? 'migration failed\n' : '') + 'migration shutdown failed\n',
+    );
+    expect(result.stdout).toBe('');
+  },
+);
+
+it.each(['migrate', 'seed', 'reset'] as const)(
+  'sanitizes driver setup in the local %s command',
+  (command) => {
+    const result = spawnSync(process.execPath, ['--import', 'tsx', `src/cli/${command}.ts`], {
+      cwd: fileURLToPath(new URL('../../../packages/db/', import.meta.url)),
+      env: { ...env, DATABASE_URL: `${env.DATABASE_URL}?channel_binding=${canary}` },
+      encoding: 'utf8',
+      timeout: 5_000,
+    });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toBe(`db:${command}: command failed\n`);
+  },
+);

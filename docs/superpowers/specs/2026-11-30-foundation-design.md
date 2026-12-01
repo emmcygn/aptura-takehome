@@ -72,21 +72,21 @@ boundaries inside the API give three strands separate folders to own.
 
 ## Stack (orchestrator's calls)
 
-| Concern | Choice | Local | AWS |
-|---|---|---|---|
-| Language | TypeScript, Node 22+, pnpm workspaces | — | — |
-| API | Fastify + tRPC (typed calls), plain Fastify routes for uploads and webhooks | container | ECS Fargate behind ALB |
-| Background work | `apps/worker`, consumes a queue | container | ECS Fargate service |
-| Queue | SQS API | ElasticMQ | SQS |
-| Files (CVs, video, signed PDFs) | S3 API, presigned uploads | MinIO | S3 |
-| Database | Postgres 16 + `pgvector`, Drizzle ORM and migrations | container | RDS Postgres |
-| Expert portal | React + Vite + TanStack Router/Query + Tailwind + shadcn/ui | dev server | S3 + CloudFront |
-| Back-office | same, separate app | dev server | S3 + CloudFront, restricted |
-| Auth | Sessions in Postgres, httpOnly cookie, separate expert and ops login | same | same; Cognito is a "next" item |
-| Email | SMTP | Mailpit (inbox at `localhost:8025`) | SES |
-| LLM | `LlmPort`; Claude via Anthropic SDK | deterministic fake by default | Anthropic API or Bedrock |
-| Infra code | AWS CDK in TypeScript, `cdk synth` in CI | — | — |
-| Tests | Vitest (unit, integration on real Postgres), Playwright (golden path) | — | — |
+| Concern                         | Choice                                                                      | Local                               | AWS                            |
+| ------------------------------- | --------------------------------------------------------------------------- | ----------------------------------- | ------------------------------ |
+| Language                        | TypeScript, Node 22+, pnpm workspaces                                       | —                                   | —                              |
+| API                             | Fastify + tRPC (typed calls), plain Fastify routes for uploads and webhooks | container                           | ECS Fargate behind ALB         |
+| Background work                 | `apps/worker`, consumes a queue                                             | container                           | ECS Fargate service            |
+| Queue                           | SQS API                                                                     | ElasticMQ                           | SQS                            |
+| Files (CVs, video, signed PDFs) | S3 API, presigned uploads                                                   | MinIO                               | S3                             |
+| Database                        | Postgres 16 + `pgvector`, Drizzle ORM and migrations                        | container                           | RDS Postgres                   |
+| Expert portal                   | React + Vite + TanStack Router/Query + Tailwind + shadcn/ui                 | dev server                          | S3 + CloudFront                |
+| Back-office                     | same, separate app                                                          | dev server                          | S3 + CloudFront, restricted    |
+| Auth                            | Sessions in Postgres, httpOnly cookie, separate expert and ops login        | same                                | same; Cognito is a "next" item |
+| Email                           | SMTP                                                                        | Mailpit (inbox at `localhost:8025`) | SES                            |
+| LLM                             | `LlmPort`; Claude via Anthropic SDK                                         | deterministic fake by default       | Anthropic API or Bedrock       |
+| Infra code                      | AWS CDK in TypeScript, `cdk synth` in CI                                    | —                                   | —                              |
+| Tests                           | Vitest (unit, integration on real Postgres), Playwright (golden path)       | —                                   | —                              |
 
 Why TypeScript: one type system across API, worker and both UIs means a schema
 change breaks the build everywhere it matters, which is what lets three strands
@@ -117,13 +117,14 @@ Each API module owns its router, service, job handlers and tests:
 
 ## The three strands
 
-| Strand | Brief priority | Modules it owns |
-|---|---|---|
-| **1. Pipeline** | Works end to end | `jobs`, `applications`, `onboarding` (offers, identity check, MSA, contract templates), `projects`, `staffing`, `experts` (record, history, notes, removal), one-click re-apply |
-| **2. Talent intelligence** | Talent intelligence | `profiles` (CV parse into structured profile, CV analysis), `matching` (rank with reasons), `search` (pool search by skills, domains, past scores, past projects) |
-| **3. Assessments and depth** | Depth | `assessments` (library, quiz, written, AI video interview, auto-grading, attempt limits, project-level tests), `notifications`, `integrity` (duplicate accounts and similar signals) |
+| Strand                       | Brief priority      | Modules it owns                                                                                                                                                                      |
+| ---------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **1. Pipeline**              | Works end to end    | `jobs`, `applications`, `onboarding` (offers, identity check, MSA, contract templates), `projects`, `staffing`, `experts` (record, history, notes, removal), one-click re-apply      |
+| **2. Talent intelligence**   | Talent intelligence | `profiles` (CV parse into structured profile, CV analysis), `matching` (rank with reasons), `search` (pool search by skills, domains, past scores, past projects)                    |
+| **3. Assessments and depth** | Depth               | `assessments` (library, quiz, written, AI video interview, auto-grading, attempt limits, project-level tests), `notifications`, `integrity` (duplicate accounts and similar signals) |
 
 Rules:
+
 - A strand edits only its own module folders and its own route folders.
 - Shared packages (`db` schema for core tables, `ports`, `domain`, `ui`,
   `config`) and both app shells belong to the foundation. A strand that needs a
@@ -176,14 +177,14 @@ derived from the current step and its age, not stored.
 
 All behind `packages/ports`, fake by default:
 
-| Port | Fake | Real provider (strand picks and justifies) |
-|---|---|---|
-| `LlmPort` | deterministic canned output | Claude |
-| `EmbeddingPort` | hashed bag-of-words vector | strand 2's choice |
-| `IdentityPort` | in-app "verify" screen with approve / fail | sandbox of an ID-check vendor |
-| `ESignPort` | in-app typed-signature page, generates a PDF | an e-signature vendor |
-| `TranscriptionPort` | canned transcript | strand 3's choice |
-| `EmailPort` | SMTP to Mailpit | SES |
+| Port                | Fake                                         | Real provider (strand picks and justifies) |
+| ------------------- | -------------------------------------------- | ------------------------------------------ |
+| `LlmPort`           | deterministic canned output                  | Claude                                     |
+| `EmbeddingPort`     | hashed bag-of-words vector                   | strand 2's choice                          |
+| `IdentityPort`      | in-app "verify" screen with approve / fail   | sandbox of an ID-check vendor              |
+| `ESignPort`         | in-app typed-signature page, generates a PDF | an e-signature vendor                      |
+| `TranscriptionPort` | canned transcript                            | strand 3's choice                          |
+| `EmailPort`         | SMTP to Mailpit                              | SES                                        |
 
 ## Foundation deliverables (before strands start)
 

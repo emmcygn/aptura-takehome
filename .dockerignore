@@ -1,0 +1,37 @@
+# Start from nothing, so that no secret or local file can get into an image
+# because somebody forgot to exclude it.
+*
+
+# What `pnpm install` and the builds need.
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!tsconfig.base.json
+!apps
+!packages
+!infra
+
+# pnpm needs every workspace package.json, but not the rest of these.
+apps/expert/*
+apps/ops/*
+packages/ui/*
+infra/*
+!apps/expert/package.json
+!apps/ops/package.json
+!packages/ui/package.json
+!infra/package.json
+
+# Never, wherever they are.
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/.aws
+**/.git
+**/.claude
+**/.superpowers
+**/node_modules
+**/dist
+**/*.test.ts
+**/*.tsbuildinfo
+**/.DS_Store

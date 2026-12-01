@@ -25,4 +25,8 @@ export {
 } from './adapters/fake-identity.js';
 export { FakeESign, type Envelope } from './adapters/fake-esign.js';
 export { FakeTranscription } from './adapters/fake-transcription.js';
-export { MemoryFakeStateStore, type FakeStateStore } from './adapters/fake-state.js';
+export {
+  FAKE_PDF_RESERVATION_MS,
+  MemoryFakeStateStore,
+  type FakeStateStore,
+} from './adapters/fake-state.js';

@@ -1,3 +1,4 @@
+export { isReservedAccountEmail } from './account-email.js';
 export * from './schema/index.js';
 export { createDb, type CreateDbOptions, type Db, type Tx } from './client.js';
 export { newId } from './ids.js';
@@ -17,3 +18,5 @@ export {
   runMigrations,
   type RunMigrationsOptions,
 } from './migrate.js';
+export { appendEventRow } from './append-event.js';
+export { lockUserRows } from './expert-lock.js';

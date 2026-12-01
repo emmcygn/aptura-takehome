@@ -114,6 +114,24 @@ describe.each(harnesses)('BlobStore contract: %s', (_name, make) => {
     await expect(blob.get(`${run}/missing.pdf`)).rejects.toThrow();
   });
 
+  it('head reports size and type without the body, and undefined for a missing key', async () => {
+    const { blob } = make();
+    await blob.put(`${run}/head.pdf`, new Uint8Array(1234), PDF);
+
+    expect(await blob.head(`${run}/head.pdf`)).toEqual({ sizeBytes: 1234, contentType: PDF });
+    expect(await blob.head(`${run}/never-uploaded.pdf`)).toBeUndefined();
+  });
+
+  it('delete removes an object, and is a no-op for a missing one', async () => {
+    const { blob } = make();
+    await blob.put(`${run}/delete-me.pdf`, new Uint8Array(3), PDF);
+
+    await blob.delete(`${run}/delete-me.pdf`);
+    await blob.delete(`${run}/delete-me.pdf`);
+
+    expect(await blob.head(`${run}/delete-me.pdf`)).toBeUndefined();
+  });
+
   it('serves a presigned download for a stored object', async () => {
     const h = make();
     const body = new TextEncoder().encode('downloadable');

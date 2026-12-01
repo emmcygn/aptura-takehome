@@ -16,9 +16,9 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "tsx --env-file-if-exists=../../.env src/cli/migrate.ts",
-    "db:seed": "tsx --env-file-if-exists=../../.env src/cli/seed.ts",
-    "db:reset": "tsx --env-file-if-exists=../../.env src/cli/reset.ts"
+    "db:migrate": "tsx src/cli/migrate.ts",
+    "db:seed": "tsx src/cli/seed.ts",
+    "db:reset": "tsx src/cli/reset.ts"
   },
   "dependencies": {
     "@aptura/config": "workspace:*",
