@@ -1139,6 +1139,48 @@ result is still unknown, the durable fence remains without a due date. The final
 residual risk is described in
 [Object deletion](#object-deletion).
 
+### Talent tables
+
+These belong to talent intelligence. The schema is in
+[talent.ts](../packages/db/src/schema/talent.ts).
+
+| Table                    | What it holds                                                                                                             |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `talent_profiles`        | One row per expert. `revision` goes up when their facts change, so an edit based on an older revision can be refused.     |
+| `cv_parses`              | One row per CV file. It keeps its ID and order when it's retried. Orders of 0 or less are older files, kept as history.   |
+| `cv_work_grants`         | One row each time we agree to read a CV. They count towards an expert's 10 reads in 24 hours.                             |
+| `profile_fields`         | The live profile, one row per field. Each value has its own source and quotes. A parse must not change a protected field. |
+| `profile_suggestions`    | Where a newer CV disagrees with a protected field. Each field can have one open suggestion.                               |
+| `project_match_rules`    | A project's saved matching rules. Without a row, ranking uses the project's own tags.                                     |
+| `credential_reviews`     | What ops decided about exact credential evidence. Rows are only added. The newest for that evidence counts.               |
+| `talent_sweep_positions` | Where each CV recovery sweep got to. It holds only a sweep name and the last ID it handled.                               |
+
+- **JSONB:** `cv_parses.result` and `coverage`, `profile_fields.value` and
+  `project_match_rules.items` have shapes that the API checks. Profile values vary by field.
+  Use `JSON_NULL` to clear one, because Drizzle saves a plain `null` as SQL NULL, which
+  the column refuses.
+- **Checks in the database:** a parse can have at most 11 attempts and 2 manual retries. It
+  has a claim only while it's being processed, CV text and results only when it's ready or
+  superseded, and a next attempt time only when it's queued. CV text can be up to 100,000
+  characters, results and field values 2,000,000 bytes, and coverage 100,000 bytes.
+- **Checks only in code:** the database doesn't limit an expert to 10 reads a day, give each
+  parse only one first grant, or check that status changes follow the right order. Code
+  that does these must hold the expert lock.
+- **Links:** anything that cites a parse also includes the expert's ID in its foreign
+  key, so it can't cite another expert's CV. The same goes for a parse and its file.
+- **Migration:** use the full maintenance window, with writers paused, until
+  `20261201164830_talent_tables` finishes. It first locks `users`, `projects`,
+  `expert_profiles` and `files` in `SHARE ROW EXCLUSIVE` mode. Row locks taken in the
+  right order don't control the order of table writes, so it can still deadlock
+  (`40P01`) or wait over two seconds for a lock (`55P03`). Either error rolls the whole
+  file back. Find and remove the competing transaction, then run it again. Don't add
+  automatic retries. Start Talent writers only after it finishes. A database that ran an
+  earlier version of this migration can't be upgraded, so recreate it.
+- **Not finished:** the code that clears Talent data during erasure and the recovery code
+  that uses `talent_sweep_positions` aren't in yet. The app refuses all erasure, so
+  nothing clears these tables. **Don't store real people's data in them until erasure is
+  finished and tested.** Ops pages already show no Talent facts for an erased expert.
+
 ## Database functions and triggers
 
 | Object                                                        | On                                                                                        | What it does                                                                                                                                                                                                                                                                                                                                                              | Why in the database                                                                         |
@@ -1159,7 +1201,7 @@ residual risk is described in
 | `preserve_file_tombstone()`                                   | `files`                                                                                   | `ENABLE ALWAYS` row and truncate triggers protect retired rows, prevent pre-retired inserts and allow one purge acknowledgement.                                                                                                                                                                                                                                          | A late deletion job can never target a replacement object via a reused database key.        |
 | `freeze_application_step_identity()`                          | `application_steps`                                                                       | `BEFORE UPDATE` when the application, job or job step changes: `23001`, `application_steps_identity_frozen`.                                                                                                                                                                                                                                                              | A result belongs to the requirement it was earned for.                                      |
 | `guard_user_erasure()`                                        | `users`                                                                                   | When `anonymized_at` is first set: READ COMMITTED only (`25000`, `users_erasure_read_committed`) and takes the row `FOR UPDATE`. Afterwards `anonymized_at` cannot change, and `email`, `full_name` and `password_hash` can only become the erased placeholders (`23001`, `expert_personal_data_erased`).                                                                 | Every guard below relies on this row.                                                       |
-| `refuse_personal_data_after_erasure()`                        | 12 tables, listed under [No personal data after erasure](#no-personal-data-after-erasure) | Refuses a write that would give an erased person new personal data: `23001`, `expert_personal_data_erased`.                                                                                                                                                                                                                                                               | A late worker must not undo an erasure.                                                     |
+| `refuse_personal_data_after_erasure()`                        | Tables are listed under [No personal data after erasure](#no-personal-data-after-erasure) | Refuses a write that would give an erased person new personal data: `23001`, `expert_personal_data_erased`.                                                                                                                                                                                                                                                               | A late worker must not undo an erasure.                                                     |
 | `freeze_used_job_step()`                                      | `job_steps`                                                                               | `BEFORE UPDATE` when `kind` or `assessment_id` changes: raises `23001` if any `application_steps` row uses the step.                                                                                                                                                                                                                                                      | Passed steps must keep meaning what they meant.                                             |
 | `touch_status_changed_at()`                                   | `applications`, `application_steps`                                                       | `BEFORE UPDATE` when `status` changes and the writer left `status_changed_at` alone: sets it to `clock_timestamp()`. `now()` is the start of the transaction, so an older transaction that commits last would move the clock back.                                                                                                                                        | Every queue sorts by it; one forgetful writer would misorder all of them.                   |
 
@@ -1251,6 +1293,11 @@ It can deadlock with erasure or any user-first writer updating the same attempt.
 A transaction assigning an attempt as a step's source locks the existing step first
 under this order. When creating a new step and its attempt, insert the step, insert
 the attempt, and then set the step's source.
+
+**Talent rows** come after all the core parents they need, and before events and
+notifications. Lock `project_match_rules` straight after its project. In a profile write,
+lock `talent_profiles`, then `cv_parses`, then fields, suggestions and reviews. Lock
+rows in the same table by ascending ID.
 
 3. Insert new parents before their children, for example a new event before its
    notification. When a new parent needs another existing row, prelock that existing
@@ -1482,6 +1529,13 @@ own lock call or trigger; and S3. Erasure keeps existing `contracts.esign_refere
 an audit link. The personal-data guards are ordinary triggers. The file tombstone,
 held-PDF and signed-contract evidence protections use `ENABLE ALWAYS`.
 
+Six Talent tables use the same guard: `talent_profiles`, `cv_parses`, `cv_work_grants`,
+`profile_fields`, `profile_suggestions` and `credential_reviews`. After erasure, it
+refuses every insert and update, except saving a parse as `erased`. A check stops an
+erased parse from holding CV text or results. Keep the foreign key names on these
+tables, because each guard uses its table's key name. The guards stop new data but
+don't delete old data, which is the erasure hook's job (see [Talent tables](#talent-tables)).
+
 ### Object deletion
 
 Use the same eligibility check for immediate jobs, retries and post-expiry sweeps. After
@@ -1614,6 +1668,13 @@ receipts can outlive it.
 | **Medium** (contact, professional, opinions about a person)    | `users.email`, `users.email_normalized`, `users.full_name`, `expert_profiles.legal_name`, `phone`, `phone_normalized`, `country_code`, `timezone`, `linkedin_url`, `headline`, `summary`, `parsed_cv`, `hourly_rate_minor`, `embedding` (derived from the CV), `files.original_filename`, `files.sha256` (fingerprint of a personal document), `sessions.ip`, `sessions.user_agent`, `notes.body`, `assessment_attempts.responses`, `assessment_attempts.grading`, `applications.decline_reason`, `offers.message`, `project_assignments.removal_note`, `integrity_signals.evidence`, `integrity_signals.resolution_note`, `notifications.title/body/data`, `fake_provider_states.value` |
 | **Pseudonymous** (an id that points at a person until erasure) | every `expert_id`, `*_user_id`, `*_by` column, `files.storage_key` (contains the expert id), `events.subject_id`, ids inside `events.payload` and `outbox_messages.payload`, `rate_limits.key_hash` (keyed hash of an email and network; gone after the window)                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | **Non-personal by payload contract**                           | any other content of `events.payload` and `outbox_messages.payload` (both capped at 8 kB). `recordEvent` and `enqueueInTx` only accept registered payloads made of ids, enums, numbers, booleans and dates.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+
+Talent data is **Medium** too: `cv_parses.text`, `result` and `coverage`,
+`profile_fields.value`, all of `profile_suggestions`, and `credential_reviews.tag`,
+`fact_hash` and `decision`. `cv_parses.text` can hold anything in a CV, including
+contact details, so never put it in logs or events. `cv_work_grants` holds only
+IDs, a kind and times, but erasure must delete it too. Core erasure doesn't clear Talent
+tables. The Talent erasure hook has to, and it isn't in yet.
 
 `eraseExpertPersonalData` clears the columns in the first two rows, except
 `contracts.esign_reference` and `identity_verifications.provider` and `provider_reference`,

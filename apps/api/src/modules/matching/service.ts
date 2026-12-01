@@ -1,38 +1,72 @@
-import { expertProfiles, projects, users } from '@aptura/db';
 import type { MatchingService } from '@aptura/ports';
-import { and, asc, eq } from 'drizzle-orm';
-import { AppError } from '../../core/errors/app-error.js';
+import type { Context } from '../../context.js';
 import type { SeamDeps } from '../../seams.js';
+import { MATCH_VERSION } from '../../talent/match/score.js';
+import type { MatchGroupName, MatchPage } from '../../talent/match/views.js';
+import { assertFresh, decodeCursor, encodeCursor, resultsChanged } from './cursor.js';
+import { inSnapshot, loadRows, loadScope, rankGroup } from './ranking.js';
 
-const DEFAULT_LIMIT = 20;
+export { readRules, saveRules } from './rules.js';
 
-/** STUB(strand-2): lists the experts in the pool, oldest account first, all with one score. */
+const DEFAULT_LIMIT = 50;
+const MAX_LIMIT = 50;
+
+export interface ListMatchesInput {
+  projectId: string;
+  group: MatchGroupName;
+  includePipeline: boolean;
+  limit: number;
+  cursor?: string | undefined;
+}
+
+/**
+ * One page of a group. Every page works everything out again from a new
+ * snapshot. It continues only if nothing that was used or shown has changed
+ * since page 1, so nobody is skipped, repeated or shown with mixed facts.
+ */
+export function listMatches(
+  { db, env }: Pick<Context, 'db' | 'env'>,
+  { cursor: value, ...input }: ListMatchesInput,
+): Promise<MatchPage> {
+  const cursor = value === undefined ? null : decodeCursor(env, value, input);
+  return inSnapshot(db, async (tx, now) => {
+    if (cursor !== null) assertFresh(cursor, now);
+    // Results are read as of now, not the time in the cursor. A result that has
+    // expired or been decided since page 1 therefore changes the digest.
+    const scope = await loadScope(tx, { ...input, asOf: now });
+    const ranking = await rankGroup(tx, scope, input.group);
+    if (cursor !== null && cursor.digest !== ranking.digest) throw resultsChanged();
+
+    const offset = cursor?.offset ?? 0;
+    const end = offset + input.limit;
+    const asOf = cursor?.asOf ?? now;
+    return {
+      project: { id: input.projectId, name: scope.name },
+      asOf,
+      matchVersion: MATCH_VERSION,
+      counts: ranking.counts,
+      rows: await loadRows(tx, scope, ranking.order.slice(offset, end), offset),
+      nextCursor:
+        end < ranking.order.length
+          ? encodeCursor(env, { ...input, offset: end, asOf, digest: ranking.digest })
+          : null,
+    };
+  });
+}
+
+/** For other strands: ranked people who have finished onboarding. It never decides who is staffed. */
 export function createMatchingService({ db }: SeamDeps): MatchingService {
   return {
-    async rank({ projectId, limit = DEFAULT_LIMIT }) {
-      const [project] = await db
-        .select({ id: projects.id })
-        .from(projects)
-        .where(eq(projects.id, projectId));
-      if (project === undefined) {
-        throw new AppError({
-          code: 'NOT_FOUND',
-          reason: 'project_not_found',
-          message: 'This project does not exist.',
-        });
+    rank({ projectId, limit = DEFAULT_LIMIT }) {
+      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
+        return Promise.reject(new RangeError('Invalid ranking limit'));
       }
-      const experts = await db
-        .select({ expertId: expertProfiles.userId })
-        .from(expertProfiles)
-        .innerJoin(users, eq(users.id, expertProfiles.userId))
-        .where(and(eq(users.status, 'active'), eq(expertProfiles.poolStatus, 'active')))
-        .orderBy(asc(users.createdAt), asc(users.id))
-        .limit(limit);
-      return experts.map(({ expertId }) => ({
-        expertId,
-        score: 50,
-        reasons: [{ label: 'stub', detail: 'Ordered by sign-up date.', weight: 1 }],
-      }));
+      return inSnapshot(db, async (tx, asOf) => {
+        const scope = await loadScope(tx, { projectId, includePipeline: false, asOf });
+        const { order } = await rankGroup(tx, scope, 'ranked');
+        const rows = await loadRows(tx, scope, order.slice(0, limit), 0);
+        return rows.map(({ expertId, score, reasons }) => ({ expertId, score, reasons }));
+      });
     },
   };
 }

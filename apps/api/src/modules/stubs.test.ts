@@ -27,7 +27,6 @@ import {
   notifications,
   outboxMessages,
   processedJobs,
-  projects,
   users,
   type ApplicationStepState,
   type Db,
@@ -988,41 +987,6 @@ describe('saved practice quiz', () => {
         .from(expertStepResults)
         .where(eq(expertStepResults.expertId, step.expertId)),
     ).toEqual([]);
-  });
-});
-
-describe('matching stub', () => {
-  it('ranks active experts by sign-up date, for ops only', async () => {
-    const projectId = newId();
-    await db.insert(projects).values({ id: projectId, name: 'Atlas', createdBy: ops.id });
-    const [first, second, blocked] = [
-      await insertUser(db, 'expert'),
-      await insertUser(db, 'expert'),
-      await insertUser(db, 'expert'),
-    ];
-    await db
-      .update(expertProfiles)
-      .set({ poolStatus: 'blocked' })
-      .where(eq(expertProfiles.userId, blocked.id));
-    const account = await insertAccount(db, 'ops');
-    const browser = new TestBrowser(target);
-    await browser.signIn('ops', account.email);
-
-    const rank = (input: Record<string, unknown>) =>
-      browser.query<{ expertId: string; score: number; reasons: { label: string }[] }[]>(
-        'ops',
-        'matching.rank',
-        input,
-      );
-    const ranked = (await rank({ projectId, limit: 100 })).data ?? [];
-
-    const ids = ranked.map((row) => row.expertId);
-    expect(ids.indexOf(first.id)).toBeGreaterThanOrEqual(0);
-    expect(ids.indexOf(first.id)).toBeLessThan(ids.indexOf(second.id));
-    expect(ids).not.toContain(blocked.id);
-    expect(ranked[0]?.reasons[0]?.label).toBe('stub');
-    expect((await rank({ projectId, limit: 1 })).data).toHaveLength(1);
-    expect((await rank({ projectId: newId() })).error?.data.reason).toBe('project_not_found');
   });
 });
 

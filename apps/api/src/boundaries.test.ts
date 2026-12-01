@@ -450,6 +450,7 @@ it('keeps direct personal-data writes in the reviewed writer functions', () => {
     'modules/experts/cv-service.ts:attachCv:expertProfiles',
     'modules/experts/cv-service.ts:materializeDemoCv:files',
     'modules/notifications/write-notifications.ts:writeNotifications:notifications',
+    'modules/profiles/save-terms.ts:saveTerms:expertProfiles',
     'modules/profiles/write-parsed-profile.ts:writeParsedProfile:expertProfiles',
   ]);
   // This also type-checks the source, so it needs the same limit.

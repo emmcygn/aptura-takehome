@@ -196,7 +196,7 @@ const EXPERTS: readonly ExpertSeed[] = [
     countryCode: 'PT',
     timezone: 'Europe/Lisbon',
     headline: 'Clinical research associate',
-    skills: ['clinical trials', 'gcp', 'site monitoring'],
+    skills: ['clinical trials', 'good clinical practice', 'site monitoring'],
     domains: ['healthcare', 'oncology'],
     yearsExperience: 8,
     hourlyRateMinor: 9000,
