@@ -1,0 +1,363 @@
+import { act, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { useState } from 'react';
+import { describe, expect, it, vi } from 'vitest';
+import { Button } from './button.js';
+import { ConfirmDialog, type ConfirmDialogProps } from './confirm-dialog.js';
+import { Dialog } from './dialog.js';
+import { DropdownMenu } from './dropdown-menu.js';
+import { Tabs } from './tabs.js';
+import { expectAccessible } from './test/axe.js';
+import { deferred } from './test/deferred.js';
+import { useToast } from './toast.js';
+import { Tooltip } from './tooltip.js';
+import { UiProvider } from './ui-provider.js';
+
+describe('Dialog', () => {
+  function Example() {
+    const [open, setOpen] = useState(false);
+    return (
+      <UiProvider density="compact">
+        <Button onClick={() => setOpen(true)}>Edit role</Button>
+        <Dialog
+          open={open}
+          onOpenChange={setOpen}
+          title="Edit role"
+          description="Changes are visible to experts."
+          footer={<Button>Save</Button>}
+        >
+          <input aria-label="Title" />
+        </Dialog>
+      </UiProvider>
+    );
+  }
+
+  it('moves focus in, keeps it inside, and returns it on Escape', async () => {
+    render(<Example />);
+    const opener = screen.getByRole('button', { name: 'Edit role' });
+    await userEvent.click(opener);
+
+    const dialog = screen.getByRole('dialog', { name: 'Edit role' });
+    expect(dialog).toHaveAccessibleDescription('Changes are visible to experts.');
+    expect(screen.getByRole('textbox', { name: 'Title' })).toHaveFocus();
+    for (let i = 0; i < 6; i += 1) {
+      expect(dialog).toContainElement(document.activeElement as HTMLElement);
+      await userEvent.tab();
+    }
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await waitFor(() => expect(opener).toHaveFocus());
+  });
+
+  it('keeps the app density, even though it renders outside the app element', async () => {
+    render(<Example />);
+    await userEvent.click(screen.getByRole('button', { name: 'Edit role' }));
+    expect(screen.getByRole('dialog')).toHaveAttribute('data-density', 'compact');
+    await expectAccessible(screen.getByRole('dialog'));
+  });
+
+  it('closes with the close button', async () => {
+    render(<Example />);
+    await userEvent.click(screen.getByRole('button', { name: 'Edit role' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+});
+
+describe('ConfirmDialog', () => {
+  function Example(props: Partial<ConfirmDialogProps>) {
+    const [open, setOpen] = useState(false);
+    return (
+      <UiProvider>
+        <Button onClick={() => setOpen(true)}>Open</Button>
+        <ConfirmDialog
+          open={open}
+          onOpenChange={setOpen}
+          title="Decline this applicant?"
+          description="They will be told by email."
+          confirmLabel="Decline"
+          tone="danger"
+          onConfirm={() => {}}
+          {...props}
+        />
+      </UiProvider>
+    );
+  }
+  const reason = { label: 'Reason', hint: 'Only ops can see this', required: true };
+
+  it('starts on Cancel, so a stray Enter does nothing risky', async () => {
+    const onConfirm = vi.fn();
+    render(<Example onConfirm={onConfirm} />);
+    await userEvent.click(screen.getByRole('button', { name: 'Open' }));
+    const dialog = screen.getByRole('alertdialog', { name: 'Decline this applicant?' });
+    expect(dialog).toHaveAccessibleDescription('They will be told by email.');
+    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    await userEvent.keyboard('{Enter}');
+    expect(onConfirm).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Open' })).toHaveFocus());
+  });
+
+  it('asks for a required reason, and will not continue with only spaces', async () => {
+    const onConfirm = vi.fn();
+    render(<Example reason={reason} onConfirm={onConfirm} />);
+    await userEvent.click(screen.getByRole('button', { name: 'Open' }));
+    const box = screen.getByRole('textbox', { name: 'Reason' });
+    expect(box).toHaveFocus();
+    expect(box).toBeRequired();
+    await expectAccessible(screen.getByRole('alertdialog'));
+
+    await userEvent.type(box, '   ');
+    await userEvent.click(screen.getByRole('button', { name: 'Decline' }));
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(box).toHaveFocus();
+    expect(box).toHaveAccessibleDescription('Only ops can see this Enter a reason to continue.');
+
+    await userEvent.type(box, 'No GMC licence ');
+    expect(box).not.toHaveAttribute('aria-invalid');
+    await userEvent.click(screen.getByRole('button', { name: 'Decline' }));
+    expect(onConfirm).toHaveBeenCalledExactlyOnceWith('No GMC licence');
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+  });
+
+  it('while working, runs once and cannot be closed, then closes when done', async () => {
+    const work = deferred();
+    const onConfirm = vi.fn(() => work.promise);
+    render(<Example onConfirm={onConfirm} />);
+    await userEvent.click(screen.getByRole('button', { name: 'Open' }));
+    const confirm = screen.getByRole('button', { name: 'Decline' });
+    act(() => {
+      confirm.click();
+      confirm.click();
+    });
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveAttribute('aria-busy', 'true');
+    await userEvent.keyboard('{Escape}');
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+
+    await act(async () => work.resolve());
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+  });
+
+  it('stays open with the reason and an error when the action fails', async () => {
+    const onConfirm = vi.fn(() => Promise.reject(new Error('boom: internal detail')));
+    render(<Example reason={reason} onConfirm={onConfirm} />);
+    await userEvent.click(screen.getByRole('button', { name: 'Open' }));
+    await userEvent.type(screen.getByRole('textbox'), 'Duplicate');
+    await userEvent.click(screen.getByRole('button', { name: 'Decline' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Something went wrong. Please try again.');
+    expect(alert).not.toHaveTextContent('boom');
+    expect(screen.getByRole('textbox')).toHaveValue('Duplicate');
+    await userEvent.click(screen.getByRole('button', { name: 'Decline' }));
+    expect(onConfirm).toHaveBeenCalledTimes(2);
+  });
+
+  it('lets the app choose the error text', async () => {
+    render(
+      <Example
+        onConfirm={() => Promise.reject(new Error('Already declined'))}
+        getErrorMessage={(error) => (error instanceof Error ? error.message : 'Failed')}
+      />,
+    );
+    await userEvent.click(screen.getByRole('button', { name: 'Open' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Decline' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Already declined');
+  });
+
+  it('starts with an empty reason each time it opens', async () => {
+    render(<Example reason={reason} />);
+    await userEvent.click(screen.getByRole('button', { name: 'Open' }));
+    await userEvent.type(screen.getByRole('textbox'), 'Half-typed');
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Open' }));
+    expect(screen.getByRole('textbox')).toHaveValue('');
+  });
+});
+
+describe('DropdownMenu', () => {
+  it('opens, moves and selects with the keyboard, then returns focus', async () => {
+    const onEdit = vi.fn();
+    const onArchive = vi.fn();
+    render(
+      <UiProvider density="compact">
+        <DropdownMenu
+          trigger={<Button>Actions</Button>}
+          items={[
+            { label: 'Edit', onSelect: onEdit },
+            { label: 'View applicants', href: '/applicants' },
+            { label: 'Archive', onSelect: onArchive, tone: 'danger' },
+          ]}
+        />
+      </UiProvider>,
+    );
+    const trigger = screen.getByRole('button', { name: 'Actions' });
+    trigger.focus();
+    await userEvent.keyboard('{Enter}');
+    expect(screen.getByRole('menuitem', { name: 'Edit' })).toHaveFocus();
+    expect(screen.getByRole('menu')).toHaveAttribute('data-density', 'compact');
+    expect(screen.getByRole('menuitem', { name: 'View applicants' })).toHaveAttribute(
+      'href',
+      '/applicants',
+    );
+    await expectAccessible(screen.getByRole('menu'));
+
+    await userEvent.keyboard('{ArrowDown}{ArrowDown}{Enter}');
+    await waitFor(() => expect(onArchive).toHaveBeenCalledTimes(1));
+    expect(onEdit).not.toHaveBeenCalled();
+    expect(trigger).toHaveFocus();
+  });
+
+  it('runs nothing when closed with Escape, even after an earlier choice', async () => {
+    const onEdit = vi.fn();
+    render(
+      <UiProvider>
+        <DropdownMenu
+          trigger={<Button>Actions</Button>}
+          items={[{ label: 'Edit', onSelect: onEdit }]}
+        />
+      </UiProvider>,
+    );
+    await userEvent.click(screen.getByRole('button', { name: 'Actions' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Edit' }));
+    await waitFor(() => expect(onEdit).toHaveBeenCalledTimes(1));
+
+    await userEvent.click(screen.getByRole('button', { name: 'Actions' }));
+    await userEvent.keyboard('{Escape}');
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Actions' })).toHaveFocus());
+    expect(onEdit).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns focus to the menu button after a dialog opened from the menu closes', async () => {
+    function Example() {
+      const [open, setOpen] = useState(false);
+      return (
+        <UiProvider>
+          <DropdownMenu
+            trigger={<Button>Actions</Button>}
+            items={[{ label: 'Decline', onSelect: () => setOpen(true) }]}
+          />
+          <ConfirmDialog
+            open={open}
+            onOpenChange={setOpen}
+            title="Decline?"
+            description="They will be told by email."
+            confirmLabel="Decline"
+            onConfirm={() => {}}
+          />
+        </UiProvider>
+      );
+    }
+    render(<Example />);
+    await userEvent.click(screen.getByRole('button', { name: 'Actions' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Decline' }));
+    expect(await screen.findByRole('alertdialog')).toBeInTheDocument();
+    await userEvent.keyboard('{Escape}');
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Actions' })).toHaveFocus());
+  });
+});
+
+describe('focus after a dialog closes', () => {
+  it('goes to the main content when the button that opened it has gone', async () => {
+    function Example() {
+      const [deleted, setDeleted] = useState(false);
+      const [open, setOpen] = useState(false);
+      return (
+        <UiProvider>
+          <main tabIndex={-1}>
+            {!deleted && <Button onClick={() => setOpen(true)}>Delete row</Button>}
+          </main>
+          <ConfirmDialog
+            open={open}
+            onOpenChange={setOpen}
+            title="Delete?"
+            description="The row will be gone."
+            confirmLabel="Delete"
+            onConfirm={() => setDeleted(true)}
+          />
+        </UiProvider>
+      );
+    }
+    render(<Example />);
+    await userEvent.click(screen.getByRole('button', { name: 'Delete row' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(screen.getByRole('main')).toHaveFocus());
+  });
+});
+
+describe('Tabs', () => {
+  it('switches with the arrow keys and labels each panel', async () => {
+    render(
+      <Tabs
+        label="Applicant"
+        items={[
+          { value: 'profile', label: 'Profile', content: 'Profile content' },
+          { value: 'history', label: 'History', count: 3, content: 'History content' },
+        ]}
+      />,
+    );
+    expect(screen.getByRole('tablist', { name: 'Applicant' })).toBeInTheDocument();
+    expect(screen.getByRole('tabpanel', { name: 'Profile' })).toHaveTextContent('Profile content');
+    await userEvent.click(screen.getByRole('tab', { name: 'Profile' }));
+    await userEvent.keyboard('{ArrowRight}');
+    expect(screen.getByRole('tab', { name: 'History 3' })).toHaveFocus();
+    expect(screen.getByRole('tabpanel')).toHaveTextContent('History content');
+    await expectAccessible();
+  });
+});
+
+describe('Tooltip', () => {
+  it('shows on keyboard focus, describes its button, and hides on Escape', async () => {
+    render(
+      <UiProvider>
+        <Tooltip content="Counts only finished projects">
+          <Button>Projects</Button>
+        </Tooltip>
+      </UiProvider>,
+    );
+    await userEvent.tab();
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('Counts only finished projects');
+    expect(screen.getByRole('button')).toHaveAccessibleDescription('Counts only finished projects');
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+  });
+});
+
+describe('Toast', () => {
+  function Example() {
+    const toast = useToast();
+    return (
+      <>
+        <Button onClick={() => toast({ title: 'Saved', description: 'Role updated' })}>Save</Button>
+        <Button onClick={() => toast({ title: 'Not saved', tone: 'danger' })}>Fail</Button>
+      </>
+    );
+  }
+
+  it('shows messages, keeps several at once, and dismisses one at a time', async () => {
+    render(
+      <UiProvider density="compact">
+        <Example />
+      </UiProvider>,
+    );
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Fail' }));
+
+    const list = screen.getByRole('region', { name: /Messages/ });
+    expect(within(list).getByText('Role updated')).toBeVisible();
+    const items = within(list).getAllByRole('listitem');
+    expect(items).toHaveLength(2);
+    for (const item of items) expect(item).toHaveAttribute('data-density', 'compact');
+    await expectAccessible();
+
+    await userEvent.click(within(list).getAllByRole('button', { name: 'Dismiss' })[0]!);
+    await waitFor(() => expect(within(list).getAllByRole('listitem')).toHaveLength(1));
+  });
+
+  it('explains what is wrong when there is no UiProvider', () => {
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(() => render(<Example />)).toThrow('useToast must be used inside UiProvider');
+    quiet.mockRestore();
+  });
+});
