@@ -1,4 +1,4 @@
-import { eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, notExists, sql } from 'drizzle-orm';
 import type { Tx } from './client.js';
 import { fakePdfArtifacts, fakeProviderStates, files } from './schema/index.js';
 
@@ -17,41 +17,53 @@ export async function eraseFakeProviderStates(tx: Tx, expertId: string): Promise
   if (deleted.length === 0) return [];
   // Detach pending uploads in the same transaction. An immediate deletion is
   // useful, but a PUT already in flight can still arrive after it.
+  const filedArtifact = tx
+    .select({ id: files.id })
+    .from(files)
+    .where(eq(files.storageKey, fakePdfArtifacts.storageKey));
   const pending = await tx
     .update(fakePdfArtifacts)
-    .set({ envelopeRef: null, canPromote: false })
+    .set({ cleanupRef: sql`${fakePdfArtifacts.envelopeRef}`, envelopeRef: null, canPromote: false })
     .where(
-      inArray(
-        fakePdfArtifacts.envelopeRef,
-        deleted.map(({ ref }) => ref),
+      and(
+        inArray(
+          fakePdfArtifacts.envelopeRef,
+          deleted.map(({ ref }) => ref),
+        ),
+        notExists(filedArtifact),
       ),
     )
     .returning({ storageKey: fakePdfArtifacts.storageKey });
 
-  const keys = deleted.flatMap(({ value }) =>
-    typeof value === 'object' &&
-    value !== null &&
-    'signedPdfKey' in value &&
-    typeof value.signedPdfKey === 'string'
-      ? [value.signedPdfKey]
-      : [],
-  );
+  const signed = new Map<string, string>();
+  for (const { ref, value } of deleted) {
+    if (
+      typeof value === 'object' &&
+      value !== null &&
+      'signedPdfKey' in value &&
+      typeof value.signedPdfKey === 'string' &&
+      value.signedPdfKey.startsWith('document/contracts/')
+    ) {
+      signed.set(value.signedPdfKey, ref);
+    }
+  }
   const pendingKeys = pending.map(({ storageKey }) => storageKey);
-  if (keys.length === 0) return pendingKeys;
+  if (signed.size === 0) return pendingKeys;
 
   const filed = await tx
     .select({ storageKey: files.storageKey })
     .from(files)
-    .where(inArray(files.storageKey, keys));
-  const filedKeys = new Set(filed.map((row) => row.storageKey));
-  const orphaned = [...new Set(keys)].filter((key) => !filedKeys.has(key));
+    .where(inArray(files.storageKey, [...signed.keys()]));
+  const filedKeys = new Set(filed.map(({ storageKey }) => storageKey));
+  const orphaned = [...signed].filter(([storageKey]) => !filedKeys.has(storageKey));
   if (orphaned.length > 0) {
     const now = new Date();
     await tx
       .insert(fakePdfArtifacts)
       .values(
-        orphaned.map((storageKey) => ({
+        orphaned.map(([storageKey, cleanupRef]) => ({
           storageKey,
+          cleanupRef,
           uploadUntil: now,
           nextCleanupAt: now,
           canPromote: false,
@@ -60,5 +72,5 @@ export async function eraseFakeProviderStates(tx: Tx, expertId: string): Promise
       )
       .onConflictDoNothing();
   }
-  return [...pendingKeys, ...orphaned];
+  return [...new Set([...pendingKeys, ...orphaned.map(([key]) => key)])];
 }

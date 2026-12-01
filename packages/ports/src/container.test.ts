@@ -1,4 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import { FakeIdentity } from './adapters/fake-identity.js';
+import { FakeESign } from './adapters/fake-esign.js';
 import { FakeEmbedding } from './adapters/fake-embedding.js';
 import { FakeLlm } from './adapters/fake-llm.js';
 import { buildContainer, registerAdapter } from './container.js';
@@ -24,6 +27,7 @@ describe('buildContainer', () => {
     );
     expect(ports.embedding.dimensions).toBe(1024);
     const session = await ports.identity.createSession({
+      operationId: randomUUID(),
       expertId: 'e1',
       returnUrl: 'http://localhost:5173/apply',
     });
@@ -65,12 +69,14 @@ describe('buildContainer', () => {
     const b = buildContainer(testEnv(), { fakeState });
 
     const session = await a.identity.createSession({
+      operationId: randomUUID(),
       expertId: 'e1',
       returnUrl: 'http://localhost:5173/apply',
     });
     expect(await b.identity.getResult(session.providerRef)).toEqual({ status: 'pending' });
 
     const envelope = await a.esign.createEnvelope({
+      operationId: randomUUID(),
       contractId: 'c1',
       html: '<p>hi</p>',
       signer: { name: 'A', email: 'a@example.test' },
@@ -83,6 +89,7 @@ describe('buildContainer', () => {
     const a = buildContainer(testEnv());
     const b = buildContainer(testEnv());
     const session = await a.identity.createSession({
+      operationId: randomUUID(),
       expertId: 'e1',
       returnUrl: 'http://localhost:5173/apply',
     });
@@ -94,10 +101,12 @@ describe('buildContainer', () => {
     const logger = { warn: (m: string) => warnings.push(m), error: () => undefined };
     registerAdapter('identity', 'production-test', () => ({
       createSession: () => Promise.reject(new Error('unused')),
+      cleanup: () => Promise.resolve(),
       getResult: () => Promise.resolve({ status: 'pending' }),
     }));
     registerAdapter('esign', 'production-test', () => ({
       createEnvelope: () => Promise.reject(new Error('unused')),
+      cleanup: () => Promise.resolve(),
       getStatus: () => Promise.resolve({ status: 'sent' }),
     }));
     const env = testEnv({
@@ -139,3 +148,40 @@ it.each(['IDENTITY_PROVIDER', 'ESIGN_PROVIDER'] as const)(
     expect(() => buildContainer(env)).toThrow(new RegExp(setting + '.*fake.*production'));
   },
 );
+
+it('refuses fake identity and e-sign implementations even under another name in production', () => {
+  registerAdapter(
+    'identity',
+    'fake-identity-alias',
+    ({ env }) => new FakeIdentity({ expertAppUrl: env.EXPERT_APP_URL }),
+  );
+  registerAdapter(
+    'esign',
+    'fake-esign-alias',
+    ({ env, blob }) => new FakeESign({ expertAppUrl: env.EXPERT_APP_URL, blob }),
+  );
+  registerAdapter('identity', 'real-identity-alias-test', () => ({
+    createSession: () => Promise.reject(new Error('unused')),
+    cleanup: () => Promise.resolve(),
+    getResult: () => Promise.resolve({ status: 'pending' }),
+  }));
+  const env = testEnv({
+    NODE_ENV: 'production',
+    LLM_PROVIDER: 'fake',
+    EMBEDDING_PROVIDER: 'fake',
+    TRANSCRIPTION_PROVIDER: 'fake',
+    IDENTITY_PROVIDER: 'fake-identity-alias',
+    ESIGN_PROVIDER: 'fake-esign-alias',
+  });
+  expect(() => buildContainer(env, { dedupe: new MemoryDedupeStore() })).toThrow(
+    /IDENTITY_PROVIDER.*fake.*production/,
+  );
+  expect(() =>
+    buildContainer(
+      { ...env, IDENTITY_PROVIDER: 'real-identity-alias-test' },
+      {
+        dedupe: new MemoryDedupeStore(),
+      },
+    ),
+  ).toThrow(/ESIGN_PROVIDER.*fake.*production/);
+});

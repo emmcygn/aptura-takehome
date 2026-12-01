@@ -52,7 +52,11 @@ async function answer<T>(work: Promise<T>): Promise<T> {
     return await work;
   } catch (error) {
     if (error instanceof Error && error.name === 'FakeStateUnavailable') throw notFound();
-    throw error;
+    throw new AppError({
+      code: 'SERVICE_UNAVAILABLE',
+      reason: 'provider_unavailable',
+      message: 'The provider is temporarily unavailable.',
+    });
   }
 }
 
@@ -67,24 +71,35 @@ const envelopeView = (envelope: Envelope) => ({
 });
 
 const ref = z.string().min(1).max(100);
+const answerId = z
+  .uuidv4()
+  .or(z.uuidv7())
+  .transform((id) => id.toLowerCase());
 
-const identityRouter = router({
-  /** For the page at `/fake/identity/:ref`. */
-  get: expertProcedure.input(z.strictObject({ ref })).query(async ({ ctx, input }) => {
+const identityStatus = expertProcedure
+  .input(z.strictObject({ ref }))
+  .query(async ({ ctx, input }) => {
     const provider = fakeIdentity(ctx);
     await requireOwner(ctx, input.ref, ctx.user.id, 'identity');
     const session = await provider.getSession(input.ref);
     if (session === undefined) throw notFound();
     return identityView(session);
-  }),
+  });
+
+const identityRouter = router({
+  /** For the page at `/fake/identity/:ref`. */
+  get: identityStatus,
+  status: identityStatus,
 
   /** The first answer counts; later ones return it unchanged. */
   resolve: expertProcedure
-    .input(z.strictObject({ ref, outcome: z.enum(['approved', 'rejected']) }))
+    .input(z.strictObject({ ref, answerId, outcome: z.enum(['approved', 'rejected']) }))
     .mutation(async ({ ctx, input }) => {
       const provider = fakeIdentity(ctx);
       await requireOwner(ctx, input.ref, ctx.user.id, 'identity');
-      return identityView(await answer(provider.resolve(input.ref, { status: input.outcome })));
+      return identityView(
+        await answer(provider.resolve(input.ref, { status: input.outcome }, input.answerId)),
+      );
     }),
 });
 
@@ -105,14 +120,23 @@ const esignRouter = router({
     };
   }),
 
+  status: expertProcedure.input(z.strictObject({ ref })).query(async ({ ctx, input }) => {
+    const provider = fakeESign(ctx);
+    await requireOwner(ctx, input.ref, ctx.user.id, 'esign');
+    const envelope = await provider.getEnvelope(input.ref);
+    if (envelope === undefined) throw notFound();
+    return envelopeView(envelope);
+  }),
+
   /** The typed signature must match `signerName`, ignoring case and outer spaces. */
   sign: expertProcedure
-    .input(z.strictObject({ ref, signature: z.string().trim().min(1).max(200) }))
+    .input(z.strictObject({ ref, answerId, signature: z.string().trim().min(1).max(200) }))
     .mutation(async ({ ctx, input }) => {
       const provider = fakeESign(ctx);
       await requireOwner(ctx, input.ref, ctx.user.id, 'esign');
       const envelope = await provider.getEnvelope(input.ref);
       if (envelope === undefined) throw notFound();
+      if (envelope.status !== 'sent') return envelopeView(envelope);
       if (input.signature.toLowerCase() !== envelope.signer.name.trim().toLowerCase()) {
         throw new AppError({
           code: 'BAD_REQUEST',
@@ -120,14 +144,16 @@ const esignRouter = router({
           message: 'Type your name exactly as it is shown.',
         });
       }
-      return envelopeView(await answer(provider.resolve(input.ref, 'signed')));
+      return envelopeView(await answer(provider.resolve(input.ref, 'signed', input.answerId)));
     }),
 
-  decline: expertProcedure.input(z.strictObject({ ref })).mutation(async ({ ctx, input }) => {
-    const provider = fakeESign(ctx);
-    await requireOwner(ctx, input.ref, ctx.user.id, 'esign');
-    return envelopeView(await answer(provider.resolve(input.ref, 'declined')));
-  }),
+  decline: expertProcedure
+    .input(z.strictObject({ ref, answerId }))
+    .mutation(async ({ ctx, input }) => {
+      const provider = fakeESign(ctx);
+      await requireOwner(ctx, input.ref, ctx.user.id, 'esign');
+      return envelopeView(await answer(provider.resolve(input.ref, 'declined', input.answerId)));
+    }),
 });
 
 export const fakeProvidersRouter = router({ identity: identityRouter, esign: esignRouter });

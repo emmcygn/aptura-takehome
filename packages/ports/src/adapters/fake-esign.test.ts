@@ -10,6 +10,7 @@ function make(): { esign: FakeESign; blob: MemoryBlobStore } {
 }
 
 const envelope = {
+  operationId: '11431ac3-be04-4e89-bb61-21124e46b3a5',
   contractId: 'contract-1',
   html: '<h1>Services Agreement</h1><p>The Expert agrees to &amp; accepts the terms.</p>',
   signer: { name: 'Ada Lovelace', email: 'ada@example.test' },
@@ -315,4 +316,91 @@ it('cancels a PUT that stops replying and leaves its key when storage lands it l
     await signing;
     vi.useRealTimers();
   }
+});
+
+it.each([true, false])('replays an envelope and cleans up its PDF (retain=%s)', async (retain) => {
+  const { esign, blob } = make();
+  const input = { ...envelope, operationId: '23913b37-cc0c-4ecc-8101-59d3469bcf60' };
+  const [first, replay] = await Promise.all([
+    esign.createEnvelope(input),
+    esign.createEnvelope(input),
+  ]);
+  expect(replay).toEqual(first);
+  await expect(esign.createEnvelope({ ...input, html: '<p>Changed</p>' })).rejects.toMatchObject({
+    reason: 'request_id_reused',
+  });
+  const { signedPdfKey } = await esign.resolve(first.providerRef, 'signed');
+  if (signedPdfKey === undefined) throw new Error('Expected signed PDF');
+  const options = { retainPdfKey: retain ? signedPdfKey : null };
+  await esign.cleanup(input.operationId, options);
+  await esign.cleanup(input.operationId, options);
+  expect((await blob.head(signedPdfKey)) !== undefined).toBe(retain);
+  await expect(esign.createEnvelope(input)).rejects.toMatchObject({ name: 'FakeStateUnavailable' });
+});
+
+it('retries PDF cleanup after the delete reply is lost', async () => {
+  const { esign, blob } = make();
+  const input = { ...envelope, operationId: 'a5a86b0c-1bf3-4d3e-89cc-1528b76a7827' };
+  const { providerRef } = await esign.createEnvelope(input);
+  const { signedPdfKey } = await esign.resolve(providerRef, 'signed');
+  if (signedPdfKey === undefined) throw new Error('Expected signed PDF');
+  const remove = blob.delete.bind(blob);
+  const deletion = vi.spyOn(blob, 'delete').mockImplementationOnce(async (key) => {
+    await remove(key);
+    throw new Error('delete reply lost');
+  });
+
+  await expect(esign.cleanup(input.operationId, { retainPdfKey: null })).rejects.toThrow(
+    'delete reply lost',
+  );
+  expect(await esign.getEnvelope(providerRef)).toBeUndefined();
+  await esign.cleanup(input.operationId, { retainPdfKey: null });
+  expect(deletion.mock.calls).toEqual([[signedPdfKey], [signedPdfKey]]);
+  expect(await blob.head(signedPdfKey)).toBeUndefined();
+});
+
+it.each(['upload', 'cleanup'] as const)(
+  'removes the unlinked PDF when %s finishes first',
+  async (first) => {
+    const { esign, blob } = make();
+    const input = { ...envelope, operationId: 'cb167631-51bd-4c82-9073-91972a9923c8' };
+    const { providerRef } = await esign.createEnvelope(input);
+    const cleanup = () => esign.cleanup(input.operationId, { retainPdfKey: null });
+    const put = blob.put.bind(blob);
+    const deletion = vi.spyOn(blob, 'delete');
+    let key = '';
+    blob.put = async (objectKey, body, type) => {
+      key = objectKey;
+      if (first === 'cleanup') await cleanup();
+      await put(objectKey, body, type);
+      if (first === 'upload') await cleanup();
+    };
+    await expect(esign.resolve(providerRef, 'signed')).rejects.toMatchObject({
+      name: 'FakeStateUnavailable',
+    });
+    expect(await blob.head(key)).toBeUndefined();
+    expect(deletion.mock.calls).toEqual([[key], [key]]);
+  },
+);
+
+it('retries deleting a signed PDF when cleanup committed but the reply was lost', async () => {
+  const store = new MemoryFakeStateStore();
+  const blob = new MemoryBlobStore();
+  const options = { expertAppUrl: 'http://localhost:5173', blob, store };
+  const esign = new FakeESign(options);
+  const { providerRef } = await esign.createEnvelope(envelope);
+  const { signedPdfKey } = await esign.resolve(providerRef, 'signed');
+  if (signedPdfKey === undefined) throw new Error('Expected signed PDF');
+  const close = store.cleanup.bind(store);
+  vi.spyOn(store, 'cleanup').mockImplementationOnce(async (ref, retain) => {
+    await close(ref, retain);
+    throw new Error('cleanup reply lost');
+  });
+
+  await expect(esign.cleanup(envelope.operationId, { retainPdfKey: null })).rejects.toThrow(
+    'cleanup reply lost',
+  );
+  expect(await blob.head(signedPdfKey)).toBeDefined();
+  await new FakeESign(options).cleanup(envelope.operationId, { retainPdfKey: null });
+  expect(await blob.head(signedPdfKey)).toBeUndefined();
 });

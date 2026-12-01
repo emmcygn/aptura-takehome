@@ -3,6 +3,14 @@ import { boolean, check, index, jsonb, pgTable, text, uuid } from 'drizzle-orm/p
 import { createdAt, jsonObject, timestamptz } from './columns.js';
 import { expertProfiles } from './experts.js';
 
+/** An opaque reference survives cleanup. A reference without state is closed. */
+export const fakeOperations = pgTable('fake_operations', { ref: text('ref').primaryKey() }, (t) => [
+  check(
+    'fake_operations_ref_check',
+    sql`${t.ref} ~ '^fake-(idv|env)-[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'`,
+  ),
+]);
+
 /**
  * What the fake identity and e-sign providers know, standing in for the
  * vendor's own database. Holds personal data (the signer, the contract text),
@@ -35,6 +43,8 @@ export const fakePdfArtifacts = pgTable(
     storageKey: text('storage_key').primaryKey(),
     // Cleared when promotion is fenced. No FK: crash recovery outlives its parent.
     envelopeRef: text('envelope_ref'),
+    // Keeps cleanup by operation repeatable after the key is detached.
+    cleanupRef: text('cleanup_ref'),
     uploadUntil: timestamptz('upload_until').notNull(),
     nextCleanupAt: timestamptz('next_cleanup_at').notNull(),
     // An aborted client cannot prove that storage will never finish the PUT.
@@ -46,6 +56,9 @@ export const fakePdfArtifacts = pgTable(
     index('fake_pdf_artifacts_envelope_idx')
       .on(t.envelopeRef, t.uploadUntil)
       .where(sql`envelope_ref IS NOT NULL`),
+    index('fake_pdf_artifacts_cleanup_ref_idx')
+      .on(t.cleanupRef)
+      .where(sql`cleanup_ref IS NOT NULL`),
     index('fake_pdf_artifacts_cleanup_idx').on(t.nextCleanupAt, t.storageKey),
   ],
 );

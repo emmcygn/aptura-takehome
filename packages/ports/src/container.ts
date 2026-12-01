@@ -116,11 +116,20 @@ function resolveAdapter<K extends AdapterKind>(kind: K, ctx: AdapterContext): Ad
   const variable = PROVIDER_VARS[kind];
   const factory = registry.get(registryKey(kind, ctx.env[variable] ?? ''));
   if (factory === undefined) throw new ProviderConfigurationError(variable, 'unregistered');
+  let adapter: AdapterKinds[AdapterKind];
   try {
-    return factory(ctx) as AdapterKinds[K];
+    adapter = factory(ctx);
   } catch {
     throw new ProviderConfigurationError(variable, 'initialization');
   }
+  if (
+    ctx.env.NODE_ENV === 'production' &&
+    ((kind === 'identity' && adapter instanceof FakeIdentity) ||
+      (kind === 'esign' && adapter instanceof FakeESign))
+  ) {
+    throw new ProviderConfigurationError(variable, 'fake');
+  }
+  return adapter as AdapterKinds[K];
 }
 
 export interface ContainerOptions {
@@ -140,6 +149,13 @@ export function buildContainer(env: Env, opts: ContainerOptions = {}): Ports {
   if (env.NODE_ENV === 'production') {
     for (const setting of ['IDENTITY_PROVIDER', 'ESIGN_PROVIDER'] as const) {
       if (env[setting] === 'fake') throw new ProviderConfigurationError(setting, 'fake');
+    }
+    // Report missing provider configuration before initializing any factory.
+    for (const kind of ['llm', 'embedding', 'identity', 'esign', 'transcription'] as const) {
+      const setting = PROVIDER_VARS[kind];
+      if (!registry.has(registryKey(kind, env[setting] ?? ''))) {
+        throw new ProviderConfigurationError(setting, 'unregistered');
+      }
     }
   }
   const logger = opts.logger ?? consoleLogger;
