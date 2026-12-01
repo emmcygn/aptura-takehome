@@ -11,7 +11,28 @@ export type PayDefault = Omit<OfferPay, 'rateMinor' | 'rateUnit'> & {
   rateUnit: JobRateUnit;
 };
 
-const DEFAULT_LOCALE = 'en-GB';
+const CURRENCY_PREFIXES: Record<'en-GB' | 'en-US', ReadonlyMap<string, string>> = {
+  'en-GB': new Map([
+    ['AUD', 'A$'],
+    ['CAD', 'CA$'],
+    ['EUR', '€'],
+    ['GBP', '£'],
+    ['INR', '₹'],
+    ['JPY', 'JP¥'],
+    ['NZD', 'NZ$'],
+    ['USD', 'US$'],
+  ]),
+  'en-US': new Map([
+    ['AUD', 'A$'],
+    ['CAD', 'CA$'],
+    ['EUR', '€'],
+    ['GBP', '£'],
+    ['INR', '₹'],
+    ['JPY', '¥'],
+    ['NZD', 'NZ$'],
+    ['USD', '$'],
+  ]),
+};
 
 const PAY_UNITS: {
   readonly [Unit in RateUnit]: { label: string; listing: Unit extends JobRateUnit ? true : false };
@@ -23,8 +44,8 @@ const PAY_UNITS: {
   fixed: { label: 'fixed fee', listing: false },
 };
 
-// ISO 4217 codes with a numeric minor-unit scale. Intl uses CLDR, whose scales and
-// currency list vary by runtime. Keep recently retired codes for saved offer terms.
+// ISO 4217 minor units, including legacy scales for saved offer terms. Codes with
+// no listed numeric scale are rejected. CLDR scales may differ (e.g. IQD and LAK).
 const CURRENCIES_BY_DIGITS = [
   'BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF',
   '',
@@ -49,31 +70,27 @@ const MINOR_DIGITS = new Map(
   ),
 );
 
-function currencyDigits(currency: string): number {
-  const digits =
-    typeof currency === 'string' && /^[A-Za-z]{3}$/.test(currency)
-      ? MINOR_DIGITS.get(currency.toUpperCase())
-      : undefined;
-  if (digits === undefined) throw new RangeError('Invalid pay currency');
-  return digits;
-}
-
-function validateLocale(locale: string): void {
-  try {
-    // Unsupported locales can fall back to the host's default locale.
-    if (typeof locale === 'string' && Intl.NumberFormat.supportedLocalesOf(locale).length > 0) {
-      return;
-    }
-  } catch (error) {
-    if (!(error instanceof RangeError)) throw error;
+function payCurrency(currency: string): { code: string; digits: number } {
+  if (typeof currency !== 'string' || !/^[A-Za-z]{3}$/.test(currency)) {
+    throw new RangeError('Invalid pay currency');
   }
-  throw new RangeError('Invalid pay locale');
+  const code = currency.toUpperCase();
+  const digits = MINOR_DIGITS.get(code);
+  if (digits === undefined) {
+    throw new RangeError('Unsupported pay currency: no verified ISO 4217 minor-unit scale');
+  }
+  return { code, digits };
 }
 
-function validatePayObject(pay: unknown): void {
+function isOfferPay(pay: JobPay | OfferPay): pay is OfferPay {
   if (pay === null || typeof pay !== 'object' || Array.isArray(pay)) {
     throw new RangeError('Invalid pay details');
   }
+  const hasOffer = 'rateMinor' in pay;
+  const hasListing = 'minMinor' in pay || 'maxMinor' in pay;
+  if (hasOffer && hasListing) throw new RangeError('Pay cannot mix offer and listing amounts');
+  if (!hasOffer && !hasListing) throw new RangeError('Pay requires offer or listing amounts');
+  return hasOffer;
 }
 
 function validateAmount(amount: number): void {
@@ -100,45 +117,36 @@ function validateListing({ rateUnit, minMinor, maxMinor }: JobPay): void {
   }
 }
 
-function formatAmounts(amounts: readonly number[], currency: string, locale: string): string {
-  const digits = currencyDigits(currency);
+function formatAmounts(
+  amounts: readonly number[],
+  currency: string,
+  locale: keyof typeof CURRENCY_PREFIXES,
+): string {
+  const { code, digits } = payCurrency(currency);
+  const prefix = CURRENCY_PREFIXES[locale].get(code) ?? `${code}\u00a0`;
   const scale = 10n ** BigInt(digits);
   const minorAmounts = amounts.map((amount) => BigInt(amount));
-  const shown = minorAmounts.some((amount) => amount % scale !== 0n) ? digits : 0;
-  const money = new Intl.NumberFormat(locale, {
-    style: 'currency',
-    currency,
-    minimumFractionDigits: shown,
-    maximumFractionDigits: shown,
-  });
-  if (shown === 0) {
-    return minorAmounts.map((amount) => money.format(amount / scale)).join('–');
-  }
+  const showFraction = minorAmounts.some((amount) => amount % scale !== 0n);
 
-  // Format the integer and fractional digits separately so even engines that round
-  // decimal strings through Number preserve the exact minor units.
-  const fraction = new Intl.NumberFormat(locale, {
-    useGrouping: false,
-    minimumIntegerDigits: shown,
-  });
   return minorAmounts
-    .map((amount) =>
-      money
-        .formatToParts(amount / scale)
-        .map((part) => (part.type === 'fraction' ? fraction.format(amount % scale) : part.value))
-        .join(''),
-    )
+    .map((amount) => {
+      const whole = String(amount / scale).replace(/\B(?=(\d{3})+$)/g, ',');
+      const fraction = showFraction ? `.${String(amount % scale).padStart(digits, '0')}` : '';
+      return `${prefix}${whole}${fraction}`;
+    })
     .join('–');
 }
 
-/** Formats saved offer terms or advertised listing pay in integer ISO minor units. */
-export function formatPay(pay: JobPay | OfferPay | null, locale = DEFAULT_LOCALE): string {
-  validateLocale(locale);
+/** Formats integer ISO minor units using en-GB (default) or en-US. */
+export function formatPay(pay: JobPay | OfferPay | null, locale = 'en-GB'): string {
+  if (locale !== 'en-GB' && locale !== 'en-US') {
+    throw new RangeError('Unsupported pay locale. Use en-GB or en-US.');
+  }
   if (pay === null) return 'Pay will be confirmed in your offer';
-  validatePayObject(pay);
+  const isOffer = isOfferPay(pay);
   const { currency, rateUnit } = pay;
 
-  if ('rateMinor' in pay) {
+  if (isOffer) {
     if (typeof rateUnit !== 'string' || !Object.hasOwn(PAY_UNITS, rateUnit)) {
       throw new RangeError('Unknown pay unit');
     }
@@ -158,8 +166,8 @@ export function formatPay(pay: JobPay | OfferPay | null, locale = DEFAULT_LOCALE
 /** Seed from the advertised minimum. A maximum alone leaves the offer amount open. */
 export function payDefaultFromListing(pay: JobPay | null): PayDefault | null {
   if (pay === null) return null;
-  validatePayObject(pay);
+  if (isOfferPay(pay)) throw new RangeError('Expected listing pay');
   validateListing(pay);
-  currencyDigits(pay.currency);
+  payCurrency(pay.currency);
   return { currency: pay.currency, rateUnit: pay.rateUnit, rateMinor: pay.minMinor };
 }

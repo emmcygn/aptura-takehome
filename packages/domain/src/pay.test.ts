@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { formatPay, payDefaultFromListing, type JobPay, type OfferPay } from './index.js';
 
 const offer = { currency: 'GBP', rateMinor: 4_500, rateUnit: 'hour' } satisfies OfferPay;
@@ -42,6 +42,12 @@ describe('formatPay', () => {
     );
   });
 
+  it('keeps all three decimal places when only one range endpoint is fractional', () => {
+    expect(
+      formatPay({ currency: 'KWD', minMinor: 12_500, maxMinor: 20_000, rateUnit: 'task' }),
+    ).toBe('KWD\u00a012.500–KWD\u00a020.000 per task');
+  });
+
   it('uses zero as a bound or a fee', () => {
     expect(formatPay({ ...offer, rateMinor: 0, rateUnit: 'fixed' })).toBe('£0 fixed fee');
     expect(formatPay({ ...listing, minMinor: 0 })).toBe('US$0–US$2,000 per case');
@@ -57,6 +63,8 @@ describe('formatPay', () => {
     [20_000, 'KWD', 'KWD\u00a020'],
     [1_234, 'IQD', 'IQD\u00a01.234'],
     [1_234, 'LAK', 'LAK\u00a012.34'],
+    [123_456, 'XCG', 'XCG\u00a01,234.56'],
+    [1_234, 'XOF', 'XOF\u00a01,234'],
     [12_345, 'CLF', 'CLF\u00a01.2345'],
     [2_147_483_647, 'GBP', '£21,474,836.47'],
     [2_147_483_647, 'KWD', 'KWD\u00a02,147,483.647'],
@@ -65,32 +73,61 @@ describe('formatPay', () => {
     expect(formatPay({ ...offer, rateMinor, currency })).toBe(`${expected} per hour`);
   });
 
-  it('honours an explicit locale for separators, placement, and numerals', () => {
-    const pay = { ...offer, rateMinor: 123_456, currency: 'EUR' };
-    expect(formatPay(pay, 'en-GB')).toBe('€1,234.56 per hour');
-    expect(formatPay(pay, 'de-DE')).toBe('1.234,56\u00a0€ per hour');
-    expect(formatPay(pay, 'en-GB-u-nu-arab')).toBe('١٬٢٣٤٫٥٦\u00a0€ per hour');
+  it('uses the fixed prefixes for both supported locales', () => {
+    expect(formatPay(listing, 'en-GB')).toBe('US$1,500–US$2,000 per case');
+    expect(formatPay(listing, undefined)).toBe('US$1,500–US$2,000 per case');
+    expect(formatPay(listing, 'en-US')).toBe('$1,500–$2,000 per case');
+    expect(formatPay({ ...offer, currency: 'JPY' }, 'en-US')).toBe('¥4,500 per hour');
+    expect(formatPay({ ...offer, currency: 'KWD' }, 'en-US')).toBe('KWD\u00a04.500 per hour');
   });
 
-  it.each(['', 'en_GB', 'zz-ZZ', null, []])('rejects invalid locale %j', (locale) => {
-    expect(() => formatPay(offer, locale as unknown as string)).toThrow(
-      new RangeError('Invalid pay locale'),
-    );
-    expect(() => formatPay(null, locale as unknown as string)).toThrow(
-      new RangeError('Invalid pay locale'),
-    );
-  });
-
-  it.each(['', 'pounds', 'ZZZ', 'XXX', 'XAU', 'USD\n', 123, null])(
-    'rejects invalid currency %j',
-    (currency) => {
-      const error = new RangeError('Invalid pay currency');
-      expect(() => formatPay({ ...offer, currency: currency as string })).toThrow(error);
-      expect(() => payDefaultFromListing({ ...listing, currency: currency as string })).toThrow(
-        error,
+  it('formats exact symbols, digits and spaces without runtime locale data', () => {
+    const numberFormat = new Proxy(Intl.NumberFormat, {
+      construct() {
+        throw new Error('Runtime number formatting used');
+      },
+    });
+    vi.stubGlobal('Intl', { NumberFormat: numberFormat });
+    try {
+      expect(formatPay({ ...offer, currency: 'XCG', rateMinor: 123_456 })).toBe(
+        'XCG\u00a01,234.56 per hour',
       );
+      expect(formatPay({ ...offer, rateMinor: 2_147_483_647 }, 'en-US')).toBe(
+        '£21,474,836.47 per hour',
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(
+    ['', 'en_GB', 'zz-ZZ', 'de-DE', 'fa', 'en', 'en-gb', 'en-GB-u-nu-arab', null, []].map(
+      (locale) => ({ locale }),
+    ),
+  )('rejects invalid or unsupported locale $locale', ({ locale }) => {
+    const error = new RangeError('Unsupported pay locale. Use en-GB or en-US.');
+    expect(() => formatPay(offer, locale as unknown as string)).toThrow(error);
+    expect(() => formatPay(null, locale as unknown as string)).toThrow(error);
+  });
+
+  it.each(['ZZZ', 'XXX', 'XAU', 'XDR'])(
+    'rejects currencies without a verified scale (%s)',
+    (currency) => {
+      const error = new RangeError(
+        'Unsupported pay currency: no verified ISO 4217 minor-unit scale',
+      );
+      expect(() => formatPay({ ...offer, currency })).toThrow(error);
+      expect(() => payDefaultFromListing({ ...listing, currency })).toThrow(error);
     },
   );
+
+  it.each(['', 'pounds', 'USD\n', 123, null])('rejects malformed currency %j', (currency) => {
+    const error = new RangeError('Invalid pay currency');
+    expect(() => formatPay({ ...offer, currency: currency as string })).toThrow(error);
+    expect(() => payDefaultFromListing({ ...listing, currency: currency as string })).toThrow(
+      error,
+    );
+  });
 
   it.each([-1, 10.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '12', undefined])(
     'rejects invalid amounts %s on every bound and on offers',
@@ -145,7 +182,37 @@ describe('formatPay', () => {
   });
 });
 
+describe.each([
+  ['formatPay', formatPay],
+  ['payDefaultFromListing', payDefaultFromListing],
+] as const)('%s pay shape validation', (_name, readPay) => {
+  it.each([0, null, undefined])('rejects a listing with an extra rateMinor of %s', (rateMinor) => {
+    const pay = { ...listing, rateMinor };
+    expect(() => readPay(pay)).toThrow(new RangeError('Pay cannot mix offer and listing amounts'));
+  });
+
+  it.each(['minMinor', 'maxMinor'])('rejects an offer with only an extra %s field', (bound) => {
+    for (const amount of [0, null, undefined]) {
+      const pay = { ...offer, [bound]: amount } as unknown as JobPay;
+      expect(() => readPay(pay)).toThrow(
+        new RangeError('Pay cannot mix offer and listing amounts'),
+      );
+    }
+  });
+
+  it('rejects pay with no amount fields', () => {
+    const pay = { currency: 'GBP', rateUnit: 'hour' } as JobPay;
+    expect(() => readPay(pay)).toThrow(new RangeError('Pay requires offer or listing amounts'));
+  });
+});
+
 describe('payDefaultFromListing', () => {
+  it('rejects offer-only pay', () => {
+    expect(() => payDefaultFromListing(offer as unknown as JobPay)).toThrow(
+      new RangeError('Expected listing pay'),
+    );
+  });
+
   it.each([
     [12_500, 20_000, 12_500],
     [12_500, 12_500, 12_500],
