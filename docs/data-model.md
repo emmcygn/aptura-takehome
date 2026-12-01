@@ -770,9 +770,11 @@ a two-second connection startup limit per host attempt. PostgreSQL limits statem
 to three seconds and idle transactions to five seconds. Postgres.js requests cancellation
 at four seconds and normally waits at most one more second for a reply. A query still
 waiting for its Parse/Describe reply can miss that cancellation deadline. The runtime
-socket closes any exchange still awaiting its complete `ReadyForQuery` after seven
-seconds from its first write. A completion advances the deadline to the next in-flight
-exchange. Idle sockets have no exchange deadline.
+socket gives each exchange seven seconds to receive its complete `ReadyForQuery`,
+starting at the later of its first write and the previous exchange's completion. Idle
+sockets have no exchange deadline. A socket that starts closing has one second to
+finish before it is destroyed. This also covers idle connections retiring at the end
+of their lifetime and peer half-closes.
 
 Closing a socket rejects its pending queries and transaction lease. The pool creates a
 replacement on demand, and the relay waits at least one second after an error before

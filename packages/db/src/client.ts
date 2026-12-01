@@ -12,7 +12,7 @@ export type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 export interface CreateDbOptions {
   /** Maximum pool size. Defaults to 10. */
   max?: number;
-  /** Maximum time in milliseconds for an in-flight wire exchange. */
+  /** Maximum time in milliseconds for the wire exchange at the front of the connection queue. */
   wireTimeoutMs?: number;
 }
 
