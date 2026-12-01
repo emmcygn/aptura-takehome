@@ -5,7 +5,11 @@ import { eventRegistry, type EventDefinitions } from '../../registry.js';
 import { f, InvalidPayloadError, parsePayload, payloadSchema } from '../registry/fields.js';
 import type { EventType } from './record-event.js';
 
-const legacyView = payloadSchema('legacy file.viewed', { kind: f.enum(FILE_KINDS) });
+const legacyKindView = payloadSchema('legacy file.viewed', { kind: f.enum(FILE_KINDS) });
+const legacyPurposeView = payloadSchema('legacy file.viewed', {
+  fileId: f.id(),
+  purpose: f.enum(FILE_KINDS),
+});
 
 type StoredPayload<Type extends EventType> = NonNullable<EventDefinitions[Type]['output']>;
 
@@ -26,8 +30,17 @@ export async function readEvent<Type extends EventType>(
   let stored: unknown = event.payload;
   if (type === 'file.viewed') {
     // Historical audit rows are append-only. Normalize their original shape on read.
-    const legacy = legacyView.safeParse(stored);
-    if (legacy.success) stored = { fileId: event.subjectId, purpose: legacy.data['kind'] };
+    const legacy = legacyPurposeView.safeParse(stored);
+    if (
+      (event.actorRole === 'expert' || event.actorRole === 'ops') &&
+      (legacyKindView.safeParse(stored).success ||
+        (legacy.success && legacy.data.fileId === event.subjectId))
+    ) {
+      stored = {
+        fileId: event.subjectId,
+        purpose: event.actorRole === 'expert' ? 'self_service' : 'document_review',
+      };
+    }
   }
   const payload = parsePayload(type, definition.schema, stored);
   return { ...event, payload: payload as StoredPayload<Type> };

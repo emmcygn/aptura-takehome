@@ -24,7 +24,15 @@ import { listRecoverableJobs, replayJob } from './recovery.js';
 import { retryableTransaction } from '../transaction.js';
 import { PgDedupeStore } from './dedupe-store.js';
 import { enqueueInTx } from './outbox.js';
-import { claimDue, markFailed, markSent, relayOnce, runRelay, type RelayDeps } from './relay.js';
+import {
+  claimDue,
+  markFailed,
+  markSent,
+  monitorOutbox,
+  relayOnce,
+  runRelay,
+  type RelayDeps,
+} from './relay.js';
 
 const database = useTestDatabase();
 const ID = '01936f3e-7b1a-7c3d-8e4f-0123456789ab';
@@ -226,7 +234,7 @@ describe('recordEvent', () => {
     expect(await db.select().from(outboxMessages)).toEqual([]);
   });
 
-  it('binds the view purpose and file ID to the actual file before enqueueing', async () => {
+  it('binds the view purpose to its actor and the file ID to the actual file before enqueueing', async () => {
     const expert = await insertUser(db, 'expert');
     const fileId = await confirmedFile(expert.id);
     const view = {
@@ -235,10 +243,10 @@ describe('recordEvent', () => {
     } as const;
     await db.transaction(async (tx) => {
       await expect(
-        recordEvent(tx, { ...view, payload: { fileId, purpose: 'video' } }),
+        recordEvent(tx, { ...view, payload: { fileId, purpose: 'document_review' } }),
       ).rejects.toThrow('invalid event subject or attribution');
       await expect(
-        recordEvent(tx, { ...view, payload: { fileId: newId(), purpose: 'cv' } }),
+        recordEvent(tx, { ...view, payload: { fileId: newId(), purpose: 'self_service' } }),
       ).rejects.toThrow('invalid event subject or attribution');
     });
     expect(await eventsOf(expert.id)).toEqual([]);
@@ -262,7 +270,7 @@ describe('recordEvent', () => {
       }),
     );
     const view = await readEvent(db, id, 'file.viewed');
-    expect(view.payload).toEqual({ fileId, purpose: 'cv' });
+    expect(view.payload).toEqual({ fileId, purpose: 'self_service' });
     const [stored] = await db.select().from(events).where(eq(events.id, id));
     expect(stored?.payload).toEqual({ kind: 'cv' });
   });
@@ -695,4 +703,43 @@ it('quarantines invalid and retired jobs before they leave the database', async 
   const listed = Array.from(await listRecoverableJobs(db));
   expect(listed).toEqual(ids.sort().map((id) => ({ id, state: 'quarantined' })));
   for (const { id } of listed) await expect(replayJob(db, id)).rejects.toThrow();
+});
+
+it('samples durable quarantine and expired delivery after a new monitor starts', async () => {
+  await db.insert(outboxMessages).values([
+    { id: newId(), jobName: 'test.quarantine', payload: {}, quarantinedAt: new Date() },
+    {
+      id: newId(),
+      jobName: 'notification.dispatch',
+      payload: { eventId: ID },
+      sentAt: new Date(Date.now() - 15 * 24 * 60 * 60 * 1000),
+    },
+    { id: newId(), jobName: 'notification.dispatch', payload: { eventId: ID }, sentAt: new Date() },
+  ]);
+  const monitor = createDb(database.url, { max: 1 });
+  const stop = new AbortController();
+  const samples: unknown[] = [];
+  const log = {
+    ...silentLogger,
+    info: (fields: unknown) => {
+      samples.push(fields);
+      stop.abort();
+    },
+  };
+  // The guard also ends the baseline monitor if it fails to publish a sample.
+  const timeout = setTimeout(() => stop.abort(), 1000);
+  try {
+    await monitorOutbox({ db: monitor, log }, stop.signal);
+    expect(samples).toEqual([
+      {
+        heartbeat: 1,
+        oldestUnsentSeconds: 0,
+        quarantinedCount: 1,
+        expiredSentCount: 1,
+      },
+    ]);
+  } finally {
+    clearTimeout(timeout);
+    await monitor.$client.end();
+  }
 });

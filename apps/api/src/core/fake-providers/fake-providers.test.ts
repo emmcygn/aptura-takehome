@@ -15,7 +15,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestApp, insertAccount, TestBrowser, type TestApp } from '../../testing/app.js';
 import { insertUser, useTestDatabase } from '../../testing/database.js';
-import { cleanUp } from '../cleanup.js';
+import * as cleanupTasks from '../cleanup.js';
 import { PgFakeStateStore } from './store.js';
 
 const database = useTestDatabase();
@@ -384,7 +384,7 @@ it('preserves an aged PDF reservation through cleanup so erasure can collect it 
       .update(fakeProviderStates)
       .set({ createdAt: sql`now() - interval '91 days'` })
       .where(eq(fakeProviderStates.expertId, owner.id));
-    expect((await cleanUp(database.db)).fake_provider_states).toBe(1);
+    expect((await cleanupTasks.cleanUp(database.db)).fake_provider_states).toBe(1);
     expect(
       await database.db
         .select({ ref: fakeProviderStates.ref })
@@ -410,4 +410,114 @@ it('preserves an aged PDF reservation through cleanup so erasure can collect it 
   expect(key).not.toBe('');
   expect(collected).toContain(key);
   expect(await target.deps.ports.blob.head(key)).toBeUndefined();
+});
+
+// Both the reviewed and current schemas can use this fixture. The migration
+// itself never probes old local schemas.
+async function hasPdfLedger(): Promise<boolean> {
+  const [row] = await database.db.execute<{ has_ledger: boolean }>(sql`
+    SELECT to_regclass('public.fake_pdf_artifacts') IS NOT NULL AS has_ledger
+  `);
+  return row?.has_ledger === true;
+}
+
+it('deletes a PDF that lands after successful erasure deletion and retries failed cleanup', async () => {
+  const owner = await signedIn('expert');
+  const ref = await startContract(owner.id);
+  const blob = target.deps.ports.blob;
+  const put = blob.put.bind(blob);
+  let enter!: (key: string) => void;
+  let resume!: () => void;
+  const entered = new Promise<string>((resolve) => {
+    enter = resolve;
+  });
+  const release = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  vi.spyOn(blob, 'put').mockImplementationOnce(async (key, bytes, type) => {
+    enter(key);
+    await release;
+    await put(key, bytes, type);
+    throw new Error('upload reply lost');
+  });
+  const signing = owner.browser.mutate('expert', 'fakeProviders.esign.sign', {
+    ref,
+    signature: SIGNER.name,
+  });
+  try {
+    const key = await entered;
+    const erased = await database.db.transaction((tx) =>
+      eraseExpertPersonalData(tx, owner.id, { actorUserId: null }),
+    );
+    expect(erased.storageKeys).toContain(key);
+    await blob.delete(key);
+    expect(await blob.head(key)).toBeUndefined();
+    resume();
+    expect((await signing).status).toBe(500);
+    expect(await blob.head(key)).toBeDefined();
+    const confirmRecord = (await hasPdfLedger())
+      ? sql`SELECT 1 FROM fake_pdf_artifacts WHERE storage_key = ${key}`
+      : sql`SELECT 1 FROM fake_provider_states WHERE value->>'signedPdfKey' = ${key}`;
+    expect(await database.db.execute(confirmRecord)).toHaveLength(1);
+
+    const due = () =>
+      database.db.execute(sql`
+      UPDATE fake_pdf_artifacts SET next_cleanup_at = CASE
+        WHEN storage_key = ${key} THEN now() - interval '1 second'
+        ELSE greatest(next_cleanup_at, now() + interval '10 minutes')
+      END
+    `);
+    const signal = new AbortController().signal;
+    const worker = createTestApp(database.db);
+    const cleanup = () => cleanupTasks.cleanUpFakePdfs(worker.deps.db, blob, signal);
+    const deletion = vi.spyOn(blob, 'delete').mockRejectedValueOnce(new Error('storage down'));
+    await due();
+    await expect(cleanup()).rejects.toThrow('storage down');
+    expect(await blob.head(key)).toBeDefined();
+    await due();
+    expect(await cleanup()).toBeGreaterThan(0);
+    expect(await blob.head(key)).toBeUndefined();
+
+    // A replaceable worker still has the key even after a successful delete.
+    await put(key, new Uint8Array([1]), 'application/pdf');
+    await due();
+    expect(await cleanup()).toBeGreaterThan(0);
+    expect(await blob.head(key)).toBeUndefined();
+    expect(deletion.mock.calls.filter(([deleted]) => deleted === key)).toHaveLength(3);
+    const [record] = await database.db.execute(sql`
+      SELECT envelope_ref, can_promote, retry_delete
+      FROM fake_pdf_artifacts WHERE storage_key = ${key}
+    `);
+    expect(record).toMatchObject({ envelope_ref: null, can_promote: false, retry_delete: true });
+  } finally {
+    resume();
+    await signing;
+  }
+});
+
+it('reclaims a crashed signer’s expired reservations without forgetting its keys', async () => {
+  const owner = await signedIn('expert');
+  const ref = await startContract(owner.id);
+  const store = new PgFakeStateStore(database.db);
+  const keys = Array.from({ length: 17 }, () => `document/contracts/${newId()}-signed.pdf`);
+  for (const key of keys.slice(0, 16)) expect(await store.reserveArtifact(ref, key)).toBe(true);
+  const extra = keys[16] ?? '';
+  expect(await store.reserveArtifact(ref, extra)).toBe(false);
+  const age = (await hasPdfLedger())
+    ? sql`UPDATE fake_pdf_artifacts SET upload_until = now() - interval '1 second'
+        WHERE envelope_ref = ${ref}`
+    : sql`UPDATE fake_provider_states SET created_at = now() - interval '1 minute'
+        WHERE value->>'envelopeRef' = ${ref}`;
+  await database.db.execute(age);
+  expect(
+    await owner.browser.mutate('expert', 'fakeProviders.esign.sign', {
+      ref,
+      signature: SIGNER.name,
+    }),
+  ).toMatchObject({ status: 200, data: { status: 'signed' } });
+  expect(
+    await database.db.execute(sql`
+      SELECT 1 FROM fake_pdf_artifacts WHERE envelope_ref = ${ref}
+    `),
+  ).toHaveLength(16);
 });

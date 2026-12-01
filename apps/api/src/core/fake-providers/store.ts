@@ -1,13 +1,14 @@
 import {
   contracts,
   fakeProviderStates,
+  fakePdfArtifacts,
   identityVerifications,
   users,
   type Db,
   type Tx,
 } from '@aptura/db';
-import type { FakeStateStore } from '@aptura/ports';
-import { and, eq, sql } from 'drizzle-orm';
+import { FAKE_PDF_RESERVATION_MS, type FakeStateStore } from '@aptura/ports';
+import { and, eq, isNull, gt, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { retryableTransaction } from '../transaction.js';
 
@@ -68,16 +69,19 @@ export class PgFakeStateStore implements FakeStateStore {
       const envelope = envelopeState.safeParse(next);
       const key = envelope.success ? envelope.data.signedPdfKey : undefined;
       if (key !== undefined) {
-        const reservation = await readState(tx, artifactRef(key));
-        const artifact = artifactState.safeParse(reservation?.value);
-        if (
-          reservation?.expertId !== row.expertId ||
-          !artifact.success ||
-          artifact.data.discarded === true ||
-          artifact.data.envelopeRef !== ref ||
-          artifact.data.signedPdfKey !== key
-        )
-          return false;
+        const [reservation] = await tx
+          .select({ key: fakePdfArtifacts.storageKey })
+          .from(fakePdfArtifacts)
+          .where(
+            and(
+              eq(fakePdfArtifacts.storageKey, key),
+              eq(fakePdfArtifacts.envelopeRef, ref),
+              eq(fakePdfArtifacts.canPromote, true),
+              gt(fakePdfArtifacts.uploadUntil, sql`clock_timestamp()`),
+            ),
+          )
+          .for('update');
+        if (reservation === undefined) return false;
       }
       const updated = await tx
         .update(fakeProviderStates)
@@ -91,7 +95,7 @@ export class PgFakeStateStore implements FakeStateStore {
         .returning({ ref: fakeProviderStates.ref });
       if (updated.length === 0) return false;
       if (key !== undefined) {
-        await tx.delete(fakeProviderStates).where(eq(fakeProviderStates.ref, artifactRef(key)));
+        await tx.delete(fakePdfArtifacts).where(eq(fakePdfArtifacts.storageKey, key));
       }
       return true;
     });
@@ -109,76 +113,54 @@ export class PgFakeStateStore implements FakeStateStore {
         return false;
       const envelope = envelopeState.safeParse((await readState(tx, ref))?.value);
       if (!envelope.success || envelope.data.status !== 'sent') return false;
-      const existing = await tx
-        .select({ ref: fakeProviderStates.ref })
-        .from(fakeProviderStates)
+      const active = await tx
+        .select({ key: fakePdfArtifacts.storageKey })
+        .from(fakePdfArtifacts)
         .where(
           and(
-            eq(fakeProviderStates.expertId, row.expertId),
-            sql`${fakeProviderStates.value}->>'kind' = 'esign-artifact'`,
-            sql`${fakeProviderStates.value}->>'envelopeRef' = ${ref}`,
+            eq(fakePdfArtifacts.envelopeRef, ref),
+            gt(fakePdfArtifacts.uploadUntil, sql`clock_timestamp()`),
           ),
         )
         .limit(16);
-      if (existing.length === 16) return false;
+      if (active.length === 16) return false;
 
-      // The existing erasure helper collects signedPdfKey from every state
-      // row and excludes filed PDFs. Reserve under its existing contract.
-      await tx.insert(fakeProviderStates).values({
-        ref: artifactRef(key),
-        expertId: row.expertId,
-        value: { kind: 'esign-artifact', envelopeRef: ref, signedPdfKey: key },
+      await tx.insert(fakePdfArtifacts).values({
+        storageKey: key,
+        envelopeRef: ref,
+        uploadUntil: sql`clock_timestamp() + make_interval(secs => ${FAKE_PDF_RESERVATION_MS / 1_000})`,
+        nextCleanupAt: sql`clock_timestamp() + make_interval(secs => ${FAKE_PDF_RESERVATION_MS / 1_000 + 30})`,
+        canPromote: true,
+        retryDelete: true,
       });
       return true;
     });
   }
 
-  async abandonArtifact(ref: string, key: string): Promise<boolean> {
-    return retryableTransaction(this.db, async (tx) => {
-      const reservationRef = artifactRef(key);
-      const row = await readState(tx, reservationRef);
-      if (row === undefined || !(await lockActiveExpert(tx, row.expertId))) return false;
-      const artifact = artifactState.safeParse(row.value);
-      if (
-        !artifact.success ||
-        artifact.data.envelopeRef !== ref ||
-        artifact.data.signedPdfKey !== key
-      ) {
-        return false;
-      }
-      const updated = await tx
-        .update(fakeProviderStates)
-        .set({ value: { ...artifact.data, discarded: true } })
-        .where(eq(fakeProviderStates.ref, reservationRef))
-        .returning({ ref: fakeProviderStates.ref });
-      return updated.length > 0;
-    });
+  async abandonArtifact(ref: string, key: string, uploadSettled = false): Promise<boolean> {
+    const updated = await this.db
+      .update(fakePdfArtifacts)
+      .set({
+        canPromote: false,
+        ...(uploadSettled ? { envelopeRef: null, retryDelete: false } : {}),
+      })
+      .where(and(eq(fakePdfArtifacts.storageKey, key), eq(fakePdfArtifacts.envelopeRef, ref)))
+      .returning({ key: fakePdfArtifacts.storageKey });
+    return updated.length > 0;
   }
 
-  async releaseArtifact(ref: string, key: string): Promise<void> {
-    await retryableTransaction(this.db, async (tx) => {
-      const reservationRef = artifactRef(key);
-      const row = await readState(tx, reservationRef);
-      if (row === undefined || !(await lockActiveExpert(tx, row.expertId))) return;
-      const artifact = artifactState.safeParse(row.value);
-      if (
-        artifact.success &&
-        artifact.data.envelopeRef === ref &&
-        artifact.data.signedPdfKey === key
-      ) {
-        await tx.delete(fakeProviderStates).where(eq(fakeProviderStates.ref, reservationRef));
-      }
-    });
+  async releaseArtifact(_ref: string, key: string): Promise<void> {
+    await this.db
+      .delete(fakePdfArtifacts)
+      .where(
+        and(
+          eq(fakePdfArtifacts.storageKey, key),
+          isNull(fakePdfArtifacts.envelopeRef),
+          eq(fakePdfArtifacts.retryDelete, false),
+        ),
+      );
   }
 }
-
-const artifactState = z.object({
-  kind: z.literal('esign-artifact'),
-  envelopeRef: z.string(),
-  signedPdfKey: z.string(),
-  discarded: z.boolean().optional(),
-});
-const artifactRef = (key: string) => `fake-artifact-${key}`;
 
 async function readState(db: Db | Tx, ref: string) {
   const [row] = await db

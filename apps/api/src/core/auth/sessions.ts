@@ -6,8 +6,10 @@ import { checkRequestDeadline } from '../http/deadline.js';
 import { retryableTransaction } from '../transaction.js';
 
 export const SESSION_SECONDS = 30 * 24 * 60 * 60;
+// Chrome caps Max-Age at 400 days. The server still controls session expiry.
+export const SESSION_COOKIE_SECONDS = 400 * 24 * 60 * 60;
 const hashToken = (token: string): string => createHash('sha256').update(token).digest('hex');
-const expiry = () => sql`statement_timestamp() + make_interval(secs => ${SESSION_SECONDS})`;
+const expiry = sql`statement_timestamp() + make_interval(secs => ${SESSION_SECONDS})`;
 
 /** Always a new random token. Only its hash is stored. */
 export async function createSession(
@@ -20,7 +22,7 @@ export async function createSession(
     id,
     userId: session.userId,
     tokenHash: hashToken(token),
-    expiresAt: expiry(),
+    expiresAt: expiry,
     ip: session.ip,
     userAgent: session.userAgent?.slice(0, 512) ?? null,
   });
@@ -30,7 +32,6 @@ export async function createSession(
 export interface ActiveSession {
   id: string;
   user: { id: string; role: UserRole };
-  renewalDue: boolean;
 }
 
 /** Looks up the live session of an active user. */
@@ -38,7 +39,6 @@ export async function findSession(db: Db, token: string): Promise<ActiveSession 
   const [row] = await db
     .select({
       id: sessions.id,
-      renewalDue: sql<boolean>`${sessions.lastSeenAt} <= statement_timestamp() - interval '1 hour'`,
       userId: users.id,
       role: users.role,
     })
@@ -53,7 +53,7 @@ export async function findSession(db: Db, token: string): Promise<ActiveSession 
       ),
     );
   if (row === undefined) return null;
-  return { id: row.id, user: { id: row.userId, role: row.role }, renewalDue: row.renewalDue };
+  return { id: row.id, user: { id: row.userId, role: row.role } };
 }
 
 /** Locks every existing user before touching any of their session rows. */
@@ -92,20 +92,18 @@ export async function renewSession(
   session: ActiveSession,
   deadline?: AbortSignal,
 ): Promise<boolean> {
-  if (!session.renewalDue) return false;
   return retryableTransaction(db, async (tx) => {
     const [user] = await lockSessionUsers(tx, [session.user.id]);
     if (user?.status !== 'active' || user.role !== session.user.role) return false;
     const renewed = await tx
       .update(sessions)
-      .set({ lastSeenAt: sql`statement_timestamp()`, expiresAt: expiry() })
+      .set({ lastSeenAt: sql`statement_timestamp()`, expiresAt: expiry })
       .where(
         and(
           eq(sessions.id, session.id),
           eq(sessions.userId, user.id),
           isNull(sessions.revokedAt),
           gt(sessions.expiresAt, sql`clock_timestamp()`),
-          sql`${sessions.lastSeenAt} <= statement_timestamp() - interval '1 hour'`,
         ),
       )
       .returning({ id: sessions.id });
@@ -146,10 +144,14 @@ export async function claimStaleSession(tx: Tx, id: string): Promise<boolean> {
 export async function revokeSession(
   tx: Tx,
   id: string,
+  explicitSignOut = false,
 ): Promise<{ id: string; userId: string } | null> {
   const [revoked] = await tx
     .update(sessions)
-    .set({ revokedAt: sql`now()` })
+    .set({
+      revokedAt: sql`clock_timestamp()`,
+      ...(explicitSignOut ? { expiresAt: sql`clock_timestamp()` } : {}),
+    })
     .where(
       and(
         eq(sessions.id, id),

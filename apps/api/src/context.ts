@@ -4,7 +4,7 @@ import type { UserRole } from '@aptura/db';
 import type {} from '@fastify/cookie';
 import { getTRPCErrorFromUnknown } from '@trpc/server';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { findSession, renewSession, SESSION_SECONDS } from './core/auth/sessions.js';
+import { findSession, renewSession, SESSION_COOKIE_SECONDS } from './core/auth/sessions.js';
 import { checkRequestDeadline } from './core/http/deadline.js';
 import { storableIp } from './core/http/client-ip.js';
 import { isAllowedOrigin, sessionCookieName, siteOf, type Site } from './core/http/site.js';
@@ -18,7 +18,6 @@ export interface HttpSession {
   /** The raw session cookie, if any. */
   token: string | null;
   setToken(token: string): void;
-  clearToken(): void;
 }
 
 export interface Context extends AppDeps {
@@ -41,7 +40,7 @@ export async function createContext(
   deps: AppDeps,
   req: FastifyRequest,
   reply: FastifyReply,
-  singleCall: boolean,
+  trackActivity: boolean,
 ): Promise<Context> {
   const disconnected = new AbortController();
   reply.raw.once('close', () => {
@@ -65,13 +64,14 @@ export async function createContext(
       ? req.headers['sec-fetch-site'] === 'same-origin'
       : isAllowedOrigin(origin, site, deps.env));
   const eligible =
-    singleCall &&
-    req.method === 'GET' &&
+    trackActivity &&
+    (req.method === 'GET' || req.method === 'POST') &&
     sameOrigin &&
     !wrongSite &&
-    session?.renewalDue === true &&
+    session !== null &&
     token !== null;
 
+  let renewal: Promise<void> | undefined;
   return {
     ...deps,
     log: deps.log.child({ requestId: req.id }),
@@ -83,10 +83,11 @@ export async function createContext(
     deadline,
     ...(eligible
       ? {
-          renewSession: async () => {
-            checkRequestDeadline(deadline);
-            if (await renewSession(deps.db, session, deadline)) http.setToken(token);
-          },
+          renewSession: () =>
+            (renewal ??= (async () => {
+              checkRequestDeadline(deadline);
+              await renewSession(deps.db, session, deadline);
+            })()),
         }
       : {}),
   };
@@ -118,10 +119,10 @@ function httpSession(
     userAgent: req.headers['user-agent'] ?? null,
     token: (name === null ? undefined : req.cookies[name]) || null,
     setToken: (token) => {
-      void reply.setCookie(cookieToWrite(), token, { ...attributes, maxAge: SESSION_SECONDS });
-    },
-    clearToken: () => {
-      void reply.clearCookie(cookieToWrite(), attributes);
+      void reply.setCookie(cookieToWrite(), token, {
+        ...attributes,
+        maxAge: SESSION_COOKIE_SECONDS,
+      });
     },
   };
 }

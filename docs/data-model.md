@@ -136,6 +136,11 @@ Server-side sessions for the `aptura_session` cookie.
 | `last_seen_at`, `revoked_at` | timestamptz | Rolling expiry and sign-out.                                                                                        |
 | `ip`, `user_agent`           | inet, text  | Audit and integrity signals. PII: purged with the row.                                                              |
 
+Successful same-site activity extends the exact live session in Postgres to 30 days.
+Sign-in and sign-up issue a host-only cookie for up to 400 days, subject to browser
+retention. Sign-out revokes the server session without changing the browser cookie.
+A late response from an earlier session therefore cannot clear or replace a newer cookie.
+
 ### `expert_profiles`
 
 The expert as a professional: details entered once, the parsed CV, and everything search
@@ -709,7 +714,35 @@ worker sends it to the queue. It has no FKs: job payloads are ids, and the rows 
   a saved operation and outcome, and must follow the provider's reconciliation rules after an
   ambiguous response.
 - Unresolved rows stay recoverable when a queue message expires. A bad saved payload is
-  quarantined without sending it, and the alert records no payload.
+  quarantined without sending it. An independent database connection samples the unresolved
+  quarantine count, unsent age and deliveries past the 14-day queue window every minute.
+  The metrics contain counts and age only. Three missing samples alarm independently
+  of the queue. The ECS heartbeat checks the local event loop during idle periods and
+  database outages.
+
+The API runtime, worker and independent monitor use a two-second pool queue limit and
+a two-second connection startup limit per host attempt. PostgreSQL limits statements
+to three seconds and idle transactions to five seconds. Postgres.js requests cancellation
+at four seconds and normally waits at most one more second for a reply. A query still
+waiting for its Parse/Describe reply can miss that cancellation deadline. The runtime
+socket closes any exchange still awaiting its complete `ReadyForQuery` after seven
+seconds from its first write. A completion advances the deadline to the next in-flight
+exchange. Idle sockets have no exchange deadline.
+
+Closing a socket rejects its pending queries and transaction lease. The pool creates a
+replacement on demand, and the relay waits at least one second after an error before
+polling again. A claim stalled at Parse/Describe never sent the update. If an update or
+COMMIT reached PostgreSQL before the reply was lost, the outcome can be ambiguous.
+The relay waits for the saved lease to expire and settles only under the current claim
+token. Delivery retries use the same job ID and the saved effect receipts.
+
+The relay retains its 25-second deadline, including at most ten seconds for the queue
+send. The monitor has a ten-second deadline. Fake PDF cleanup has a 25-second deadline.
+Retention cleanup stops starting batches after 75 seconds and has a 90-second deadline.
+Delivery handlers have a 60-second deadline. These deadlines trigger an emergency
+pool close and process exit if normal socket recovery or other I/O fails to settle.
+SIGTERM drains current work and gives the pools one second to close before forcing
+their sockets closed. The process shutdown deadline is 110 seconds.
 
 #### Recovering lost or dead-lettered jobs
 
@@ -794,11 +827,26 @@ It stands in for the vendor's own database and is empty when real providers are 
   contract's expert, so the `contracts` row must be committed before the envelope is created.
 - Answers only ever update a row, and only if it still holds what was read. The first answer
   wins, and a late one cannot bring back a row that erasure deleted.
-- E-sign reserves the planned PDF key in an `esign-artifact` row before storage I/O.
-  Routine row cleanup retains both pending and signed keys for erasure. T5b owns retryable
-  object cleanup, including deletion after an ambiguous PUT can no longer complete.
 - `CASCADE`: like `sessions`, it is worthless without its owner.
 - Index `(created_at)`: the cleanup.
+
+### `fake_pdf_artifacts`
+
+Fake e-sign reserves a random key before starting a PUT. The reservation fence lasts 30
+seconds. The signer stops waiting and aborts the SDK request after 10 seconds, including time
+to reserve the key. One S3 request is issued without SDK retries. Sixteen active reservations
+per envelope can hold places until the reservation expires. Promotion locks the exact live
+reservation and removes it in the transaction that saves the first answer. Erasure detaches
+remaining reservations and records unfiled signed keys in the same transaction.
+
+The worker claims due keys in batches of eight, fences promotion and deletes without a
+database transaction open. A crashed claim is due again after five minutes. The first
+scheduled cleanup runs after the reservation window and a 30-second grace period. A
+successful PUT response settles the only request. For a timed-out or ambiguous PUT, the
+SDK can cancel the client and local socket, but S3 or a compatible endpoint can still
+finish server-side. The worker keeps those key-only records and deletes again daily
+after successful cleanup. These deletes address the current key on versioned storage.
+Version-aware purging, including repeated delete markers, remains T5b work.
 
 ## Database functions and triggers
 
@@ -863,8 +911,8 @@ email and phone; it must find nothing. In one transaction the function:
 9. Free text about the person: `applications.decline_reason`, `offers.message`,
    `project_assignments.removal_note` and `role_title` → null.
 10. `sessions`, `notifications`, `fake_provider_states`: deleted. The erasure transaction
-    returns pending and signed PDF keys with no `files` row. PDFs with a row follow step 3
-    and the legal hold in step 5.
+    returns pending and signed PDF keys with no `files` row and retains key-only cleanup
+    records for the worker. PDFs with a row follow step 3 and the legal hold in step 5.
 11. `events`: untouched (ids only, which no longer resolve to a person), plus one new
     `user.erased` event so the erasure itself is on the record.
 
@@ -1087,8 +1135,10 @@ worker and migration task share the master-derived credentials and retain owner 
 
 For the first release, register the one-off migration task from the synthesized API task
 definition with its own family, run it successfully, and then roll out the services. The API
-must verify the database schema before listening. ALB and ECS use `/healthz` for liveness.
-A nonessential sampler checks DB-only `/readyz` and emits a separate CloudWatch signal. API
+must verify the database schema before listening. Each of its three startup probes can
+wait up to ten seconds, giving a silent database exchange time to retire before the next
+attempt. The running service answers `/readyz` within two seconds. ALB and ECS use
+`/healthz` for liveness. A nonessential sampler checks DB-only `/readyz` and emits a separate CloudWatch signal. API
 servers stay up during a shared database outage. Requests that require the database return
 503. Queue status is reported separately. The circuit breaker rolls back a failed rollout.
 Design migrations to remain compatible with the previous code, since rollback only replaces
@@ -1251,16 +1301,18 @@ envelopes before transport. Modules still need their schema export slots and sch
 contracts. Keep every new event definition with its subject and ownership check. Review the
 meaning of IDs, enum labels, dates and numeric fields before registering them.
 
-Retire the legacy `step.completed` job after draining or explicitly accounting for remaining
-outbox, queue and DLQ work. The compatibility handler acknowledges late deliveries without
-changing steps. Switch writers to `pipeline.reconcile_attempt` and use current saved attempts.
-Apply the same retirement discipline to `profile.parse` when introducing `talent.parse_cv`.
+Switch writers to `pipeline.reconcile_attempt` and use current saved attempts. Deploy
+compatible workers before enabling that producer. This foundation has no deployed legacy
+step backlog. Use the outbox recovery command for saved jobs once the platform is deployed.
 T5b still owns the immutable final CV copy, byte validation, abandoned upload cleanup and
 durable external deletion. Confirmation currently checks metadata, size and existence.
 An unexpired presigned PUT can replace or recreate the staging object. Version-aware S3
-deletion remains part of the agreed storage work. For each file view, the API signs
-outside the transaction, then locks and rechecks the file and commits `file.viewed`
+deletion remains part of the agreed storage work. For each file view, the API authorizes
+and charges the per-person and per-file limits, signs outside the transaction, then locks
+and rechecks the file and commits `file.viewed`
 with `{ fileId, purpose }` and its notification job before returning the URL. This
 records link issuance for both experts and ops. A link issued before later erasure
 is usable while its 60-second signature remains valid and the object is available.
-The event reader normalizes historical `{ kind }` payloads to the current contract.
+The generic ops file route uses `document_review` for opening a file as a document.
+The expert's own-file route uses `self_service`. The reader normalizes historical kind-based
+payloads using the recorded actor role.

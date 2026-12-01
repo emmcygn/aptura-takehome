@@ -33,6 +33,8 @@ export class S3BlobStore implements BlobStore {
     this.bucket = env.S3_BUCKET;
     this.client = new S3Client({
       region: env.S3_REGION,
+      // A successful fake signing PUT should settle its only request.
+      maxAttempts: 1,
       requestHandler: {
         connectionTimeout: 1500,
         requestTimeout: IO_TIMEOUT_MS,
@@ -116,10 +118,18 @@ export class S3BlobStore implements BlobStore {
     return out.Body.transformToByteArray();
   }
 
-  async put(key: string, body: Uint8Array, contentType: string): Promise<void> {
+  async put(
+    key: string,
+    body: Uint8Array,
+    contentType: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const deadline = AbortSignal.timeout(IO_TIMEOUT_MS);
+    const abortSignal = signal === undefined ? deadline : AbortSignal.any([deadline, signal]);
+    abortSignal.throwIfAborted();
     await this.client.send(
       new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: body, ContentType: contentType }),
-      { abortSignal: AbortSignal.timeout(IO_TIMEOUT_MS) },
+      { abortSignal },
     );
   }
 

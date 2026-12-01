@@ -8,6 +8,8 @@ import { buildServer } from './server.js';
 
 /** The port the load balancer, its security group and the container health check use. */
 const PRODUCTION_PORT = 4000;
+// Let the runtime pool settle a silent probe before spending another startup attempt.
+const STARTUP_PROBE_TIMEOUT_MS = 10_000;
 
 /**
  * In production the public `API_URL` says nothing about this process's port.
@@ -40,7 +42,7 @@ async function start(): Promise<void> {
   });
 
   for (let attempt = 1; attempt <= 3; attempt++) {
-    const { ready } = await checkReadiness(deps);
+    const { ready } = await checkReadiness(deps, STARTUP_PROBE_TIMEOUT_MS);
     if (stop.signal.aborted) return;
     if (ready) {
       const { host, port } = listenOptions(env);

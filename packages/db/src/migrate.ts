@@ -46,6 +46,7 @@ export async function runMigrations(db: Db, options: RunMigrationsOptions = {}):
   });
   const applied: string[] = [];
   const connection = await db.$client.reserve();
+  let failure: { error: unknown } | undefined;
   try {
     await connection`SELECT pg_advisory_lock(${MIGRATION_LOCK_KEY})`;
     await connection.unsafe(`SET lock_timeout = '${LOCK_TIMEOUT}'`);
@@ -89,19 +90,31 @@ export async function runMigrations(db: Db, options: RunMigrationsOptions = {}):
           await record();
           await connection.unsafe('COMMIT');
         } catch (error) {
-          await connection.unsafe('ROLLBACK');
+          try {
+            await connection.unsafe('ROLLBACK');
+          } catch {
+            // Preserve the migration error if the connection was already lost.
+          }
           throw error;
         }
       }
       applied.push(migration.hash);
     }
-  } finally {
+  } catch (error) {
+    failure = { error };
+  }
+
+  for (const close of [
+    () => connection.unsafe('RESET lock_timeout'),
+    () => connection`SELECT pg_advisory_unlock(${MIGRATION_LOCK_KEY})`,
+    () => connection.release(),
+  ]) {
     try {
-      await connection.unsafe('RESET lock_timeout');
-      await connection`SELECT pg_advisory_unlock(${MIGRATION_LOCK_KEY})`;
-    } finally {
-      connection.release();
+      await close();
+    } catch (error) {
+      failure ??= { error };
     }
   }
+  if (failure !== undefined) throw failure.error;
   return applied;
 }

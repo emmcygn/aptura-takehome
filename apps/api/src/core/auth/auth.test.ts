@@ -1,5 +1,13 @@
 import { createHash } from 'node:crypto';
-import { events, expertProfiles, rateLimits, sessions, users, type UserRole } from '@aptura/db';
+import {
+  createDb,
+  events,
+  expertProfiles,
+  rateLimits,
+  sessions,
+  users,
+  type UserRole,
+} from '@aptura/db';
 import { eq, sql } from 'drizzle-orm';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -177,9 +185,12 @@ describe('sign-in and sign-out', () => {
     const stolen = new TestBrowser(dev);
     for (const [name, value] of browser.cookies) stolen.cookies.set(name, value);
 
-    expect((await browser.mutate('expert', 'auth.signOut')).status).toBe(200);
+    expect(await browser.mutate('expert', 'auth.signOut')).toMatchObject({
+      status: 200,
+      setCookies: [],
+    });
 
-    expect(browser.cookies.size).toBe(0);
+    expect(browser.cookies).toEqual(stolen.cookies);
     expect((await stolen.query('expert', 'auth.me')).data).toEqual({ user: null });
     expect((await stolen.mutate('expert', 'auth.signOut')).status).toBe(200);
     const types = await database.db
@@ -256,7 +267,7 @@ describe('the session cookie', () => {
       expect(cookie).toContain('HttpOnly');
       expect(cookie).toContain('SameSite=Lax');
       expect(cookie).toContain('Path=/;');
-      expect(cookie).toContain('Max-Age=2592000');
+      expect(cookie).toContain('Max-Age=34560000');
       expect(cookie).not.toContain('Domain');
     }
     expect(inDev).toMatch(/^aptura_session_expert=/);
@@ -280,19 +291,19 @@ describe('the session cookie', () => {
     expect([await me('expert'), await me('ops')]).toEqual([expert.id, undefined]);
   });
 
-  it('rolls: after an hour a request starts the 30 days again, and not before', async () => {
+  it('rolls after recent activity without writing a cookie', async () => {
     const expert = await insertAccount(database.db, 'expert');
     const browser = new TestBrowser(dev);
     await browser.signIn('expert', expert.email);
     expect((await browser.query('expert', 'auth.me')).setCookies).toEqual([]);
     await database.db.execute(sql`
-      UPDATE sessions SET last_seen_at = now() - interval '2 hours',
+      UPDATE sessions SET last_seen_at = now() - interval '10 minutes',
         expires_at = now() + interval '1 day' WHERE user_id = ${expert.id}
     `);
 
     const renewed = await browser.query('expert', 'auth.me');
 
-    expect(renewed.setCookies[0]).toContain('Max-Age=2592000');
+    expect(renewed.setCookies).toEqual([]);
     const [row] = await database.db.select().from(sessions).where(eq(sessions.userId, expert.id));
     expect(row?.expiresAt.getTime()).toBeGreaterThan(Date.now() + 29 * 24 * 3600 * 1000);
   });
@@ -659,4 +670,157 @@ it('allows signing in again with an old revoked cookie after the overlap window'
   `);
   expect((await browser.signIn('expert', expert.email)).status).toBe(200);
   expect(browser.cookies.get('aptura_session_expert')).not.toBe(token);
+});
+
+it.each([
+  ['renewal', false],
+  ['renewal', true],
+  ['sign-out', false],
+  ['sign-out', true],
+] as const)(
+  'preserves B when A’s %s reply is delivered with B first=%s',
+  async (operation, bFirst) => {
+    const [a, b] = await Promise.all([
+      insertAccount(database.db, 'expert'),
+      insertAccount(database.db, 'expert'),
+    ]);
+    const browser = new TestBrowser(dev);
+    await browser.signIn('expert', a.email);
+    const cookieName = 'aptura_session_expert';
+    const tokenA = browser.cookies.get(cookieName) ?? '';
+    await database.db.execute(sql`
+    UPDATE sessions SET last_seen_at = now() - interval '2 hours' WHERE user_id = ${a.id}
+  `);
+
+    // Execute A's request on the server, hold the response, and execute B's
+    // request with the same incoming cookie. The jar sees neither response yet.
+    const headers = {
+      cookie: `${cookieName}=${tokenA}`,
+      'x-aptura-app': 'expert',
+      origin: dev.deps.env.EXPERT_APP_URL,
+    };
+    const old =
+      operation === 'renewal'
+        ? await dev.app.inject({ url: '/api/trpc/auth.me', headers })
+        : await dev.app.inject({
+            method: 'POST',
+            url: '/api/trpc/auth.signOut',
+            headers,
+            payload: {},
+          });
+    expect(old.statusCode).toBe(200);
+    const next = await dev.app.inject({
+      method: 'POST',
+      url: '/api/trpc/auth.signIn',
+      headers,
+      payload: { email: b.email, password: TEST_PASSWORD },
+    });
+    expect(next.statusCode).toBe(200);
+    for (const reply of bFirst ? [next, old] : [old, next]) {
+      for (const cookie of reply.cookies) {
+        if (cookie.value === '' || cookie.maxAge === 0) browser.cookies.delete(cookie.name);
+        else browser.cookies.set(cookie.name, cookie.value);
+      }
+    }
+    expect(await browser.query('expert', 'auth.me')).toMatchObject({
+      data: { user: { id: b.id } },
+    });
+    expect(old.cookies).toEqual([]);
+    const stale = new TestBrowser(dev);
+    stale.cookies.set(cookieName, tokenA);
+    expect(await stale.query('expert', 'auth.me')).toMatchObject({ data: { user: null } });
+    expect(await stale.mutate('expert', 'auth.signOut')).toMatchObject({ setCookies: [] });
+    expect(await browser.query('expert', 'auth.me')).toMatchObject({
+      data: { user: { id: b.id } },
+    });
+  },
+);
+
+it('shares expert admission across replicas and reserves the ops site budget', async () => {
+  const replica = createTestApp(database.db, { env: PRODUCTION });
+  const ops = await insertAccount(database.db, 'ops');
+  const expertOnFirst = new TestBrowser(prod, '203.0.113.1');
+  const expertOnReplica = new TestBrowser(replica, '203.0.113.2');
+
+  expect((await expertOnFirst.signIn('expert', 'one@example.test')).status).toBe(401);
+  expect((await expertOnReplica.signIn('expert', 'two@example.test')).status).toBe(401);
+  // Fill the time window recorded by the real request without paying for
+  // hundreds of identical Argon2 calls or letting good test runs age it out.
+  await database.db.execute(sql`
+    UPDATE rate_limits SET hits = array_fill(clock_timestamp(), ARRAY[1000])
+    WHERE expires_at < clock_timestamp() + interval '2 minutes'
+  `);
+  expect((await expertOnReplica.signIn('expert', 'three@example.test')).status).toBe(429);
+  expect((await new TestBrowser(replica, '203.0.113.1').signIn('ops', ops.email)).status).toBe(200);
+});
+
+it('cannot extend A after B revokes A while its renewal is waiting', async () => {
+  const [a, b] = await Promise.all([
+    insertAccount(database.db, 'expert'),
+    insertAccount(database.db, 'expert'),
+  ]);
+  const browser = new TestBrowser(dev);
+  await browser.signIn('expert', a.email);
+  await database.db.execute(sql`
+    UPDATE sessions SET last_seen_at = now() - interval '2 hours' WHERE user_id = ${a.id}
+  `);
+  const [original] = await database.db.select().from(sessions).where(eq(sessions.userId, a.id));
+  const renewalDb = createDb(database.url);
+  const replica = createTestApp(renewalDb);
+  const request = new TestBrowser(replica);
+  for (const [key, value] of browser.cookies) request.cookies.set(key, value);
+
+  let enter!: () => void;
+  let resume!: () => void;
+  const started = new Promise<void>((resolve) => {
+    enter = resolve;
+  });
+  const release = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  const transaction = renewalDb.transaction.bind(renewalDb);
+  vi.spyOn(renewalDb, 'transaction').mockImplementationOnce(async (run, options) => {
+    enter();
+    await release;
+    return transaction(run, options);
+  });
+  const old = request.query('expert', 'auth.me');
+  try {
+    await started;
+    expect((await browser.signIn('expert', b.email)).status).toBe(200);
+    resume();
+    expect((await old).setCookies).toEqual([]);
+    const [revoked] = await database.db.select().from(sessions).where(eq(sessions.userId, a.id));
+    expect(revoked?.revokedAt).toBeInstanceOf(Date);
+    expect(revoked?.lastSeenAt).toEqual(original?.lastSeenAt);
+    expect(revoked?.expiresAt).toEqual(original?.expiresAt);
+    expect(await request.query('expert', 'auth.me')).toMatchObject({ data: { user: null } });
+  } finally {
+    resume();
+    await old;
+    await replica.app.close();
+    await renewalDb.$client.end();
+  }
+});
+
+it('rejects a streamed logout with a real cookie before revoking it', async () => {
+  const account = await insertAccount(database.db, 'expert');
+  const browser = new TestBrowser(dev);
+  expect((await browser.signIn('expert', account.email)).status).toBe(200);
+  const reply = await dev.app.inject({
+    method: 'POST',
+    url: '/api/trpc/auth.signOut?batch=1',
+    headers: {
+      cookie: [...browser.cookies].map(([name, value]) => `${name}=${value}`).join('; '),
+      'x-aptura-app': 'expert',
+      origin: dev.deps.env.EXPERT_APP_URL,
+      'trpc-accept': 'application/jsonl',
+    },
+    payload: { 0: {} },
+  });
+  expect(reply.statusCode).toBe(400);
+  expect(reply.cookies).toEqual([]);
+  expect(await browser.query('expert', 'auth.me')).toMatchObject({
+    data: { user: { id: account.id } },
+  });
 });

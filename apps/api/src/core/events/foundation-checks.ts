@@ -22,7 +22,10 @@ const checkFile: EventSubjectCheck = async (tx, event, payload) => {
   if (!ownsFile && !(viewing && event.actor.role === 'ops')) return false;
   if (event.expertId !== (file.role === 'expert' ? file.ownerId : undefined)) return false;
   return viewing
-    ? payload['fileId'] === event.subjectId && payload['purpose'] === file.kind
+    ? payload['fileId'] === event.subjectId &&
+        (event.actor.role === 'expert'
+          ? payload['purpose'] === 'self_service'
+          : payload['purpose'] !== 'self_service')
     : payload['kind'] === file.kind;
 };
 

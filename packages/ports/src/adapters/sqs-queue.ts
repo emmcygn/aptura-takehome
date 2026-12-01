@@ -45,6 +45,12 @@ function withDeadline(ms: number, signal?: AbortSignal): AbortSignal {
   return signal === undefined ? deadline : AbortSignal.any([signal, deadline]);
 }
 
+class QueueTransportStall extends Error {
+  constructor() {
+    super('queue transport did not settle');
+  }
+}
+
 export class SqsQueue implements Queue {
   private readonly client: SQSClient;
   private readonly queueUrl: string;
@@ -128,17 +134,21 @@ export class SqsQueue implements Queue {
     while (!signal.aborted) {
       let messages: Message[];
       try {
-        const out = await this.client.send(
-          new ReceiveMessageCommand({
-            QueueUrl: this.queueUrl,
-            MaxNumberOfMessages: MAX_BATCH,
-            WaitTimeSeconds: this.waitTimeSeconds,
-            MessageSystemAttributeNames: ['ApproximateReceiveCount'],
-          }),
-          { abortSignal: withDeadline((this.waitTimeSeconds + 5) * 1000, signal) },
+        const pollMs = (this.waitTimeSeconds + 5) * 1000;
+        const out = await this.awaitTransport(pollMs, () =>
+          this.client.send(
+            new ReceiveMessageCommand({
+              QueueUrl: this.queueUrl,
+              MaxNumberOfMessages: MAX_BATCH,
+              WaitTimeSeconds: this.waitTimeSeconds,
+              MessageSystemAttributeNames: ['ApproximateReceiveCount'],
+            }),
+            { abortSignal: withDeadline(pollMs, signal) },
+          ),
         );
         messages = out.Messages ?? [];
-      } catch {
+      } catch (error) {
+        if (error instanceof QueueTransportStall) throw error;
         if (signal.aborted) break;
         this.logger.error('queue: receive failed; retrying');
         await sleep(RETRY_BACKOFF_MS, undefined, { signal }).catch(() => undefined);
@@ -174,15 +184,36 @@ export class SqsQueue implements Queue {
       this.logger.error('queue: handler failed; message will be redelivered', { attempt });
       return;
     }
-    if (message.ReceiptHandle === undefined) return;
+    const receipt = message.ReceiptHandle;
+    if (receipt === undefined) return;
     try {
       // Not signal-bound: a finished handler must still be acknowledged on shutdown.
-      await this.client.send(
-        new DeleteMessageCommand({ QueueUrl: this.queueUrl, ReceiptHandle: message.ReceiptHandle }),
-        { abortSignal: withDeadline(SEND_TIMEOUT_MS) },
+      await this.awaitTransport(SEND_TIMEOUT_MS, () =>
+        this.client.send(
+          new DeleteMessageCommand({ QueueUrl: this.queueUrl, ReceiptHandle: receipt }),
+          { abortSignal: withDeadline(SEND_TIMEOUT_MS) },
+        ),
       );
-    } catch {
+    } catch (error) {
+      if (error instanceof QueueTransportStall) throw error;
       this.logger.error('queue: delete failed; job may run again');
+    }
+  }
+
+  private async awaitTransport<T>(ms: number, request: () => Promise<T>): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        request(),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(new QueueTransportStall());
+            this.client.destroy();
+          }, ms + 5_000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
     }
   }
 }

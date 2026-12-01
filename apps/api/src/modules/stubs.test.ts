@@ -20,7 +20,6 @@ import {
   outboxMessages,
   processedJobs,
   projects,
-  users,
   type ApplicationStepState,
   type Db,
 } from '@aptura/db';
@@ -351,25 +350,31 @@ describe('assessment step stub', () => {
 
   it('completes concurrent starts once, with only one notification job', async () => {
     const step = await withStep('available');
-    let starts: Promise<unknown>[] = [];
-    await db.transaction(async (tx) => {
-      await tx
-        .select({ id: users.id })
-        .from(users)
-        .where(eq(users.id, step.expertId))
-        .for('update');
-      starts = [start(step), start(step)];
-      // Both requests must reach the database while the parent is still locked.
-      await vi.waitFor(
-        async () => {
-          const waiting = await db.execute(sql`SELECT 1 FROM pg_stat_activity
-          WHERE datname = current_database() AND wait_event_type = 'Lock'`);
-          expect(waiting).toHaveLength(2);
-        },
-        { timeout: 5_000 },
-      );
+    let enter!: () => void;
+    let resume!: () => void;
+    const bothStarted = new Promise<void>((resolve) => {
+      enter = resolve;
     });
-    await Promise.all(starts);
+    const release = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const transaction = db.transaction.bind(db);
+    let entrants = 0;
+    const spy = vi.spyOn(db, 'transaction').mockImplementation(async (run, options) => {
+      entrants++;
+      if (entrants === 2) enter();
+      await release;
+      return transaction(run, options);
+    });
+    const starts = Promise.all([start(step), start(step)]);
+    try {
+      await Promise.race([starts, bothStarted]);
+      expect(entrants).toBe(2);
+    } finally {
+      resume();
+      spy.mockRestore();
+      await starts;
+    }
     expect(await stepRow(step.stepId)).toMatchObject({ status: 'passed', score: 100 });
     const [event, duplicate] = await completions(step.stepId);
     expect(event).toBeDefined();
@@ -387,8 +392,28 @@ describe('assessment step stub', () => {
     const step = await withStep('available');
     await expect(
       db.transaction(async (tx) => {
-        await tx.execute(sql`ALTER TABLE outbox_messages ADD CONSTRAINT test_no_notification
-        CHECK (job_name <> 'notification.dispatch') NOT VALID`);
+        await tx.execute(sql`SELECT set_config('aptura.test_step_id', ${step.stepId}, true)`);
+        await tx.execute(sql`
+          CREATE FUNCTION pg_temp.reject_notification() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            IF NEW.job_name = 'notification.dispatch' THEN
+              IF NOT EXISTS (
+                SELECT 1 FROM application_steps
+                WHERE id = current_setting('aptura.test_step_id')::uuid AND status = 'passed'
+              ) THEN
+                RAISE EXCEPTION 'step must pass before enqueue';
+              END IF;
+              RAISE EXCEPTION USING ERRCODE = '23514', CONSTRAINT = 'test_no_notification',
+                MESSAGE = 'test notification rejection';
+            END IF;
+            RETURN NEW;
+          END;
+          $$
+        `);
+        await tx.execute(sql`
+          CREATE TRIGGER test_no_notification BEFORE INSERT ON outbox_messages
+          FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_notification()
+        `);
         await completeStubStep(tx, {
           applicationStepId: step.stepId,
           expertId: step.expertId,

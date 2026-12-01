@@ -5187,6 +5187,38 @@
           "method": "btree",
           "with": {}
         },
+        "outbox_messages_quarantined_idx": {
+          "name": "outbox_messages_quarantined_idx",
+          "columns": [
+            {
+              "expression": "quarantined_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "quarantined_at IS NOT NULL AND completed_at IS NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "outbox_messages_sent_unresolved_idx": {
+          "name": "outbox_messages_sent_unresolved_idx",
+          "columns": [
+            {
+              "expression": "sent_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "sent_at IS NOT NULL AND completed_at IS NULL AND quarantined_at IS NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
         "outbox_messages_unresolved_idx": {
           "name": "outbox_messages_unresolved_idx",
           "columns": [
@@ -5367,6 +5399,104 @@
         "rate_limits_hits_check": {
           "name": "rate_limits_hits_check",
           "value": "cardinality(hits) BETWEEN 1 AND 1000"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.fake_pdf_artifacts": {
+      "name": "fake_pdf_artifacts",
+      "schema": "",
+      "columns": {
+        "storage_key": {
+          "name": "storage_key",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "envelope_ref": {
+          "name": "envelope_ref",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "upload_until": {
+          "name": "upload_until",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "next_cleanup_at": {
+          "name": "next_cleanup_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "can_promote": {
+          "name": "can_promote",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "retry_delete": {
+          "name": "retry_delete",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "fake_pdf_artifacts_envelope_idx": {
+          "name": "fake_pdf_artifacts_envelope_idx",
+          "columns": [
+            {
+              "expression": "envelope_ref",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "upload_until",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "envelope_ref IS NOT NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "fake_pdf_artifacts_cleanup_idx": {
+          "name": "fake_pdf_artifacts_cleanup_idx",
+          "columns": [
+            {
+              "expression": "next_cleanup_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "storage_key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "fake_pdf_artifacts_storage_key_check": {
+          "name": "fake_pdf_artifacts_storage_key_check",
+          "value": "storage_key LIKE 'document/contracts/%'"
         }
       },
       "isRLSEnabled": false

@@ -247,3 +247,49 @@ it('returns a typed 503 on a database connection failure before starting a trans
     transaction.mockRestore();
   }
 });
+
+it('does not start a handler or write delivery completion after the delivery deadline', async () => {
+  vi.useFakeTimers();
+  let reply!: (canDeliver: boolean) => void;
+  const pending = new Promise<boolean>((resolve) => {
+    reply = resolve;
+  });
+  const transaction = vi.spyOn(db, 'transaction').mockReturnValueOnce(pending);
+  const update = vi.spyOn(db, 'update').mockImplementation(() => {
+    throw new Error('delivery completion attempted');
+  });
+  const dispatch = vi.fn(async () => {});
+  const stalled = vi.fn();
+  const handlers = buildJobHandlers(
+    { ...deps, db, log },
+    [
+      defineHandlers({
+        'notification.dispatch': dispatch,
+        'profile.parse': () => Promise.resolve(),
+        'step.completed': () => Promise.resolve(),
+      }),
+    ],
+    stalled,
+  );
+  try {
+    const handle = handlers['notification.dispatch']!;
+    const result = handle(
+      { eventId: newId() },
+      { jobId: newId(), messageId: newId(), attempt: 1 },
+    ).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(transaction).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await result).toHaveProperty('name', 'WorkerDeadlineError');
+    expect(stalled).toHaveBeenCalledTimes(1);
+    reply(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+  } finally {
+    reply(false);
+    transaction.mockRestore();
+    update.mockRestore();
+    vi.useRealTimers();
+  }
+});

@@ -11,7 +11,7 @@ import {
 } from '@aptura/db';
 import { UploadRejectedError } from '@aptura/ports';
 import { eq, sql } from 'drizzle-orm';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { Context } from './context.js';
 import { AppError } from './core/errors/app-error.js';
@@ -20,8 +20,29 @@ import { recordEvent } from './core/events/record-event.js';
 import { retryableTransaction } from './core/transaction.js';
 import { toAppError } from './errors.js';
 import { createCallerFactory, publicProcedure, router } from './trpc.js';
-import { createTestApp } from './testing/app.js';
+import { createTestApp, insertAccount, TestBrowser } from './testing/app.js';
 import { insertUser, useTestDatabase } from './testing/database.js';
+
+// The applications slot is empty until Strand 1 supplies the submit route.
+vi.mock('./modules/applications/router.js', async () => {
+  const [{ expertProcedure, router }, { applications }, { z }] = await Promise.all([
+    import('./trpc.js'),
+    import('@aptura/db'),
+    import('zod'),
+  ]);
+  return {
+    applicationsRouter: router({
+      submit: expertProcedure
+        .input(z.strictObject({ jobId: z.uuid() }))
+        .mutation(({ ctx, input }) =>
+          ctx.db
+            .insert(applications)
+            .values({ expertId: ctx.user.id, jobId: input.jobId })
+            .returning({ id: applications.id }),
+        ),
+    }),
+  };
+});
 
 const database = useTestDatabase();
 let db: Db;
@@ -54,7 +75,6 @@ function callProcedure<T>(work: (ctx: Context) => Promise<T>): Promise<T> {
       userAgent: null,
       token: null,
       setToken: () => undefined,
-      clearToken: () => undefined,
     },
   };
   return createCallerFactory(testRouter)(ctx).run() as Promise<T>;
@@ -62,19 +82,18 @@ function callProcedure<T>(work: (ctx: Context) => Promise<T>): Promise<T> {
 
 describe('database errors become API errors', () => {
   it('a double application submit: one row, and a typed CONFLICT for the other', async () => {
-    const submit = () =>
-      callProcedure((ctx) =>
-        ctx.db.insert(applications).values({ expertId: expert.id, jobId }).returning(),
-      );
+    const app = createTestApp(db);
+    const account = await insertAccount(db, 'expert');
+    const browser = new TestBrowser(app);
+    expect((await browser.signIn('expert', account.email)).status).toBe(200);
+    const submit = () => browser.mutate('expert', 'applications.submit', { jobId });
 
-    const results = await Promise.allSettled([submit(), submit()]);
+    const results = await Promise.all([submit(), submit()]);
 
-    const refused = results.filter((result) => result.status === 'rejected');
-    expect(refused).toHaveLength(1);
-    expect(refused[0]?.reason).toMatchObject({
-      code: 'CONFLICT',
+    expect(results.map(({ status }) => status).sort()).toEqual([200, 409]);
+    expect(results.find(({ status }) => status === 409)?.error).toMatchObject({
       message: 'You have already applied to this job.',
-      cause: { reason: 'already_applied' },
+      data: { code: 'CONFLICT', reason: 'already_applied', path: 'applications.submit' },
     });
     expect(await db.select().from(applications)).toHaveLength(1);
   });

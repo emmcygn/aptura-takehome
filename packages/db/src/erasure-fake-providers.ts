@@ -1,6 +1,6 @@
 import { eq, inArray } from 'drizzle-orm';
 import type { Tx } from './client.js';
-import { fakeProviderStates, files } from './schema/index.js';
+import { fakePdfArtifacts, fakeProviderStates, files } from './schema/index.js';
 
 /**
  * Delete what the fake identity and e-sign providers hold about an expert.
@@ -12,7 +12,21 @@ export async function eraseFakeProviderStates(tx: Tx, expertId: string): Promise
   const deleted = await tx
     .delete(fakeProviderStates)
     .where(eq(fakeProviderStates.expertId, expertId))
-    .returning({ value: fakeProviderStates.value });
+    .returning({ ref: fakeProviderStates.ref, value: fakeProviderStates.value });
+
+  if (deleted.length === 0) return [];
+  // Detach pending uploads in the same transaction. An immediate deletion is
+  // useful, but a PUT already in flight can still arrive after it.
+  const pending = await tx
+    .update(fakePdfArtifacts)
+    .set({ envelopeRef: null, canPromote: false })
+    .where(
+      inArray(
+        fakePdfArtifacts.envelopeRef,
+        deleted.map(({ ref }) => ref),
+      ),
+    )
+    .returning({ storageKey: fakePdfArtifacts.storageKey });
 
   const keys = deleted.flatMap(({ value }) =>
     typeof value === 'object' &&
@@ -22,12 +36,29 @@ export async function eraseFakeProviderStates(tx: Tx, expertId: string): Promise
       ? [value.signedPdfKey]
       : [],
   );
-  if (keys.length === 0) return [];
+  const pendingKeys = pending.map(({ storageKey }) => storageKey);
+  if (keys.length === 0) return pendingKeys;
 
   const filed = await tx
     .select({ storageKey: files.storageKey })
     .from(files)
     .where(inArray(files.storageKey, keys));
   const filedKeys = new Set(filed.map((row) => row.storageKey));
-  return keys.filter((key) => !filedKeys.has(key));
+  const orphaned = [...new Set(keys)].filter((key) => !filedKeys.has(key));
+  if (orphaned.length > 0) {
+    const now = new Date();
+    await tx
+      .insert(fakePdfArtifacts)
+      .values(
+        orphaned.map((storageKey) => ({
+          storageKey,
+          uploadUntil: now,
+          nextCleanupAt: now,
+          canPromote: false,
+          retryDelete: false,
+        })),
+      )
+      .onConflictDoNothing();
+  }
+  return [...pendingKeys, ...orphaned];
 }

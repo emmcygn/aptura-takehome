@@ -1,22 +1,27 @@
 import { randomUUID } from 'node:crypto';
 import { hash, verify } from '@node-rs/argon2';
 import { checkRequestDeadline } from '../http/deadline.js';
+import type { Site } from '../http/site.js';
 import { AppError } from '../errors/app-error.js';
 
 // Hold a slot for admission, lookup and Argon2. A burst can neither queue
 // unlimited verification work nor allocate rate-limit rows from the overflow.
-const PASSWORD_CONCURRENCY = 2;
-const PASSWORD_QUEUE_LIMIT = 32;
-const waiting: (() => void)[] = [];
-let occupied = 0;
+const PASSWORD_QUEUE_LIMIT = 16;
+const slots: Record<Site, { occupied: boolean; waiting: (() => void)[] }> = {
+  expert: { occupied: false, waiting: [] },
+  ops: { occupied: false, waiting: [] },
+};
 
 export async function withPasswordSlot<T>(
   work: () => Promise<T>,
   signal?: AbortSignal,
+  site: Site = 'expert',
 ): Promise<T> {
+  const slot = slots[site];
+  const { waiting } = slot;
   checkRequestDeadline(signal);
-  if (occupied < PASSWORD_CONCURRENCY) {
-    occupied++;
+  if (!slot.occupied) {
+    slot.occupied = true;
   } else {
     if (waiting.length >= PASSWORD_QUEUE_LIMIT) {
       throw new AppError({
@@ -48,7 +53,7 @@ export async function withPasswordSlot<T>(
     return await work();
   } finally {
     const next = waiting.shift();
-    if (next === undefined) occupied--;
+    if (next === undefined) slot.occupied = false;
     else next();
   }
 }

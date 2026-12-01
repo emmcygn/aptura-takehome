@@ -1,4 +1,5 @@
 import { validJobId, type JobHandlers, type JobMeta } from '@aptura/ports';
+import { withWorkerDeadline, WorkerDeadlineError } from './core/jobs/worker-deadline.js';
 import { describeError, errorLabel } from './core/errors/describe-error.js';
 import { checkDelivery, finishDelivery } from './core/jobs/delivery.js';
 import { applyOnce } from './core/jobs/apply-once.js';
@@ -64,6 +65,7 @@ class JobDeliveryError extends Error {
 export function buildJobHandlers(
   deps: AppDeps,
   parts: readonly Handlers[] = ownedHandlers(),
+  onStall?: (error: WorkerDeadlineError) => void,
 ): JobHandlers {
   const handlers = mergeUnique('handler for job', parts as readonly Record<string, AnyHandler>[]);
   const wrapped: Record<string, (payload: unknown, meta: JobMeta) => Promise<void>> = {};
@@ -74,38 +76,50 @@ export function buildJobHandlers(
 
     wrapped[name] = async (payload, meta) => {
       if (!validJobId(meta.jobId)) throw new Error('job failed: InvalidPayloadError');
-      return runWithRequestId(`job:${meta.jobId}`, async () => {
-        const started = performance.now();
-        const log = deps.log.child({ job: name, jobId: meta.jobId, attempt: meta.attempt });
-        const durationMs = () => Math.round(performance.now() - started);
-        try {
-          const parsed = parsePayload(name, definition.schema, payload);
-          if (!(await checkDelivery(deps.db, meta.jobId, name, parsed))) return;
-          const { blob, llm, embedding, identity, esign, transcription, email } = deps.ports;
-          await handler(parsed, {
-            env: deps.env,
-            db: deps.db,
-            seams: deps.seams,
-            ports: { blob, llm, embedding, identity, esign, transcription, email },
-            log,
-            jobId: meta.jobId,
-            attempt: meta.attempt,
-            applyOnce: (effect, change, prepare) =>
-              applyOnce(
-                deps.db,
-                { jobId: meta.jobId, effect: `${name}/${effect}` },
-                change,
-                prepare,
-              ),
-          });
-          await finishDelivery(deps.db, meta.jobId);
-          log.info({ durationMs: durationMs() }, 'job done');
-        } catch (error) {
-          log.error({ err: error, durationMs: durationMs() }, 'job failed');
-          // Reject so the queue redelivers and eventually applies its redrive policy.
-          throw new JobDeliveryError(error);
-        }
-      });
+      const deliver = (deadline?: AbortSignal) =>
+        runWithRequestId(`job:${meta.jobId}`, async () => {
+          const started = performance.now();
+          const log = deps.log.child({ job: name, jobId: meta.jobId, attempt: meta.attempt });
+          const durationMs = () => Math.round(performance.now() - started);
+          try {
+            const parsed = parsePayload(name, definition.schema, payload);
+            if (!(await checkDelivery(deps.db, meta.jobId, name, parsed))) return;
+            deadline?.throwIfAborted();
+            const { blob, llm, embedding, identity, esign, transcription, email } = deps.ports;
+            await handler(parsed, {
+              env: deps.env,
+              db: deps.db,
+              seams: deps.seams,
+              ports: { blob, llm, embedding, identity, esign, transcription, email },
+              log,
+              jobId: meta.jobId,
+              attempt: meta.attempt,
+              applyOnce: async (effect, change, prepare) => {
+                deadline?.throwIfAborted();
+                return applyOnce(
+                  deps.db,
+                  { jobId: meta.jobId, effect: `${name}/${effect}` },
+                  change,
+                  prepare,
+                );
+              },
+            });
+            deadline?.throwIfAborted();
+            await finishDelivery(deps.db, meta.jobId);
+            log.info({ durationMs: durationMs() }, 'job done');
+          } catch (error) {
+            log.error({ err: error, durationMs: durationMs() }, 'job failed');
+            // Reject so the queue redelivers and eventually applies its redrive policy.
+            throw new JobDeliveryError(error);
+          }
+        });
+      if (onStall === undefined) return deliver();
+      try {
+        await withWorkerDeadline(60_000, deliver);
+      } catch (error) {
+        if (error instanceof WorkerDeadlineError) onStall(error);
+        throw error;
+      }
     };
   }
   for (const name of handlers.keys()) {

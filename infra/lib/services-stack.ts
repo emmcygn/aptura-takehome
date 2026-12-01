@@ -129,7 +129,18 @@ export class ServicesStack extends Stack {
                 startPeriod: Duration.seconds(90),
               },
             }
-          : {}),
+          : {
+              healthCheck: {
+                command: [
+                  'CMD-SHELL',
+                  `node -e "process.exit(Date.now()-require('node:fs').statSync('/tmp/aptura-worker-heartbeat',{throwIfNoEntry:false})?.mtimeMs<45000?0:1)"`,
+                ],
+                interval: Duration.seconds(30),
+                timeout: Duration.seconds(5),
+                retries: 2,
+                startPeriod: Duration.seconds(30),
+              },
+            }),
       });
 
       if (name === 'Api') {
@@ -191,6 +202,13 @@ export class ServicesStack extends Stack {
       data.workerRepository,
       ['s3:GetObject', 's3:PutObject'],
       ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:SendMessage'],
+    );
+
+    workerTask.addToTaskRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['s3:DeleteObject'],
+        resources: [data.uploadsBucket.arnForObjects('document/contracts/*')],
+      }),
     );
 
     const privateSubnets: ec2.SubnetSelection = {
@@ -443,23 +461,62 @@ export class ServicesStack extends Stack {
       apiLogs,
       '{ $.msg = "database readiness failed" }',
     );
-    logAlarm(
-      'OldestUnsentOutbox',
-      'oldest-unsent-outbox',
-      workerLogs,
-      '{ $.msg = "outbox: oldest unsent job exceeds five minutes" }',
-    );
-    logAlarm(
-      'QuarantinedOutbox',
-      'quarantined-outbox',
-      workerLogs,
-      '{ $.msg = "outbox: invalid or retired job quarantined" }',
-    );
+    const workerMetric = (metricName: string, metricValue: string) =>
+      new logs.MetricFilter(this, `${metricName}Filter`, {
+        logGroup: workerLogs,
+        filterPattern: logs.FilterPattern.literal('{ $.msg = "outbox: state sampled" }'),
+        metricNamespace: `Aptura/${config.stage}`,
+        metricName,
+        metricValue,
+      }).metric({ statistic: 'Maximum', period: Duration.minutes(1) });
+
+    new cloudwatch.Alarm(this, 'OutboxMonitorMissingAlarm', {
+      alarmName: `aptura-${config.stage}-outbox-monitor-missing`,
+      metric: workerMetric('OutboxMonitorHeartbeat', '$.heartbeat'),
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      evaluationPeriods: 3,
+      datapointsToAlarm: 3,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    }).addAlarmAction(notify);
+
+    for (const [id, name, field, threshold, comparisonOperator] of [
+      [
+        'OldestUnsentOutbox',
+        'oldest-unsent-outbox',
+        '$.oldestUnsentSeconds',
+        300,
+        cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      ],
+      [
+        'QuarantinedOutbox',
+        'quarantined-outbox',
+        '$.quarantinedCount',
+        0,
+        cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      ],
+      [
+        'ExpiredSentOutbox',
+        'expired-sent-outbox',
+        '$.expiredSentCount',
+        0,
+        cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      ],
+    ] as const) {
+      new cloudwatch.Alarm(this, `${id}Alarm`, {
+        alarmName: `aptura-${config.stage}-${name}`,
+        metric: workerMetric(id, field),
+        threshold,
+        comparisonOperator,
+        evaluationPeriods: 1,
+        treatMissingData: cloudwatch.TreatMissingData.MISSING,
+      }).addAlarmAction(notify);
+    }
     logAlarm(
       'QueueIoFailure',
       'queue-io-failure',
       workerLogs,
-      '{ ($.msg = "outbox: send failed; will retry" && $.level = "error") || $.msg = "queue: receive failed; retrying" || $.msg = "queue: delete failed; job may run again" || $.msg = "outbox: age check failed" }',
+      '{ ($.msg = "outbox: send failed; will retry" && $.level = "error") || $.msg = "queue: receive failed; retrying" || $.msg = "queue: delete failed; job may run again" || $.msg = "outbox: age check failed" || $.msg = "outbox: relay failed; will retry" }',
     );
 
     for (const [label, queue] of [

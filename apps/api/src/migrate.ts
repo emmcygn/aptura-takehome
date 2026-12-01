@@ -1,26 +1,27 @@
 import { fileURLToPath } from 'node:url';
-import { createDb, runMigrations } from '@aptura/db';
-import { createLogger } from './core/logger.js';
-import { loadEnvOrExit } from './core/run-process.js';
+import { loadEnv } from '@aptura/config';
+import { createDb, runMigrations, type Db } from '@aptura/db';
 
-/*
- * Applies the database migrations and exits. Built into the API image so that
- * a deployment can run it as a one-off task before it starts the new version
- * ("Running migrations on AWS" in docs/data-model.md). Locally use
- * `pnpm db:migrate`.
- */
-const env = loadEnvOrExit();
-const log = createLogger('api');
-const db = createDb(env.DATABASE_URL, { max: 1 });
+/** One-off deployment command. Locally use pnpm db:migrate. */
+let db: Db | undefined;
+let applied: number | undefined;
 try {
-  const applied = await runMigrations(db, {
-    // `dist/migrate.js` and `dist/migrations/` in the image.
+  db = createDb(loadEnv().DATABASE_URL, { max: 1 });
+  const result = await runMigrations(db, {
     migrationsFolder: fileURLToPath(new URL('./migrations', import.meta.url)),
   });
-  log.info({ applied: applied.length }, 'the database is up to date');
-} catch (error) {
-  log.fatal({ err: error }, 'migration failed');
+  applied = result.length;
+} catch {
+  console.error('migration failed');
   process.exitCode = 1;
 } finally {
-  await db.$client.end();
+  try {
+    await db?.$client.end({ timeout: 5 });
+  } catch {
+    console.error('migration shutdown failed');
+    process.exitCode = 1;
+  }
+}
+if (applied !== undefined && process.exitCode !== 1) {
+  console.info(JSON.stringify({ applied, msg: 'the database is up to date' }));
 }

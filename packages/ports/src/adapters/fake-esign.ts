@@ -10,6 +10,9 @@ import {
   type FakeStateStore,
 } from './fake-state.js';
 
+const PDF_PUT_TIMEOUT_MS = 10_000;
+const pdfTimeout = () => new DOMException('signed PDF upload timed out', 'TimeoutError');
+
 export interface Envelope {
   contractId: string;
   html: string;
@@ -70,14 +73,15 @@ export class FakeESign implements ESignPort {
     }
     // A key of its own for every try, so cleaning up a failed one can never
     // delete the PDF of one that succeeded.
-    const key = `document/contracts/${safeSegment(envelope.contractId)}/${providerRef}-${randomUUID()}-signed.pdf`;
+    const key = `document/contracts/${randomUUID()}-signed.pdf`;
     const pdf = await renderSignedPdf(envelope, new Date());
+    const putUntil = performance.now() + PDF_PUT_TIMEOUT_MS;
     if (!(await this.store.reserveArtifact(providerRef, key))) {
       return this.requireAnswer(providerRef);
     }
     const signed: Envelope = { ...envelope, status: 'signed', signedPdfKey: key };
     try {
-      await this.blob.put(key, pdf, 'application/pdf');
+      await putWithDeadline(this.blob, key, pdf, putUntil);
     } catch (error) {
       // The PUT could still land. Fence promotion and leave the durable key
       // for delayed deletion or erasure, even if an immediate delete could run.
@@ -117,7 +121,7 @@ export class FakeESign implements ESignPort {
   private async discardArtifact(providerRef: string, key: string): Promise<void> {
     // An ambiguous write can have promoted the artifact. A missing reservation
     // can mean promotion or erasure, so only delete after fencing promotion.
-    if (!(await this.store.abandonArtifact(providerRef, key))) return;
+    if (!(await this.store.abandonArtifact(providerRef, key, true))) return;
     await this.blob.delete(key);
     await this.store.releaseArtifact(providerRef, key);
   }
@@ -144,8 +148,35 @@ function isEnvelope(value: unknown): value is Envelope {
   );
 }
 
-function safeSegment(value: string): string {
-  return value.replace(/[^A-Za-z0-9_-]/g, '_') || '_';
+async function putWithDeadline(
+  blob: BlobStore,
+  key: string,
+  pdf: Uint8Array,
+  until: number,
+): Promise<void> {
+  const ms = until - performance.now();
+  if (ms <= 0) throw pdfTimeout();
+  const stop = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          const error = pdfTimeout();
+          stop.abort(error);
+          reject(error);
+        }, ms);
+      }),
+      blob.put(key, pdf, 'application/pdf', stop.signal),
+    ]);
+    if (performance.now() >= until) {
+      const error = pdfTimeout();
+      stop.abort(error);
+      throw error;
+    }
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const ENTITIES: Record<string, string> = {

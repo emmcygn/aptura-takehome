@@ -17,6 +17,11 @@ and never overrides a variable that is already set. In production it reads no fi
 | `pnpm db:seed`     | Fills an empty database with demo data. Does nothing if it is already there.                               |
 | `pnpm db:reset`    | Drops every table, migrates and seeds. Safe to repeat. Refuses to run (as does `db:seed`) in `production`. |
 
+After the unmerged `platform_tables` migration is regenerated, developers with an
+existing **local development database** must run `pnpm db:reset`. Confirm the configured
+database is your own disposable local instance before running the command. Shared databases
+must use the deployment migration process.
+
 ## Seed logins
 
 Every account uses the password in `SEED_PASSWORD` (see `.env.example`).

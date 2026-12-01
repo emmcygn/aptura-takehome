@@ -13,12 +13,20 @@ it('bounds running and queued password work and recovers after rejection', async
     release = resolve;
   });
   const run = vi.fn(() => gate);
-  const tasks = Array.from({ length: 34 }, () => withPasswordSlot(run));
-  await expect(withPasswordSlot(run)).rejects.toMatchObject({ reason: 'rate_limited' });
-  expect(run).toHaveBeenCalledTimes(2);
-  release();
-  await Promise.all(tasks);
-  expect(run).toHaveBeenCalledTimes(34);
+  const tasks = Array.from({ length: 17 }, () => withPasswordSlot(run));
+  const overflow = withPasswordSlot(run);
+  const ops = vi.fn(() => Promise.resolve(true));
+  const reserved = withPasswordSlot(ops, undefined, 'ops');
+  const settled = Promise.allSettled([...tasks, overflow, reserved]);
+  try {
+    expect(ops).toHaveBeenCalledTimes(1);
+    expect(run).toHaveBeenCalledTimes(1);
+    await expect(overflow).rejects.toMatchObject({ reason: 'rate_limited' });
+  } finally {
+    release();
+    await settled;
+  }
+  expect(run).toHaveBeenCalledTimes(17);
   await expect(withPasswordSlot(() => Promise.reject(new Error('failed')))).rejects.toThrow(
     'failed',
   );

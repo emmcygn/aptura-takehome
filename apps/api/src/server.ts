@@ -231,7 +231,13 @@ export function buildServer(deps: AppDeps): FastifyInstance {
     trpcOptions: {
       router: appRouter,
       maxBatchSize: MAX_BATCH_SIZE,
-      createContext: ({ req, res, info }) => createContext(deps, req, res, info.calls.length === 1),
+      createContext: ({ req, res, info }) =>
+        createContext(
+          deps,
+          req,
+          res,
+          info.calls.every(({ path }) => !COOKIE_MUTATIONS.has(path)),
+        ),
       onError: ({ error, path, req }) => {
         const fields = {
           requestId: req.id,

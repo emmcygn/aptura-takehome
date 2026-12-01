@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { createConnection, createServer, type AddressInfo, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -13,10 +14,12 @@ import { createTestDatabase, loadTestEnv } from '@aptura/db/testing';
 import { eq, sql } from 'drizzle-orm';
 import { expect, it, vi } from 'vitest';
 
-const env = loadTestEnv();
-
 /** Runs the real process. Only these variables reach it, so no env file can matter. */
-function startWorker(variables: Record<string, string>, args: string[] = []) {
+function startWorker(
+  env: Record<string, string | undefined>,
+  variables: Record<string, string>,
+  args: string[] = [],
+) {
   const child = spawn(process.execPath, ['--import', 'tsx', 'src/main.ts', ...args], {
     cwd: fileURLToPath(new URL('..', import.meta.url)),
     env: {
@@ -35,6 +38,7 @@ function startWorker(variables: Record<string, string>, args: string[] = []) {
 }
 
 it('drains a blocked handler, acknowledges its delivery and exits on SIGTERM', async () => {
+  const env = loadTestEnv();
   const database = await createTestDatabase(env.DATABASE_URL);
   const db = createDb(database.url, { max: 2 });
   const sqs = new SQSClient({
@@ -45,7 +49,7 @@ it('drains a blocked handler, acknowledges its delivery and exits on SIGTERM', a
   const { QueueUrl = '' } = await sqs.send(
     new CreateQueueCommand({ QueueName: `aptura-t5-${randomUUID()}` }),
   );
-  const worker = startWorker({
+  const worker = startWorker(env, {
     NODE_ENV: 'test',
     DATABASE_URL: database.url,
     SQS_QUEUE_URL: QueueUrl,
@@ -109,15 +113,23 @@ it('drains a blocked handler, acknowledges its delivery and exits on SIGTERM', a
       .from(expertProfiles)
       .where(eq(expertProfiles.userId, expertId));
     expect(profile?.parsedCv).toEqual({ stub: true });
+    const [completed] = await db.select().from(outboxMessages).where(eq(outboxMessages.id, id));
+    expect(completed?.completedAt).toBeInstanceOf(Date);
     await vi.waitFor(
       async () => {
         const { Attributes } = await sqs.send(
           new GetQueueAttributesCommand({
             QueueUrl,
-            AttributeNames: ['ApproximateNumberOfMessagesNotVisible'],
+            AttributeNames: [
+              'ApproximateNumberOfMessagesNotVisible',
+              'ApproximateNumberOfMessages',
+            ],
           }),
         );
-        expect(Attributes?.ApproximateNumberOfMessagesNotVisible).toBe('0');
+        expect(Attributes).toMatchObject({
+          ApproximateNumberOfMessagesNotVisible: '0',
+          ApproximateNumberOfMessages: '0',
+        });
       },
       { timeout: 5_000 },
     );
@@ -131,14 +143,30 @@ it('drains a blocked handler, acknowledges its delivery and exits on SIGTERM', a
 });
 
 it('names a missing variable, shows no values, and exits with 1', async () => {
-  const worker = startWorker({ NODE_ENV: 'production', DATABASE_URL: '' });
+  const secret = 'test-only-value-with-at-least-32-characters';
+  const worker = startWorker(
+    {
+      S3_REGION: 'us-east-1',
+      S3_BUCKET: 'test-bucket',
+      SQS_QUEUE_URL: 'https://queue.example.test',
+      SMTP_URL: 'smtp://mail.example.test',
+      EMAIL_FROM: 'test@example.test',
+      API_URL: 'https://api.example.test',
+      EXPERT_APP_URL: 'https://expert.example.test',
+      OPS_APP_URL: 'https://ops.example.test',
+      SESSION_SECRET: secret,
+      SEED_PASSWORD: 'test-only-password',
+    },
+    { NODE_ENV: 'production', DATABASE_URL: '' },
+  );
 
   expect(await worker.exited).toBe(1);
   expect(worker.output()).toContain('DATABASE_URL');
-  expect(worker.output()).not.toContain(env.SESSION_SECRET);
+  expect(worker.output()).not.toContain(secret);
 });
 
 it('lists and schedules recovery without disclosing saved job payloads', async () => {
+  const env = loadTestEnv();
   const database = await createTestDatabase(env.DATABASE_URL);
   const db = createDb(database.url);
   try {
@@ -150,7 +178,7 @@ it('lists and schedules recovery without disclosing saved job payloads', async (
       sentAt: new Date(),
     });
     const run = (args: string[]) =>
-      startWorker({ NODE_ENV: 'test', DATABASE_URL: database.url }, args);
+      startWorker(env, { NODE_ENV: 'test', DATABASE_URL: database.url }, args);
     const list = run(['list-recoverable']);
     expect(await list.exited).toBe(0);
     expect(JSON.parse(list.output())).toEqual([{ id, state: 'sent_unresolved' }]);
@@ -168,6 +196,112 @@ it('lists and schedules recovery without disclosing saved job payloads', async (
     expect(await completed.exited).toBe(1);
     expect(completed.output()).toContain('Job unavailable for replay.');
   } finally {
+    await db.$client.end();
+    await database.drop();
+  }
+});
+
+it('closes a silent claim connection, keeps the monitor live and reclaims the job', async () => {
+  const env = loadTestEnv();
+  const database = await createTestDatabase(env.DATABASE_URL);
+  const db = createDb(database.url);
+  const pg = new URL(database.url);
+  const upstreamAddress = { host: pg.hostname, port: Number(pg.port || 5432) };
+  const sockets = new Set<Socket>();
+  let cut: Socket | undefined;
+  let monitor: Socket | undefined;
+  const heldMonitorReplies: Buffer[] = [];
+  let closed = false;
+  const proxy = createServer((client) => {
+    // Development Postgres speaks plaintext to this TCP fault fixture.
+    const upstream = createConnection(upstreamAddress);
+    sockets.add(client);
+    sockets.add(upstream);
+    upstream.on('error', () => client.destroy());
+    client.on('error', () => upstream.destroy());
+    upstream.once('close', () => sockets.delete(upstream));
+    client.once('close', () => {
+      upstream.destroy();
+      sockets.delete(client);
+      if (client === cut) closed = true;
+    });
+
+    let tail = '';
+    client.on('data', (bytes) => {
+      const text = tail + bytes.toString('latin1');
+      tail = text.slice(-2048);
+      if (monitor === undefined && text.includes('AS oldest_unsent_seconds')) monitor = client;
+      if (
+        cut === undefined &&
+        text.includes('WITH due AS MATERIALIZED') &&
+        text.includes('outbox_messages')
+      ) {
+        cut = client;
+        for (const reply of heldMonitorReplies.splice(0)) monitor?.write(reply);
+      }
+      upstream.write(bytes);
+    });
+    upstream.on('data', (bytes) => {
+      if (client === cut) return;
+      if (client === monitor && cut === undefined) heldMonitorReplies.push(bytes);
+      else client.write(bytes);
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    proxy.once('error', reject);
+    proxy.listen(0, '127.0.0.1', resolve);
+  });
+
+  const id = newId();
+  await db.insert(outboxMessages).values({
+    id,
+    jobName: 'notification.dispatch',
+    payload: { eventId: newId() },
+  });
+  pg.hostname = '127.0.0.1';
+  pg.port = String((proxy.address() as AddressInfo).port);
+  pg.searchParams.set('sslmode', 'disable');
+  const worker = startWorker(env, {
+    NODE_ENV: 'test',
+    DATABASE_URL: pg.toString(),
+    SQS_QUEUE_URL: new URL(`./nonexistent-${id}`, env.SQS_QUEUE_URL).href,
+  });
+
+  try {
+    await vi.waitFor(
+      () => {
+        expect(cut).toBeDefined();
+        expect(monitor).toBeDefined();
+        expect(monitor).not.toBe(cut);
+        expect(worker.output()).toContain('"msg":"outbox: state sampled"');
+        expect(closed).toBe(true);
+      },
+      { timeout: 15_000 },
+    );
+    expect(worker.child.exitCode).toBeNull();
+
+    // The lost reply may have committed its lease. Set only that row due and
+    // check a subsequent claim via the database, without real queue delivery.
+    const [previous] = await db.select().from(outboxMessages).where(eq(outboxMessages.id, id));
+    expect(previous).toBeDefined();
+    await db
+      .update(outboxMessages)
+      .set({ nextAttemptAt: new Date(0) })
+      .where(eq(outboxMessages.id, id));
+    await vi.waitFor(
+      async () => {
+        const [row] = await db.select().from(outboxMessages).where(eq(outboxMessages.id, id));
+        expect(row?.attempts).toBeGreaterThan(previous?.attempts ?? 0);
+      },
+      { timeout: 10_000 },
+    );
+    worker.child.kill('SIGTERM');
+    expect(await worker.exited).toBe(0);
+  } finally {
+    worker.child.kill('SIGKILL');
+    await worker.exited;
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => proxy.close(() => resolve()));
     await db.$client.end();
     await database.drop();
   }

@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 
+export const FAKE_PDF_RESERVATION_MS = 30_000;
+
 /** JSON state shared by the fake adapters, keyed by provider reference. */
 export interface FakeStateStore {
   get(ref: string): Promise<unknown>;
@@ -9,12 +11,13 @@ export interface FakeStateStore {
   /** Records a PDF key before any bytes are written. */
   reserveArtifact(ref: string, key: string): Promise<boolean>;
   /** Fences a reserved artifact against promotion before deleting its bytes. */
-  abandonArtifact(ref: string, key: string): Promise<boolean>;
+  abandonArtifact(ref: string, key: string, uploadSettled?: boolean): Promise<boolean>;
   /** Forgets a reservation only after its temporary object is deleted. */
   releaseArtifact(ref: string, key: string): Promise<void>;
 }
 
 export class MemoryFakeStateStore implements FakeStateStore {
+  private readonly artifactExpiry = new Map<string, number>();
   private readonly values = new Map<string, unknown>();
 
   get(ref: string): Promise<unknown> {
@@ -36,9 +39,11 @@ export class MemoryFakeStateStore implements FakeStateStore {
       if (
         !isRecord(reservation) ||
         reservation.envelopeRef !== ref ||
-        reservation.discarded === true
+        reservation.discarded === true ||
+        !this.isLive(key)
       )
         return Promise.resolve(false);
+      this.artifactExpiry.delete(key);
       this.values.delete(artifactRef(key));
     }
     this.values.set(ref, structuredClone(next));
@@ -49,9 +54,15 @@ export class MemoryFakeStateStore implements FakeStateStore {
     const value = this.values.get(ref);
     if (!isRecord(value) || value.status !== 'sent') return Promise.resolve(false);
     const count = [...this.values.values()].filter(
-      (entry) => isRecord(entry) && entry.kind === 'esign-artifact' && entry.envelopeRef === ref,
+      (entry) =>
+        isRecord(entry) &&
+        entry.kind === 'esign-artifact' &&
+        entry.envelopeRef === ref &&
+        typeof entry.signedPdfKey === 'string' &&
+        this.isLive(entry.signedPdfKey),
     ).length;
     if (count >= 16 || this.values.has(artifactRef(key))) return Promise.resolve(false);
+    this.artifactExpiry.set(key, Date.now() + FAKE_PDF_RESERVATION_MS);
     this.values.set(artifactRef(key), {
       kind: 'esign-artifact',
       envelopeRef: ref,
@@ -69,9 +80,15 @@ export class MemoryFakeStateStore implements FakeStateStore {
 
   releaseArtifact(ref: string, key: string): Promise<void> {
     const value = this.values.get(artifactRef(key));
-    if (isRecord(value) && value.envelopeRef === ref && value.discarded === true)
+    if (isRecord(value) && value.envelopeRef === ref && value.discarded === true) {
       this.values.delete(artifactRef(key));
+      this.artifactExpiry.delete(key);
+    }
     return Promise.resolve();
+  }
+
+  private isLive(key: string): boolean {
+    return (this.artifactExpiry.get(key) ?? 0) > Date.now();
   }
 
   delete(ref: string): void {

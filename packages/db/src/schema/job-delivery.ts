@@ -58,6 +58,12 @@ export const outboxMessages = pgTable(
     index('outbox_messages_unsent_age_idx')
       .on(t.availableAt)
       .where(sql`sent_at IS NULL AND completed_at IS NULL AND quarantined_at IS NULL`),
+    index('outbox_messages_quarantined_idx')
+      .on(t.quarantinedAt)
+      .where(sql`quarantined_at IS NOT NULL AND completed_at IS NULL`),
+    index('outbox_messages_sent_unresolved_idx')
+      .on(t.sentAt)
+      .where(sql`sent_at IS NOT NULL AND completed_at IS NULL AND quarantined_at IS NULL`),
     index('outbox_messages_unresolved_idx')
       .on(t.id)
       .where(sql`completed_at IS NULL`),

@@ -32,8 +32,9 @@ export const publicProcedure = t.procedure.use(async ({ ctx, next }) => {
   }
   const result = await runWithRequestId(ctx.requestId, () => next());
   if (!result.ok) throw toTrpcError(result.error);
-  await ctx.renewSession?.().catch((error: unknown) => {
-    throw toTrpcError(getTRPCErrorFromUnknown(error));
+  await ctx.renewSession?.().catch(() => {
+    // A mutation may have already committed. Keep its result available.
+    ctx.log.warn('session activity write failed');
   });
   return result;
 });

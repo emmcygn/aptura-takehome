@@ -3,6 +3,7 @@ import { assertUploadAllowed } from '@aptura/ports';
 import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Context } from '../../context.js';
 import { rethrowDatabaseError } from '../../errors.js';
+import type { FileViewPurpose } from '../core-events.js';
 import { AppError } from '../errors/app-error.js';
 import { checkRequestDeadline } from '../http/deadline.js';
 import { recordEvent } from '../events/record-event.js';
@@ -27,6 +28,11 @@ const UPLOAD_REQUEST_LIMIT: RateLimit = {
   limit: 30,
   windowSeconds: 15 * 60,
 };
+
+const VIEW_LIMITS = {
+  file: { name: 'files.view.file', limit: 30, windowSeconds: 15 * 60 },
+  actor: { name: 'files.view.actor', limit: 300, windowSeconds: 15 * 60 },
+} satisfies Record<string, RateLimit>;
 
 /** Long enough to start a download, too short to be worth passing on. */
 const VIEW_TTL_SECONDS = 60;
@@ -176,15 +182,14 @@ export async function createViewUrl(
   ctx: Context,
   user: User,
   fileId: string,
+  purpose: FileViewPurpose,
 ): Promise<{ url: string; expiresInSeconds: number }> {
   const [file] = await ctx.db
     .select({
       id: files.id,
-      kind: files.kind,
       storageKey: files.storageKey,
       uploadedAt: files.uploadedAt,
       ownerId: files.ownerUserId,
-      ownerRole: users.role,
     })
     .from(files)
     .innerJoin(users, eq(users.id, files.ownerUserId))
@@ -196,6 +201,14 @@ export async function createViewUrl(
   ) {
     throw fileNotFound();
   }
+
+  await retryableTransaction(ctx.db, async (tx) => {
+    const deps = { db: tx, env: ctx.env };
+    // Roll back both hits if either limit refuses the request.
+    await consumeRateLimit(deps, VIEW_LIMITS.actor, [user.id]);
+    await consumeRateLimit(deps, VIEW_LIMITS.file, [user.id, fileId]);
+    checkRequestDeadline(ctx.deadline);
+  }).catch(rethrowDatabaseError);
 
   const url = await ctx.ports.blob.presignDownload(file.storageKey, VIEW_TTL_SECONDS);
   checkRequestDeadline(ctx.deadline);
@@ -224,7 +237,7 @@ export async function createViewUrl(
       subjectType: 'file',
       subjectId: fileId,
       expertId: owner.role === 'expert' ? owner.id : undefined,
-      payload: { fileId, purpose: current.kind },
+      payload: { fileId, purpose },
     });
     checkRequestDeadline(ctx.deadline);
   }).catch(rethrowDatabaseError);

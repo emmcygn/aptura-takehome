@@ -45,8 +45,8 @@ export async function checkReadiness(
       });
     probes.set(deps.db, probe);
   }
-  // Concurrent probes share one query. The runtime pool also times out and
-  // cancels the underlying query, including when the connection goes silent.
+  // Concurrent probes share one query. The runtime pool closes a silent socket
+  // even if the caller has already received a failed readiness result.
   let timer: NodeJS.Timeout | undefined;
   try {
     const database = await Promise.race([

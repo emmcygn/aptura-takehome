@@ -315,7 +315,15 @@ describe('infrastructure (dev defaults)', () => {
               ]
             : [],
         );
-        for (const statement of s3.filter((statement) => !list.includes(statement))) {
+        const cleanup = s3.filter((statement) => statement['Action'] === 's3:DeleteObject');
+        expect(cleanup).toHaveLength(service === 'worker' ? 1 : 0);
+        if (service === 'worker') {
+          expect(JSON.stringify(cleanup[0]?.['Resource'])).toContain('/document/contracts/*');
+          expect(asArray(cleanup[0]?.['Resource'])).toHaveLength(1);
+        }
+        for (const statement of s3.filter(
+          (statement) => !list.includes(statement) && !cleanup.includes(statement),
+        )) {
           const resources = JSON.stringify(statement['Resource']);
           expect(resources).toContain('/cv/*');
           expect(resources).toContain('/document/*');
@@ -419,6 +427,34 @@ describe('infrastructure (dev defaults)', () => {
           AlarmActions: Match.anyValue(),
         });
       }
+      dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        AlarmName: 'aptura-dev-outbox-monitor-missing',
+        TreatMissingData: 'breaching',
+        DatapointsToAlarm: 3,
+        Threshold: 1,
+      });
+      dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        AlarmName: 'aptura-dev-quarantined-outbox',
+        MetricName: 'QuarantinedOutbox',
+        Statistic: 'Maximum',
+        Threshold: 0,
+      });
+      dev.services.hasResourceProperties('AWS::ECS::TaskDefinition', {
+        ContainerDefinitions: Match.arrayWith([
+          Match.objectLike({
+            Name: 'worker',
+            HealthCheck: Match.objectLike({
+              Command: ['CMD-SHELL', Match.stringLikeRegexp('/tmp/aptura-worker-heartbeat')],
+              Retries: 2,
+            }),
+          }),
+        ]),
+      });
+      dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        AlarmName: 'aptura-dev-expired-sent-outbox',
+        Threshold: 0,
+        TreatMissingData: 'missing',
+      });
       for (const queueName of ['aptura-dev-jobs', 'aptura-dev-jobs-dlq']) {
         dev.data.hasResourceProperties('AWS::SQS::Queue', {
           QueueName: queueName,

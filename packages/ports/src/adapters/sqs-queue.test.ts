@@ -115,3 +115,37 @@ it('cancels an in-flight SDK transport and cancels a receive during shutdown', a
     client.destroy();
   }
 });
+
+it('stops the consumer when a receive ignores network cancellation', async () => {
+  vi.useFakeTimers();
+  const queue = new SqsQueue({
+    env: {
+      SQS_ENDPOINT: 'http://localhost:9324',
+      SQS_QUEUE_URL: 'http://localhost:9324/000000000000/q',
+      SQS_REGION: undefined,
+      S3_REGION: 'us-east-1',
+    },
+  });
+  let release!: (value: { Messages: [] }) => void;
+  const stuck = new Promise<{ Messages: [] }>((resolve) => {
+    release = resolve;
+  });
+  const send = vi.spyOn(clientOf(queue), 'send').mockImplementation(() => stuck);
+  const stop = new AbortController();
+  const failed = vi.fn();
+  const consuming = queue.consume({}, stop.signal).catch(failed);
+  try {
+    stop.abort();
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(failed).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: 'queue transport did not settle',
+      }),
+    );
+    expect(send).toHaveBeenCalledTimes(1);
+  } finally {
+    release({ Messages: [] });
+    await consuming;
+    vi.useRealTimers();
+  }
+});

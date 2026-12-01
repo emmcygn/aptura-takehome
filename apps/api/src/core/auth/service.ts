@@ -31,10 +31,10 @@ const SIGN_IN_NETWORK_LIMIT: RateLimit = {
   limit: 60,
   windowSeconds: 15 * 60,
 };
-const SIGN_IN_GLOBAL_LIMIT: RateLimit = {
-  name: 'auth.sign_in.global',
-  limit: 1000,
-  windowSeconds: 60,
+// Together the two sites admit at most 1,000 checks per minute across replicas.
+const SIGN_IN_SITE_LIMITS: Record<Site, RateLimit> = {
+  expert: { name: 'auth.sign_in.global', limit: 800, windowSeconds: 60 },
+  ops: { name: 'auth.sign_in.global', limit: 200, windowSeconds: 60 },
 };
 
 /**
@@ -124,34 +124,50 @@ async function insertExpert(
  */
 export async function signIn(
   ctx: Context,
-  site: Site,
   input: { email: string; password: string },
 ): Promise<AccountUser> {
-  const network = rateLimitNetwork(ctx.http.ip);
-  const subject = [input.email.toLowerCase(), network];
-  const found = await withPasswordSlot(async () => {
-    checkRequestDeadline(ctx.deadline);
-    await retryableTransaction(ctx.db, async (tx) => {
-      const limitDeps = { db: tx, env: ctx.env };
-      await consumeRateLimit(limitDeps, SIGN_IN_GLOBAL_LIMIT, []);
-      await consumeRateLimit(limitDeps, SIGN_IN_NETWORK_LIMIT, [network]);
-      await consumeRateLimit(limitDeps, SIGN_IN_LIMIT, subject);
-      checkRequestDeadline(ctx.deadline);
-    }).catch(rethrowDatabaseError);
-
-    const [account] = await ctx.db
-      .select({ ...accountColumns, status: users.status, passwordHash: users.passwordHash })
-      .from(users)
-      .where(eq(users.email, input.email));
-    checkRequestDeadline(ctx.deadline);
-    const matches = await verifyPassword(account?.passwordHash, input.password, () => {
-      ctx.log.warn('invalid stored password hash');
+  const { site } = ctx;
+  if (site === null) {
+    throw new AppError({
+      code: 'FORBIDDEN',
+      reason: 'wrong_site',
+      message: 'This is not available here.',
     });
-    if (account === undefined || !matches || account.status !== 'active' || account.role !== site) {
-      throw invalidCredentials();
-    }
-    return account;
-  }, ctx.deadline);
+  }
+  const network = rateLimitNetwork(ctx.http.ip);
+  const subject = [site, input.email.toLowerCase(), network];
+  const found = await withPasswordSlot(
+    async () => {
+      checkRequestDeadline(ctx.deadline);
+      await retryableTransaction(ctx.db, async (tx) => {
+        const limitDeps = { db: tx, env: ctx.env };
+        await consumeRateLimit(limitDeps, SIGN_IN_SITE_LIMITS[site], [site]);
+        await consumeRateLimit(limitDeps, SIGN_IN_NETWORK_LIMIT, [site, network]);
+        await consumeRateLimit(limitDeps, SIGN_IN_LIMIT, subject);
+        checkRequestDeadline(ctx.deadline);
+      }).catch(rethrowDatabaseError);
+
+      const [account] = await ctx.db
+        .select({ ...accountColumns, status: users.status, passwordHash: users.passwordHash })
+        .from(users)
+        .where(eq(users.email, input.email));
+      checkRequestDeadline(ctx.deadline);
+      const matches = await verifyPassword(account?.passwordHash, input.password, () => {
+        ctx.log.warn('invalid stored password hash');
+      });
+      if (
+        account === undefined ||
+        !matches ||
+        account.status !== 'active' ||
+        account.role !== site
+      ) {
+        throw invalidCredentials();
+      }
+      return account;
+    },
+    ctx.deadline,
+    site,
+  );
 
   checkRequestDeadline(ctx.deadline);
   const { token, user } = await retryableTransaction(ctx.db, async (tx) => {
@@ -237,28 +253,25 @@ async function startSession(
 export async function signOut(ctx: Context): Promise<void> {
   const { token } = ctx.http;
   if (token === null) return;
-  const clear = await retryableTransaction(ctx.db, async (tx) => {
+  // An HTTP response cannot conditionally clear the cookie value it received.
+  // Revocation is authoritative even if a sign-out response arrives late.
+  await retryableTransaction(ctx.db, async (tx) => {
     const predecessor = await findPredecessor(tx, token);
-    if (predecessor === undefined) return true;
+    if (predecessor === undefined) return;
     const [owner] = await lockSessionUsers(tx, [predecessor.userId]);
-    if (owner === undefined) return true;
-    if (owner.role !== ctx.site) return true;
-    // A concurrent successful replacement may have already set a new cookie.
-    if (await endSession(tx, predecessor.id, owner)) {
-      checkRequestDeadline(ctx.deadline);
-      return true;
-    }
-    return !(await isUnexpiredSession(tx, predecessor.id));
+    if (owner === undefined || owner.role !== ctx.site) return;
+    await endSession(tx, predecessor.id, owner, true);
+    checkRequestDeadline(ctx.deadline);
   }).catch(rethrowDatabaseError);
-  if (clear) ctx.http.clearToken();
 }
 
 async function endSession(
   tx: Tx,
   id: string,
   user: { id: string; role: UserRole },
+  explicitSignOut = false,
 ): Promise<boolean> {
-  const revoked = await revokeSession(tx, id);
+  const revoked = await revokeSession(tx, id, explicitSignOut);
   if (revoked === null) return false;
   await recordEvent(tx, {
     actor: user,
