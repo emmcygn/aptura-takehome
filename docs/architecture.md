@@ -1,0 +1,243 @@
+# Architecture
+
+Aptura has two React apps, one Fastify and tRPC API, one queue worker and one
+Postgres database. The API is a modular monolith. Pipeline, talent and
+assessment modules own their procedures and handlers, with shared transactions
+where a change spans modules. The worker runs the handlers in a separate process
+so slow or retried work stays off the request path.
+
+The [README](../README.md) describes the functionality reviewers can use.
+The diagrams show the foundation's runtime paths and the AWS target for those
+paths.
+
+## Local development
+
+```mermaid
+flowchart LR
+    E["Expert browser"] --> EV["Expert Vite :5173"]
+    O["Ops browser"] --> OV["Ops Vite :5174"]
+    EV -->|Same-origin API proxy| API["Fastify and tRPC :4000"]
+    OV -->|Same-origin API proxy| API
+    API -->|Sessions, mutations, events, outbox| DB["Postgres :5433"]
+    DB -->|Committed outbox rows| W["Worker and outbox relay"]
+    W -->|Publish jobs| Q["ElasticMQ :9324"]
+    Q -->|Deliver jobs| W
+    Q -->|Exhausted retries| DLQ["Local dead-letter queue"]
+    W -->|Effects and receipts| DB
+    W --> R["Recovery runner in worker"]
+    R -->|Leases and fenced writes| DB
+    API -->|Read staging and write final copies| B["MinIO :9000"]
+    API -->|Check document bytes| V["Node worker thread in API"]
+    E -.->|Presigned file requests| B
+    O -.->|Presigned file requests| B
+    R -->|Object cleanup| B
+    W -->|SMTP adapter| M["Mailpit :1025"]
+```
+
+- The browser talks to its own origin. Vite proxies `/api` and sets the site
+  header. The API identifies the site and session, checks authorization and
+  validates input. Both sites use Postgres sessions and separate local cookie
+  names so reviewers can sign in to both on the same host.
+- The file API issues short-lived URLs for direct uploads to staging. On
+  confirmation, a Node worker thread checks a bounded snapshot. The API
+  writes those same bytes to a server-owned final key and publishes the
+  checked file in Postgres. Download links go through access and audit checks.
+- Local Compose runs Postgres, MinIO, ElasticMQ and Mailpit. The API uses
+  the S3 and SQS clients with local endpoints and SMTP with a local inbox.
+  The API and worker share database-backed fake provider state in development.
+  The diagram shows the SMTP adapter path. Workflow notifications are
+  unfinished.
+
+## AWS target
+
+**Nothing is deployed for this application.** The AWS resources below are
+defined in [CDK](../infra/lib) and the repository has API and worker Dockerfiles.
+The opt-in [adapter contract tests](testing-against-aws.md) use separate test
+resources.
+
+```mermaid
+flowchart LR
+    E["Expert browser"] --> EC["Expert CloudFront and WAF"]
+    O["Ops browser"] --> OC["Ops CloudFront and WAF allow-list"]
+    EC -->|Static files| ES["Private expert site S3"]
+    OC -->|Static files| OS["Private ops site S3"]
+    EC -->|Uncached API calls| ALB["HTTPS load balancer"]
+    OC -->|Uncached API calls| ALB
+    ALB -->|Origin verified| API["API on ECS Fargate"]
+    API -->|TLS transactions| DB["Private RDS Postgres"]
+    DB -->|Committed outbox rows| W["Worker on ECS Fargate"]
+    W -->|TLS effects and receipts| DB
+    W -->|Publish jobs| Q["SQS"]
+    Q -->|Deliver jobs| W
+    Q -->|Exhausted retries| DLQ["SQS dead-letter queue"]
+    W --> R["Recovery runner in worker"]
+    R -->|Leases and fenced writes| DB
+    API -->|Read staging and write final copies| B["Private uploads S3"]
+    API -->|Check document bytes| V["Node worker thread in API"]
+    E -.->|Presigned file requests| B
+    O -.->|Presigned file requests| B
+    R -->|Object cleanup| B
+    W -->|SMTP adapter over TLS| SES["SES"]
+```
+
+| Part                                 | Local                                | AWS target defined in code                                                                                                       |
+| ------------------------------------ | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| Expert portal and ops                | Two Vite servers                     | Separate private S3 origins and CloudFront distributions. WAF rate limits the expert site and restricts ops to an IP allow-list. |
+| API                                  | Fastify with a file-check thread     | ECS Fargate behind an HTTPS Application Load Balancer.                                                                           |
+| Worker                               | Node.js process with recovery runner | Separate Fargate service with no inbound listener. Recovery leases use RDS.                                                      |
+| Network                              | Local host and Compose               | Two-AZ VPC with a public load balancer, private tasks and isolated database subnets. S3 gateway endpoint for task traffic.       |
+| Data and sessions                    | Postgres 16 with pgvector            | Private, encrypted RDS Postgres 16 with required TLS. The application manages sessions.                                          |
+| File bytes                           | MinIO                                | Private, encrypted, versioned S3 with browser CORS and a two-day staging lifecycle.                                              |
+| Job transport                        | ElasticMQ                            | Encrypted standard SQS queue with a dead-letter queue.                                                                           |
+| Email                                | Mailpit over SMTP                    | SES domain identity and configuration set. SMTP credentials, sender and DNS need setup.                                          |
+| Configuration                        | Local settings                       | Secrets Manager for database and session settings, SMTP and provider secrets.                                                    |
+| Container images                     | Local Node processes for development | ECR repositories for API and worker, with immutable tags.                                                                        |
+| Monitoring                           | Structured process logs              | CloudWatch logs, metrics and alarms through SNS.                                                                                 |
+| Identity, signing and model services | Development adapters                 | Provider interfaces and settings. A deployable production provider configuration is still needed.                                |
+
+## Data and transaction boundaries
+
+Users have one role. Experts have profiles and can apply to jobs. A job can
+belong to a project or serve as an evergreen listing. Applications record
+ordered steps. Assessment attempts and contracts reference versions of the
+content presented to the expert. Offers and assignments record the commercial
+and staffing history. Object storage holds bytes. Postgres stores file ownership,
+upload reservations, CV attachment history and links to the submitted CV.
+Events retain a structured audit history. See the
+[full schema and invariants](data-model.md).
+
+Postgres is the source of truth for both apps and the worker. State changes,
+their events and required jobs can commit together. Database constraints guard
+invariants such as one application per expert and job, and attempts against a
+published assessment version. Any workflow that writes personal data takes the
+ordered user locks before locking its own rows. [Database lock order](data-model.md#lock-order)
+
+## Failures and retries
+
+- The worker relay leases committed outbox rows, publishes them with the
+  original job ID, and retries send failures with backoff. It quarantines
+  invalid or retired payloads. A crash between sending and recording the send
+  can produce a duplicate.
+- Queue delivery is at least once. A handler validates the job and records each
+  guarded database effect and its receipt in one transaction. If the
+  transaction fails, the next delivery can retry. A repeated delivery with
+  the same ID can skip a committed effect. Transaction retries require the
+  whole callback to be safe to repeat.
+- Provider operations need their own repeat-safe protocol because a database
+  receipt cannot make an external call atomic. Development identity and signing
+  use durable operation IDs. Signing writes a PDF to object storage. SMTP
+  distinguishes safe retries from unknown delivery, which needs reconciliation.
+- The recovery runner takes a 15-second Postgres lease per hook and renews
+  it every five seconds. A pass handles one bounded batch. Short write
+  transactions check the live token before commit and roll back if the lease
+  is stale. Another worker can take over after expiry. Object recovery
+  handles abandoned uploads, retired objects and orphaned fake signing PDFs.
+- The practice quiz saves and grades attempts in Postgres. The worker's
+  reconcile job reads current attempt state to update steps and results.
+  It also checks practice attempts at their cutoff.
+- After five failed receives, the queue moves the message to the dead-letter
+  queue. Investigate the cause and use the worker's outbox recovery commands
+  to replay a compatible pending job under its original ID. The outbox also
+  gives operators a recovery path when a queued copy expires.
+  [Recovery procedure](data-model.md#recovering-lost-or-dead-lettered-jobs)
+
+## Security and privacy
+
+CloudFront serves each site and forwards its API traffic without caching.
+The load balancer checks the origin verification header. The API checks
+the trusted site header, the session's role, the request origin for writes,
+and access to the requested record. The ops IP allow-list adds an edge
+restriction. Production sessions use host-only, secure, HTTP-only cookies.
+The server stores a hash of each session token and revokes sessions in
+Postgres. The browser clears private data on a session change.
+
+Task roles scope cloud access to the resources each process needs. Private
+object storage uses short-lived access grants and the production database is
+reachable from the service security groups. The API and worker share database
+credentials today.
+
+Keep personal details and raw inputs out of immutable event payloads and logs.
+The single erasure entry point runs core changes and module hooks in one
+transaction. It clears personal fields, revokes sessions and retires eligible
+files while preserving required history and signed PDF holds. Cleanup after
+commit uses tombstones and checks outstanding upload grants. See
+[erasure and retention](data-model.md#deletion-erasure-and-retention).
+
+## Scaling, cost and trade-offs
+
+- One database and shared TypeScript contracts simplify deployment, changes
+  across modules and transactional checks. They also share a failure domain
+  and a connection budget. Measure pool usage and query load before increasing
+  task counts.
+- Separate API and worker services let the API scale on CPU and the worker on
+  visible queue depth. CDK caps each at ten tasks. The worker keeps at least
+  one task for relay and consumption. Production starts with at least two API
+  tasks and uses Multi-AZ RDS.
+- Direct transfers and cached static assets keep browser file traffic off
+  Fargate. Confirmation still reads and writes a checked copy. Concurrency,
+  byte and time limits bound the work per API task. Emulators make local
+  development keyless. AWS contract tests cover presigned requests and SQS
+  redelivery.
+- RDS, the load balancer, minimum Fargate capacity and NAT gateways create a
+  standing cost. The production CDK profile trades a second NAT gateway and
+  a larger Multi-AZ database for resilience. S3 task traffic uses a gateway
+  endpoint to avoid NAT processing. Request volume, stored objects and
+  versions, transfer and log retention drive variable costs.
+
+## Observability and releases
+
+The API exposes `/healthz` for liveness and `/readyz` for database and schema
+readiness. A separate ECS container samples readiness for alarms. The worker
+has a heartbeat and monitors the outbox. Structured logs carry request or job
+IDs and fixed error labels. CDK defines CloudWatch alarms for
+API and load balancer errors, unhealthy targets, absent workers, database CPU,
+queue age and dead letters, and outbox lag or quarantine. Recovery logs feed
+per-hook success, failure and stuck metrics. Configure an alert destination
+before rollout.
+
+CI uses Node 22. It checks against local services, synthesizes CDK, builds
+both service images and runs Playwright smoke tests. It has no deploy job.
+For a release, use immutable image tags and run migrations in a dedicated task before rolling
+out the services. The current migrations need a full maintenance window: stop
+the API and worker first, and start them again only after the migrations
+finish. Publish the audited app builds, preserve old hashed web assets and put
+the new HTML up last. Follow the cache invalidation sequence.
+[Database release procedure](data-model.md#running-migrations-on-aws)
+and [web release procedure](../infra/README.md)
+
+## Known limits
+
+- The AWS stack is infrastructure code. API and worker startup in production
+  requires real identity and e-sign adapters. The development fakes are
+  refused, and the other production provider settings must resolve to
+  registered adapters.
+- Sign-up creates an expert account without verifying email ownership. Its
+  duplicate-address response reveals whether an address is taken.
+- Separate database roles for the runtime and migration task are documented
+  but have yet to be provisioned. They currently share master-derived access
+  in the CDK configuration.
+- Backup configuration is limited to what CDK defines, including seven days
+  of automated RDS backups and versioned object storage. There is no tested
+  restore procedure or additional backup system in this checkout.
+- An upload that first appears after the final cleanup probe can leave an
+  object behind. S3 expires staging objects. MinIO has no staging lifecycle,
+  and late writes to final or legacy keys can remain current. Noncurrent
+  versions of final objects in S3 expire after 90 days.
+- The document checker can recover some damaged PDF indexes. It rejects
+  encrypted PDFs and files whose page structure it cannot verify within
+  its limits. It checks structure without rendering pages.
+- Signed PDFs render Latin, Greek and Cyrillic and the currency symbols
+  £, €, $, ₹ and ¥. Unsupported characters, including CJK, Arabic and emoji,
+  appear as Unicode code-point labels.
+- A recovery hook that stays stuck after cancellation makes the worker drain
+  and exit for restart. There is no overall restart limit.
+
+## What's next
+
+1. Wire and test the full two-role journey from job publication to staffing,
+   including failure recovery and late work after erasure.
+2. Integrate real identity and signing providers, verify email ownership and
+   provision separate least-privilege database roles before deployment.
+3. Rehearse a staging release, an alert-driven recovery and a restore.
+   Establish retention and recovery targets and measure load and cost before
+   opening access.

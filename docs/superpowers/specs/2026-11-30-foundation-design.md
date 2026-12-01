@@ -168,10 +168,35 @@ machine), `application_steps`, `expert_step_results`, `assessments`,
 `identity_verifications`, `project_assignments` (status, removal reason),
 `notes`, `events`, `notifications`.
 
-Application status: `draft → submitted → in_assessment → passed | declined →
-offered → onboarding → ready → staffed`. Transitions live in
-`packages/domain` as pure functions with unit tests. "Who is stuck and why" is
-derived from the current step and its age, not stored.
+Application status transitions are defined in
+[the domain status rules](../../../packages/domain/src/application-status.ts).
+
+```mermaid
+stateDiagram-v2
+    draft --> submitted
+    draft --> withdrawn
+    submitted --> in_assessment
+    submitted --> passed
+    submitted --> declined
+    submitted --> withdrawn
+    in_assessment --> passed
+    in_assessment --> declined
+    in_assessment --> withdrawn
+    passed --> offered
+    passed --> declined
+    passed --> withdrawn
+    offered --> onboarding
+    offered --> declined
+    offered --> withdrawn
+    onboarding --> ready
+    onboarding --> declined
+    onboarding --> withdrawn
+    ready --> staffed
+    ready --> withdrawn
+    staffed --> ready
+```
+
+"Who is stuck and why" is derived from the current step and its age, not stored.
 
 ## Outside services
 
