@@ -1,4 +1,4 @@
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import net, { type Socket } from 'node:net';
 import tls, { type TLSSocket } from 'node:tls';
 import type postgres from 'postgres';
@@ -7,15 +7,21 @@ const SSL_REQUEST = Buffer.from([0, 0, 0, 8, 4, 210, 22, 47]);
 const QUERY = 'Q'.charCodeAt(0);
 const SYNC = 'S'.charCodeAt(0);
 const READY_FOR_QUERY = 'Z'.charCodeAt(0);
+const CLOSE_GRACE_MS = 1_000;
 
 function connectionError(code: string): Error {
   return Object.assign(new Error('Database connection failed.'), { code });
 }
 
 /** Visit complete PostgreSQL frames without buffering rows or inspecting SQL or bind values. */
-function frameReader(onFrame: (type: number) => void, invalid: () => void, onStart?: () => void) {
+function frameReader(
+  onFrame: (type: number, length: number) => void,
+  invalid: () => void,
+  onStart?: () => void,
+) {
   const header = Buffer.alloc(5);
   let used = 0;
+  let length = 0;
   let remaining = 0;
   return (bytes: Uint8Array) => {
     let offset = 0;
@@ -27,7 +33,8 @@ function frameReader(onFrame: (type: number) => void, invalid: () => void, onSta
         used += size;
         offset += size;
         if (used < header.length) return;
-        remaining = header.readUInt32BE(1) - 4;
+        length = header.readUInt32BE(1);
+        remaining = length - 4;
         if (remaining < 0) return invalid();
       }
       const consumed = Math.min(remaining, bytes.length - offset);
@@ -35,7 +42,7 @@ function frameReader(onFrame: (type: number) => void, invalid: () => void, onSta
       remaining -= consumed;
       if (remaining === 0) {
         used = 0;
-        onFrame(header[0]!);
+        onFrame(header[0]!, length);
       }
     }
   };
@@ -47,69 +54,126 @@ type WatchedSocket = postgres.SocketLike & {
   unref: Socket['unref'];
 };
 
+type SocketListener =
+  | ['data', (bytes: Uint8Array) => void]
+  | ['drain' | 'close', () => void]
+  | ['error', (error: postgres.Error) => void];
+
 function watch(socket: Socket, ms: number): WatchedSocket {
   let started = false;
-  let sending: number | undefined;
-  const exchanges: number[] = [];
-  let timer: NodeJS.Timeout | undefined;
+  let sending = false;
+  let queued = 0;
+  let exchangeTimer: NodeJS.Timeout | undefined;
+  let exchangeDeadline: number | undefined;
+  let closeTimer: NodeJS.Timeout | undefined;
+  const data = new EventEmitter<{ data: [Uint8Array] }>();
 
-  const destroy = () => socket.destroy();
-  const incoming = frameReader((type) => {
+  const incoming = frameReader((type, length) => {
     if (type !== READY_FOR_QUERY) return;
+    if (length !== 5) return destroy();
     if (!started) {
       started = true;
       return;
     }
-    exchanges.shift();
-    clearTimeout(timer);
-    timer = undefined;
-    arm();
+    if (queued === 0) return;
+    queued--;
+    clearExchange();
+    arm(); // The next exchange's earlier time on the wire was spent waiting.
   }, destroy);
   // A simple Query or extended Sync ends a group and earns one ReadyForQuery.
   // Extended Parse/Describe/Flush alone is already work, even before a Sync.
   const outgoing = frameReader(
     (type) => {
       if (type === QUERY || type === SYNC) {
-        exchanges.push(sending ?? performance.now());
-        sending = undefined;
+        queued++;
+        sending = false;
       }
     },
     destroy,
     () => {
-      sending ??= performance.now();
+      sending = true;
     },
   );
 
   function arm() {
-    const oldest = exchanges[0] ?? sending;
-    if (timer === undefined && oldest !== undefined && !socket.destroyed) {
-      timer = setTimeout(destroy, Math.max(0, ms - (performance.now() - oldest)));
+    if (exchangeTimer === undefined && (queued > 0 || sending) && !socket.destroyed) {
+      exchangeDeadline = performance.now() + ms;
+      exchangeTimer = setTimeout(destroy, ms);
     }
   }
 
-  socket.on('data', incoming);
-  socket.once('close', () => clearTimeout(timer));
+  function clearExchange() {
+    clearTimeout(exchangeTimer);
+    exchangeTimer = undefined;
+    exchangeDeadline = undefined;
+  }
+
+  function destroy(error?: Error) {
+    if (!socket.destroyed) socket.destroy(error);
+  }
+
+  function expired() {
+    if (exchangeDeadline !== undefined && performance.now() >= exchangeDeadline) destroy();
+    return socket.destroyed;
+  }
+
+  function receive(bytes: Uint8Array) {
+    // Enforce the same boundary when a reply runs before an already-due timer.
+    if (expired()) return;
+    incoming(bytes);
+    if (!socket.destroyed) data.emit('data', bytes);
+  }
+
+  function startClosing() {
+    if (closeTimer === undefined && !socket.destroyed) {
+      closeTimer = setTimeout(destroy, CLOSE_GRACE_MS);
+    }
+  }
+
+  socket.on('data', receive);
+  socket.on('end', startClosing);
+  socket.on('finish', startClosing);
+  socket.once('close', () => {
+    clearExchange();
+    clearTimeout(closeTimer);
+    socket.off('data', receive);
+    socket.off('end', startClosing);
+    socket.off('finish', startClosing);
+    data.removeAllListeners();
+  });
+  if (socket.readableEnded || socket.writableEnded) startClosing();
 
   // The driver owns PostgreSQL startup, authentication, cancellation and the
   // pool. It sees an ordinary disconnect and rejects work bound to this socket.
   return {
     negotiated: true,
     write(bytes) {
+      if (expired() || closeTimer !== undefined) return false;
       if (started) {
         outgoing(bytes);
-        arm();
+        if (socket.destroyed) return false;
+        arm(); // If the queue was empty, this write put the exchange at its head.
       }
       return socket.write(bytes);
     },
     end(data) {
+      if (socket.destroyed) return;
+      startClosing();
+      if (socket.writableEnded) return;
       if (data === undefined) socket.end();
       else socket.end(data);
     },
-    destroy: socket.destroy.bind(socket),
+    destroy,
     pause: socket.pause.bind(socket),
     resume: socket.resume.bind(socket),
-    on: socket.on.bind(socket),
-    off: socket.off.bind(socket),
+    on(...[event, listener]: SocketListener) {
+      if (event === 'data') return data.on(event, listener);
+      return socket.on(event, listener);
+    },
+    off(event, listener) {
+      if (event === 'data') return data.off(event, listener);
+      return socket.off(event, listener);
+    },
     setKeepAlive: socket.setKeepAlive.bind(socket),
     // Preserve channel binding and socket liveness controls across the wrapper.
     ...(socket instanceof tls.TLSSocket
@@ -133,11 +197,7 @@ export function socketWithWireDeadline(ms: number): NonNullable<postgres.Options
     const closed = () => stop.abort(connectionError('CONNECTION_CLOSED'));
     // The driver cannot close a custom socket until the factory returns it.
     const timer = setTimeout(
-      () => {
-        stop.abort(connectionError('CONNECT_TIMEOUT'));
-        socket.destroy();
-        raw.destroy();
-      },
+      () => stop.abort(connectionError('CONNECT_TIMEOUT')),
       (options.connect_timeout || 2) * 1000,
     );
     raw.once('close', closed);
@@ -177,8 +237,8 @@ export function socketWithWireDeadline(ms: number): NonNullable<postgres.Options
       }
       return watch(socket, ms);
     } catch (error) {
-      socket.destroy();
-      raw.destroy();
+      if (!socket.destroyed) socket.destroy();
+      if (raw !== socket && !raw.destroyed) raw.destroy();
       throw stop.signal.aborted ? stop.signal.reason : error;
     } finally {
       clearTimeout(timer);
