@@ -23,6 +23,12 @@ coordinates shared changes and the combined browser test.
   and compose implementations in [seams.ts](apps/api/src/seams.ts). Use
   `ctx.seams` or a published contract across module boundaries. For external
   services, use the interfaces in [packages/ports](packages/ports).
+- **Attempts.** Use the [attempt contracts](apps/api/src/contracts/attempts.ts)
+  for access, progress and ops actions. Recheck access against saved IDs and use
+  the shared cutoff. In the same transaction as any change affecting attempt
+  progress or results, enqueue `pipeline.reconcile_attempt` with `{ attemptId }`.
+  Applications owns the [reconcile handler](apps/api/src/modules/applications/reconcile.ts).
+  It reads saved state and owns writes to the live result projection.
 - **Routes.** Add a procedure to the owning module's `router.ts`. The modules
   already have slots in [the API router](apps/api/src/router.ts). Validate
   input with Zod and enforce the role, site and record ownership on the
@@ -37,10 +43,12 @@ coordinates shared changes and the combined browser test.
   [ops app](apps/ops/README.md#adding-pages). Fill in the existing page when
   its route is already registered. Use slots to contribute to another
   strand's page.
-- **Demo data.** The [core seed](packages/db/src/seed.ts) supplies synthetic
-  accounts and records. Keep module fixtures with their owner and integrate
-  through the shared reset path. If a demo needs a file, provide synthetic
-  bytes as well as its database row.
+- **Module hooks.** Register recovery, erasure and demo hooks in the owning
+  module's `hooks.ts` using the [shared hook types](apps/api/src/core/hooks.ts).
+  The [static catalog](apps/api/src/core/module-hooks.ts) composes them for the
+  worker, erasure and local reset. Keep synthetic fixtures with their module.
+  Supply CV bytes with the reserved rows and put repeat-safe post-seed writes
+  in `afterCoreSeed`.
 
 ## Invariants
 
@@ -50,12 +58,17 @@ coordinates shared changes and the combined browser test.
   [lock order](docs/data-model.md#lock-order) and insert parents before
   children. Use READ COMMITTED for erasure and attempt writes. Retry the whole
   transaction on deadlock or serialization failure.
-- **Erasure.** Extend the single shared erasure flow around
-  `eraseExpertPersonalData` for any new personal data.
-  Revoke sessions and remove personal data in that transaction, keeping
-  required history and signed PDF holds. Do external deletion after commit.
-  Recheck tombstone eligibility, respect outstanding upload links and drop
-  late writes for erased users. [Erasure and object deletion](docs/data-model.md#deletion-erasure-and-retention)
+- **Erasure.** Call `eraseExpert` from [core/erasure-hooks.ts](apps/api/src/core/erasure-hooks.ts)
+  for erasure and signed evidence release. Never call the low-level database
+  erasure function from a strand. Discover users before locking and remove
+  module data in the shared transaction. Keep required history and signed PDF
+  holds. Queue external cleanup for after commit and recheck eligibility and
+  outstanding upload links. [Erasure and retention](docs/data-model.md#deletion-erasure-and-retention)
+- **Recovery.** Run bounded batches, honor cancellation and save a durable
+  cursor with each batch's effects. Use `recoveryPassFence(signal).write` with
+  the original hook signal for all recovery writes. Leave low-level lease
+  operations to the runner. Keep outside I/O repeat-safe and outside the
+  fenced transaction. [Hook and fence rules](docs/data-model.md#recovery-hooks-and-reset)
 - **Events and logs.** Record changes through the registered event writer in
   the same transaction as the business write. Use registered names of the
   form `entity.past_tense_verb`. Keep payloads to approved IDs and fixed
@@ -96,7 +109,7 @@ custom SQL and the [migration guide](docs/data-model.md#migrations) for rollout.
 
 ## Checks and pull requests
 
-Run `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, `pnpm test`,
+Use Node.js 22, as CI does. Run `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, `pnpm test`,
 `pnpm build` and `pnpm infra:synth`. Run `pnpm test:e2e` for browser coverage.
 See the [setup and check commands](README.md#checks) and
 [browser test guide](docs/browser-tests.md). Add regression tests for behavior

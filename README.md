@@ -5,10 +5,11 @@ The expert portal and the operations back-office share one API and database.
 
 ## Run it locally
 
-Use Node.js 22 LTS (CI pins 22.22.2 in [.nvmrc](.nvmrc)), Corepack, and a running
-Docker engine with Docker Compose v2. Use a current browser with site storage
-and Web Locks enabled. The first install downloads packages and container
-images. Local use needs no API keys or AWS account.
+Use Node.js 22, Corepack, and a running Docker engine with Docker Compose v2.
+Run `node --version` and check for `v22.x.x`. CI uses the version in [.nvmrc](.nvmrc).
+Use a current browser with site storage and Web Locks enabled. The first
+setup downloads packages and container images. Local use needs no API keys or
+AWS account.
 
 From the root of a fresh clone:
 
@@ -43,25 +44,36 @@ includes the other demo accounts.
    browsers share cookies across ports on a host.
 2. In the expert portal, open **My applications**, **Profile** and **My assessments**.
    In operations, open **Applicants**, **Projects** and **Search**. Both sites
-   have authenticated navigation and direct links. On the foundation checkout,
-   these pages show empty states even though the database has demo records.
-3. Sign out on one site and switch to the other. Its session stays active.
-   The expert sign-in page also lets you create an account with made-up details.
-   Use a seeded account for operations. The ops site has no sign-up page.
+   have authenticated navigation and direct links. These pages show empty
+   states even though the database has demo records.
+3. Sign out of Expert and switch to Ops. Its session stays active. Back on
+   the expert sign-in page, create an account with made-up details to see
+   the portal sign you in. The ops site has no sign-up page.
 
-This checkout supports account creation for experts, role-specific sign-in and
-sign-out, session checks, and the protected app shells. The backend has
-authenticated file procedures and development-only identity and signing pages.
-To try the provider pages, create sample links using the
-[local provider fixture procedure](apps/expert/README.md#create-provider-fixtures-on-the-local-demo-database).
-The fixture exercises provider pages on a disposable seed database.
+## What works today
 
-Job publishing, applying, taking and grading an assessment, accepting an
-offer, onboarding through the pipeline, and staffing a project are still to
-be wired together in the apps. CV analysis, candidate ranking and search,
-and notifications are also unfinished. The worker and module seams include
-substitutes for integration work. Seeded pipeline statuses show sample database
-history and the browser smoke suite checks the app shells and sessions.
+- The file API checks PDF, DOCX and UTF-8 text CVs and PDF supporting
+  documents before publishing a final copy. Experts can select a checked CV
+  with `experts.attachCv`. Demo CVs have real bytes and can be opened through
+  the authorized file API. The apps still need upload and CV viewing pages.
+- The development-only practice quiz saves real attempts and answers. Hand-in
+  records the score and pass or fail, and a worker job updates the application
+  step. It needs an eligible application step and a direct link. The demo
+  navigation does not offer a quiz launch.
+- Read-only staffing checks are available to server modules. The staffing
+  screen, assignment and invitations are unavailable.
+- Development identity checks and contract signing save repeat-safe answers.
+  Signed PDFs render Latin, Greek and Cyrillic and the symbols for GBP (£),
+  EUR (€), USD ($), INR (₹) and JPY (¥). To try these pages, create links on
+  a disposable seed database using the [local provider fixture procedure](apps/expert/README.md#create-provider-fixtures-on-the-local-demo-database).
+- The worker retries outbox sends and uses recovery leases for object cleanup.
+  The server has one expert erasure flow that revokes sessions and marks
+  eligible files for cleanup. There is no erasure screen.
+
+The full application journey is unfinished. Job publishing, applying, offers,
+onboarding through the pipeline and staffing are still to be wired into the
+apps. Production assessments, CV analysis, candidate ranking and search, and
+notification delivery are also unfinished. Seeded statuses show sample history.
 
 ## Local services
 
@@ -83,8 +95,10 @@ Stop `pnpm dev` with Ctrl-C before resetting. Confirm `DATABASE_URL` points to
 your disposable local database, then run `pnpm db:reset` and restart
 `pnpm dev`. Reset drops the app tables, data and migration history, runs the
 migrations and seeds fresh demo data. It deletes local accounts, sessions,
-applications and other database records. The database reset does not empty
-object storage, queues or Mailpit.
+applications and other database records. Use a disposable local bucket too.
+Reset is disabled in production. It writes synthetic CVs into fixed
+`cv/demo/reset-<slot>.txt` keys and overwrites those slots on the next run.
+Other objects, queued jobs and Mailpit messages stay in place.
 
 Run `pnpm dev:down` when done. Postgres and MinIO use named volumes.
 **Before updating container images**, drain the local queues and save any
@@ -119,7 +133,8 @@ for options and cleanup after an interrupted run.
 
 `pnpm test:aws` is a separate opt-in contract test against real S3 and SQS.
 It never runs by default or in CI. It requires a configured AWS test profile
-and resources. See [Testing against AWS](docs/testing-against-aws.md).
+and resources. Set `APTURA_AWS_TEST_BUCKET` to your own test bucket. The
+setting has no default. See [Testing against AWS](docs/testing-against-aws.md).
 
 ## Troubleshooting
 
