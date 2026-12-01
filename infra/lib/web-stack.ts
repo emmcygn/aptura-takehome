@@ -14,18 +14,43 @@ export interface WebStackProps extends StackProps {
   data: DataStack;
 }
 
-/**
- * Deep links such as /candidates/42 have no file in S3. Rewrite extensionless
- * paths to the SPA shell. This is a viewer-request function on the default
- * behavior only, so it cannot touch /api/*. (A distribution-wide 404 -> index.html
- * error response would turn real API 404s and 403s into HTML.)
- */
-const SPA_REWRITE = `function handler(event) {
+// Use the same routing rules for both apps. Validate segments without changing
+// the URI that CloudFront forwards when a request bypasses the SPA shell.
+const SPA_REWRITE = String.raw`function handler(event) {
   var request = event.request;
-  var last = request.uri.substring(request.uri.lastIndexOf('/') + 1);
-  if (last.indexOf('.') === -1) {
-    request.uri = '/index.html';
+  var uri = request.uri;
+  if ((request.method !== 'GET' && request.method !== 'HEAD') || !uri.startsWith('/') ||
+      uri.startsWith('/assets/') || uri.startsWith('/api/') ||
+      uri === '/index.html' || uri === '/favicon.ico' || uri === '/robots.txt') {
+    return request;
   }
+
+  var segments = uri.replace(/\/$/, '').split('/').slice(1);
+  for (var i = 0; i < segments.length; i++) {
+    var raw = segments[i];
+    if (!raw || /[?#]/.test(raw)) return request;
+    var decoded;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch (error) {
+      return request;
+    }
+
+    // Require valid first-pass encoding, then allow literal percent signs while rejecting unsafe segments or nesting beyond eight residual ASCII decoding passes.
+    for (var depth = 0; depth <= 8; depth++) {
+      if (decoded === '.' || decoded === '..' || /[\\\/\x00-\x1f\x7f-\x9f]|%c2%[89][0-9a-f]/i.test(decoded)) {
+        return request;
+      }
+      var next = decoded.replace(/%([0-7][0-9a-f])/gi, function (_, byte) {
+        return String.fromCharCode(parseInt(byte, 16));
+      });
+      if (next === decoded) break;
+      if (depth === 8) return request;
+      decoded = next;
+    }
+  }
+
+  request.uri = '/index.html';
   return request;
 }`;
 
@@ -49,9 +74,12 @@ export class WebStack extends Stack {
       'CloudFrontCertificate',
       config.cloudfrontCertificateArn,
     );
-    const spaRewrite = new cloudfront.Function(this, 'SpaRewrite', {
-      code: cloudfront.FunctionCode.fromInline(SPA_REWRITE),
-      runtime: cloudfront.FunctionRuntime.JS_2_0,
+    const assetCache = new cloudfront.CachePolicy(this, 'AssetCache', {
+      minTtl: Duration.seconds(0),
+      defaultTtl: Duration.seconds(0),
+      maxTtl: Duration.days(365),
+      enableAcceptEncodingBrotli: true,
+      enableAcceptEncodingGzip: true,
     });
 
     const bucket = (name: string): s3.Bucket =>
@@ -88,8 +116,13 @@ export class WebStack extends Stack {
       domain: string,
       edge: 'expert' | 'ops',
       webAclArn: string,
-    ): cloudfront.Distribution =>
-      new cloudfront.Distribution(this, name, {
+    ): cloudfront.Distribution => {
+      const siteOrigin = origins.S3BucketOrigin.withOriginAccessControl(siteBucket);
+      const rewrite = new cloudfront.Function(this, `${name}SpaRewrite`, {
+        code: cloudfront.FunctionCode.fromInline(SPA_REWRITE),
+        runtime: cloudfront.FunctionRuntime.JS_2_0,
+      });
+      return new cloudfront.Distribution(this, name, {
         comment: `aptura-${config.stage} ${name}`,
         domainNames: [domain],
         certificate,
@@ -101,13 +134,13 @@ export class WebStack extends Stack {
           : cloudfront.PriceClass.PRICE_CLASS_100,
         webAclId: webAclArn,
         defaultBehavior: {
-          origin: origins.S3BucketOrigin.withOriginAccessControl(siteBucket),
+          origin: siteOrigin,
           viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
-          cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
+          cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
           responseHeadersPolicy: cloudfront.ResponseHeadersPolicy.SECURITY_HEADERS,
           compress: true,
           functionAssociations: [
-            { function: spaRewrite, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST },
+            { function: rewrite, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST },
           ],
         },
         additionalBehaviors: {
@@ -121,8 +154,16 @@ export class WebStack extends Stack {
             originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
             responseHeadersPolicy: cloudfront.ResponseHeadersPolicy.SECURITY_HEADERS,
           },
+          '/assets/*': {
+            origin: siteOrigin,
+            viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+            cachePolicy: assetCache,
+            responseHeadersPolicy: cloudfront.ResponseHeadersPolicy.SECURITY_HEADERS,
+            compress: true,
+          },
         },
       });
+    };
 
     // ---- Ops: IP allow-list. Default action is block, so an empty list means nobody gets in.
     const allowedIps = new wafv2.CfnIPSet(this, 'OpsAllowedIps', {
