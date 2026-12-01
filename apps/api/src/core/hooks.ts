@@ -22,7 +22,12 @@ export type ErasureHook = (
 
 export type NamedErasureHook = {
   name: string;
-  /** Read-only discovery. Recheck any mutable links under the ordered locks before writing. */
+  /**
+   * Read-only discovery for both steps. This input has no actorUserId. Core
+   * includes the actor with KEY SHARE and merges all declared user lock modes.
+   * Include every FK parent user and every user named in beforeErase events.
+   * Neither step may call helpers that lock a late user or strengthen a user lock.
+   */
   discoverUsers?(
     tx: Pick<Tx, 'select' | 'selectDistinct'>,
     input: ErasureInput,
@@ -34,15 +39,33 @@ export type NamedErasureHook = {
   /**
    * Strand 1 owns this single slot. On first erasure, after user locks and
    * validation, apply staffing and application transitions and record their
-   * events before core anonymizes the expert. Declare every event user in the
-   * initial lock plan and take non-user locks in the documented order. One
-   * owner keeps separate hooks from taking the same groups in reverse order.
+   * events before core anonymizes the expert. One owner keeps separate hooks
+   * from taking the same groups in reverse order.
+   *
+   * Before the first write, plan and lock every non-null FK parent of a row
+   * both this step and core may update, even for unchanged keys. Postgres can
+   * recheck those keys on the second update. Use at least KEY SHARE at each
+   * parent's place in the lock order. Lock the expert profile FOR NO KEY UPDATE
+   * before applications, lock repeated rows by ID and leave signals to core.
+   * Recheck discovered links after taking the planned locks. If a link changed,
+   * abort. A normal error is not retried automatically. The hook owner must
+   * arrange to retry the whole erasure in a fresh transaction with rediscovery.
+   *
+   * Event payloads contain only IDs and fixed values. Keep outside work in
+   * queued handlers, which must recheck whether the expert has been erased.
+   * Before release, check already-erased experts for active staffing or open
+   * applications. The first-erasure gate skips those experts.
    */
   beforeErase?(
     tx: Tx,
     input: ErasureInput & { readonly actorUserId: string | null },
   ): Promise<void>;
-  /** Scrub module data and queue cleanup after core writes, including on repeat erasure. */
+  /**
+   * Scrub module data and queue cleanup after core writes, including on repeat
+   * erasure. Core already holds signal locks. Do not acquire locks on shared rows
+   * earlier than integrity signals, including through FKs or triggers. Put work
+   * that needs those rows in beforeErase or a separate transaction (e.g. a job).
+   */
   run(tx: Tx, input: ErasureInput & { enqueueCleanup: EnqueueErasureCleanup }): Promise<void>;
 };
 
