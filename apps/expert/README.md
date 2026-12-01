@@ -36,9 +36,10 @@ An optional sibling `.badge.tsx` can export a component that takes `BadgeProps`
 from `pages.ts`. Use an effect to call `report(count)` once you have a value,
 and call `report(undefined)` when there is no count to show. For a cached read, pass a key and a callback to
 `usePrivateApi().query(key, (rpc, signal) => rpc.…query(input, { signal }))`.
-Use `usePrivateApi().rpc` for one-off calls. A routine recheck cancels cached
-queries and waits to accept in-flight RPC replies until the same account is verified.
-A session change cancels private requests and clears the cache.
+Use `usePrivateApi().rpc` for one-off calls. During a routine check the signed-in
+page stays usable. Private requests wait for any pending session verification
+before dispatch and reply acceptance. A session change cancels private requests
+and clears the cache.
 
 The `assessments/notifications.slot.tsx` default export supplies notifications
 to the shell. Page owners can render `PageSlot`, passing their route parameters.
@@ -71,8 +72,15 @@ demo database, then `pnpm dev`. Use the seed accounts in
   expert and open both links. Each should show that the link is unavailable. The contract should display as
   text with no active HTML. On an open contract, type part of the name, place
   the caret within the text, and refocus the window with `auth.me` throttled.
-  After the cover lifts, check that the same field has the same text, focus
-  and caret. Repeat with the answer POST held. The request should finish once and show its saved result.
+  While the check is held, confirm the same field stays visible with its text,
+  focus and caret intact. Repeat with the answer POST held. The request should
+  finish once and show its saved result.
+- Submit an answer just before a held `auth.me` and fail that check before the
+  answer POST starts. After a successful check, verify the original draft can be
+  submitted once. Open a fresh contract in two tabs, sign it in the first tab and
+  hold the second tab’s result GET after the answer marker is removed. The
+  second tab’s name field should stay in place with the typed text, focus and
+  caret. Sign, decline and Enter should send no POST while it refreshes.
 
 ### Session recovery in both apps
 
@@ -82,12 +90,27 @@ the network log. Use two tabs on the same app origin. Repeat for the other app.
 1. While signed out, hold `auth.me` and regain focus with a partially typed
    email and password. Repeat on returning to a visible tab, going Back, and
    waiting for the minute poll. The form should stay visible and usable, with
-   its focus, text and caret intact. Submit while a check is held, then release
-   it and confirm the submission goes through once. Repeat on Expert sign-up.
-2. With network throttling enabled, sign in, reload a protected page, and sign
+   its focus, text and caret intact. Submit during a held check, switch tabs
+   before releasing it, then return. Verify one POST after foreground
+   verification. Repeat with a session marker change while away and verify
+   zero POSTs. Repeat the regular submission on Expert sign-up.
+2. While signed in, throttle `auth.me` and trigger a check by refocusing the
+   window, returning to a visible tab and waiting for the minute poll. During
+   each held check, verify the same controls stay usable, with focus and any
+   draft text intact and no session loading announcement. Fail two checks
+   in succession and verify one polite **Connection problem** message appears
+   without shifting the page or moving focus. Restore connectivity and verify
+   the next successful check clears it.
+3. Navigate away and go Back to a page restored from the Back cache. Verify
+   private content is covered until verification finishes. With a check held
+   and notifications delayed, change the stored session marker and trigger
+   another check. Verify immediate cover. Repeat with an unsettled marker and
+   with storage access blocked. When `auth.me` identifies a different account
+   or no account, verify the old draft and page are cleared.
+4. With network throttling enabled, sign in, reload a protected page, and sign
    out. Also create an expert account. Repeat without throttling. The ordinary
    operations should finish without the interrupted-session message.
-3. Hold the response to a sign-in POST before its headers reach the browser.
+5. Hold the response to a sign-in POST before its headers reach the browser.
    Keep the writer tab open and check that the second tab keeps private content
    covered while the writer holds its lock. Close the writer before the
    30-second client timeout while the response is held. Verify the POST is
@@ -99,30 +122,32 @@ the network log. Use two tabs on the same app origin. Repeat for the other app.
    to sign-in. Repeat with the response headers delivered and only the body
    held. Closing the writer after the marker settles should allow an immediate
    session check.
-4. While a dispatched marker is waiting, go offline before the automatic
+6. While a dispatched marker is waiting, go offline before the automatic
    `auth.me`. Verify that the page stays covered and offers **Try again**.
    Reconnect and use that button. Verify it sends only `auth.me`.
-5. In the first tab, pause the second Web Lock request for a sign-in before
+7. In the first tab, pause the second Web Lock request for a sign-in before
    it reaches the lock manager. At that point the first lock must be free
    and the storage marker must end with `:start`. Use a DevTools override
    that defers just that request if needed. In the second tab, reload and
    sign in to a different account. Release the first tab's deferred request
    and verify it sends no POST and that both tabs show the verified account.
-6. Close the tab with only a `:start` marker saved. The other tab should check
+8. Close the tab with only a `:start` marker saved. The other tab should check
    immediately. Repeat with a sign-out that has already revoked the session
    but whose reply is still held. The other tab should check and redirect to
    sign-in without a 150-second wait. Now close the tab after it saves
    `:signing-out` and before it sends the POST. In the other tab, select
-   **Finish signing out**. Hold or fail the response once to check that the
-   cover stays up and a retry is available. Release the next attempt and
-   verify `auth.me` returns null before the sign-in form appears.
-7. Hold an ordinary `auth.me` in one tab and select **Sign out** in another.
+   **Finish signing out**. Before clicking it, focus it and trigger a check
+   that still finds an active session. Verify focus stays on the same button
+   and the status region announces the check. Hold or fail a recovery response
+   once and verify the cover stays up and a retry is available. Release the
+   next attempt and verify `auth.me` returns null before sign-in appears.
+9. Hold an ordinary `auth.me` in one tab and select **Sign out** in another.
    Release the check within 30 seconds and verify the writer signs out. With
    the first tab's notifications delayed, its rendered content should be
    covered as soon as it receives the change message.
-8. Block access to site storage, then test separately with Web Locks disabled
-   before app startup. Verify the app keeps private content covered and
-   explains how to restore access.
+10. Block access to site storage, then test separately with Web Locks disabled
+    before app startup. Verify the app keeps private content covered and
+    explains how to restore access.
 
 ### Create provider fixtures on the local demo database
 

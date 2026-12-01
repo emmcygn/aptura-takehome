@@ -658,39 +658,43 @@ it('covers a cached page synchronously and preserves a draft through offline and
   expect(input).toHaveFocus();
 });
 
-it('closes the draft while a focus check is pending and removes the previous user’s draft', async () => {
-  let current: { id: string; role: typeof account.role; fullName: string; email: string } = account;
-  let release: (() => void) | undefined;
-  const fetch = network(() => {
-    if (current.fullName === account.fullName) return { data: { user: current } };
-    return new Promise<Reply>((resolve) => {
-      release = () => resolve({ data: { user: current } });
-    });
-  });
-  const draft = {
-    path: '/draft' as const,
-    title: 'Draft',
-    load: async () => ({ default: () => <textarea aria-label="Draft text" /> }),
-  };
-  const router = createAppRouter(createMemoryHistory({ initialEntries: ['/draft'] }), [draft]);
-  render(<App router={router} />);
-  const input = await screen.findByRole('textbox', { name: 'Draft text' });
-  fireEvent.change(input, { target: { value: 'Previous account’s note' } });
-  act(() => window.dispatchEvent(new Event('focus')));
-  expect(await screen.findByRole('textbox', { name: 'Draft text' })).toBe(input);
-  expect(input).toHaveValue('Previous account’s note');
-
-  current = { ...current, id: 'ee11a7ce-da18-4ccf-b1de-797e9a559dbd', fullName: 'Taylor Example' };
-  act(() => window.dispatchEvent(new Event('focus')));
-  expect(input).not.toBeVisible();
-  expect(input.closest('[inert]')).not.toBeNull();
-  await waitFor(() => expect(release).toBeDefined());
-  expect(fetch).toHaveBeenCalledTimes(3);
-  await act(async () => release?.());
-  expect(await screen.findByRole('button', { name: 'Taylor Example' })).toBeVisible();
-  expect(input).not.toBeInTheDocument();
-  expect(await screen.findByRole('textbox', { name: 'Draft text' })).toHaveValue('');
-});
+it.each(['different account', 'signed out'] as const)(
+  'removes the previous user’s draft when a held check reports %s',
+  async (outcome) => {
+    const pending = deferred();
+    let held = false;
+    const fetch = network(() => (held ? pending.promise : { data: { user: account } }));
+    const draft = {
+      path: '/draft' as const,
+      title: 'Draft',
+      load: async () => ({ default: () => <textarea aria-label="Draft text" /> }),
+    };
+    const router = createAppRouter(createMemoryHistory({ initialEntries: ['/draft'] }), [draft]);
+    render(<App router={router} />);
+    const input = await screen.findByRole('textbox', { name: 'Draft text' });
+    fireEvent.change(input, { target: { value: 'Previous account’s note' } });
+    held = true;
+    fireEvent(window, new Event('focus'));
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    expect(input).toBeVisible();
+    expect(input.closest('[inert]')).toBeNull();
+    const other = {
+      ...account,
+      id: 'ee11a7ce-da18-4ccf-b1de-797e9a559dbd',
+      fullName: 'Taylor Example',
+    };
+    await act(async () =>
+      pending.resolve({ data: { user: outcome === 'signed out' ? null : other } }),
+    );
+    if (outcome === 'signed out') {
+      expect(await screen.findByRole('button', { name: 'Sign in' })).toBeVisible();
+    } else {
+      expect(await screen.findByRole('button', { name: other.fullName })).toBeVisible();
+      expect(await screen.findByRole('textbox', { name: 'Draft text' })).toHaveValue('');
+    }
+    expect(input).not.toBeInTheDocument();
+  },
+);
 
 it('keeps private inputs out of return links', () => {
   expect(
@@ -758,7 +762,7 @@ it('allows retry while a private modal draft is covered and restores its text', 
   const field = await screen.findByRole('textbox', { name: 'Dialog draft' });
   fireEvent.change(field, { target: { value: 'Draft in a dialog' } });
   connected = false;
-  act(() => window.dispatchEvent(new Event('focus')));
+  act(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
   const retry = await screen.findByRole('button', { name: 'Try again' });
   expect(screen.queryByRole('dialog')).toBeNull();
   connected = true;
@@ -937,28 +941,317 @@ it('offers to finish an interrupted sign-out and retries until auth.me confirms 
   expect(localStorage.getItem(key)).toMatch(/:settled$/);
 });
 
-it('covers rendered private content synchronously when the other tab’s message arrives', async () => {
-  const events = new EventTarget();
-  vi.stubGlobal(
-    'BroadcastChannel',
-    class {
-      addEventListener = events.addEventListener.bind(events);
-      close() {}
-    },
+it.each(['same', 'changed'] as const)(
+  'covers rendered private content synchronously when the other tab’s message arrives (%s marker)',
+  async (marker) => {
+    const events = new EventTarget();
+    vi.stubGlobal(
+      'BroadcastChannel',
+      class {
+        addEventListener = events.addEventListener.bind(events);
+        close() {}
+      },
+    );
+    const next = deferred();
+    let held = false;
+    network(() => (held ? next.promise : { data: { user: account } }));
+    open(home);
+    const navigation = await screen.findByRole('navigation');
+    held = true;
+    if (marker === 'changed') {
+      localStorage.setItem(`aptura:${SITE}:session-change`, `${crypto.randomUUID()}:settled`);
+    }
+    expect(navigation).toBeVisible();
+    act(() => {
+      events.dispatchEvent(new MessageEvent('message', { data: 'changed' }));
+      expect(navigation.closest('[hidden][inert]')).not.toBeNull();
+      expect(navigation).not.toBeVisible();
+    });
+    await act(async () => next.resolve({ data: { user: null } }));
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeVisible();
+  },
+);
+
+it.each(['focus', 'visibility', 'poll'] as const)(
+  'keeps signed-in controls usable during a held %s check',
+  async (trigger) => {
+    const timer = vi.spyOn(window, 'setInterval');
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    const pending = deferred();
+    const fetch = network(() =>
+      fetch.mock.calls.length === 1 ? { data: { user: account } } : pending.promise,
+    );
+    const click = vi.fn();
+    const router = createAppRouter(createMemoryHistory({ initialEntries: ['/draft'] }), [
+      {
+        path: '/draft',
+        title: 'Draft',
+        load: async () => ({
+          default: () => (
+            <>
+              <textarea aria-label="Draft text" defaultValue="Some text" />
+              <button onClick={click}>Use draft</button>
+            </>
+          ),
+        }),
+      },
+    ]);
+    render(<App router={router} />);
+    const input = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Draft text' });
+    const control = screen.getByRole('button', { name: 'Use draft' });
+    const navigation = screen.getByRole('navigation');
+    input.focus();
+    input.setSelectionRange(4, 4);
+    const gate = input.closest('[data-private-page]');
+    if (!gate) throw new Error('Missing private page');
+    const mutations: MutationRecord[] = [];
+    const observer = new MutationObserver((records) => mutations.push(...records));
+    observer.observe(gate, { attributes: true, attributeFilter: ['hidden', 'inert'] });
+    try {
+      if (trigger === 'focus') fireEvent(window, new Event('focus'));
+      if (trigger === 'visibility') {
+        visibility.mockReturnValue('hidden');
+        fireEvent(document, new Event('visibilitychange'));
+        visibility.mockReturnValue('visible');
+        fireEvent(document, new Event('visibilitychange'));
+      }
+      if (trigger === 'poll') {
+        const poll = timer.mock.calls.find(([, delay]) => delay === 60_000)?.[0];
+        if (typeof poll !== 'function') throw new Error('Missing poll');
+        act(() => poll());
+      }
+      await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+      expect(screen.getByRole('navigation')).toBe(navigation);
+      expect(screen.getByRole('textbox', { name: 'Draft text' })).toBe(input);
+      expect(screen.getByRole('button', { name: 'Use draft' })).toBe(control);
+      expect(input).toBeVisible();
+      expect(input).toHaveFocus();
+      expect(input.selectionStart).toBe(4);
+      expect(input).toHaveValue('Some text');
+      expect(control).toBeEnabled();
+      expect(control.closest('[hidden], [inert]')).toBeNull();
+      expect(screen.queryByText(/loading your session|connection problem/i)).toBeNull();
+      await userEvent.keyboard(' more');
+      expect(input).toHaveValue('Some more text');
+      fireEvent.click(control);
+      expect(click).toHaveBeenCalledOnce();
+      await act(async () => pending.resolve({ data: { user: account } }));
+      expect(input).toHaveFocus();
+      expect(input).toHaveValue('Some more text');
+      expect([...mutations, ...observer.takeRecords()]).toHaveLength(0);
+    } finally {
+      observer.disconnect();
+      pending.resolve({ data: { user: account } });
+    }
+  },
+);
+
+it.each(['changed marker', 'unsettled marker', 'unreadable marker', 'Back cache'] as const)(
+  'synchronously covers signed-in content on %s during a held passive check',
+  async (cause) => {
+    const pending = deferred();
+    const fetch = network(() =>
+      fetch.mock.calls.length === 1 ? { data: { user: account } } : pending.promise,
+    );
+    open(home);
+    const navigation = await screen.findByRole('navigation');
+    fireEvent(window, new Event('focus'));
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    const key = `aptura:${SITE}:session-change`;
+    if (cause === 'changed marker') localStorage.setItem(key, `${crypto.randomUUID()}:settled`);
+    if (cause === 'unsettled marker') localStorage.setItem(`${key}:pending`, 'pending');
+    if (cause === 'unreadable marker') {
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+        throw new DOMException('Storage denied', 'SecurityError');
+      });
+    }
+    try {
+      act(() => {
+        window.dispatchEvent(
+          cause === 'Back cache'
+            ? new PageTransitionEvent('pageshow', { persisted: true })
+            : new Event('focus'),
+        );
+        expect(navigation.closest('[hidden][inert]')).not.toBeNull();
+        expect(navigation).not.toBeVisible();
+      });
+    } finally {
+      pending.resolve({ data: { user: null } });
+    }
+  },
+);
+
+it.each(['offline', '503', 'timeout'] as const)(
+  'keeps the page on repeated %s checks and clears the connection message on success',
+  async (failure) => {
+    const timeout = vi.spyOn(window, 'setTimeout');
+    let hung = deferred();
+    let failing = false;
+    const fetch = network(() => {
+      if (!failing) return { data: { user: account } };
+      if (failure === 'offline') throw new TypeError('offline');
+      return failure === '503' ? { status: 503, reason: 'database_unavailable' } : hung.promise;
+    });
+    const session = open(home).options.context.session;
+    const navigation = await screen.findByRole('navigation');
+    const control = screen.getByRole('button', { name: account.fullName });
+    control.focus();
+    failing = true;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      await act(async () => {
+        const check = session.check();
+        await waitFor(() => expect(fetch).toHaveBeenCalledTimes(attempt + 1));
+        if (failure === 'timeout') {
+          const signal = fetch.mock.calls[attempt]?.[1]?.signal;
+          if (!signal) throw new Error('Missing verification signal');
+          signal.addEventListener('abort', () => hung.resolve({ data: { user: account } }), {
+            once: true,
+          });
+          const expire = timeout.mock.calls.findLast(([, delay]) => delay === 30_000)?.[0];
+          if (typeof expire !== 'function') throw new Error('Missing verification timeout');
+          expire();
+        }
+        await check;
+        hung = deferred();
+      });
+      expect(navigation).toBeVisible();
+      expect(control).toHaveFocus();
+      if (attempt === 1) expect(screen.queryByText('Connection problem')).toBeNull();
+    }
+    const message = screen.getByText('Connection problem');
+    expect(message).toBeVisible();
+    expect(message.closest('[role="status"]')).not.toBeNull();
+    failing = false;
+    await act(async () => session.check());
+    expect(screen.queryByText('Connection problem')).toBeNull();
+    expect(screen.getByRole('navigation')).toBe(navigation);
+    expect(control).toHaveFocus();
+    hung.resolve({ data: { user: account } });
+  },
+);
+
+it.each(['same', 'changed'] as const)(
+  'holds a submitted sign-in until the tab is visible again (%s marker)',
+  async (marker) => {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    let signedIn = false;
+    let checks = 0;
+    const first = deferred();
+    const foreground = deferred();
+    const fetch = network((path) => {
+      if (path === 'auth.signIn') {
+        signedIn = true;
+        return { data: { user: account } };
+      }
+      if (++checks === 2) return first.promise;
+      if (checks === 3) return foreground.promise;
+      return { data: { user: signedIn ? account : null } };
+    });
+    open('/sign-in');
+    await screen.findByRole('button', { name: 'Sign in' });
+    fireEvent(window, new Event('focus'));
+    await waitFor(() => expect(checks).toBe(2));
+    submitSignIn();
+    visibility.mockReturnValue('hidden');
+    fireEvent(document, new Event('visibilitychange'));
+    await act(async () => first.resolve({ data: { user: null } }));
+    const posts = () => fetch.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(posts()).toHaveLength(0);
+    expect(screen.queryByText(/session changed in another tab/i)).toBeNull();
+    if (marker === 'changed') {
+      localStorage.setItem(`aptura:${SITE}:session-change`, `${crypto.randomUUID()}:settled`);
+    }
+    visibility.mockReturnValue('visible');
+    fireEvent(document, new Event('visibilitychange'));
+    await waitFor(() => expect(checks).toBe(3));
+    expect(posts()).toHaveLength(0);
+    await act(async () => foreground.resolve({ data: { user: null } }));
+    if (marker === 'same') {
+      expect(await screen.findByRole('heading', { name: homeTitle, level: 1 })).toBeVisible();
+      expect(posts()).toHaveLength(1);
+    } else {
+      expect(await screen.findByText(/session changed in another tab/i)).toBeVisible();
+      expect(posts()).toHaveLength(0);
+    }
+  },
+);
+
+it('keeps the focused sign-out recovery button mounted during verification', async () => {
+  localStorage.setItem(`aptura:${SITE}:session-change`, `${crypto.randomUUID()}:signing-out`);
+  const pending = deferred();
+  const fetch = network(() =>
+    fetch.mock.calls.length === 1 ? { data: { user: account } } : pending.promise,
   );
-  const next = deferred();
-  let held = false;
-  network(() => (held ? next.promise : { data: { user: account } }));
   open(home);
-  const navigation = await screen.findByRole('navigation');
-  held = true;
-  localStorage.setItem(`aptura:${SITE}:session-change`, `${crypto.randomUUID()}:settled`);
-  expect(navigation).toBeVisible();
-  act(() => {
-    events.dispatchEvent(new MessageEvent('message', { data: 'changed' }));
-    expect(navigation.closest('[hidden][inert]')).not.toBeNull();
-    expect(navigation).not.toBeVisible();
+  const button = await screen.findByRole('button', { name: 'Finish signing out' });
+  button.focus();
+  fireEvent(window, new Event('focus'));
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+  expect(screen.getByRole('button', { name: 'Finish signing out' })).toBe(button);
+  expect(button).toHaveFocus();
+  expect(
+    screen.getByText('Checking whether you’re signed out…').closest('[role="status"]'),
+  ).not.toBeNull();
+  expect(screen.queryByRole('navigation')).toBeNull();
+  await act(async () => pending.resolve({ data: { user: account } }));
+  expect(screen.getByRole('button', { name: 'Finish signing out' })).toBe(button);
+  expect(button).toHaveFocus();
+  expect(screen.queryByText('Checking whether you’re signed out…')).toBeNull();
+});
+
+it('covers the current page as soon as sign-out starts during a passive check', async () => {
+  const verification = deferred();
+  const signOutReply = deferred();
+  let checks = 0;
+  let signedOut = false;
+  const fetch = network((path) => {
+    if (path === 'auth.signOut') {
+      return signOutReply.promise.then((reply) => {
+        signedOut = true;
+        return reply;
+      });
+    }
+    if (++checks === 2) return verification.promise;
+    return { data: { user: signedOut ? null : account } };
   });
-  await act(async () => next.resolve({ data: { user: null } }));
+  const session = open(home).options.context.session;
+  const navigation = await screen.findByRole('navigation');
+  fireEvent(window, new Event('focus'));
+  await waitFor(() => expect(checks).toBe(2));
+  expect(navigation).toBeVisible();
+  let completion: Promise<void> | undefined;
+  act(() => {
+    completion = session.signOut();
+    expect(navigation.closest('[hidden][inert]')).not.toBeNull();
+  });
+  const posts = () => fetch.mock.calls.filter(([, init]) => init?.method === 'POST');
+  expect(posts()).toHaveLength(0);
+  await act(async () => verification.resolve({ data: { user: account } }));
+  await waitFor(() => expect(posts()).toHaveLength(1));
+  expect(screen.queryByRole('navigation')).toBeNull();
+  await act(async () => {
+    signOutReply.resolve({ data: { ok: true } });
+    await completion;
+  });
   expect(await screen.findByRole('button', { name: 'Sign in' })).toBeVisible();
+});
+
+it('covers and clears the current page when the marker changes before auth.me replies', async () => {
+  const pending = deferred();
+  const fetch = network(() =>
+    fetch.mock.calls.length === 1 ? { data: { user: account } } : pending.promise,
+  );
+  const session = open(home).options.context.session;
+  const navigation = await screen.findByRole('navigation');
+  const cache = session.getSnapshot().scope.queryClient;
+  cache.setQueryData(['private-draft'], 'Only the previous session can see this');
+  fireEvent(window, new Event('focus'));
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+  expect(navigation).toBeVisible();
+  // Simulate a storage notification that has yet to be delivered.
+  localStorage.setItem(`aptura:${SITE}:session-change`, `${crypto.randomUUID()}:settled`);
+  await act(async () => pending.resolve({ data: { user: account } }));
+  expect(navigation).not.toBeInTheDocument();
+  expect(cache.getQueryData(['private-draft'])).toBeUndefined();
+  expect(screen.queryByRole('navigation')).toBeNull();
 });

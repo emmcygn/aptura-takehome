@@ -78,16 +78,19 @@ type State<T> =
 
 function useFakePage<T extends View>(key: string, read: (signal: AbortSignal) => Promise<T>) {
   const [state, setState] = useState<State<T>>({ phase: 'loading' });
+  const scope = usePrivateApi();
   const [saving, setSaving] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const active = useRef<AbortController | null>(null);
   const locked = useRef(false);
   const storageKey = useRef<string | undefined>(undefined);
 
   const check = useCallback(
-    async (attempts = 1, original?: Problem) => {
+    async (attempts = 1, original?: Problem, keepOpen = false) => {
       active.current?.abort();
       const operation = new AbortController();
       active.current = operation;
+      setRefreshing(true);
       let uncertain = false;
       try {
         const slot = await answerKey(key);
@@ -96,11 +99,13 @@ function useFakePage<T extends View>(key: string, read: (signal: AbortSignal) =>
         const marker = localStorage.getItem(slot);
         uncertain = marker !== null;
         setState((current) =>
-          uncertain
-            ? { phase: 'reading-result' }
-            : current.phase === 'open' || current.phase === 'finished'
-              ? current
-              : { phase: 'loading' },
+          keepOpen && current.phase === 'open'
+            ? current
+            : uncertain
+              ? { phase: 'reading-result' }
+              : current.phase === 'open' || current.phase === 'finished'
+                ? current
+                : { phase: 'loading' },
         );
         for (let attempt = 0; attempt < attempts; attempt++) {
           const view = await read(operation.signal);
@@ -126,6 +131,11 @@ function useFakePage<T extends View>(key: string, read: (signal: AbortSignal) =>
           const problem = describeProblem(error, 'fake');
           setState({ phase: uncertain && !problem.unavailable ? 'uncertain' : 'error', problem });
         }
+      } finally {
+        if (active.current === operation) {
+          active.current = null;
+          setRefreshing(false);
+        }
       }
     },
     [key, read],
@@ -134,7 +144,9 @@ function useFakePage<T extends View>(key: string, read: (signal: AbortSignal) =>
   useEffect(() => {
     if (!locked.current) void check();
     const onStorage = (event: StorageEvent) => {
-      if (!locked.current && (event.key === null || event.key === storageKey.current)) void check();
+      if (!locked.current && (event.key === null || event.key === storageKey.current)) {
+        void check(1, undefined, true);
+      }
     };
     window.addEventListener('storage', onStorage);
     return () => {
@@ -145,16 +157,16 @@ function useFakePage<T extends View>(key: string, read: (signal: AbortSignal) =>
     };
   }, [check]);
 
-  async function answer(send: (signal: AbortSignal) => Promise<Answer>) {
-    if (locked.current || state.phase !== 'open') return;
+  async function answer(send: (rpc: Rpc, signal: AbortSignal) => Promise<Answer>) {
+    if (locked.current || active.current || state.phase !== 'open') return;
     locked.current = true;
     setSaving(true);
-    active.current?.abort();
     const operation = new AbortController();
     active.current = operation;
     const slot = storageKey.current;
     const marker = crypto.randomUUID();
     let claimed = false;
+    let dispatched = false;
     try {
       if (!slot || !navigator.locks) throw new SessionFenceError('unavailable');
       try {
@@ -176,7 +188,10 @@ function useFakePage<T extends View>(key: string, read: (signal: AbortSignal) =>
         await releaseAnswer(slot, marker);
         return;
       }
-      const saved = await send(operation.signal);
+      const rpc = scope.forWrite(() => {
+        dispatched = true;
+      });
+      const saved = await send(rpc, operation.signal);
       if (!operation.signal.aborted) {
         if (!isResult(saved.status) || typeof saved.returnUrl !== 'string') {
           throw new Error('Unknown saved result');
@@ -186,33 +201,34 @@ function useFakePage<T extends View>(key: string, read: (signal: AbortSignal) =>
           setState({ phase: 'finished', answer: saved, details: state.view });
       }
     } catch (error) {
-      if (operation.signal.aborted) return;
       const problem = describeProblem(error, 'fake');
       if (!claimed || !slot) {
-        setState({ phase: 'error', problem });
-      } else if (problem.unavailable) {
-        setState({ phase: 'error', problem });
+        if (!operation.signal.aborted) setState({ phase: 'error', problem });
       } else if (
-        problem.uncertain ||
-        problem.reason === 'try_again' ||
-        problem.reason === 'conflict'
+        !dispatched ||
+        (!problem.unavailable &&
+          !problem.uncertain &&
+          problem.reason !== 'try_again' &&
+          problem.reason !== 'conflict')
       ) {
-        await check(2, problem.retryable ? problem : undefined);
-      } else {
         try {
           await releaseAnswer(slot, marker);
           if (!operation.signal.aborted) setState({ phase: 'open', view: state.view, problem });
         } catch {
           if (!operation.signal.aborted) setState({ phase: 'uncertain', problem });
         }
+      } else if (!operation.signal.aborted) {
+        if (problem.unavailable) setState({ phase: 'error', problem });
+        else await check(2, problem.retryable ? problem : undefined);
       }
     } finally {
+      if (active.current === operation) active.current = null;
       locked.current = false;
       setSaving(false);
     }
   }
 
-  return { state, saving, answer, check };
+  return { state, saving, refreshing, answer, check };
 }
 
 function validRef(ref: unknown): ref is string {
@@ -312,29 +328,32 @@ export function FakeIdentity({ params }: PageProps) {
 function IdentityPage({ providerRef: ref }: { providerRef: string }) {
   const scope = usePrivateApi();
   const { rpc } = scope;
-  const provider = rpc.fakeProviders.identity;
   const read = useCallback(
     (signal: AbortSignal) => rpc.fakeProviders.identity.get.query({ ref }, { signal }),
     [rpc, ref],
   );
-  const { state, saving, answer, check } = useFakePage(`identity:${ref}`, read);
+  const { state, saving, refreshing, answer, check } = useFakePage(`identity:${ref}`, read);
   if (state.phase !== 'open') return <Status state={state} check={check} />;
   return (
     <Card>
       <div className="flex flex-wrap gap-3">
         <Button
           variant="primary"
-          aria-disabled={saving}
+          aria-disabled={saving || refreshing}
           onClick={() =>
-            answer((signal) => provider.resolve.mutate({ ref, outcome: 'approved' }, { signal }))
+            answer((rpc, signal) =>
+              rpc.fakeProviders.identity.resolve.mutate({ ref, outcome: 'approved' }, { signal }),
+            )
           }
         >
           Approve identity check
         </Button>
         <Button
-          aria-disabled={saving}
+          aria-disabled={saving || refreshing}
           onClick={() =>
-            answer((signal) => provider.resolve.mutate({ ref, outcome: 'rejected' }, { signal }))
+            answer((rpc, signal) =>
+              rpc.fakeProviders.identity.resolve.mutate({ ref, outcome: 'rejected' }, { signal }),
+            )
           }
         >
           Fail identity check
@@ -360,7 +379,6 @@ export function FakeSign({ params }: PageProps) {
 function SignPage({ providerRef: ref }: { providerRef: string }) {
   const scope = usePrivateApi();
   const { rpc } = scope;
-  const provider = rpc.fakeProviders.esign;
   const read = useCallback(
     async (signal: AbortSignal) => {
       const view = await rpc.fakeProviders.esign.get.query({ ref }, { signal });
@@ -370,7 +388,7 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
     },
     [rpc, ref],
   );
-  const { state, saving, answer, check } = useFakePage(`sign:${ref}`, read);
+  const { state, saving, refreshing, answer, check } = useFakePage(`sign:${ref}`, read);
   const [signatureDraft, setSignatureDraft] = useState('');
   const [invalidSignature, setInvalidSignature] = useState<string>();
   const unavailable = state.phase === 'error' && state.problem.unavailable;
@@ -408,6 +426,7 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
       <Card>
         <Form
           onSubmit={(data) => {
+            if (saving || refreshing) return;
             const signature = String(data.get('signature') ?? '').trim();
             if (
               !signature ||
@@ -418,7 +437,9 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
               return;
             }
             setInvalidSignature(undefined);
-            return answer((signal) => provider.sign.mutate({ ref, signature }, { signal }));
+            return answer((rpc, signal) =>
+              rpc.fakeProviders.esign.sign.mutate({ ref, signature }, { signal }),
+            );
           }}
         >
           <Field
@@ -438,12 +459,14 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
             />
           </Field>
           <div className="flex flex-wrap gap-3">
-            <Button type="submit" variant="primary" aria-disabled={saving}>
+            <Button type="submit" variant="primary" aria-disabled={saving || refreshing}>
               Sign demo contract
             </Button>
             <Button
-              aria-disabled={saving}
-              onClick={() => answer((signal) => provider.decline.mutate({ ref }, { signal }))}
+              aria-disabled={saving || refreshing}
+              onClick={() =>
+                answer((rpc, signal) => rpc.fakeProviders.esign.decline.mutate({ ref }, { signal }))
+              }
             >
               Decline demo contract
             </Button>
