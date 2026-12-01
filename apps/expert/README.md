@@ -1,0 +1,113 @@
+# Aptura Expert portal
+
+Run `pnpm --filter @aptura/expert dev` with the API running on port 4000. Open
+http://localhost:5173. The proxy sets `x-aptura-app: expert` and forwards the
+browser's Origin unchanged. Match the browser origin in `EXPERT_APP_URL`.
+`pnpm --filter @aptura/expert test` exercises the real router and makes an
+in-memory production build.
+
+## Adding pages
+
+Place the route and its view in the owning folder under `src/strands/`. For
+example, add these files in `pipeline/` to open an application detail page.
+
+```ts
+// application-details.route.ts
+import { definePage } from '../../pages';
+
+export default definePage({ path: '/applications/$id', title: 'Application details' });
+```
+
+```tsx
+// application-details.page.tsx
+import type { PageProps } from '../../pages';
+
+export default function ApplicationDetails({ params }: PageProps) {
+  return <p>Application {params.id}</p>;
+}
+```
+
+Validate parameters before using them as inputs. The router supplies the title,
+heading, session guard and page boundary. Replace the matching `.page.tsx` to
+take over an existing page. Use `navOrder` on a top-level route to add a menu
+item. Adding or replacing a file requires no shared route edits.
+
+An optional sibling `.badge.tsx` can export a component that takes `BadgeProps`
+from `pages.ts`. Use an effect to call `report(count)` once you have a value,
+and call `report(undefined)` when there is no count to show. For query options,
+use `usePrivateApi().trpc` or pass the query's signal to
+`usePrivateApi().rpc`. The app creates a fresh cache per verified session.
+
+The `assessments/notifications.slot.tsx` default export supplies notifications
+to the shell. Page owners can render `PageSlot`, passing their route parameters.
+The current slots are `onboarding`, `projects` and `profile`. A contributor
+adds a matching `<name>.slot.tsx` default export in its own folder. For example,
+Pipeline can add the CV upload to Talent's profile via `pipeline/profile.slot.tsx`.
+
+## Browser smoke checks
+
+Start the local stack with `pnpm dev:up`, `pnpm db:reset` on the disposable
+demo database, then `pnpm dev`. Use the seed accounts in
+[the database guide](../../packages/db/README.md).
+
+- Open both ports in one browser profile. Sign in on each with its own account.
+  Revisit both tabs and sign out of one. The other should stay signed in.
+- Open a protected page while signed out. Sign in and confirm the requested
+  page opens. Sign up as a new expert with a made-up email and confirm the
+  portal opens. A sign-in with the other site's account should receive the
+  same message as a wrong password.
+- At 375px and 1440px, open each menu page and an unknown path. Check the page
+  title, main heading focus, skip link, current menu item and user menu. At
+  375px, open the mobile menu by keyboard and select a page. The heading should
+  take focus, and the page should fit without horizontal page scrolling.
+- Use the fixture command below to obtain real development fake-provider refs.
+  Open both paths as the owning seeded expert. Approve or fail the identity
+  check, then sign or decline the contract. On refresh, the saved outcome
+  should appear with no write controls. Repeat with fresh refs to verify the
+  other outcomes. Sign in as a different expert and open the same paths. Both
+  should show that the link is unavailable. The contract should display as
+  text with no active HTML.
+
+### Create provider fixtures on the local demo database
+
+Foundation onboarding has no route that starts the providers yet. This command
+uses the API's real adapters with an existing seeded contract for
+`jonas.weber@example.com`. It prints the two demo references for browser use.
+
+```sh
+pnpm --filter @aptura/api exec tsx --eval '
+import { contracts, users } from "@aptura/db";
+import { eq } from "drizzle-orm";
+import { loadEnvOrExit } from "./src/core/run-process.ts";
+import { createDeps } from "./src/deps.ts";
+
+async function main() {
+  const env = loadEnvOrExit();
+  if (env.NODE_ENV !== "development" || env.IDENTITY_PROVIDER !== "fake" || env.ESIGN_PROVIDER !== "fake") {
+    throw new Error("Run only with the development fake providers.");
+  }
+  const { db, ports } = createDeps("api", env);
+  try {
+    const [owner] = await db.select({
+      contractId: contracts.id, expertId: users.id, name: users.fullName, email: users.email,
+    }).from(contracts).innerJoin(users, eq(contracts.expertId, users.id))
+      .where(eq(users.email, "jonas.weber@example.com")).limit(1);
+    if (!owner) throw new Error("Reset the disposable development database first.");
+    const returnUrl = new URL("/onboarding", env.EXPERT_APP_URL).href;
+    const identity = await ports.identity.createSession({ expertId: owner.expertId, returnUrl });
+    const sign = await ports.esign.createEnvelope({
+      contractId: owner.contractId,
+      signer: { name: owner.name, email: owner.email },
+      html: "<p>Demo services agreement for the browser smoke check.</p>",
+      returnUrl,
+    });
+    process.stdout.write(identity.providerRef + "\n" + sign.providerRef + "\n");
+  } finally {
+    await db.$client.end();
+  }
+}
+void main();
+'
+```
+
+Use the printed references in `/fake/identity/<ref>` and `/fake/sign/<ref>`.
