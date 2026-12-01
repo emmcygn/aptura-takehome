@@ -176,6 +176,8 @@ export const contracts = pgTable(
     esignReference: text('esign_reference'),
     sentAt: timestamptz('sent_at'),
     signedAt: timestamptz('signed_at'),
+    /** Permanently recorded when the approved erasure process releases this hold. */
+    holdReleasedAt: timestamptz('hold_released_at'),
     signerName: text('signer_name'),
     signerIp: inet('signer_ip'),
     /** The signed PDF; must be a file this contract's expert owns. */

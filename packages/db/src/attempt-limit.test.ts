@@ -16,6 +16,7 @@ import {
   makeAssessment,
   makeUser,
   rejectionOf,
+  rejectionOrSuccess,
   type Rejection,
 } from './testing/fixtures.js';
 import { createTestDatabase, loadTestEnv, type TestDatabase } from './testing/index.js';
@@ -420,12 +421,40 @@ describe('lock order', () => {
       // A foreign-key check must wait now, before it can hold a lock that
       // conflicts with this transaction changing the expert's email.
       const addEvent = competing.tx.insert(events).values(eventBy(bucket.expertId)).execute();
-      addEvent.catch(() => {});
-      await untilBlocked(observer, competing.pid, writer.pid);
-      await writer.tx
+      const eventOutcome = rejectionOrSuccess(addEvent);
+      const beforeEmail = await settledOrBlocked(eventOutcome, observer, competing.pid, writer.pid);
+      const changedEmail = `changed-${bucket.expertId}@example.test`;
+      const changeEmail = writer.tx
         .update(users)
-        .set({ email: `changed-${bucket.expertId}@example.test` })
-        .where(eq(users.id, bucket.expertId));
+        .set({ email: changedEmail })
+        .where(eq(users.id, bucket.expertId))
+        .execute();
+      const emailOutcome = rejectionOrSuccess(changeEmail);
+      if (beforeEmail === 'settled' && (await eventOutcome) === 'succeeded') {
+        // A weaker helper lets the FK in first. The contender now blocks the
+        // account change, even though the writer prelocked the account.
+        const upgrade = await settledOrBlocked(emailOutcome, observer, writer.pid, competing.pid);
+        if (upgrade === 'blocked') {
+          const otherAttempt = rejectionOrSuccess(
+            competing.tx
+              .insert(assessmentAttempts)
+              .values({
+                ...bucket,
+                attemptNumber: 2,
+                status: 'expired',
+              })
+              .execute(),
+          ).then(async (outcome) => {
+            if (outcome === 'succeeded') await competing.commit();
+            else await competing.rollback();
+            return outcome;
+          });
+          const outcomes = await Promise.all([emailOutcome, otherAttempt]);
+          expect(outcomes).toEqual(['succeeded', 'succeeded']);
+        }
+        await competing.commit();
+      }
+      expect(await emailOutcome).toBe('succeeded');
       await writer.tx.insert(assessmentAttempts).values({
         ...bucket,
         attemptNumber: 1,
@@ -445,8 +474,17 @@ describe('lock order', () => {
         title: 'Attempt started',
       });
       await writer.commit();
-      await addEvent;
+      expect(await eventOutcome).toBe('succeeded');
       await competing.commit();
+      const [account] = await observer
+        .select({ email: users.email })
+        .from(users)
+        .where(eq(users.id, bucket.expertId));
+      expect(account?.email).toBe(changedEmail);
+      expect(
+        await observer.$count(assessmentAttempts, eq(assessmentAttempts.expertId, bucket.expertId)),
+      ).toBe(1);
+      expect(await observer.$count(events, eq(events.id, eventId))).toBe(1);
       expect(await observer.$count(notifications, eq(notifications.eventId, eventId))).toBe(1);
     } finally {
       await writer.rollback();

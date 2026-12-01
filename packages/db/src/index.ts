@@ -17,4 +17,3 @@ export {
   runMigrations,
   type RunMigrationsOptions,
 } from './migrate.js';
-export { wipeDatabase } from './wipe.js';

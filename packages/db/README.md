@@ -81,8 +81,10 @@ await db.$client.end();
 - Page `events` by `(occurred_at DESC, id DESC)`; events from one transaction share a
   timestamp.
 - To erase a person, call `eraseExpertPersonalData(tx, expertId, { actorUserId })` first in
-  a READ COMMITTED transaction of its own (a plain `Db` is refused). After it commits,
-  delete the S3 objects it returns.
+  a READ COMMITTED transaction of its own. Returned keys are deletion candidates.
+  Revalidate the committed tombstones, wait until all upload links for each file
+  expire, and acknowledge successful purges only where `purged_at IS NULL`.
+  Follow the [object deletion procedure](../../docs/data-model.md#object-deletion).
 
 ## Tests
 

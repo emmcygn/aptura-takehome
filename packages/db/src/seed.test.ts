@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDb, type Db } from './client.js';
 import { eraseExpertPersonalData } from './erasure.js';
 import { APPLICATION_STATUSES } from './enums.js';
+import { newId } from './ids.js';
 import {
   applicationSteps,
   applications,
@@ -15,6 +16,7 @@ import {
   contracts,
   events,
   expertProfiles,
+  files,
   integritySignals,
   jobs,
   offers,
@@ -421,6 +423,7 @@ describe('seed', () => {
           .innerJoin(users, eq(users.id, contracts.expertId))
           .where(eq(users.email, 'jonas.weber@example.com'));
         if (!row) throw new Error('Missing seeded signed contract');
+        expect(row.contract.holdReleasedAt).toBeNull();
         expect(row.contract.mergeData).toMatchObject({
           rate_minor: 35000,
           currency: 'USD',
@@ -430,6 +433,7 @@ describe('seed', () => {
         await eraseExpertPersonalData(tx, row.contract.expertId, {
           actorUserId: null,
           keepSignedContracts: false,
+          approvedSignedContractIds: [row.contract.id],
         });
 
         const [erased] = await tx.select().from(contracts).where(eq(contracts.id, row.contract.id));
@@ -439,6 +443,7 @@ describe('seed', () => {
           templateVersionId: row.contract.templateVersionId,
           mergeData: {},
           signerName: null,
+          holdReleasedAt: expect.any(Date),
         });
         tx.rollback();
       }),
@@ -573,11 +578,24 @@ describe('seed', () => {
   it('can be wiped, migrated and seeded again (db:reset twice)', async () => {
     const resets: Awaited<ReturnType<typeof readSeedPay>>[] = [];
     for (let run = 0; run < 2; run += 1) {
+      const [owner] = await db.select({ id: users.id }).from(users).limit(1);
+      if (!owner) throw new Error('missing seeded owner');
+      const id = newId();
+      await db.insert(files).values({
+        id,
+        ownerUserId: owner.id,
+        kind: 'cv',
+        storageKey: id,
+        contentType: 'application/pdf',
+        sizeBytes: 1,
+      });
+      await db.update(files).set({ deletedAt: new Date() }).where(eq(files.id, id));
       await wipeDatabase(db);
       await runMigrations(db);
       const again = await seed(db, { password: PASSWORD, now: new Date('2026-11-30T12:00:00Z') });
 
       expect(again.seeded).toBe(true);
+      expect(await db.$count(files, eq(files.id, id))).toBe(0);
       expect(await countRows(users)).toBe(14);
       resets.push(await readSeedPay());
     }

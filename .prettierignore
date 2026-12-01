@@ -1,3 +1,14 @@
 pnpm-lock.yaml
-.superpowers
-docs
+.superpowers/
+.claude/worktrees/
+node_modules/
+dist/
+cdk.out/
+coverage/
+playwright-report/
+test-results/
+.turbo/
+*.tsbuildinfo
+routeTree.gen.ts
+packages/db/migrations/meta/*_snapshot.json
+packages/db/migrations/meta/_journal.json

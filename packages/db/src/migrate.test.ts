@@ -12,6 +12,7 @@ import { sql } from 'drizzle-orm';
 import { generateDrizzleJson, generateMigration } from 'drizzle-kit/api';
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
 import { createDb, type Db } from './client.js';
+import { eraseExpertPersonalData } from './erasure.js';
 import { newId } from './ids.js';
 import { MIGRATIONS_FOLDER, NO_TRANSACTION_MARKER, runMigrations } from './migrate.js';
 import * as schema from './schema/index.js';
@@ -159,7 +160,7 @@ describe('runMigrations', () => {
 });
 
 describe('upgrading listing and offer pay', () => {
-  const payMigration = '20261201013259_pay_units';
+  const payMigration = '20261201024636_pay_units';
 
   // Compare application table DDL independently of data and migration bookkeeping.
   async function tableSchema(db: Db) {
@@ -198,9 +199,10 @@ describe('upgrading listing and offer pay', () => {
     const upgraded = createDb(scratch.url, { max: 1 });
     const fresh = createDb(inject('databaseUrl'), { max: 1 });
     try {
-      await runMigrations(upgraded, {
+      const applied = await runMigrations(upgraded, {
         migrationsFolder: migrationsUpTo(payMigration, { inclusive: false }),
       });
+      expect(applied).toHaveLength(9);
       await populateCa6df7f(upgraded);
       const ops = await makeUser(upgraded, 'ops');
       const expert = await makeUser(upgraded, 'expert');
@@ -234,15 +236,38 @@ describe('upgrading listing and offer pay', () => {
         `);
       }
 
+      // Keep the historical signature held and add a separate, already released contract.
+      const releasedSigner = await makeUser(upgraded, 'expert');
+      const releasedContractId = newId();
+      await upgraded.execute(sql`
+        INSERT INTO public.contracts (id, expert_id, template_id, template_version_id, status, signed_at)
+        SELECT ${releasedContractId}, ${releasedSigner.id}, template_id, template_version_id,
+               'signed', signed_at
+        FROM public.contracts
+      `);
+      await upgraded.transaction((tx) =>
+        eraseExpertPersonalData(tx, releasedSigner.id, {
+          actorUserId: null,
+          keepSignedContracts: false,
+          approvedSignedContractIds: [releasedContractId],
+        }),
+      );
+
       const expected = await readTableContents(upgraded);
       expect(tableRowCounts(expected)).toMatchObject({
         ...CA6DF7F_ROW_COUNTS,
-        users: 5,
-        expert_profiles: 3,
+        users: 6,
+        expert_profiles: 4,
         applications: 4,
+        contracts: 2,
+        events: 2,
         jobs: 5,
         offers: 4,
       });
+      const releaseTimes = [...(expected.get('contracts')?.rows.values() ?? [])].map(
+        (row) => row.hold_released_at,
+      );
+      expect(releaseTimes).toEqual(expect.arrayContaining([null, expect.any(String)]));
       const jobs = expected.get('jobs');
       if (!jobs) throw new Error('Missing historical jobs');
       expect(jobs.columns).not.toContain('rate_unit');
@@ -267,7 +292,10 @@ USING CASE WHEN type = 'offer.sent' THEN payload || '{"rateUnit":"task"}'::jsonb
 
       const after = await readTableContents(upgraded);
       if (corruptEvent) {
-        const [key] = expected.get('events')?.rows.keys() ?? [];
+        const event = [...(expected.get('events')?.rows ?? [])].find(
+          ([, row]) => row.type === 'offer.sent',
+        );
+        const key = event?.[0];
         if (!key) throw new Error('Missing historical offer event');
         expect(() => assertContentsPreserved(expected, after)).toThrow(
           new Error(`events row ${key} field payload changed`),

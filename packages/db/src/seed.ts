@@ -1,5 +1,5 @@
 import { hash } from '@node-rs/argon2';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import type { Db, Tx } from './client.js';
 import type {
   ApplicationStatus,
@@ -17,7 +17,6 @@ import {
   assessments,
   contractTemplateVersions,
   contractTemplates,
-  contracts,
   events,
   expertProfiles,
   expertStepResults,
@@ -1420,29 +1419,26 @@ async function addSignedMsa(
     uploadedAt: at,
     createdAt: at,
   });
-  await tx.insert(contracts).values({
-    id: contractId,
-    expertId,
-    templateId,
-    templateVersionId,
-    applicationId,
-    offerId: pay.offerId,
-    status: 'signed',
-    mergeData: {
-      legal_name: expert.fullName,
-      country: expert.countryCode,
-      effective_date: isoDate(at),
-      signer_name: expert.fullName,
-      ...pay.mergeData,
-    },
-    esignProvider: 'fake',
-    esignReference: `seed-${contractId}`,
-    sentAt: new Date(at.getTime() - 2 * HOUR_MS),
-    signedAt: at,
-    signerName: expert.fullName,
-    signedFileId: fileId,
-    createdAt: new Date(at.getTime() - 2 * HOUR_MS),
+  const sentAt = new Date(at.getTime() - 2 * HOUR_MS).toISOString();
+  const mergeData = JSON.stringify({
+    legal_name: expert.fullName,
+    country: expert.countryCode,
+    effective_date: isoDate(at),
+    signer_name: expert.fullName,
+    ...pay.mergeData,
   });
+  // Let the hold migration own the release timestamp for newly signed contracts.
+  await tx.execute(sql`
+    INSERT INTO public.contracts (
+      id, expert_id, template_id, template_version_id, application_id, offer_id, status,
+      merge_data, esign_provider, esign_reference, sent_at, signed_at, signer_name, signed_file_id,
+      created_at
+    ) VALUES (
+      ${contractId}, ${expertId}, ${templateId}, ${templateVersionId}, ${applicationId}, ${pay.offerId},
+      'signed', ${mergeData}::jsonb, 'fake', ${`seed-${contractId}`}, ${sentAt}::timestamptz,
+      ${at.toISOString()}::timestamptz, ${expert.fullName}, ${fileId}, ${sentAt}::timestamptz
+    )
+  `);
 }
 
 /**

@@ -1,6 +1,6 @@
 {
-  "id": "303d312a-582f-41c2-9c9f-9a51a7e1b751",
-  "prevId": "3f1205fb-8254-42f1-b9f6-8c6e6d080f17",
+  "id": "272fdad3-6cdd-4b19-9f39-b6bcfec0b96b",
+  "prevId": "c10000b0-ea2f-4e88-98e4-f7b5c47ad5c8",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -102,8 +102,12 @@
           "name": "sessions_user_id_users_id_fk",
           "tableFrom": "sessions",
           "tableTo": "users",
-          "columnsFrom": ["user_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "cascade",
           "onUpdate": "no action"
         }
@@ -113,7 +117,9 @@
         "sessions_token_hash_unique": {
           "name": "sessions_token_hash_unique",
           "nullsNotDistinct": false,
-          "columns": ["token_hash"]
+          "columns": [
+            "token_hash"
+          ]
         }
       },
       "policies": {},
@@ -231,12 +237,17 @@
         "users_email_unique": {
           "name": "users_email_unique",
           "nullsNotDistinct": false,
-          "columns": ["email"]
+          "columns": [
+            "email"
+          ]
         },
         "users_id_role_unique": {
           "name": "users_id_role_unique",
           "nullsNotDistinct": false,
-          "columns": ["id", "role"]
+          "columns": [
+            "id",
+            "role"
+          ]
         }
       },
       "policies": {},
@@ -382,8 +393,12 @@
           "name": "files_owner_user_id_users_id_fk",
           "tableFrom": "files",
           "tableTo": "users",
-          "columnsFrom": ["owner_user_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "owner_user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }
@@ -393,12 +408,17 @@
         "files_storage_key_unique": {
           "name": "files_storage_key_unique",
           "nullsNotDistinct": false,
-          "columns": ["storage_key"]
+          "columns": [
+            "storage_key"
+          ]
         },
         "files_id_owner_unique": {
           "name": "files_id_owner_unique",
           "nullsNotDistinct": false,
-          "columns": ["id", "owner_user_id"]
+          "columns": [
+            "id",
+            "owner_user_id"
+          ]
         }
       },
       "policies": {},
@@ -684,8 +704,14 @@
           "name": "expert_profiles_user_is_expert_fk",
           "tableFrom": "expert_profiles",
           "tableTo": "users",
-          "columnsFrom": ["user_id", "role"],
-          "columnsTo": ["id", "role"],
+          "columnsFrom": [
+            "user_id",
+            "role"
+          ],
+          "columnsTo": [
+            "id",
+            "role"
+          ],
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
@@ -693,8 +719,14 @@
           "name": "expert_profiles_cv_file_fk",
           "tableFrom": "expert_profiles",
           "tableTo": "files",
-          "columnsFrom": ["cv_file_id", "user_id"],
-          "columnsTo": ["id", "owner_user_id"],
+          "columnsFrom": [
+            "cv_file_id",
+            "user_id"
+          ],
+          "columnsTo": [
+            "id",
+            "owner_user_id"
+          ],
           "onDelete": "set null",
           "onUpdate": "no action"
         }
@@ -871,8 +903,12 @@
           "name": "projects_created_by_users_id_fk",
           "tableFrom": "projects",
           "tableTo": "users",
-          "columnsFrom": ["created_by"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "created_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }
@@ -1008,8 +1044,12 @@
           "name": "assessment_versions_assessment_id_assessments_id_fk",
           "tableFrom": "assessment_versions",
           "tableTo": "assessments",
-          "columnsFrom": ["assessment_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "assessment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
@@ -1017,8 +1057,12 @@
           "name": "assessment_versions_created_by_users_id_fk",
           "tableFrom": "assessment_versions",
           "tableTo": "users",
-          "columnsFrom": ["created_by"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "created_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }
@@ -1028,12 +1072,18 @@
         "assessment_versions_assessment_version_unique": {
           "name": "assessment_versions_assessment_version_unique",
           "nullsNotDistinct": false,
-          "columns": ["assessment_id", "version"]
+          "columns": [
+            "assessment_id",
+            "version"
+          ]
         },
         "assessment_versions_id_assessment_unique": {
           "name": "assessment_versions_id_assessment_unique",
           "nullsNotDistinct": false,
-          "columns": ["id", "assessment_id"]
+          "columns": [
+            "id",
+            "assessment_id"
+          ]
         }
       },
       "policies": {},
@@ -1143,8 +1193,12 @@
           "name": "assessments_created_by_users_id_fk",
           "tableFrom": "assessments",
           "tableTo": "users",
-          "columnsFrom": ["created_by"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "created_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }
@@ -1247,8 +1301,12 @@
           "name": "job_steps_job_id_jobs_id_fk",
           "tableFrom": "job_steps",
           "tableTo": "jobs",
-          "columnsFrom": ["job_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "job_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
@@ -1256,8 +1314,12 @@
           "name": "job_steps_assessment_id_assessments_id_fk",
           "tableFrom": "job_steps",
           "tableTo": "assessments",
-          "columnsFrom": ["assessment_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "assessment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }
@@ -1267,17 +1329,27 @@
         "job_steps_job_position_unique": {
           "name": "job_steps_job_position_unique",
           "nullsNotDistinct": false,
-          "columns": ["job_id", "position"]
+          "columns": [
+            "job_id",
+            "position"
+          ]
         },
         "job_steps_id_job_unique": {
           "name": "job_steps_id_job_unique",
           "nullsNotDistinct": false,
-          "columns": ["id", "job_id"]
+          "columns": [
+            "id",
+            "job_id"
+          ]
         },
         "job_steps_job_kind_assessment_unique": {
           "name": "job_steps_job_kind_assessment_unique",
           "nullsNotDistinct": true,
-          "columns": ["job_id", "kind", "assessment_id"]
+          "columns": [
+            "job_id",
+            "kind",
+            "assessment_id"
+          ]
         }
       },
       "policies": {},
@@ -1462,8 +1534,12 @@
           "name": "jobs_project_id_projects_id_fk",
           "tableFrom": "jobs",
           "tableTo": "projects",
-          "columnsFrom": ["project_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "project_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -1471,8 +1547,12 @@
           "name": "jobs_created_by_users_id_fk",
           "tableFrom": "jobs",
           "tableTo": "users",
-          "columnsFrom": ["created_by"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "created_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }
@@ -1710,8 +1790,12 @@
           "name": "application_steps_reviewed_by_users_id_fk",
           "tableFrom": "application_steps",
           "tableTo": "users",
-          "columnsFrom": ["reviewed_by"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "reviewed_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -1719,8 +1803,14 @@
           "name": "application_steps_application_fk",
           "tableFrom": "application_steps",
           "tableTo": "applications",
-          "columnsFrom": ["application_id", "job_id"],
-          "columnsTo": ["id", "job_id"],
+          "columnsFrom": [
+            "application_id",
+            "job_id"
+          ],
+          "columnsTo": [
+            "id",
+            "job_id"
+          ],
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
@@ -1728,8 +1818,14 @@
           "name": "application_steps_job_step_fk",
           "tableFrom": "application_steps",
           "tableTo": "job_steps",
-          "columnsFrom": ["job_step_id", "job_id"],
-          "columnsTo": ["id", "job_id"],
+          "columnsFrom": [
+            "job_step_id",
+            "job_id"
+          ],
+          "columnsTo": [
+            "id",
+            "job_id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }
@@ -1739,12 +1835,19 @@
         "application_steps_application_step_unique": {
           "name": "application_steps_application_step_unique",
           "nullsNotDistinct": false,
-          "columns": ["application_id", "job_id", "job_step_id"]
+          "columns": [
+            "application_id",
+            "job_id",
+            "job_step_id"
+          ]
         },
         "application_steps_id_application_unique": {
           "name": "application_steps_id_application_unique",
           "nullsNotDistinct": false,
-          "columns": ["id", "application_id"]
+          "columns": [
+            "id",
+            "application_id"
+          ]
         }
       },
       "policies": {},
@@ -1916,8 +2019,12 @@
           "name": "applications_expert_id_expert_profiles_user_id_fk",
           "tableFrom": "applications",
           "tableTo": "expert_profiles",
-          "columnsFrom": ["expert_id"],
-          "columnsTo": ["user_id"],
+          "columnsFrom": [
+            "expert_id"
+          ],
+          "columnsTo": [
+            "user_id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -1925,8 +2032,12 @@
           "name": "applications_job_id_jobs_id_fk",
           "tableFrom": "applications",
           "tableTo": "jobs",
-          "columnsFrom": ["job_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "job_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -1934,8 +2045,12 @@
           "name": "applications_decided_by_users_id_fk",
           "tableFrom": "applications",
           "tableTo": "users",
-          "columnsFrom": ["decided_by"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "decided_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }
@@ -1945,17 +2060,26 @@
         "applications_expert_job_unique": {
           "name": "applications_expert_job_unique",
           "nullsNotDistinct": false,
-          "columns": ["expert_id", "job_id"]
+          "columns": [
+            "expert_id",
+            "job_id"
+          ]
         },
         "applications_id_job_unique": {
           "name": "applications_id_job_unique",
           "nullsNotDistinct": false,
-          "columns": ["id", "job_id"]
+          "columns": [
+            "id",
+            "job_id"
+          ]
         },
         "applications_id_expert_unique": {
           "name": "applications_id_expert_unique",
           "nullsNotDistinct": false,
-          "columns": ["id", "expert_id"]
+          "columns": [
+            "id",
+            "expert_id"
+          ]
         }
       },
       "policies": {},
@@ -2114,8 +2238,12 @@
           "name": "expert_step_results_expert_id_expert_profiles_user_id_fk",
           "tableFrom": "expert_step_results",
           "tableTo": "expert_profiles",
-          "columnsFrom": ["expert_id"],
-          "columnsTo": ["user_id"],
+          "columnsFrom": [
+            "expert_id"
+          ],
+          "columnsTo": [
+            "user_id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -2123,8 +2251,12 @@
           "name": "expert_step_results_assessment_id_assessments_id_fk",
           "tableFrom": "expert_step_results",
           "tableTo": "assessments",
-          "columnsFrom": ["assessment_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "assessment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -2132,8 +2264,12 @@
           "name": "expert_step_results_source_application_id_applications_id_fk",
           "tableFrom": "expert_step_results",
           "tableTo": "applications",
-          "columnsFrom": ["source_application_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "source_application_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "set null",
           "onUpdate": "no action"
         }
@@ -2143,7 +2279,11 @@
         "expert_step_results_expert_step_unique": {
           "name": "expert_step_results_expert_step_unique",
           "nullsNotDistinct": true,
-          "columns": ["expert_id", "kind", "assessment_id"]
+          "columns": [
+            "expert_id",
+            "kind",
+            "assessment_id"
+          ]
         }
       },
       "policies": {},
@@ -2455,8 +2595,12 @@
           "name": "assessment_attempts_expert_id_expert_profiles_user_id_fk",
           "tableFrom": "assessment_attempts",
           "tableTo": "expert_profiles",
-          "columnsFrom": ["expert_id"],
-          "columnsTo": ["user_id"],
+          "columnsFrom": [
+            "expert_id"
+          ],
+          "columnsTo": [
+            "user_id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -2464,8 +2608,12 @@
           "name": "assessment_attempts_project_id_projects_id_fk",
           "tableFrom": "assessment_attempts",
           "tableTo": "projects",
-          "columnsFrom": ["project_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "project_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -2473,8 +2621,12 @@
           "name": "assessment_attempts_reviewed_by_users_id_fk",
           "tableFrom": "assessment_attempts",
           "tableTo": "users",
-          "columnsFrom": ["reviewed_by"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "reviewed_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -2482,8 +2634,14 @@
           "name": "assessment_attempts_version_fk",
           "tableFrom": "assessment_attempts",
           "tableTo": "assessment_versions",
-          "columnsFrom": ["assessment_version_id", "assessment_id"],
-          "columnsTo": ["id", "assessment_id"],
+          "columnsFrom": [
+            "assessment_version_id",
+            "assessment_id"
+          ],
+          "columnsTo": [
+            "id",
+            "assessment_id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -2491,8 +2649,14 @@
           "name": "assessment_attempts_application_step_fk",
           "tableFrom": "assessment_attempts",
           "tableTo": "application_steps",
-          "columnsFrom": ["application_step_id", "application_id"],
-          "columnsTo": ["id", "application_id"],
+          "columnsFrom": [
+            "application_step_id",
+            "application_id"
+          ],
+          "columnsTo": [
+            "id",
+            "application_id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -2500,8 +2664,14 @@
           "name": "assessment_attempts_application_fk",
           "tableFrom": "assessment_attempts",
           "tableTo": "applications",
-          "columnsFrom": ["application_id", "expert_id"],
-          "columnsTo": ["id", "expert_id"],
+          "columnsFrom": [
+            "application_id",
+            "expert_id"
+          ],
+          "columnsTo": [
+            "id",
+            "expert_id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }
@@ -2511,7 +2681,11 @@
         "assessment_attempts_number_unique": {
           "name": "assessment_attempts_number_unique",
           "nullsNotDistinct": false,
-          "columns": ["expert_id", "assessment_id", "attempt_number"]
+          "columns": [
+            "expert_id",
+            "assessment_id",
+            "attempt_number"
+          ]
         }
       },
       "policies": {},
@@ -2617,8 +2791,12 @@
           "name": "contract_template_versions_created_by_users_id_fk",
           "tableFrom": "contract_template_versions",
           "tableTo": "users",
-          "columnsFrom": ["created_by"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "created_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -2626,8 +2804,12 @@
           "name": "contract_template_versions_template_fk",
           "tableFrom": "contract_template_versions",
           "tableTo": "contract_templates",
-          "columnsFrom": ["template_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "template_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "cascade",
           "onUpdate": "no action"
         }
@@ -2637,12 +2819,18 @@
         "contract_template_versions_template_version_unique": {
           "name": "contract_template_versions_template_version_unique",
           "nullsNotDistinct": false,
-          "columns": ["template_id", "version"]
+          "columns": [
+            "template_id",
+            "version"
+          ]
         },
         "contract_template_versions_id_template_unique": {
           "name": "contract_template_versions_id_template_unique",
           "nullsNotDistinct": false,
-          "columns": ["id", "template_id"]
+          "columns": [
+            "id",
+            "template_id"
+          ]
         }
       },
       "policies": {},
@@ -2719,8 +2907,12 @@
           "name": "contract_templates_created_by_users_id_fk",
           "tableFrom": "contract_templates",
           "tableTo": "users",
-          "columnsFrom": ["created_by"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "created_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }
@@ -2730,7 +2922,9 @@
         "contract_templates_key_unique": {
           "name": "contract_templates_key_unique",
           "nullsNotDistinct": false,
-          "columns": ["key"]
+          "columns": [
+            "key"
+          ]
         }
       },
       "policies": {},
@@ -2816,6 +3010,12 @@
         },
         "signed_at": {
           "name": "signed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "hold_released_at": {
+          "name": "hold_released_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
@@ -3030,8 +3230,12 @@
           "name": "contracts_expert_id_expert_profiles_user_id_fk",
           "tableFrom": "contracts",
           "tableTo": "expert_profiles",
-          "columnsFrom": ["expert_id"],
-          "columnsTo": ["user_id"],
+          "columnsFrom": [
+            "expert_id"
+          ],
+          "columnsTo": [
+            "user_id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -3039,8 +3243,12 @@
           "name": "contracts_offer_id_offers_id_fk",
           "tableFrom": "contracts",
           "tableTo": "offers",
-          "columnsFrom": ["offer_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "offer_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -3048,8 +3256,14 @@
           "name": "contracts_template_version_fk",
           "tableFrom": "contracts",
           "tableTo": "contract_template_versions",
-          "columnsFrom": ["template_version_id", "template_id"],
-          "columnsTo": ["id", "template_id"],
+          "columnsFrom": [
+            "template_version_id",
+            "template_id"
+          ],
+          "columnsTo": [
+            "id",
+            "template_id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -3057,8 +3271,14 @@
           "name": "contracts_application_fk",
           "tableFrom": "contracts",
           "tableTo": "applications",
-          "columnsFrom": ["application_id", "expert_id"],
-          "columnsTo": ["id", "expert_id"],
+          "columnsFrom": [
+            "application_id",
+            "expert_id"
+          ],
+          "columnsTo": [
+            "id",
+            "expert_id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -3066,8 +3286,14 @@
           "name": "contracts_signed_file_fk",
           "tableFrom": "contracts",
           "tableTo": "files",
-          "columnsFrom": ["signed_file_id", "expert_id"],
-          "columnsTo": ["id", "owner_user_id"],
+          "columnsFrom": [
+            "signed_file_id",
+            "expert_id"
+          ],
+          "columnsTo": [
+            "id",
+            "owner_user_id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }
@@ -3233,8 +3459,12 @@
           "name": "identity_verifications_expert_id_expert_profiles_user_id_fk",
           "tableFrom": "identity_verifications",
           "tableTo": "expert_profiles",
-          "columnsFrom": ["expert_id"],
-          "columnsTo": ["user_id"],
+          "columnsFrom": [
+            "expert_id"
+          ],
+          "columnsTo": [
+            "user_id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }
@@ -3244,7 +3474,10 @@
         "identity_verifications_provider_reference_unique": {
           "name": "identity_verifications_provider_reference_unique",
           "nullsNotDistinct": false,
-          "columns": ["provider", "provider_reference"]
+          "columns": [
+            "provider",
+            "provider_reference"
+          ]
         }
       },
       "policies": {},
@@ -3438,8 +3671,12 @@
           "name": "offers_application_id_applications_id_fk",
           "tableFrom": "offers",
           "tableTo": "applications",
-          "columnsFrom": ["application_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "application_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -3447,8 +3684,12 @@
           "name": "offers_project_id_projects_id_fk",
           "tableFrom": "offers",
           "tableTo": "projects",
-          "columnsFrom": ["project_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "project_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -3456,8 +3697,12 @@
           "name": "offers_created_by_users_id_fk",
           "tableFrom": "offers",
           "tableTo": "users",
-          "columnsFrom": ["created_by"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "created_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }
@@ -3736,8 +3981,12 @@
           "name": "project_assignments_project_id_projects_id_fk",
           "tableFrom": "project_assignments",
           "tableTo": "projects",
-          "columnsFrom": ["project_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "project_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -3745,8 +3994,12 @@
           "name": "project_assignments_expert_id_expert_profiles_user_id_fk",
           "tableFrom": "project_assignments",
           "tableTo": "expert_profiles",
-          "columnsFrom": ["expert_id"],
-          "columnsTo": ["user_id"],
+          "columnsFrom": [
+            "expert_id"
+          ],
+          "columnsTo": [
+            "user_id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -3754,8 +4007,12 @@
           "name": "project_assignments_offer_id_offers_id_fk",
           "tableFrom": "project_assignments",
           "tableTo": "offers",
-          "columnsFrom": ["offer_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "offer_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -3763,8 +4020,12 @@
           "name": "project_assignments_assigned_by_users_id_fk",
           "tableFrom": "project_assignments",
           "tableTo": "users",
-          "columnsFrom": ["assigned_by"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "assigned_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -3772,8 +4033,12 @@
           "name": "project_assignments_removed_by_users_id_fk",
           "tableFrom": "project_assignments",
           "tableTo": "users",
-          "columnsFrom": ["removed_by"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "removed_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -3781,8 +4046,14 @@
           "name": "project_assignments_application_fk",
           "tableFrom": "project_assignments",
           "tableTo": "applications",
-          "columnsFrom": ["application_id", "expert_id"],
-          "columnsTo": ["id", "expert_id"],
+          "columnsFrom": [
+            "application_id",
+            "expert_id"
+          ],
+          "columnsTo": [
+            "id",
+            "expert_id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }
@@ -3950,8 +4221,12 @@
           "name": "notes_expert_id_expert_profiles_user_id_fk",
           "tableFrom": "notes",
           "tableTo": "expert_profiles",
-          "columnsFrom": ["expert_id"],
-          "columnsTo": ["user_id"],
+          "columnsFrom": [
+            "expert_id"
+          ],
+          "columnsTo": [
+            "user_id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -3959,8 +4234,12 @@
           "name": "notes_author_user_id_users_id_fk",
           "tableFrom": "notes",
           "tableTo": "users",
-          "columnsFrom": ["author_user_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "author_user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -3968,8 +4247,12 @@
           "name": "notes_application_id_applications_id_fk",
           "tableFrom": "notes",
           "tableTo": "applications",
-          "columnsFrom": ["application_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "application_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "set null",
           "onUpdate": "no action"
         },
@@ -3977,8 +4260,12 @@
           "name": "notes_project_id_projects_id_fk",
           "tableFrom": "notes",
           "tableTo": "projects",
-          "columnsFrom": ["project_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "project_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "set null",
           "onUpdate": "no action"
         }
@@ -4160,8 +4447,12 @@
           "name": "events_actor_user_id_users_id_fk",
           "tableFrom": "events",
           "tableTo": "users",
-          "columnsFrom": ["actor_user_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "actor_user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -4169,8 +4460,12 @@
           "name": "events_expert_id_expert_profiles_user_id_fk",
           "tableFrom": "events",
           "tableTo": "expert_profiles",
-          "columnsFrom": ["expert_id"],
-          "columnsTo": ["user_id"],
+          "columnsFrom": [
+            "expert_id"
+          ],
+          "columnsTo": [
+            "user_id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }
@@ -4365,8 +4660,12 @@
           "name": "notifications_recipient_user_id_users_id_fk",
           "tableFrom": "notifications",
           "tableTo": "users",
-          "columnsFrom": ["recipient_user_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "recipient_user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
@@ -4374,8 +4673,12 @@
           "name": "notifications_event_id_events_id_fk",
           "tableFrom": "notifications",
           "tableTo": "events",
-          "columnsFrom": ["event_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "event_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }
@@ -4385,7 +4688,11 @@
         "notifications_event_recipient_channel_unique": {
           "name": "notifications_event_recipient_channel_unique",
           "nullsNotDistinct": false,
-          "columns": ["event_id", "recipient_user_id", "channel"]
+          "columns": [
+            "event_id",
+            "recipient_user_id",
+            "channel"
+          ]
         }
       },
       "policies": {},
@@ -4624,8 +4931,12 @@
           "name": "integrity_signals_expert_id_expert_profiles_user_id_fk",
           "tableFrom": "integrity_signals",
           "tableTo": "expert_profiles",
-          "columnsFrom": ["expert_id"],
-          "columnsTo": ["user_id"],
+          "columnsFrom": [
+            "expert_id"
+          ],
+          "columnsTo": [
+            "user_id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -4633,8 +4944,12 @@
           "name": "integrity_signals_related_expert_id_expert_profiles_user_id_fk",
           "tableFrom": "integrity_signals",
           "tableTo": "expert_profiles",
-          "columnsFrom": ["related_expert_id"],
-          "columnsTo": ["user_id"],
+          "columnsFrom": [
+            "related_expert_id"
+          ],
+          "columnsTo": [
+            "user_id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -4642,8 +4957,12 @@
           "name": "integrity_signals_source_event_id_events_id_fk",
           "tableFrom": "integrity_signals",
           "tableTo": "events",
-          "columnsFrom": ["source_event_id"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "source_event_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
@@ -4651,8 +4970,12 @@
           "name": "integrity_signals_resolved_by_users_id_fk",
           "tableFrom": "integrity_signals",
           "tableTo": "users",
-          "columnsFrom": ["resolved_by"],
-          "columnsTo": ["id"],
+          "columnsFrom": [
+            "resolved_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
           "onDelete": "restrict",
           "onUpdate": "no action"
         }

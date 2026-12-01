@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { eq, inArray, sql } from 'drizzle-orm';
+import { eq, getTableColumns, inArray, sql } from 'drizzle-orm';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createDb, type Db } from './client.js';
 import { eraseExpertPersonalData } from './erasure.js';
@@ -17,8 +17,20 @@ import {
   users,
 } from './schema/index.js';
 import { CA6DF7F_ROW_COUNTS, populateCa6df7f } from './testing/ca6df7f-fixture.js';
-import { openTransaction, untilBlocked } from './testing/concurrency.js';
-import { makeAssessment, makeContractTemplate, makeUser, rejectionOf } from './testing/fixtures.js';
+import {
+  openTransaction,
+  settledOrBlocked,
+  untilBlocked,
+  type OpenTransaction,
+} from './testing/concurrency.js';
+import {
+  makeAssessment,
+  makeContractTemplate,
+  makeUser,
+  rejectionOf,
+  rejectionOrSuccess,
+  type Rejection,
+} from './testing/fixtures.js';
 import { loadTestEnv } from './testing/index.js';
 import {
   assertContentsPreserved,
@@ -329,6 +341,10 @@ ${marker === '' ? '' : 'BEGIN;\n--> statement-breakpoint\n'}SELECT 1 / 0;`,
   });
 });
 
+const holdsMigration = '20261201022857_contract_pdf_holds';
+const upgradeThroughHolds = (db: Db) =>
+  runMigrations(db, { migrationsFolder: migrationsUpTo(holdsMigration) });
+
 describe('upgrading a database from ca6df7f', () => {
   const fileKeysMigration = '20261201010821_drop_replaced_file_keys';
   const upgradeFileKeys = (db: Db) =>
@@ -364,6 +380,14 @@ describe('upgrading a database from ca6df7f', () => {
     `);
     expect(applied).toHaveLength(5);
     assertContentsPreserved(before, await readTableContents(db));
+
+    expect(await upgradeThroughHolds(db)).toHaveLength(1);
+    const seededContracts = before.get('contracts');
+    if (!seededContracts) throw new Error('Missing historical contracts');
+    seededContracts.columns.push('hold_released_at');
+    for (const row of seededContracts.rows.values()) row.hold_released_at = null;
+    assertContentsPreserved(before, await readTableContents(db));
+    expect(await db.$count(contracts, sql`${contracts.holdReleasedAt} IS NOT NULL`)).toBe(0);
     expect(keys.map((key) => ({ ...key }))).toEqual([
       {
         name: 'contracts_signed_file_fk',
@@ -425,21 +449,25 @@ describe('upgrading a database from ca6df7f', () => {
       diagnostic: 'example contract',
       create: async (db) => {
         const foreign = await fileOfAnOpsUser(db, 'contract');
+        // Name only columns that exist at ca6df7f. The current schema has newer ones.
         const [contract] = await db
-          .select()
+          .select({
+            expertId: contracts.expertId,
+            templateId: contracts.templateId,
+            templateVersionId: contracts.templateVersionId,
+          })
           .from(contracts)
           .where(sql`signed_file_id IS NOT NULL`);
         if (!contract) throw new Error('Missing historical signed contract');
         // At ca6df7f the freeze trigger stops this on a signed contract, so
         // insert an unsigned one.
         const id = newId();
-        await db.insert(contracts).values({
-          id,
-          expertId: contract.expertId,
-          templateId: contract.templateId,
-          templateVersionId: contract.templateVersionId,
-          signedFileId: foreign,
-        });
+        await db.execute(sql`
+          INSERT INTO public.contracts
+            (id, expert_id, template_id, template_version_id, signed_file_id)
+          VALUES (${id}, ${contract.expertId}, ${contract.templateId},
+                  ${contract.templateVersionId}, ${foreign})
+        `);
         return id;
       },
     },
@@ -611,7 +639,7 @@ describe('upgrading a database from ca6df7f', () => {
       });
     }
 
-    expect(await upgradeFileKeys(db)).toHaveLength(5);
+    expect(await upgradeThroughHolds(db)).toHaveLength(6);
   });
 });
 
@@ -621,7 +649,7 @@ describe('file ownership upgrade', () => {
       migrationsFolder: migrationsUpTo('20261201010821_drop_replaced_file_keys'),
     });
 
-  async function setup(buildIndexes = true) {
+  async function setup(buildIndexes: boolean | 'baseline' = true) {
     const database = await createScratchDatabase(SERVER_URL);
     cleanups.push(() => database.drop());
     const migrator = createDb(database.url, { max: 1 });
@@ -632,7 +660,11 @@ describe('file ownership upgrade', () => {
     );
     await runMigrations(migrator, {
       migrationsFolder: migrationsUpTo(
-        buildIndexes ? '20261201010816_file_owner_indexes' : '20261201010800_integrity_rules',
+        buildIndexes === 'baseline'
+          ? CA6DF7F_LAST_TAG
+          : buildIndexes
+            ? '20261201010816_file_owner_indexes'
+            : '20261201010800_integrity_rules',
       ),
     });
     const [backend] = await migrator.execute<{ pid: number }>(sql`
@@ -663,7 +695,25 @@ describe('file ownership upgrade', () => {
       status: 'signed' as const,
     };
     const profile = eq(expertProfiles.userId, expert.id);
-    const addPdf = (tx: Pick<Db, 'insert'>) => tx.insert(contracts).values(contract).execute();
+    // Drizzle runs a raw query again each time it is awaited. The async function
+    // returns a normal promise, so this insert runs only once.
+    const addPdf = async (tx: Pick<Db, 'execute'>) => {
+      await tx.execute(sql`
+      INSERT INTO public.contracts
+        (id, template_id, template_version_id, expert_id, signed_file_id, signed_at, status)
+      VALUES (${contract.id}, ${contract.templateId}, ${contract.templateVersionId},
+              ${contract.expertId}, ${contract.signedFileId}, ${contract.signedAt.toISOString()}::timestamptz,
+              ${contract.status})
+    `);
+    };
+    const readPdf = async () => {
+      const [row] = await writers
+        // This fixture also runs before the hold column exists.
+        .select({ ...getTableColumns(contracts), holdReleasedAt: sql<null>`NULL` })
+        .from(contracts)
+        .where(eq(contracts.id, contract.id));
+      return row;
+    };
     const addCv = (tx: Pick<Db, 'update'>) =>
       tx.update(expertProfiles).set({ cvFileId: cv }).where(profile).execute();
     const state = async () => {
@@ -686,13 +736,15 @@ describe('file ownership upgrade', () => {
       pdf,
       cv,
       addPdf,
+      readPdf,
       addCv,
       state,
     };
   }
 
-  it('rejects both bad links written after indexes and preserves frozen evidence on repair', async () => {
-    const { migrator, writers, contract, profile, pdf, addPdf, addCv, state } = await setup();
+  it('rejects both bad links written after indexes and allows metadata repair for an active signer', async () => {
+    const { migrator, writers, contract, profile, pdf, addPdf, readPdf, addCv, state } =
+      await setup();
     await addPdf(writers);
     await addCv(writers);
     const failure = finishUpgrade(migrator);
@@ -707,8 +759,119 @@ describe('file ownership upgrade', () => {
     await writers.update(files).set({ ownerUserId: contract.expertId }).where(eq(files.id, pdf));
     expect(await finishUpgrade(migrator)).toHaveLength(3);
     expect(await state()).toEqual({ applied: 8, keys: 3, indexes: 3 });
-    const [retained] = await writers.select().from(contracts).where(eq(contracts.id, contract.id));
-    expect(retained).toMatchObject(contract);
+    expect(await readPdf()).toMatchObject(contract);
+  }, 30_000);
+
+  it.each(['baseline', 'integrity'] as const)(
+    'checks frozen ownership repair for an erased signer at %s',
+    async (stage) => {
+      const { migrator, writers, contract, pdf, addPdf, readPdf, state } = await setup('baseline');
+      await addPdf(writers);
+      await writers
+        .update(users)
+        .set({
+          email: `erased-${contract.expertId}@erased.invalid`,
+          fullName: 'Erased user',
+          passwordHash: '!erased',
+          status: 'deactivated',
+          anonymizedAt: new Date(),
+        })
+        .where(eq(users.id, contract.expertId));
+      const before = await readPdf();
+      const [file] = await writers.select().from(files).where(eq(files.id, pdf));
+      if (!file) throw new Error('missing PDF fixture');
+      const repair = () =>
+        writers.execute<{ id: string }>(sql`
+        UPDATE public.files AS f
+        SET owner_user_id = ${contract.expertId}::uuid
+        WHERE f.id = ${pdf}::uuid
+          AND f.owner_user_id = ${file.ownerUserId}::uuid
+          AND f.kind = 'contract' AND f.deleted_at IS NULL
+          AND EXISTS (
+            SELECT 1 FROM public.contracts AS c
+            WHERE c.id = ${contract.id}::uuid AND c.signed_file_id = f.id
+              AND c.expert_id = ${contract.expertId}::uuid AND c.signed_at IS NOT NULL
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM public.contracts AS c
+            WHERE c.signed_file_id = f.id AND c.expert_id <> ${contract.expertId}::uuid
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM public.expert_profiles AS p
+            WHERE p.cv_file_id = f.id AND p.user_id <> ${contract.expertId}::uuid
+          )
+        RETURNING f.id
+      `);
+      if (stage === 'baseline') {
+        expect(await repair()).toEqual([{ id: pdf }]);
+        expect(await finishUpgrade(migrator)).toHaveLength(5);
+        expect(await state()).toEqual({ applied: 8, keys: 3, indexes: 3 });
+      } else {
+        await runMigrations(migrator, {
+          migrationsFolder: migrationsUpTo('20261201010800_integrity_rules'),
+        });
+        expect(await rejectionOf(repair())).toEqual({
+          code: '23001',
+          constraint: 'expert_personal_data_erased',
+        });
+        expect(await rejectionOf(finishUpgrade(migrator))).toEqual({
+          code: '23514',
+          constraint: 'file_owner_keys_existing_rows',
+        });
+        expect(await state()).toEqual({ applied: 5, keys: 0, indexes: 3 });
+      }
+      const retained = await readPdf();
+      const [finalFile] = await writers.select().from(files).where(eq(files.id, pdf));
+      expect(retained).toEqual(before);
+      expect(finalFile).toEqual({
+        ...file,
+        ownerUserId: stage === 'baseline' ? contract.expertId : file.ownerUserId,
+      });
+    },
+    30_000,
+  );
+
+  it('stops before freezing legacy tombstones with personal metadata', async () => {
+    const { migrator, writers, pdf, state } = await setup('baseline');
+    const where = eq(files.id, pdf);
+    await writers
+      .update(files)
+      .set({ deletedAt: new Date(), originalFilename: 'Personal name.pdf' })
+      .where(where);
+    expect(await rejectionOrSuccess(finishUpgrade(migrator))).toEqual({
+      code: '23514',
+      constraint: 'files_deleted_metadata',
+    });
+    expect(await state()).toEqual({ applied: 3, keys: 0, indexes: 0 });
+    await writers.update(files).set({ originalFilename: null, sha256: null }).where(where);
+    expect(await finishUpgrade(migrator)).toHaveLength(5);
+    const [file] = await writers.select().from(files).where(where);
+    expect(file).toMatchObject({
+      deletedAt: expect.any(Date),
+      originalFilename: null,
+      sha256: null,
+    });
+  }, 30_000);
+
+  it('preserves a premarked held PDF and refuses a purge acknowledgement after upgrade', async () => {
+    const { migrator, writers, contract, pdf, addPdf } = await setup();
+    const where = eq(files.id, pdf);
+    await writers.update(files).set({ ownerUserId: contract.expertId }).where(where);
+    await addPdf(writers);
+    const deletedAt = new Date();
+    await writers.update(files).set({ deletedAt }).where(where);
+    await upgradeThroughHolds(migrator);
+
+    const attempt = await rejectionOrSuccess(
+      writers.update(files).set({ purgedAt: new Date() }).where(where).execute(),
+    );
+    const [file] = await writers.select().from(files).where(where);
+    expect(file).toMatchObject({ deletedAt, purgedAt: null });
+    expect(attempt).toEqual({ code: '23001', constraint: 'files_signed_pdf_held' });
+    const result = await writers.transaction((tx) =>
+      eraseExpertPersonalData(tx, contract.expertId, { actorUserId: null }),
+    );
+    expect(result.storageKeys).toEqual([]);
   }, 30_000);
 
   it('detects bad links committed while the concurrent index build waits', async () => {
@@ -732,18 +895,30 @@ describe('file ownership upgrade', () => {
     }
   }, 30_000);
 
-  it('keeps another expert’s held PDF and CV during erasure before keys are installed', async () => {
-    const { writers, contract, profile, pdf, cv, addPdf, addCv } = await setup();
+  it('characterizes erasure preserving legacy cross-owner PDF and CV links in isolation', async () => {
+    const { migrator, writers, contract, profile, pdf, cv, addPdf, addCv } = await setup();
+    await upgradeThroughHolds(migrator);
+    // Simulate illegal historical ownership with the two owner FKs removed in this scratch DB.
+    await writers.execute(
+      sql`ALTER TABLE public.contracts DROP CONSTRAINT contracts_signed_file_fk`,
+    );
+    await writers.execute(
+      sql`ALTER TABLE public.expert_profiles DROP CONSTRAINT expert_profiles_cv_file_fk`,
+    );
     const owner = await makeUser(writers, 'expert');
-    await addPdf(writers);
-    await addCv(writers);
     await writers
       .update(files)
       .set({ ownerUserId: owner.id })
       .where(inArray(files.id, [pdf, cv]));
+    await addPdf(writers);
+    await addCv(writers);
 
     const result = await writers.transaction((tx) =>
-      eraseExpertPersonalData(tx, owner.id, { actorUserId: null, keepSignedContracts: false }),
+      eraseExpertPersonalData(tx, owner.id, {
+        actorUserId: null,
+        keepSignedContracts: false,
+        approvedSignedContractIds: [],
+      }),
     );
 
     expect(result.storageKeys).toEqual([]);
@@ -757,7 +932,7 @@ describe('file ownership upgrade', () => {
     }
   }, 30_000);
 
-  it('times out waiting on files, rolls back its locks and retries cleanly', async () => {
+  it('characterizes lock timeout rollback and a clean migration retry', async () => {
     const { migrator, writers, pid, pdf, addPdf, addCv, state } = await setup();
     const gate = await openTransaction(writers);
     const pdfWriter = await openTransaction(writers);
@@ -826,29 +1001,59 @@ describe('file ownership upgrade', () => {
       });
       migration.catch(() => {});
       await untilBlocked(writers, pid, gate.pid);
-      const pdfWrite = rejectionOf(addPdf(pdfWriter.tx));
-      const cvWrite = rejectionOf(addCv(cvWriter.tx));
+      const pdfWrite = rejectionOrSuccess(addPdf(pdfWriter.tx));
+      const cvWrite = rejectionOrSuccess(addCv(cvWriter.tx));
       const fileWrite = fileWriter.tx
         .update(files)
         .set({ originalFilename: 'test.pdf' })
         .where(eq(files.id, pdf))
         .execute();
-      pdfWrite.catch(() => {});
-      cvWrite.catch(() => {});
-      fileWrite.catch(() => {});
-      await Promise.all([
-        untilBlocked(writers, pdfWriter.pid, pid),
-        untilBlocked(writers, cvWriter.pid, pid),
-        untilBlocked(writers, fileWriter.pid, pid),
+      const fileOutcome = rejectionOrSuccess(fileWrite);
+      const advance = async (
+        writer: OpenTransaction,
+        outcome: Promise<Rejection | 'succeeded'>,
+      ) => {
+        const progress = await settledOrBlocked(outcome, writers, writer.pid, pid);
+        if (progress === 'settled') {
+          if ((await outcome) === 'succeeded') await writer.commit();
+          else await writer.rollback();
+        }
+        return progress;
+      };
+      const [pdfProgress, cvProgress, fileProgress] = await Promise.all([
+        advance(pdfWriter, pdfWrite),
+        advance(cvWriter, cvWrite),
+        advance(fileWriter, fileOutcome),
       ]);
+      // End each transaction as soon as its write settles. The writers lock the same
+      // file row, so one left open would hold up the others.
+      const finish = async (
+        writer: OpenTransaction,
+        outcome: Promise<Rejection | 'succeeded'>,
+        progress: Awaited<ReturnType<typeof advance>>,
+      ) => {
+        const result = await outcome;
+        if (progress === 'blocked') {
+          if (result === 'succeeded') await writer.commit();
+          else await writer.rollback();
+        }
+        return result;
+      };
       await gate.commit();
-      expect(await migration).toHaveLength(1);
-      await fileWrite;
-      await fileWriter.commit();
-      expect(await pdfWrite).toEqual({ code: '23503', constraint: 'contracts_signed_file_fk' });
-      expect(await cvWrite).toEqual({ code: '23503', constraint: 'expert_profiles_cv_file_fk' });
+      const outcomes = await Promise.all([
+        finish(pdfWriter, pdfWrite, pdfProgress),
+        finish(cvWriter, cvWrite, cvProgress),
+        finish(fileWriter, fileOutcome, fileProgress),
+      ]);
       await pdfWriter.rollback();
       await cvWriter.rollback();
+      await fileWriter.rollback();
+      expect(outcomes).toEqual([
+        { code: '23503', constraint: 'contracts_signed_file_fk' },
+        { code: '23503', constraint: 'expert_profiles_cv_file_fk' },
+        'succeeded',
+      ]);
+      expect(await migration).toHaveLength(1);
       expect(await state()).toEqual({ applied: 6, keys: 3, indexes: 3 });
       expect(await finishUpgrade(migrator)).toHaveLength(2);
     } finally {
