@@ -716,6 +716,14 @@ it.each([
 const temporaryRejection = { status: 'not_accepted', retryable: true, reason: 'smtp_rejected' };
 const permanentRejection = { ...temporaryRejection, retryable: false };
 const accepted = { status: 'accepted' };
+const unclearBeforeData = { ...unclear, status: 'not_accepted' };
+const enhancedEhlo = '250-fake.example.test\r\n250 eNhAnCeDsTaTuScOdEs\r\n';
+
+function enhancedEnvelope(stage: Stage, peer: ServerSocket): boolean {
+  if (stage !== 'MAIL' && stage !== 'RCPT') return false;
+  peer.push('250 2.1.0 OK\r\n');
+  return true;
+}
 
 it.each([
   ['451 2.0.0 Queued', unclear],
@@ -732,12 +740,17 @@ it.each([
   ['550 5.1.1 Denied', permanentRejection],
   ['451-4.3.0 Temporary\r\n451 4.3.0 Deferred', temporaryRejection],
   ['250-2.0.0 Queued\r\n250 2.0.0 Ready', accepted],
-  ['250-Queued by relay 5.0.0\r\n250 2026.12.1 relay build', accepted],
+  ['451 4.x.0 Deferred', unclear],
+  ['451 4.3.0\tDeferred', unclear],
+  ['451 Deferred', unclear],
+  ['250', unclear],
+  ['250-Queued by relay 5.0.0\r\n250 2026.12.1 relay build', unclear],
+  ['250-2.0.0 Queued\r\n251 2.0.0 Forwarded', unclear],
 ] as const)('validates an enhanced final reply (%s)', async (reply, result) => {
   const socket = server((stage, peer) => {
-    if (stage === 'EHLO') peer.push('250-fake.example.test\r\n250 ENHANCEDSTATUSCODES\r\n');
+    if (stage === 'EHLO') peer.push(enhancedEhlo);
     else if (stage === 'dot') peer.push(`${reply}\r\n`);
-    else return false;
+    else return enhancedEnvelope(stage, peer);
     return true;
   });
   await expect(new SmtpEmail(env).send(message)).resolves.toEqual(result);
@@ -745,13 +758,15 @@ it.each([
 });
 
 it.each([
-  ['451 2.0.0 Queued', { ...unclear, status: 'not_accepted' }],
+  ['451 2.0.0 Queued', unclearBeforeData],
+  ['450 Deferred', unclearBeforeData],
   ['450 4.1.0 Deferred', temporaryRejection],
   ['550 5.1.1 Denied', permanentRejection],
 ] as const)('validates an enhanced RCPT reply (%s) before DATA', async (reply, result) => {
   const socket = server((stage, peer) => {
-    if (stage !== 'RCPT') return;
-    peer.push(`${reply}\r\n`);
+    if (stage === 'EHLO') peer.push(enhancedEhlo);
+    else if (stage === 'RCPT') peer.push(`${reply}\r\n`);
+    else return enhancedEnvelope(stage, peer);
     return true;
   });
   await expect(new SmtpEmail(env).send(message)).resolves.toEqual(result);
@@ -759,17 +774,94 @@ it.each([
   expect(socket.dots).toBe(0);
 });
 
-it('allows dotted text in the greeting, HELO/EHLO and the 354 reply', async () => {
+it.each([
+  ['250 5.0.0 relay build accepted', accepted],
+  ['451 2.0.0 relay build busy', temporaryRejection],
+  ['250-2.0.0 relay build\r\n250 Queued', accepted],
+  ['250-Queued by relay 5.0.0\r\n250 2026.12.1 relay build', accepted],
+  ['250-5.0.0 relay build\r\n251 Queued', unclear],
+] as const)(
+  'treats an unadvertised enhanced-looking final reply as text (%s)',
+  async (reply, result) => {
+    const socket = server((stage, peer) => {
+      if (stage === 'EHLO') {
+        peer.push('250-ENHANCEDSTATUSCODES\r\n250 X-ENHANCEDSTATUSCODES\r\n');
+      } else if (stage === 'dot') peer.push(`${reply}\r\n`);
+      else return false;
+      return true;
+    });
+    await expect(new SmtpEmail(env).send(message)).resolves.toEqual(result);
+    expect(socket.dots).toBe(1);
+  },
+);
+
+it.each([
+  [true, false, '250 5.0.0 relay build accepted', accepted],
+  [false, true, '451 4.x.0 Deferred', unclear],
+] as const)(
+  'uses the post-STARTTLS enhanced status capability (before %s, after %s)',
+  async (before, after, finalReply, result) => {
+    const socket = server((stage, peer) => {
+      if (before && stage === 'EHLO') {
+        peer.push('250-fake.example.test\r\n250-ENHANCEDSTATUSCODES\r\n250 STARTTLS\r\n');
+      } else if (before && stage === 'STARTTLS') peer.push('220 2.0.0 Ready\r\n');
+      else return advertiseStartTls(stage, peer);
+      return true;
+    });
+    const encrypted = new ServerSocket((stage, peer) => {
+      if (after && stage === 'EHLO') peer.push(enhancedEhlo);
+      else if (after && stage === 'AUTH') peer.push('235 2.7.0 Authenticated\r\n');
+      else if (stage === 'dot') peer.push(`${finalReply}\r\n`);
+      else return after && enhancedEnvelope(stage, peer);
+      return true;
+    });
+    vi.spyOn(tls, 'connect').mockImplementation(() => {
+      setImmediate(() => encrypted.emit('secureConnect'));
+      return encrypted as unknown as tls.TLSSocket;
+    });
+    await expect(new SmtpEmail(startTlsEnv).send(message)).resolves.toEqual(result);
+    expect(socket.commands).toEqual(['EHLO', 'STARTTLS']);
+    expect(encrypted.commands).toEqual(['EHLO', 'AUTH', 'MAIL', 'RCPT', 'DATA']);
+    expect(encrypted.dots).toBe(1);
+  },
+);
+
+it('requires an enhanced code in a STARTTLS rejection after an advertising EHLO', async () => {
+  const socket = server((stage, peer) => {
+    if (stage === 'EHLO') {
+      peer.push('250-fake.example.test\r\n250-ENHANCEDSTATUSCODES\r\n250 STARTTLS\r\n');
+    } else if (stage === 'STARTTLS') peer.push('454 TLS unavailable\r\n');
+    else return false;
+    return true;
+  });
+  await expect(new SmtpEmail(startTlsEnv).send(message)).resolves.toEqual(unclearBeforeData);
+  expect(socket.commands).toEqual(['EHLO', 'STARTTLS']);
+  expect(socket.destroyed).toBe(true);
+});
+
+it('allows dotted text after falling back to HELO', async () => {
   const socket = server((stage, peer) => {
     if (stage === 'greeting') peer.push('220 5.0.0 relay ready\r\n');
     else if (stage === 'EHLO') peer.push('502 4.0.0 unsupported\r\n');
-    else if (stage === 'HELO') peer.push('250 5.0.0 relay ready\r\n');
-    else if (stage === 'DATA') peer.push('354 5.0.0 send message\r\n');
+    else if (stage === 'HELO') peer.push('250-5.0.0 relay ready\r\n250 ENHANCEDSTATUSCODES\r\n');
+    else if (stage === 'dot') peer.push('250 5.0.0 relay build accepted\r\n');
     else return false;
     return true;
   });
   await expect(new SmtpEmail(env).send(message)).resolves.toEqual(accepted);
   expect(socket.commands).toEqual(['EHLO', 'HELO', 'MAIL', 'RCPT', 'DATA']);
+  expect(socket.dots).toBe(1);
+});
+
+it('allows dotted text in a 354 reply even when enhanced status codes are advertised', async () => {
+  const socket = server((stage, peer) => {
+    if (stage === 'EHLO') peer.push(enhancedEhlo);
+    else if (stage === 'DATA') peer.push('354-5.0.0 relay build\r\n354 Send message\r\n');
+    else if (stage === 'dot') peer.push('250 2.0.0 Queued\r\n');
+    else return enhancedEnvelope(stage, peer);
+    return true;
+  });
+  await expect(new SmtpEmail(env).send(message)).resolves.toEqual(accepted);
   expect(socket.dots).toBe(1);
 });
 
@@ -803,22 +895,38 @@ it('clears the EHLO rejection when HELO succeeds immediately before FIN', async 
   expect(socket.commands).toEqual(['EHLO', 'HELO']);
 });
 
-it('processes a complete 554 greeting before the greeting deadline reports a timeout', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
-  const reached = barrier();
-  const socket = server((stage) => {
-    if (stage !== 'greeting') return;
-    reached.resolve();
-    return true;
-  });
-  const sent = new SmtpEmail(env, { greetingTimeoutMs: 50 }).send(message);
-  await reached.promise;
-  socket.emit('data', Buffer.from('554 Service unavailable\r\n'));
-  vi.advanceTimersByTime(50);
-  await expect(sent).resolves.toEqual(permanentRejection);
-  expect(socket.commands).toEqual([]);
-  expect(socket.destroyed).toBe(true);
-});
+const setupTimeout = { status: 'not_accepted', retryable: true, reason: 'timeout' };
+
+it.each([
+  ['complete 220', '220 Ready\r\n', {}, 50, accepted],
+  ['complete 554', '554 Service unavailable\r\n', {}, 50, permanentRejection],
+  ['partial greeting', '220-First line\r\n220 Ready', {}, 50, setupTimeout],
+  ['invalid greeting', '250 Unexpected greeting\r\n', {}, 50, unclearBeforeData],
+  ['overall deadline first', '220 Ready\r\n', { sendTimeoutMs: 25 }, 25, setupTimeout],
+  ['setup deadline first', '220 Ready\r\n', { connectionTimeoutMs: 25 }, 25, setupTimeout],
+] as const)(
+  'classifies a buffered greeting when the timer fires before dispatch (%s)',
+  async (_label, reply, timeouts, elapsed, result) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance', 'Date'] });
+    const reached = barrier();
+    const socket = server((stage) => {
+      if (stage !== 'greeting') return;
+      reached.resolve();
+      return true;
+    });
+    const sent = new SmtpEmail(env, { greetingTimeoutMs: 50, ...timeouts }).send(message);
+    await reached.promise;
+    socket.emit('data', Buffer.from(reply));
+    // A synchronous timer advance leaves the reply's scheduled immediate pending.
+    vi.advanceTimersByTime(elapsed);
+    expect(socket.commands).toEqual([]);
+    await expect(sent).resolves.toEqual(result);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(socket.commands).toEqual(result === accepted ? ['EHLO', 'MAIL', 'RCPT', 'DATA'] : []);
+    expect(socket.destroyed).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
 
 it('rejects an extra final reply split into separate chunks before dispatch', async () => {
   const socket = server((stage, peer) => {

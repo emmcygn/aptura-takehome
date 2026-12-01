@@ -183,6 +183,7 @@ class SmtpSession extends Duplex {
   private endOfReply = false;
   private lineOffset = 0;
   private replyCode?: string;
+  private enhancedStatusCodes = false;
   private enhancedCode?: string;
   private resolveResult!: (result: EmailSendResult) => void;
   private readonly result = new Promise<EmailSendResult>((resolve) => {
@@ -263,7 +264,7 @@ class SmtpSession extends Duplex {
       this.watch(socket);
       socket.once(security === 'tls' ? 'secureConnect' : 'connect', () => {
         if (!this.active()) return;
-        this.greetingTimer = setTimeout(this.inactive, this.limits.greetingTimeoutMs);
+        this.greetingTimer = setTimeout(this.greetingTimedOut, this.limits.greetingTimeoutMs);
         if (security === 'starttls') socket.on('data', this.receive);
         else this.startSmtp();
       });
@@ -295,6 +296,12 @@ class SmtpSession extends Duplex {
   private inactive = (): void => {
     if (this.endOfReply) this.handleReply(true);
     this.fail('timeout', true);
+  };
+
+  private greetingTimedOut = (): void => {
+    // A complete greeting already has a dispatch pending. The setup and send
+    // deadlines still apply while dispatch checks for any queued extra bytes.
+    if (!this.settled && !this.endOfReply) this.fail('timeout', true);
   };
 
   private disconnected = (): void => {
@@ -358,7 +365,9 @@ class SmtpSession extends Duplex {
       // STARTTLS runs on the owned socket before SMTPConnection is attached.
       ignoreTLS: true,
       connectionTimeout: this.limits.connectionTimeoutMs,
-      greetingTimeout: this.limits.greetingTimeoutMs,
+      // The session enforces the greeting deadline on bytes received from the
+      // socket. Nodemailer's timer covers only the setup budget while attached.
+      greetingTimeout: this.limits.connectionTimeoutMs,
       socketCloseTimeout: 0,
     };
     const connection = new SMTPConnection(options);
@@ -479,22 +488,28 @@ class SmtpSession extends Duplex {
         return;
       }
       const stage = this.expected;
-      // RFC 2034 places enhanced codes at the start of 2xx, 4xx and 5xx
-      // reply text, except in the greeting and HELO/EHLO replies.
-      const enhancedCode =
-        code[0] !== '3' && stage !== 'greeting' && stage !== 'ehlo' && stage !== 'helo'
-          ? /^(\d\.[\d.]*\.[\d.]*)(?=[ \t\r])/.exec(line.slice(4))?.[1]
-          : undefined;
+      // RFC 2034 requires an enhanced code on every line of a 2xx, 4xx or 5xx
+      // reply when advertised, except in the greeting and HELO/EHLO replies.
       if (
-        (enhancedCode &&
-          (!/^[245]\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})$/.test(enhancedCode) ||
-            enhancedCode[0] !== code[0])) ||
-        (this.replyCode && this.enhancedCode !== enhancedCode)
+        this.enhancedStatusCodes &&
+        code[0] !== '3' &&
+        stage !== 'greeting' &&
+        stage !== 'ehlo' &&
+        stage !== 'helo'
       ) {
-        this.fail('smtp_failure', false);
-        return;
+        const enhancedCode = /^([245]\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2}))(?=[ \r])/.exec(
+          line.slice(4),
+        )?.[1];
+        if (
+          !enhancedCode ||
+          enhancedCode[0] !== code[0] ||
+          (this.enhancedCode && this.enhancedCode !== enhancedCode)
+        ) {
+          this.fail('smtp_failure', false);
+          return;
+        }
+        this.enhancedCode = enhancedCode;
       }
-      this.enhancedCode = enhancedCode;
       this.replyCode = code;
       this.lineOffset = end + 1;
       if (line[3] !== '-') {
@@ -526,7 +541,10 @@ class SmtpSession extends Duplex {
     this.replyCode = undefined;
     this.enhancedCode = undefined;
     if (stage === 'greeting') clearTimeout(this.greetingTimer);
-    if (stage === 'helo' && successCodes.helo.includes(code)) this.fallbackRejection = undefined;
+    if (stage === 'helo' && successCodes.helo.includes(code)) {
+      this.fallbackRejection = undefined;
+      this.enhancedStatusCodes = false;
+    }
     if (ending && stage !== 'final' && code < 400) return;
 
     if (code === 421 && this.dataIssued) {
@@ -560,6 +578,9 @@ class SmtpSession extends Duplex {
       this.finish({ status: 'accepted' });
       return;
     }
+    if (stage === 'ehlo') {
+      this.enhancedStatusCodes = /\r\n250[- ]ENHANCEDSTATUSCODES[ \t]*\r\n/i.test(reply);
+    }
     if (!this.connection) {
       this.prepareStartTls(stage, reply);
       return;
@@ -592,6 +613,7 @@ class SmtpSession extends Duplex {
       }
       this.writeCommand('starttls', 'STARTTLS\r\n');
     } else if (stage === 'starttls') {
+      this.enhancedStatusCodes = false;
       this.plaintextSocket = socket;
       socket.removeListener('data', this.receive);
       socket.removeListener('timeout', this.inactive);
