@@ -1,7 +1,7 @@
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { randomBytes } from 'node:crypto';
-import { eq, isNull, sql } from 'drizzle-orm';
+import { eq, isNull, sql, type SQL } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDb, type Db } from './client.js';
 import { eraseExpertPersonalData } from './erasure.js';
@@ -584,19 +584,29 @@ describe('once the application no longer connects as the owner', () => {
     const { id, expertId, storageKey } = await signedContract(true);
     const rollback = new Error('discard truncate attempt');
     let stillHeld = true;
-    const outcome = await rejectionOrSuccess(
-      owner
-        .transaction(async (tx) => {
-          await tx.execute(sql`TRUNCATE public.contracts`);
-          stillHeld = (await tx.$count(contracts, eq(contracts.id, id))) === 1;
-          throw rollback;
-        })
-        .catch((error: unknown) => {
-          if (error !== rollback) throw error;
-        }),
-    );
+    const truncate = (statement: SQL) =>
+      rejectionOrSuccess(
+        owner
+          .transaction(async (tx) => {
+            await tx.execute(statement);
+            stillHeld &&= (await tx.$count(contracts, eq(contracts.id, id))) === 1;
+            throw rollback;
+          })
+          .catch((error: unknown) => {
+            if (error !== rollback) throw error;
+          }),
+      );
+    // Postgres refuses this first, because another table references contracts.
+    expect(await truncate(sql`TRUNCATE public.contracts`)).toEqual({
+      code: '0A000',
+      constraint: null,
+    });
+    // CASCADE gets past that, so the trigger has to refuse it.
+    expect(await truncate(sql`TRUNCATE public.contracts CASCADE`)).toEqual({
+      code: '23001',
+      constraint: 'contracts_no_truncate',
+    });
     expect(stillHeld).toBe(true);
-    expect(outcome).toEqual({ code: '23001', constraint: 'contracts_no_truncate' });
     expect(await owner.$count(contracts, eq(contracts.id, id))).toBe(1);
     const result = await eraser.transaction((tx) =>
       eraseExpertPersonalData(tx, expertId, { actorUserId: null }),

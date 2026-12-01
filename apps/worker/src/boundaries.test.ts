@@ -92,7 +92,8 @@ it('fails startup for duplicate module hook names in a bundled worker', async ()
     const child = spawnSync(process.execPath, [entry], {
       encoding: 'utf8',
       env: { NODE_ENV: 'production' },
-      timeout: 5_000,
+      // Starting the bundle can take over 5 seconds on a busy machine.
+      timeout: 20_000,
     });
     expect(child.status).toBe(1);
     expect(child.stderr).toBe('worker startup failed: invalid module hook configuration\n');

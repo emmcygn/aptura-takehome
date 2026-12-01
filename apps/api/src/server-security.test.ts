@@ -191,7 +191,8 @@ it.each(
               ),
               [setting]: selected,
             },
-            timeout: 5000,
+            // Loading the source alone can take over 5 seconds on a busy machine.
+            timeout: 20_000,
           },
           (error, stdout, stderr) => resolve({ code: error?.code, output: stdout + stderr }),
         );

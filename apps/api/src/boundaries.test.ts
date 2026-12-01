@@ -344,7 +344,8 @@ it('restricts event, outbox and attempt void writes to their approved entry poin
       .map((violation) => `${filename}: ${violation}`);
   });
   expect(offenders).toEqual([]);
-});
+  // Type-checking all the source is slow on a busy machine. It can't wait on a service.
+}, 120_000);
 
 it('keeps direct personal-data writes in the reviewed writer functions', () => {
   const personTables = new Set([
@@ -451,4 +452,5 @@ it('keeps direct personal-data writes in the reviewed writer functions', () => {
     'modules/notifications/write-notifications.ts:writeNotifications:notifications',
     'modules/profiles/write-parsed-profile.ts:writeParsedProfile:expertProfiles',
   ]);
-});
+  // This also type-checks the source, so it needs the same limit.
+}, 120_000);

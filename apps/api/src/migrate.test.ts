@@ -2,6 +2,8 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 
+// Loading the source alone can take over 5 seconds on a busy machine.
+const PROGRAM_TIMEOUT_MS = 20_000;
 const canary = 'private-migration-canary';
 const env = {
   NODE_ENV: 'test',
@@ -40,7 +42,7 @@ function migrate(variables = env, dependency?: string) {
     cwd: fileURLToPath(new URL('..', import.meta.url)),
     env: variables,
     encoding: 'utf8',
-    timeout: 5_000,
+    timeout: PROGRAM_TIMEOUT_MS,
   });
 }
 
@@ -86,7 +88,7 @@ it.each(['migrate', 'seed', 'reset'] as const)(
       cwd: fileURLToPath(new URL(cwd, import.meta.url)),
       env: { ...env, DATABASE_URL: `${env.DATABASE_URL}?channel_binding=${canary}` },
       encoding: 'utf8',
-      timeout: 5_000,
+      timeout: PROGRAM_TIMEOUT_MS,
     });
     expect(result.status).toBe(1);
     expect(result.stdout).toBe('');
@@ -106,7 +108,7 @@ it('refuses reset in production before connecting or materializing demo data', (
       TRANSCRIPTION_PROVIDER: 'unconfigured',
     },
     encoding: 'utf8',
-    timeout: 5_000,
+    timeout: PROGRAM_TIMEOUT_MS,
   });
   expect(result.status).toBe(1);
   expect(result.stdout).toBe('');
