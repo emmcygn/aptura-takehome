@@ -63,18 +63,32 @@ await db.$client.end();
   `applicationStepId`, a contract needs `templateId` as well as `templateVersionId`.
 - Tags (`skills`, `domains`, `required_*`) must be lower-case, trimmed and unique, or the
   insert fails.
+- A file linked to an expert (`contracts.signed_file_id`, `expert_profiles.cv_file_id`)
+  must be owned by that expert.
 - The database enforces the attempt limit. Catch SQLSTATE `23514` with constraint
-  `assessment_attempts_max_attempts`; do not count attempts yourself.
+  `assessment_attempts_max_attempts`; do not count attempts yourself. Write attempts at
+  READ COMMITTED (the default): at higher levels the limit check fails with `25000`.
+- Before writing personal data, call `lockExpertForPersonalData(tx, expertId)` as the first
+  statement that touches the expert. For several experts, make one
+  `lockExpertsForPersonalData(tx, ids)` call. It throws `ExpertErasedError` once the
+  expert's data has been erased; drop the write. If you forget the lock, the database still
+  refuses the write with `23001`, constraint `expert_personal_data_erased`.
+- Lock order: experts first (ascending id), then everything else, then events. Retry the
+  whole transaction on `40P01` or `40001`. See "Lock order" in the data model doc.
+- Write events only through the API's `recordEvent`. The database does not keep personal
+  data out of payloads, and erasure cannot remove it.
 - Page `events` by `(occurred_at DESC, id DESC)`; events from one transaction share a
   timestamp.
-- To erase a person, call `eraseExpertPersonalData(tx, expertId, { actorUserId })`, then
+- To erase a person, call `eraseExpertPersonalData(tx, expertId, { actorUserId })` first in
+  a READ COMMITTED transaction of its own (a plain `Db` is refused). After it commits,
   delete the S3 objects it returns.
 
 ## Tests
 
 `pnpm --filter @aptura/db test` runs against real Postgres. Each run creates its own
 database (`aptura_test_<id>`) on the server in `DATABASE_URL`, migrates it and drops it
-afterwards. `events` cannot be truncated or deleted from (it is append-only), so tests
+afterwards. The migration and role tests also create and drop their own databases and
+roles, all named `t2fix_*`, so they need a login that can create both. `events` cannot be truncated or deleted from (it is append-only), so tests
 isolate with a fresh database rather than by cleaning tables. Other packages can do the same:
 
 ```ts
@@ -95,7 +109,13 @@ key; do not alter them. Every foreign key needs an index and an explicit `onDele
 
 - A table with `updated_at` needs its own `set_updated_at` trigger (a test fails otherwise).
 - An index on a table that already has data goes in its own migration file that starts with
-  `-- aptura:no-transaction` and uses `CREATE INDEX CONCURRENTLY IF NOT EXISTS`.
+  `-- aptura:no-transaction` and uses `CREATE INDEX CONCURRENTLY IF NOT EXISTS`. If the
+  build fails, the error lists the invalid index and how to recover.
+- Functions need `SET search_path = pg_catalog, pg_temp` and schema-qualified table names
+  (a test fails otherwise).
+- A table with personal data must be erased alongside `eraseExpertPersonalData`, and its
+  writers must call `lockExpertForPersonalData` first. A link to a file needs a composite
+  foreign key to `files(id, owner_user_id)`.
 - After rebasing onto someone else's migration, delete your generated migration and
   snapshot, restore `migrations/meta/_journal.json` from the base branch and generate again.
 - Never edit a migration that has been applied anywhere; `db:migrate` refuses to continue.
