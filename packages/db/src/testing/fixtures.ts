@@ -37,6 +37,16 @@ export interface Rejection {
 
 /** Run a statement that must fail and return the error Postgres raised. */
 export async function rejectionOf(statement: Promise<unknown>): Promise<Rejection> {
+  const outcome = await rejectionOrSuccess(statement);
+  if (outcome === 'succeeded')
+    throw new Error('expected the statement to be rejected, but it succeeded');
+  return outcome;
+}
+
+/** Capture the SQL result when either success or failure is possible in a race. */
+export async function rejectionOrSuccess(
+  statement: Promise<unknown>,
+): Promise<Rejection | 'succeeded'> {
   try {
     await statement;
   } catch (error) {
@@ -53,7 +63,7 @@ export async function rejectionOf(statement: Promise<unknown>): Promise<Rejectio
     }
     throw error;
   }
-  throw new Error('expected the statement to be rejected, but it succeeded');
+  return 'succeeded';
 }
 
 /** Run a statement that must fail and return the SQLSTATE it failed with. */

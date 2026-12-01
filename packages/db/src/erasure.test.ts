@@ -1,9 +1,9 @@
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, isNotNull, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDb, type Db } from './client.js';
 import { eraseExpertPersonalData } from './erasure.js';
 import { newId } from './ids.js';
-import { events, expertProfiles, sessions, users } from './schema/index.js';
+import { contracts, events, expertProfiles, sessions, users } from './schema/index.js';
 import { seed } from './seed.js';
 import { SQLSTATE, rejectionOf } from './testing/fixtures.js';
 import { createTestDatabase, loadTestEnv, type TestDatabase } from './testing/index.js';
@@ -65,8 +65,16 @@ describe('eraseExpertPersonalData', () => {
     });
     const before = await tablesContaining('castillo');
 
+    const approved = await db
+      .select({ id: contracts.id })
+      .from(contracts)
+      .where(and(eq(contracts.expertId, expert.id), isNotNull(contracts.signedAt)));
     const result = await db.transaction((tx) =>
-      eraseExpertPersonalData(tx, expert.id, { actorUserId: null, keepSignedContracts: false }),
+      eraseExpertPersonalData(tx, expert.id, {
+        actorUserId: null,
+        keepSignedContracts: false,
+        approvedSignedContractIds: approved.map(({ id }) => id),
+      }),
     );
 
     expect(Object.keys(before)).toEqual(
@@ -143,9 +151,7 @@ describe('eraseExpertPersonalData', () => {
       payload: { email: 'keiko.leaked@example.com' },
     });
 
-    await db.transaction((tx) =>
-      eraseExpertPersonalData(tx, expert.id, { actorUserId: null, keepSignedContracts: false }),
-    );
+    await db.transaction((tx) => eraseExpertPersonalData(tx, expert.id, { actorUserId: null }));
     const redaction = await rejectionOf(
       db.update(events).set({ payload: {} }).where(eq(events.id, eventId)),
     );

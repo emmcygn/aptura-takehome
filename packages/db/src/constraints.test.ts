@@ -392,9 +392,10 @@ describe('users', () => {
       .update(users)
       .set({ fullName: 'Renamed Person' })
       .where(eq(users.id, user.id))
-      .returning();
+      // Compared in SQL, because a JavaScript Date drops the microseconds.
+      .returning({ bumped: sql<boolean>`${users.updatedAt} > ${users.createdAt}` });
 
-    expect(updated?.updatedAt.getTime()).toBeGreaterThan(user.updatedAt.getTime());
+    expect(updated?.bumped).toBe(true);
   });
 });
 

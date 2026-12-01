@@ -250,7 +250,11 @@ describe('a signed contract', () => {
     await db.transaction((tx) => eraseExpertPersonalData(tx, expertId, { actorUserId: null }));
     const held = await readContract(id);
     await db.transaction((tx) =>
-      eraseExpertPersonalData(tx, expertId, { actorUserId: null, keepSignedContracts: false }),
+      eraseExpertPersonalData(tx, expertId, {
+        actorUserId: null,
+        keepSignedContracts: false,
+        approvedSignedContractIds: [id],
+      }),
     );
     const cleared = await readContract(id);
 
@@ -279,7 +283,9 @@ describe('a signed contract', () => {
     const { id, expertId } = await addContract();
 
     const rejection = await rejectionOf(
-      observer.execute(sql`SELECT public.clear_signed_contract_personal_data(${expertId})`),
+      observer.execute(
+        sql`SELECT public.clear_signed_contract_personal_data(${expertId}::uuid, ARRAY[${id}::uuid])`,
+      ),
     );
 
     expect(rejection).toEqual({
@@ -315,12 +321,13 @@ describe('a signed contract', () => {
   });
 
   it('does not leave the erasure marker behind in the transaction', async () => {
-    const { expertId } = await addContract();
+    const { id, expertId } = await addContract();
 
     const marker = await db.transaction(async (tx) => {
       await eraseExpertPersonalData(tx, expertId, {
         actorUserId: null,
         keepSignedContracts: false,
+        approvedSignedContractIds: [id],
       });
       const [row] = await tx.execute<{ value: string | null }>(
         sql`SELECT current_setting('aptura.erasing_expert', true) AS value`,
@@ -387,7 +394,17 @@ describe('a linked file belongs to the same expert', () => {
 
     const erase = (keepSignedContracts: boolean) =>
       db.transaction((tx) =>
-        eraseExpertPersonalData(tx, expertId, { actorUserId: null, keepSignedContracts }),
+        eraseExpertPersonalData(
+          tx,
+          expertId,
+          keepSignedContracts
+            ? { actorUserId: null }
+            : {
+                actorUserId: null,
+                keepSignedContracts: false as const,
+                approvedSignedContractIds: [id],
+              },
+        ),
       );
     const held = await erase(true);
     const lifted = await erase(false);

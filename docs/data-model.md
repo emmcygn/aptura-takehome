@@ -210,9 +210,18 @@ UQ `(id, owner_user_id)` is the target of the composite FKs from `contracts` and
 a linked file must belong to the expert it is linked to; a PDF uploaded under an ops
 account would never be purged. A linked file cannot change owner either.
 
-Soft delete is justified here: the row is referenced by contracts and events, the S3
-delete is asynchronous, and "this document existed, was deleted on this date, by this
-process" is itself an audit fact. The tombstone holds no document content.
+Retirement sets `deleted_at` once and clears `original_filename` and `sha256`.
+Every other value is frozen, including the ID, owner, key, kind, MIME type, size and
+upload status. After successful object deletion, set `purged_at` once, at or after
+`deleted_at`. A retired row permanently reserves its storage key. Even a deletion job
+delivered again after the purge must address the same key. Create file rows with both
+markers null. Never reuse a retired key or write directly to its object location.
+
+Use server-generated keys made from opaque IDs and fixed path components. The seed
+uses expert and file or contract UUIDs. Those are pseudonymous identifiers and stay
+in the tombstone. Never include a supplied filename, name, email or other direct
+identifier in a key. Use a validated MIME type in `content_type` and keep display
+names in `original_filename`, which retirement scrubs.
 
 ### `projects`
 
@@ -714,8 +723,10 @@ A reason to doubt an expert's account, waiting for a human decision.
 | `enforce_attempt_rules()`       | `assessment_attempts`                               | Every insert, and every update that un-voids an attempt or changes its expert, assessment or version. The version must exist and be published (`23514`, `assessment_attempts_published_version`); then the limit, under the shared per-expert lock (`23514`, `assessment_attempts_max_attempts`), at READ COMMITTED only (`25000`, `assessment_attempts_read_committed`). | The limit must hold under concurrency and for every writer. |
 | `require_published_template_version()` | `contracts`                                  | `BEFORE INSERT OR UPDATE OF template_version_id`: raises `23514` (`contracts_published_template_version`) for a version that is a draft or does not exist. Leaving a missing version to the FK would let a draft be committed between the two checks; the same holds for attempts. | A contract must be rendered from text that can no longer change. |
 | `freeze_signed_contract()`, `forbid_signed_contract_delete()` | `contracts`           | `BEFORE UPDATE` / `BEFORE DELETE` on a signed contract. Evidence, un-voiding and void details: `23001`, `contracts_signed_frozen`. Personal data changed other than by erasure clearing it: `23001`, `contracts_signed_erasure_only`. Delete: `23001`. | A signed contract is legal evidence. |
-| `clear_signed_contract_personal_data(uuid)` | called by `eraseExpertPersonalData` | `SECURITY DEFINER`, no `EXECUTE` for `PUBLIC`. Clears the personal data of an erased expert's signed contracts; `55000` (`contracts_signed_erasure_only`) if the expert is not erased. | The supported path for the eraser role. The owner can bypass the trigger. |
+| `clear_signed_contract_personal_data(uuid, uuid[])` | called by `eraseExpertPersonalData` | `SECURITY DEFINER`, no `EXECUTE` for `PUBLIC`. Clears and returns the IDs of the given erased expert's approved signed contracts. Raises `55000` (`contracts_signed_erasure_only`) if the expert is not erased. | The supported path for the eraser role. The owner can bypass the trigger. |
 | `require_available_contract_pdf()` | `contracts` | Locks a newly attached or newly signed PDF `FOR SHARE`. Rejects a missing file (`23503`, `contracts_signed_file_fk`) or a deletion tombstone (`23001`, `contracts_signed_file_available`). | Signing and erasure serialize on the file even if the user guard is absent. |
+| `require_available_cv()` | `expert_profiles` | New or changed non-null CV links lock the file `FOR SHARE`. Rejects a missing file (`23503`, `expert_profiles_cv_file_fk`) or a retired file (`23001`, `expert_profiles_cv_file_available`). | Clearing the link, including FK `SET NULL`, still works. |
+| `preserve_file_tombstone()` | `files` | `ENABLE ALWAYS` row and truncate triggers protect retired rows, prevent pre-retired inserts and allow one purge acknowledgement. | A late deletion job can never target a replacement object via a reused database key. |
 | `freeze_application_step_identity()` | `application_steps` | `BEFORE UPDATE` when the application, job or job step changes: `23001`, `application_steps_identity_frozen`. | A result belongs to the requirement it was earned for. |
 | `guard_user_erasure()` | `users` | When `anonymized_at` is first set: READ COMMITTED only (`25000`, `users_erasure_read_committed`) and takes the row `FOR UPDATE`. Afterwards `anonymized_at` cannot change, and `email`, `full_name` and `password_hash` can only become the erased placeholders (`23001`, `expert_personal_data_erased`). | Every guard below relies on this row. |
 | `refuse_personal_data_after_erasure()` | 12 tables, listed under [No personal data after erasure](#no-personal-data-after-erasure) | Refuses a write that would give an erased person new personal data: `23001`, `expert_personal_data_erased`. | A late worker must not undo an erasure. |
@@ -729,44 +740,72 @@ checks every function in `public`; add
 
 ### Lock order
 
-1. Identify **every existing user row** whose lock the transaction will need, including
-   staff, event actors, notification recipients, previous and new owners, and experts
-   reached through an application or signal. Read links to discover IDs. Lock the
-   users in ascending UUID order at the strongest mode each will need later.
-   If a link changes during discovery, restart with the revised set.
-2. Lock existing rows in a consistent order. For core writes that overlap erasure,
-   use profiles → applications → offers → contracts → files → notes → attempts →
-   identity checks → integrity signals → assignments → sessions → events → notifications.
-   Lock shared rows within each group in ascending primary-key order. Before deleting
-   a file, prelock its referring profiles and contracts so FK actions reuse those locks.
-3. Insert each new parent before its children. For example, create a file before
-   linking it from a contract, and insert an event before its notification.
+1. Discover every existing user that a write will lock through an update, guard,
+   or FK, including staff, actors, recipients, previous and new owners, and experts
+   reached through a profile, application or integrity signal. Prelock those users
+   in ascending UUID order at the strongest mode needed for the entire transaction.
+   Recheck links used for discovery under their parent row locks and restart if they changed.
+2. Prelock existing parent rows before writing children. Use the modes below and
+   lock multiple rows in the same table in ascending primary-key order. Take existing
+   rows in this order when a transaction needs several groups.
 
-| User lock | When to take it |
+   `users` → `projects` → `jobs` → `assessments` → `assessment_versions` →
+   `contract_templates` → `contract_template_versions` → `job_steps` →
+   `expert_profiles` → `applications` → `application_steps` → `offers` →
+   `contracts` → `files` → `notes` → `assessment_attempts` → `expert_step_results` →
+   `identity_verifications` → `events` → `integrity_signals` → `project_assignments` →
+   `sessions` → `notifications`. Erasure already locks any shared integrity
+   signal rows by ID and inserts its new event after the other writes.
+
+3. Insert new parents before their children, for example a new event before its
+   notification. When a new parent needs another existing row, prelock that existing
+   row up front. Ordinary read-only transactions need no row locks.
+
+| Existing row | Lock to take up front |
 |---|---|
-| `FOR UPDATE` | Erasure, changing a unique key such as `users.email`, deleting a user, and the personal-data helpers. It conflicts with FK checks. |
-| `FOR NO KEY UPDATE` | The limited-attempt trigger and non-key account writes that will never need `FOR UPDATE`. It permits FK checks. |
-| `FOR KEY SHARE` | FK checks and personal-data guard triggers. It permits other FK checks and non-key writes. |
+| User being erased, expert passed to a personal-data helper, user being deleted or having an FK-target key changed (including the unique email key) | `FOR UPDATE` |
+| User in a counting limited-attempt write, or user receiving only a non-key account update | `FOR NO KEY UPDATE` |
+| User referenced only by an FK or by a personal-data guard | `FOR KEY SHARE` |
+| FK-only parent such as a project, job, template or version, profile, application, application step, offer, or event | `FOR KEY SHARE`. Use it for both direct and composite FK parents. The offer guard uses it to recheck application ownership. |
+| Available PDF or CV selected for new evidence | `FOR SHARE` on the file after the profile and any existing contract row. This conflicts with retirement and is stronger than the FK lock. |
+| Existing non-user row to update without changing an FK-target key, including a file's upload confirmation or purge acknowledgement | `FOR NO KEY UPDATE` |
+| Row to delete or change an FK-target key on, and file being locked by erasure before its reference scan | `FOR UPDATE`. A file's ID, owner and unique key are key columns for locking. |
 
-Call `lockExpertsForPersonalData(tx, expertIds, referenceOnlyUserIds)` once for a
-personal-data write. It acquires `FOR UPDATE` for experts being written and
-`FOR KEY SHARE` for users referenced only by FKs, in one ID order. Use
-`lockExpertForPersonalData(tx, expertId)` when the transaction needs just one user.
-For other combinations, explicitly lock all users in order with the required modes.
-A newly inserted user row already belongs to the inserting transaction. Erase one
-expert per READ COMMITTED transaction. Erasure locks that expert and the event actor
-up front. Clearing shared signal evidence leaves both user references unchanged.
+Before hard-deleting an active file, include each referencing profile's user
+`FOR KEY SHARE` in the user lock set because `SET NULL` can fire the personal-data
+guard. Prelock the referencing profiles `FOR NO KEY UPDATE` for `SET NULL`, or `FOR UPDATE` if the transaction also changes
+their key or deletes them. Prelock referencing contracts `FOR KEY SHARE` for the
+restrict check. Then take the file's `FOR UPDATE` lock. Retired files cannot be
+hard-deleted. Apply the same child-prelock principle when a parent delete can cause
+FK actions on earlier groups, or do those operations in separate transactions.
 
-Take these locks before bulk writes too. A row trigger follows the input order and
-an `UPDATE` takes its target row lock before the trigger fires. An event FK can
-hold `KEY SHARE` while an account writer holds `NO KEY UPDATE`. A later email change
-and limited-attempt write can then deadlock. Acquire the required modes up front.
-The stronger expert helper makes FK-only writes wait for its transaction, so keep
-transactions short. Reference-only actors can still be shared across transactions.
-The helpers batch consecutive user IDs that need the same mode.
+In `confirmUpload`, discover the file owner and the user making the change before
+writing. Lock the actor and any owner dependencies in UUID order. An actor used only
+by an event FK takes `FOR KEY SHARE`. Then lock the existing file `FOR NO KEY UPDATE`,
+recheck the owner and availability, set `uploaded_at`, and write the event. Taking
+the actor lock after the file can deadlock with signing, which takes the expert
+`FOR UPDATE` before sharing the file row.
 
-Retry the entire transaction on `40P01` or `40001`. Failed erasures roll back before
-the caller can hand off any file for deletion.
+An event-only writer still prelocks any `actor_user_id` user and any user whose profile
+it references `FOR KEY SHARE`, followed by the referenced profile `FOR KEY SHARE`.
+A notification writer also prelocks its recipient user and any existing referenced
+event `FOR KEY SHARE`. A polymorphic subject ID alone has no FK.
+
+Call `lockExpertsForPersonalData(tx, expertIds, referenceOnlyUserIds)` once before
+taking other row locks. It takes `FOR UPDATE` for the experts being written and
+`FOR KEY SHARE` for reference-only users in one ID order. Use
+`lockExpertForPersonalData(tx, expertId)` when exactly one user is needed. Explicitly
+lock all users in order when the transaction needs a different combination. Erase
+one expert per READ COMMITTED transaction. Erasure locks that expert and the event
+actor before touching other rows.
+
+Apply the same order to bulk writes. An UPDATE locks its target before row triggers
+run. An event FK can hold `KEY SHARE` while another writer holds `NO KEY UPDATE` on
+the user. A subsequent limited-attempt write and email change can then deadlock.
+Take the required lock strengths up front and keep transactions short.
+
+Retry the whole transaction on `40P01` or `40001`. Hand off external deletion work
+only after commit.
 
 A table added later with an `updated_at` column must create its own trigger (the baseline
 loop only covers tables that existed when it ran); a test fails until it does:
@@ -810,15 +849,18 @@ function:
 3. `applications` and `offers` clear `decline_reason` and `message`.
 4. `contracts` locks existing rows and clears unsigned `merge_data`, `signer_name`,
    `signer_ip` and `void_reason`. Contracts with a signing timestamp, including voided
-   contracts, remain held by default. Run with `keepSignedContracts: false` only after
-   confirming retention has ended for this expert's signed contracts.
-5. `files` locks the expert's file rows. With a fresh snapshot it skips files still
-   linked to a held contract or a CV. Release applies to this expert's contracts only.
-   The signed file ID and hash remain audit references after release. Other files
-   are scrubbed and marked deleted. The result includes keys pending deletion with
-   a null `purged_at`, including from earlier runs. Reuse the same hold decision when
-   retrying a release. Delete objects after commit and record `purged_at` after success.
-   Other purge workflows must respect the same legal holds.
+   contracts, remain held by default. To release holds, supply `keepSignedContracts: false`
+   with `approvedSignedContractIds` captured when those specific signed contracts were
+   approved. Store that list with the request and reuse it across reruns and transaction
+   retries. An empty list releases nothing. Hold existing expert-wide requests for
+   review unless the original approval record identifies the exact signed contracts.
+5. `files` locks the expert's file rows, then checks for held contracts and CV links in a
+   fresh snapshot. Only the exact contracts whose approved data was cleared under the
+   lock are excluded from the hold check. Every other signed contract protects its PDF,
+   including another contract sharing the same PDF. Signed file IDs and hashes remain
+   audit references. Eligible files are scrubbed and marked deleted. The result includes
+   earlier pending keys that still qualify for deletion. Delete objects after commit
+   and record `purged_at` after successful deletion. Treat repeated deletes as idempotent.
 6. `notes` blanks `body` and sets `deleted_at`.
 7. `assessment_attempts` clears `responses` and `grading`. Scores stay.
 8. `identity_verifications` clears document type, country, failure reason and result
@@ -1044,7 +1086,10 @@ Notes for whoever builds search and runs the database:
 | `23503`, `contracts_signed_file_fk` or `expert_profiles_cv_file_fk` | A link may name a missing file or one with a different owner. Changing the owner or ID of a referenced file can also fail. Contract links can also block hard deletion with this error. CV links clear only `cv_file_id` on deletion. |
 | `23503` for a user or application dependency | For a parent being created in another transaction, retry only after confirming it committed. Limited, non-voided attempts and independently guarded writes can fail early when the parent is invisible. Unlimited assessments skip the cap lock and cap isolation check. Their personal-data guards and FKs still apply. |
 | `23001`, `expert_personal_data_erased` | Terminal for this write. Drop the job or result. |
-| `23001`, `users_anonymized_at_on_insert` or `contracts_signed_file_available` | Create accounts with a null erasure marker. For signing, use a file that has neither been queued for deletion nor purged. |
+| `23001`, `users_anonymized_at_on_insert` | Create accounts with a null erasure marker. |
+| `23001`, `contracts_signed_file_available` or `expert_profiles_cv_file_available` | Use a file that is still available for signing or CV attachment. |
+| `23001`, `files_deleted_on_insert`, `files_deleted_immutable`, `files_purge_order` or `files_no_truncate` | Insert with null deletion markers. Retire by updating the existing row, and acknowledge the purge once in a later update. Keep every tombstone. |
+| `23505`, `files_storage_key_unique` | Allocate a fresh opaque key for a new file. Keep the old row and key reserved. |
 | Other `23001` | Respect the frozen-record protections, including `contracts_signed_frozen`, `contracts_signed_erasure_only` and `application_steps_identity_frozen`.  |
 | `25000`, `assessment_attempts_read_committed` or `users_erasure_read_committed` | Correct the caller to use READ COMMITTED. |
 | `55000`, `contracts_signed_erasure_only` | The expert must be erased before the clear function can run. Use the erasure workflow to release a hold. |
@@ -1121,7 +1166,8 @@ Notes for whoever builds search and runs the database:
   - New constraint: `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT` in a separate
     file (one file is one transaction, so in the same file the first lock would be held
     during the check). drizzle-kit emits a plain `ADD CONSTRAINT`; edit it. The
-    `file_owner` files are an example.
+    `file_owner` files illustrate this DDL sequence. Their upgrade requires the
+    full maintenance window below.
   - New value in a value list (a `text` + `CHECK` column): `DROP CONSTRAINT`, then
     `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE`, in one file. No table rewrite; the
     exclusive lock is held for milliseconds. Removing a value is the same, after a backfill.
@@ -1131,42 +1177,110 @@ Notes for whoever builds search and runs the database:
 
 ### Releasing the upgrade from `ca6df7f`
 
-1. Drain and stop the old migration runners, including processes queued on the advisory
-   lock. The old runner waits with a snapshot that can stall a concurrent index build.
-   Pause the old legal-hold release job, erasure and file purges. Quiesce old writers and
-   drain in-flight transactions for cutover. Take a database recovery point and leave
-   held objects in storage.
-2. Apply the migrations with the new runner. The integrity migration commits first.
-   The next migration builds and records the indexes concurrently. The ownership check
-   takes `SHARE ROW EXCLUSIVE` on `expert_profiles` then `contracts`, which blocks writes.
-   It takes `ACCESS EXCLUSIVE` on `files`, which also blocks reads. The locked scan, unique
-   index promotion and two `NOT VALID` FKs commit with the journal entry. The original FKs
-   remain through validation.
-3. `55P03` indicates a lock timeout. Each lock waits up to two seconds in the ownership
-   check. Earlier locks can be held across several waits, the entire scan, DDL and commit.
-   The timeout limits waiting per lock. The scan determines the hold time on a large
-   database. A transaction can hold a file lock then wait on a child table the migration
-   has locked. If PostgreSQL detects a cycle (`40P01`), drain competing transactions and
-   retry. Validation permits writes during the scans. Dropping the old keys then takes
-   exclusive locks.
-4. If ownership fails (`23514`, `file_owner_keys_existing_rows`), that file's DDL and
-   journal entry roll back. The integrity triggers, valid indexes and old FKs stay active.
-   Keep old writers paused because the old keys still permit cross-owner links. Reconcile
-   the reported links manually and rerun to find further problems. For a CV, remove the
-   bad link or attach the verified CV owned by the expert. For a frozen contract, verify
-   from the original envelope and file evidence that the exact object belongs to the
-   signing expert. Check every reference before changing ownership. While writes are paused,
-   correct only the file's owner metadata in a transaction and verify the signed file ID,
-   hash and object are unchanged. If the evidence or other references disagree, stop for
-   authorized legal/data reconciliation. Keep the contract protection enabled and the
-   object held.
-5. Retry with the same release after fixing the cause. A failed transactional file can be
-   replayed. For an interrupted concurrent index step, follow the invalid-index recovery
-   instructions after confirming the build has stopped. Check that all five files are
-   recorded and both new FKs validated. Bring up the new API and workers with their intended
-   roles before resuming signing, file purges and hold releases. If deployment cannot
-   proceed, keep writers paused and recover the pre-upgrade database with the matching app
-   version. Preserve unprocessed external work for replay.
+**Full maintenance window required.** Before the first new migration, stop every
+app, worker, erasure runner, hold release and file deletion job, and any other
+database client that can write. Block new writer connections and drain in-flight
+transactions and old migration runners, including sessions queued on the migration
+lock. Keep them stopped until all five migrations and the app update are complete.
+If any step fails, keep them stopped until recovery and deployment are complete.
+The locks and checks below provide extra protection during the window.
+
+1. Take a checked recovery point that predates `20261201010800_integrity_rules`.
+   Preserve unprocessed external work and held objects. With the baseline still in
+   place, audit cross-owner links and retired metadata as the database owner.
+
+   ```sql
+   SELECT c.id AS contract_id, c.expert_id, f.id AS file_id, f.owner_user_id, f.deleted_at
+   FROM public.contracts AS c
+   JOIN public.files AS f ON f.id = c.signed_file_id
+   WHERE f.owner_user_id <> c.expert_id;
+
+   SELECT p.user_id, f.id AS file_id, f.owner_user_id
+   FROM public.expert_profiles AS p
+   JOIN public.files AS f ON f.id = p.cv_file_id
+   WHERE f.owner_user_id <> p.user_id;
+
+   SELECT id FROM public.files
+   WHERE deleted_at IS NOT NULL AND (original_filename IS NOT NULL OR sha256 IS NOT NULL);
+   ```
+
+   Review legacy storage keys in restricted tooling for embedded names or other direct
+   identifiers. An already queued key is the address of an outstanding delete. Keep it
+   reserved and out of logs or operator output. If a key contains personal data, stop
+   for authorized privacy reconciliation of the object, queues and backups before
+   proceeding. In-place renaming would lose the reservation. For approved legacy
+   tombstones, scrub only the filename and hash before installing the guard. In
+   `psql`, set `retired_id` to the audited UUID for each approved row and run the
+   following in a transaction, checking the result before commit.
+
+   ```sql
+   UPDATE public.files SET original_filename = NULL, sha256 = NULL
+   WHERE id = :'retired_id'::uuid AND deleted_at IS NOT NULL
+   RETURNING id;
+   ```
+
+2. Reconcile bad CV links by clearing `cv_file_id` for the reviewed profile or
+   attaching a verified, available CV that it owns. For a frozen contract, verify
+   from the original envelope, object and hash that the exact PDF belongs to the
+   signing expert. Inspect every contract and profile referencing that file.
+   Proceed only when those references agree once any approved CV corrections are
+   made. Keep the object, key, hash and contract unchanged. Run this owner-only
+   repair **before** `integrity_rules`, including for a signer already erased.
+   In `psql`, set `pdf_id`, `old_owner_id`, `signer_id` and `contract_id`
+   to the verified UUIDs. Start a transaction, run the following update, confirm
+   that it returns exactly the approved file, and rerun the audit before commit.
+   Roll back if any check fails.
+
+   ```sql
+   UPDATE public.files AS f
+   SET owner_user_id = :'signer_id'::uuid
+   WHERE f.id = :'pdf_id'::uuid
+     AND f.owner_user_id = :'old_owner_id'::uuid
+     AND f.kind = 'contract'
+     AND f.deleted_at IS NULL
+     AND EXISTS (
+       SELECT 1 FROM public.contracts AS c
+       WHERE c.id = :'contract_id'::uuid AND c.signed_file_id = f.id
+         AND c.expert_id = :'signer_id'::uuid AND c.signed_at IS NOT NULL
+     )
+     AND NOT EXISTS (
+       SELECT 1 FROM public.contracts AS c
+       WHERE c.signed_file_id = f.id AND c.expert_id <> :'signer_id'::uuid
+     )
+     AND NOT EXISTS (
+       SELECT 1 FROM public.expert_profiles AS p
+       WHERE p.cv_file_id = f.id AND p.user_id <> :'signer_id'::uuid
+     )
+   RETURNING f.id, f.owner_user_id;
+   ```
+
+   If the verified evidence or remaining references disagree, stop and restore a
+   checked backup. If `integrity_rules` is already recorded and a file owner must
+   change from or to an erased user, the file guard rejects that update. Keep the
+   window in effect, restore the checked pre-integrity backup, verify its baseline
+   journal and undamaged objects, then perform the approved repair and replay the
+   upgrade. Keep frozen evidence protection enabled throughout. If there is no
+   checked backup, stop and escalate recovery.
+
+3. Apply the migrations with the new runner. The integrity migration commits first.
+   The indexes build concurrently next. The ownership migration takes
+   `SHARE ROW EXCLUSIVE` on `expert_profiles`, then `contracts`, and
+   `ACCESS EXCLUSIVE` on `files`. The locked audit, unique index promotion and
+   two `NOT VALID` FKs commit with its journal entry. The original FKs stay in
+   place through validation. Dropping them takes exclusive locks.
+4. On `55P03` or `40P01`, find and remove the competing transaction and retry.
+   The ownership migration waits up to two seconds per lock. Earlier locks stay
+   held through later waits, the scan, DDL and commit. An ownership error
+   (`23514`, `file_owner_keys_existing_rows`) rolls back that file and its
+   journal entry. Re-audit and follow the repair or backup recovery above.
+   For an interrupted concurrent index build, confirm it has stopped and follow
+   the invalid-index recovery instructions before retrying. Keep writers stopped
+   throughout these steps.
+5. Verify all five new journal entries and both validated FKs. Deploy the API
+   and workers with their intended roles and new hold approval inputs. End the
+   window only after the full schema and app update are ready. If deployment
+   cannot proceed, recover the checked pre-upgrade database with the matching
+   app version and preserve external work for replay.
 
 ## Roles and grants
 
@@ -1186,11 +1300,12 @@ owner and could switch its own guard rails off with DDL.
 GRANT USAGE ON SCHEMA public TO aptura_app, aptura_eraser, aptura_readonly;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO aptura_app, aptura_eraser;
 REVOKE UPDATE, DELETE, TRUNCATE ON events FROM aptura_app, aptura_eraser;
+REVOKE TRUNCATE ON files FROM aptura_app, aptura_eraser;
 -- The app may change accounts but not mark one as erased. It needs UPDATE on at
 -- least one column of users: the guard triggers lock rows there as the caller.
 REVOKE UPDATE ON users FROM aptura_app;
 GRANT UPDATE (email, password_hash, full_name, status, updated_at) ON users TO aptura_app;
-GRANT EXECUTE ON FUNCTION public.clear_signed_contract_personal_data(uuid) TO aptura_eraser;
+GRANT EXECUTE ON FUNCTION public.clear_signed_contract_personal_data(uuid, uuid[]) TO aptura_eraser;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO aptura_readonly;
 ALTER DEFAULT PRIVILEGES FOR ROLE aptura_owner IN SCHEMA public
   GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aptura_app, aptura_eraser;
@@ -1258,7 +1373,13 @@ step belonging to its application's job, tags being lower-case and trimmed.
 ## Seed data
 
 `pnpm db:seed` fills an empty database; `pnpm db:reset` wipes, migrates and seeds, and can
-be run any number of times. Neither runs when `NODE_ENV=production`. The seed creates:
+be run any number of times. Neither runs when `NODE_ENV=production`. Local reset uses owner DDL to drop and
+recreate the tables on a disposable database. The wipe helper is internal to the CLI
+and tests. There is no row-level reset flag or role exception for tombstones.
+Ordinary owner writes still hit the tombstone triggers, including in replica mode.
+Owner DDL can disable or remove those triggers, drop tables, or alter the unique
+key constraint. Run production application and erasure connections without ownership
+or DDL rights. The seed creates:
 
 - 2 ops users and 12 experts, with at least one expert at each of the ten application
   statuses;

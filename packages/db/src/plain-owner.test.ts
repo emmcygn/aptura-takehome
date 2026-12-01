@@ -1,3 +1,5 @@
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { randomBytes } from 'node:crypto';
 import { eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -5,7 +7,7 @@ import { createDb, type Db } from './client.js';
 import { eraseExpertPersonalData } from './erasure.js';
 import { newId } from './ids.js';
 import { runMigrations } from './migrate.js';
-import { contracts, events, notes, users } from './schema/index.js';
+import { contracts, events, files, notes, users } from './schema/index.js';
 import { seed } from './seed.js';
 import {
   SQLSTATE,
@@ -13,6 +15,7 @@ import {
   makeContractTemplate,
   makeUser,
   rejectionOf,
+  rejectionOrSuccess,
   type Rejection,
 } from './testing/fixtures.js';
 import { loadTestEnv } from './testing/index.js';
@@ -130,7 +133,7 @@ beforeAll(async () => {
       sql`GRANT UPDATE (email, password_hash, full_name, status, updated_at) ON users TO ${appName}`,
     );
     await owner.execute(sql`
-      GRANT EXECUTE ON FUNCTION public.clear_signed_contract_personal_data(uuid)
+      GRANT EXECUTE ON FUNCTION public.clear_signed_contract_personal_data(uuid, uuid[])
       TO ${sql.identifier(eraserLogin.role)}
     `);
     app = connect(database.url, appLogin);
@@ -231,6 +234,252 @@ describe('once the application no longer connects as the owner', () => {
     }
   });
 
+  it('keeps a late deletion job from deleting a newly signed PDF at a reused key', async () => {
+    const original = await makeUser(owner, 'expert');
+    const next = await makeUser(owner, 'expert');
+    const ops = await makeUser(owner, 'ops');
+    const { template, version } = await makeContractTemplate(owner, ops.id);
+    const file = {
+      id: newId(),
+      ownerUserId: original.id,
+      kind: 'contract' as const,
+      storageKey: newId(),
+      contentType: 'application/pdf',
+      sizeBytes: 1,
+      originalFilename: 'Personal name.pdf',
+      sha256: 'a'.repeat(64),
+    };
+    await app.insert(files).values(file);
+    const job = await eraser.transaction((tx) =>
+      eraseExpertPersonalData(tx, original.id, { actorUserId: null }),
+    );
+    expect(job.storageKeys).toEqual([file.storageKey]);
+
+    // Model the old job delivering after an intervening upload and signature.
+    const objects = new Map([[file.storageKey, 'original']]);
+    const removed = await rejectionOrSuccess(
+      app.delete(files).where(eq(files.id, file.id)).execute(),
+    );
+    const replacement = { ...file, id: newId(), ownerUserId: next.id };
+    const reused = await rejectionOrSuccess(app.insert(files).values(replacement).execute());
+    const nextContractId = newId();
+    if (reused === 'succeeded') {
+      objects.set(file.storageKey, 'held PDF');
+      await app.insert(contracts).values({
+        id: nextContractId,
+        expertId: next.id,
+        templateId: template.id,
+        templateVersionId: version.id,
+        status: 'signed',
+        signedAt: new Date(),
+        signedFileId: replacement.id,
+      });
+    }
+    for (const key of job.storageKeys) objects.delete(key);
+    const [signed] = await owner.select().from(contracts).where(eq(contracts.id, nextContractId));
+    expect(signed && !objects.has(file.storageKey)).toBeFalsy();
+    expect(removed).toEqual({ code: '23001', constraint: 'files_deleted_immutable' });
+    expect(reused).toEqual({ code: '23505', constraint: 'files_storage_key_unique' });
+
+    await app.update(files).set({ purgedAt: new Date() }).where(eq(files.id, file.id));
+    for (const connection of [app, eraser, owner]) {
+      expect(await rejectionOf(connection.delete(files).where(eq(files.id, file.id)))).toEqual({
+        code: '23001',
+        constraint: 'files_deleted_immutable',
+      });
+    }
+    expect(await rejectionOf(app.insert(files).values(replacement))).toEqual({
+      code: '23505',
+      constraint: 'files_storage_key_unique',
+    });
+    const [final] = await owner.select().from(files).where(eq(files.id, file.id));
+    expect(final).toMatchObject({
+      storageKey: file.storageKey,
+      deletedAt: expect.any(Date),
+      purgedAt: expect.any(Date),
+      originalFilename: null,
+      sha256: null,
+    });
+  });
+
+  it('freezes every tombstone column and allows only one purge acknowledgement', async () => {
+    const expert = await makeUser(owner, 'expert');
+    const other = await makeUser(owner, 'expert');
+    const id = newId();
+    const deletedAt = new Date();
+    await owner.insert(files).values({
+      id,
+      ownerUserId: expert.id,
+      kind: 'cv',
+      storageKey: newId(),
+      contentType: 'application/pdf',
+      sizeBytes: 1,
+      originalFilename: 'Personal name.pdf',
+      sha256: 'a'.repeat(64),
+    });
+    const where = eq(files.id, id);
+    const immutable = { code: '23001', constraint: 'files_deleted_immutable' };
+    const purgeOrder = { code: '23001', constraint: 'files_purge_order' };
+    const rollback = new Error('discard unsafe file write');
+    const update = (values: Partial<typeof files.$inferInsert>) =>
+      rejectionOrSuccess(
+        owner
+          .transaction(async (tx) => {
+            await tx.update(files).set(values).where(where);
+            throw rollback;
+          })
+          .catch((error: unknown) => {
+            if (error !== rollback) throw error;
+          }),
+      );
+    expect.soft(await update({ purgedAt: deletedAt })).toEqual(purgeOrder);
+    expect.soft(await update({ deletedAt, purgedAt: deletedAt })).toEqual(purgeOrder);
+    expect.soft(await update({ deletedAt, storageKey: newId() })).toEqual(immutable);
+    await owner.update(files).set({ deletedAt }).where(where);
+    for (const values of [
+      { id: newId() },
+      { ownerUserId: other.id },
+      { storageKey: newId() },
+      { kind: 'contract' as const },
+      { contentType: 'text/plain' },
+      { sizeBytes: 2 },
+      { originalFilename: 'Restored name' },
+      { sha256: 'a'.repeat(64) },
+      { deletedAt: null },
+      { deletedAt: new Date(0) },
+      { uploadedAt: new Date() },
+      { createdAt: new Date(0) },
+    ]) {
+      expect.soft(await update(values)).toEqual(immutable);
+    }
+    expect.soft(await update({ purgedAt: new Date(deletedAt.getTime() - 1) })).toEqual(purgeOrder);
+    const purgedAt = new Date(deletedAt.getTime() + 1);
+    await owner.update(files).set({ purgedAt }).where(where);
+    for (const value of [null, new Date(purgedAt.getTime() + 1)]) {
+      expect(await rejectionOf(owner.update(files).set({ purgedAt: value }).where(where))).toEqual(
+        immutable,
+      );
+    }
+    const [final] = await owner.select().from(files).where(where);
+    expect(final).toMatchObject({ deletedAt, purgedAt, originalFilename: null, sha256: null });
+  });
+
+  it('blocks pre-retired INSERT, upsert, MERGE and COPY rows, even in replica mode', async () => {
+    const { id } = await makeUser(owner, 'expert');
+    const insert = (key: string) => sql`
+      INSERT INTO files (id, owner_user_id, kind, storage_key, content_type, size_bytes, deleted_at)
+      VALUES (${newId()}, ${id}, 'cv', ${key}, 'application/pdf', 1, now())
+    `;
+    const key = newId();
+    const error = { code: '23001', constraint: 'files_deleted_on_insert' };
+    expect.soft(await rejectionOrSuccess(owner.execute(insert(key)))).toEqual(error);
+    expect
+      .soft(
+        await rejectionOrSuccess(
+          owner.execute(sql`${insert(key)} ON CONFLICT (storage_key) DO NOTHING`),
+        ),
+      )
+      .toEqual(error);
+    expect
+      .soft(
+        await rejectionOrSuccess(
+          owner.execute(sql`
+      MERGE INTO files AS f USING (VALUES (${newId()}::text)) AS v(key) ON f.storage_key = v.key
+      WHEN NOT MATCHED THEN INSERT (id, owner_user_id, kind, storage_key, content_type, size_bytes, deleted_at)
+      VALUES (${newId()}, ${id}, 'cv', v.key, 'application/pdf', 1, now())
+    `),
+        ),
+      )
+      .toEqual(error);
+    expect
+      .soft(
+        await rejectionOrSuccess(
+          admin.transaction(async (tx) => {
+            await tx.execute(sql`SET LOCAL session_replication_role = replica`);
+            await tx.execute(insert(newId()));
+          }),
+        ),
+      )
+      .toEqual(error);
+
+    await expect
+      .soft(
+        owner.$client.begin(async (tx) => {
+          const stream = await tx`
+        COPY files (id, owner_user_id, kind, storage_key, content_type, size_bytes, deleted_at)
+        FROM STDIN WITH (FORMAT csv)
+      `.writable();
+          await pipeline(
+            Readable.from([
+              `${newId()},${id},cv,${newId()},application/pdf,1,2026-12-01T00:00:00Z\n`,
+            ]),
+            stream,
+          );
+        }),
+      )
+      .rejects.toMatchObject({ code: error.code, constraint_name: error.constraint });
+    expect(await owner.$count(files, eq(files.ownerUserId, id))).toBe(0);
+  });
+
+  it('rejects upsert changes to a retired row and restricts deleting its owner', async () => {
+    const { id: ownerUserId } = await makeUser(owner, 'expert');
+    const file = {
+      id: newId(),
+      ownerUserId,
+      storageKey: newId(),
+      kind: 'cv' as const,
+      contentType: 'application/pdf',
+      sizeBytes: 1,
+    };
+    await owner.insert(files).values(file);
+    await owner.update(files).set({ deletedAt: new Date() }).where(eq(files.id, file.id));
+    expect(
+      await rejectionOrSuccess(
+        app
+          .insert(files)
+          .values({ ...file, id: newId() })
+          .onConflictDoUpdate({ target: files.storageKey, set: { deletedAt: null } })
+          .execute(),
+      ),
+    ).toEqual({ code: '23001', constraint: 'files_deleted_immutable' });
+    expect(await rejectionOf(owner.delete(users).where(eq(users.id, ownerUserId)))).toEqual({
+      code: '23503',
+      constraint: 'files_owner_user_id_users_id_fk',
+    });
+  });
+
+  it.each(['files', 'users'])('blocks TRUNCATE CASCADE starting at %s', async (table) => {
+    const { id: ownerUserId } = await makeUser(owner, 'expert');
+    const id = newId();
+    await owner.insert(files).values({
+      id,
+      ownerUserId,
+      storageKey: id,
+      kind: 'cv',
+      contentType: 'application/pdf',
+      sizeBytes: 1,
+    });
+    await owner.update(files).set({ deletedAt: new Date() }).where(eq(files.id, id));
+
+    const rollback = new Error('discard successful truncate');
+    let remaining = 1;
+    const outcome = await rejectionOrSuccess(
+      owner
+        .transaction(async (tx) => {
+          // Let the files guard decide this test instead of the independent event guard.
+          await tx.execute(sql`ALTER TABLE public.events DISABLE TRIGGER events_no_truncate`);
+          await tx.execute(sql`TRUNCATE public.${sql.identifier(table)} CASCADE`);
+          remaining = await tx.$count(files, eq(files.id, id));
+          throw rollback;
+        })
+        .catch((error: unknown) => {
+          if (error !== rollback) throw error;
+        }),
+    );
+    expect(remaining).toBe(1);
+    expect(outcome).toEqual({ code: '23001', constraint: 'files_no_truncate' });
+  });
+
   it('the app role cannot pose as erasure: no flag, no function call, no marker gets past', async () => {
     const { id, expertId } = await signedContract();
     const markErased = (db: Db) =>
@@ -241,7 +490,9 @@ describe('once the application no longer connects as the owner', () => {
     await eraser.transaction((tx) => eraseExpertPersonalData(tx, expertId, { actorUserId: null }));
     expect(
       await rejectionOf(
-        app.execute(sql`SELECT public.clear_signed_contract_personal_data(${expertId}::uuid)`),
+        app.execute(
+          sql`SELECT public.clear_signed_contract_personal_data(${expertId}::uuid, ARRAY[${id}::uuid])`,
+        ),
       ),
     ).toEqual(NO_PRIVILEGE);
     expect(
@@ -260,7 +511,17 @@ describe('once the application no longer connects as the owner', () => {
     const { id, expertId } = await signedContract();
     const erase = (keepSignedContracts: boolean) =>
       eraser.transaction((tx) =>
-        eraseExpertPersonalData(tx, expertId, { actorUserId: null, keepSignedContracts }),
+        eraseExpertPersonalData(
+          tx,
+          expertId,
+          keepSignedContracts
+            ? { actorUserId: null }
+            : {
+                actorUserId: null,
+                keepSignedContracts: false as const,
+                approvedSignedContractIds: [id],
+              },
+        ),
       );
 
     await erase(true);

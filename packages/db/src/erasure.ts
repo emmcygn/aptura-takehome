@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, isNull, ne, notExists, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, notExists, notInArray, or, sql } from 'drizzle-orm';
 import type { Tx } from './client.js';
 import { lockUserRows } from './expert-lock.js';
 import { newId } from './ids.js';
@@ -19,17 +19,17 @@ import {
   users,
 } from './schema/index.js';
 
-export interface EraseExpertOptions {
+export type EraseExpertOptions = {
   /** The ops user who approved the request; null when a scheduled job runs it. */
   actorUserId: string | null;
-  /**
-   * Keep the personal data inside **signed** contracts (name, merge fields,
-   * signer IP) and their PDF. Default true: a signed agreement is usually kept
-   * under a legal obligation, which is an exemption from erasure. Pass false
-   * once the retention period has ended.
-   */
-  keepSignedContracts?: boolean;
-}
+} & (
+  | { keepSignedContracts?: true; approvedSignedContractIds?: never }
+  | {
+      keepSignedContracts: false;
+      /** IDs of specific signed contracts whose holds ended. Reuse them across retries. */
+      approvedSignedContractIds: readonly string[];
+    }
+);
 
 export interface EraseExpertResult {
   /** S3 objects to delete. Set `files.purged_at` when each one is gone. */
@@ -61,7 +61,16 @@ export async function eraseExpertPersonalData(
   requestedExpertId: string,
   options: EraseExpertOptions,
 ): Promise<EraseExpertResult> {
-  const keepSigned = options.keepSignedContracts ?? true;
+  const approvedIds =
+    options.keepSignedContracts === false ? options.approvedSignedContractIds : [];
+  if (!Array.isArray(approvedIds)) throw new Error('Invalid approved signed contract IDs');
+  const approved = new Set<string>();
+  for (const id of approvedIds) {
+    if (typeof id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) {
+      throw new Error('Invalid approved signed contract IDs');
+    }
+    approved.add(id.toLowerCase());
+  }
   const actorIds = options.actorUserId === null ? [] : [options.actorUserId];
   const usersById = await lockUserRows(tx, [requestedExpertId], actorIds);
   const expert = usersById.get(requestedExpertId.toLowerCase());
@@ -133,7 +142,7 @@ export async function eraseExpertPersonalData(
 
   // Lock existing contracts before the files they may reference. The users
   // lock excludes new signing transactions, including inserts.
-  await tx
+  const lockedContracts = await tx
     .select({ id: contracts.id })
     .from(contracts)
     .where(eq(contracts.expertId, expertId))
@@ -143,9 +152,22 @@ export async function eraseExpertPersonalData(
     .update(contracts)
     .set({ mergeData: {}, signerName: null, signerIp: null, voidReason: null })
     .where(and(eq(contracts.expertId, expertId), isNull(contracts.signedAt)));
-  if (!keepSigned) {
-    await tx.execute(sql`SELECT public.clear_signed_contract_personal_data(${expertId}::uuid)`);
-  }
+  const approvedLockedIds = lockedContracts.filter(({ id }) => approved.has(id));
+  const releasedIds =
+    approvedLockedIds.length === 0
+      ? []
+      : (
+          await tx.execute<{ id: string }>(sql`
+        SELECT released.id
+        FROM public.clear_signed_contract_personal_data(
+          ${expertId}::uuid,
+          ARRAY[${sql.join(
+            approvedLockedIds.map(({ id }) => sql`${id}::uuid`),
+            sql`, `,
+          )}]::uuid[]
+        ) AS released(id)
+      `)
+        ).map(({ id }) => id);
 
   // Link writers take locks on these files. Check references in a separate
   // statement so READ COMMITTED sees a link committed while we waited here.
@@ -155,16 +177,14 @@ export async function eraseExpertPersonalData(
     .where(eq(files.ownerUserId, expertId))
     .orderBy(files.id)
     .for('update');
+  const remainsHeld = and(
+    isNotNull(contracts.signedAt),
+    releasedIds.length === 0 ? undefined : notInArray(contracts.id, releasedIds),
+  );
   const heldPdf = tx
     .select({ id: contracts.id })
     .from(contracts)
-    .where(
-      and(
-        eq(contracts.signedFileId, files.id),
-        isNotNull(contracts.signedAt),
-        keepSigned ? undefined : ne(contracts.expertId, expertId),
-      ),
-    );
+    .where(and(eq(contracts.signedFileId, files.id), remainsHeld));
   const linkedCv = tx
     .select({ id: expertProfiles.userId })
     .from(expertProfiles)
@@ -227,12 +247,10 @@ export async function eraseExpertPersonalData(
     subjectType: 'user',
     subjectId: expertId,
     expertId,
-    payload: keepSigned
-      ? sql`jsonb_build_object('keptSignedContracts', EXISTS (
-          SELECT 1 FROM public.contracts
-          WHERE expert_id = ${expertId} AND signed_at IS NOT NULL AND signed_file_id IS NOT NULL
-        ))`
-      : { keptSignedContracts: false },
+    payload: sql`jsonb_build_object('keptSignedContracts', EXISTS (
+      SELECT 1 FROM ${contracts}
+      WHERE ${and(eq(contracts.expertId, expertId), isNotNull(contracts.signedFileId), remainsHeld)}
+    ))`,
   });
 
   await tx.delete(notifications).where(eq(notifications.recipientUserId, expertId));
