@@ -53,8 +53,11 @@ it('relays and runs a job, then exits cleanly on SIGTERM', async () => {
     await vi.waitFor(() => expect(worker.output()).toContain('"msg":"job done"'), {
       timeout: 20_000,
     });
-    const [row] = await db.select().from(outboxMessages).where(eq(outboxMessages.id, id));
-    expect(row?.sentAt).not.toBeNull();
+    // The job can finish before the relay has saved that it was sent.
+    await vi.waitFor(async () => {
+      const [row] = await db.select().from(outboxMessages).where(eq(outboxMessages.id, id));
+      expect(row?.sentAt).toBeInstanceOf(Date);
+    });
     expect(worker.output()).toContain(`"jobId":"${id}"`);
 
     // The queue is now in a 20 second long poll, which must not hold this up.
