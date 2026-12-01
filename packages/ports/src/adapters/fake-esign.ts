@@ -1,9 +1,8 @@
 import type { Env } from '@aptura/config';
 import { assertFakeAllowed } from './fake-environment.js';
 import { randomUUID } from 'node:crypto';
-import { PDFDocument, StandardFonts, rgb, type PDFFont } from 'pdf-lib';
 import { BlobPutRejectedError, type BlobStore } from '../blob.js';
-import type { ESignPort } from '../esign.js';
+import type { ESignEnvelopeInput, ESignPort } from '../esign.js';
 import { ProviderRequestIdReusedError } from '../identity.js';
 import {
   FakeStateUnavailable,
@@ -14,6 +13,7 @@ import {
   type FakeStateStore,
   type FakePdfClaim,
 } from './fake-state.js';
+import { checkSignedPdfTextSize, renderSignedPdf, validateSignedPdf } from './signed-pdf.js';
 
 const PDF_PUT_TIMEOUT_MS = 10_000;
 const pdfTimeout = () => new DOMException('signed PDF upload timed out', 'TimeoutError');
@@ -21,6 +21,7 @@ const pdfTimeout = () => new DOMException('signed PDF upload timed out', 'Timeou
 export interface Envelope {
   contractId: string;
   html: string;
+  contractText?: string;
   signer: { name: string; email: string };
   returnUrl: string;
   status: 'sent' | 'signed' | 'declined';
@@ -53,26 +54,24 @@ export class FakeESign implements ESignPort {
     this.store = opts.store ?? new MemoryFakeStateStore();
   }
 
-  async createEnvelope(a: {
-    operationId: string;
-    contractId: string;
-    html: string;
-    signer: { name: string; email: string };
-    returnUrl: string;
-  }): Promise<{ providerRef: string; signUrl: string }> {
+  async createEnvelope(a: ESignEnvelopeInput): Promise<{ providerRef: string; signUrl: string }> {
     assertFakeAllowed(this.env);
     const returnUrl = safeReturnUrl(a.returnUrl, this.expertAppUrl);
     const providerRef = operationReference('env', a.operationId);
-    const {
+    const { contractId, html, contractText } = a;
+    const signer = { name: a.signer?.name, email: a.signer?.email };
+    if (contractText !== undefined) checkSignedPdfTextSize(html);
+    await validateSignedPdf({
       contractId,
-      html,
-      signer: { name, email },
-    } = a;
+      contractText: contractText === undefined ? htmlToText(html) : contractText,
+      signer,
+    });
     const saved = await this.store.create(providerRef, {
       kind: 'esign',
       contractId,
       html,
-      signer: { name, email },
+      ...(contractText === undefined ? {} : { contractText }),
+      signer,
       returnUrl,
       status: 'sent',
     });
@@ -80,9 +79,10 @@ export class FakeESign implements ESignPort {
     if (
       saved.contractId !== contractId ||
       saved.html !== html ||
+      saved.contractText !== contractText ||
       saved.returnUrl !== returnUrl ||
-      saved.signer.name !== name ||
-      saved.signer.email !== email
+      saved.signer.name !== signer.name ||
+      saved.signer.email !== signer.email
     ) {
       throw new ProviderRequestIdReusedError();
     }
@@ -136,7 +136,12 @@ export class FakeESign implements ESignPort {
     // A key of its own for every try, so cleaning up a failed one can never
     // delete the PDF of one that succeeded.
     const key = `document/contracts/${randomUUID()}-signed.pdf`;
-    const pdf = await renderSignedPdf(envelope, new Date());
+    const pdf = await renderSignedPdf({
+      contractId: envelope.contractId,
+      contractText: envelope.contractText ?? htmlToText(envelope.html),
+      signer: envelope.signer,
+      signedAt: new Date(),
+    });
     const putUntil = performance.now() + PDF_PUT_TIMEOUT_MS;
     if (!(await this.store.reserveArtifact(providerRef, key))) {
       return this.requireAnswer(providerRef);
@@ -218,6 +223,7 @@ function isEnvelope(value: unknown): value is Envelope {
     (value.kind === undefined || value.kind === 'esign') &&
     typeof value.contractId === 'string' &&
     typeof value.html === 'string' &&
+    (value.contractText === undefined || typeof value.contractText === 'string') &&
     isRecord(value.signer) &&
     typeof value.signer.name === 'string' &&
     typeof value.signer.email === 'string' &&
@@ -264,79 +270,48 @@ const ENTITIES: Record<string, string> = {
   '&lt;': '<',
   '&gt;': '>',
   '&quot;': '"',
-  '&#39;': "'",
+  '&apos;': "'",
+  '&pound;': '£',
+  '&euro;': '€',
+  '&dollar;': '$',
+  '&yen;': '¥',
   '&nbsp;': ' ',
 };
 
-/** Crude HTML to plain text: enough to put contract wording into a PDF. */
+/** Convert the legacy envelope's markup to visible text. */
 export function htmlToText(html: string): string {
-  return html
-    .replace(/<(style|script)[\s\S]*?<\/\1>/gi, '')
-    .replace(/<\s*br\s*\/?>|<\/(p|div|h[1-6]|li|tr)>/gi, '\n')
-    .replace(/<[^>]*>/g, '')
-    .replace(/&(?:amp|lt|gt|quot|#39|nbsp);/g, (e) => ENTITIES[e] ?? e)
-    .replace(/[ \t]+/g, ' ')
-    .replace(/\n\s*\n+/g, '\n\n')
-    .trim();
-}
-
-/** The standard PDF fonts only cover Latin-1; anything else becomes "?". */
-function toLatin1(text: string): string {
-  return text.replace(/[^\n\x20-\x7e\xa0-\xff]/g, '?');
-}
-
-function wrap(text: string, font: PDFFont, size: number, maxWidth: number): string[] {
-  const lines: string[] = [];
-  for (const paragraph of text.split('\n')) {
-    if (paragraph.trim() === '') {
-      lines.push('');
-      continue;
-    }
-    let line = '';
-    for (const word of paragraph.split(' ')) {
-      const candidate = line === '' ? word : `${line} ${word}`;
-      if (font.widthOfTextAtSize(candidate, size) <= maxWidth || line === '') {
-        line = candidate;
-      } else {
-        lines.push(line);
-        line = word;
+  checkSignedPdfTextSize(html);
+  const pieces: string[] = [];
+  let start = 0;
+  let hidden: string | undefined;
+  const tags =
+    /<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][\w:-]*)\b(?:[^<>"']|"[^"<]*"|'[^'<]*')*>|<![^<>]*>/gi;
+  for (const match of html.matchAll(tags)) {
+    const [tag, closing, name] = match;
+    const element = name?.toLowerCase();
+    if (!hidden) {
+      pieces.push(html.slice(start, match.index));
+      if (!closing && (element === 'style' || element === 'script')) hidden = element;
+      if (element === 'br' || (closing && /^(?:p|div|h[1-6]|li|tr)$/.test(element ?? ''))) {
+        pieces.push('\n');
       }
+    } else if (closing && element === hidden) {
+      hidden = undefined;
     }
-    lines.push(line);
+    start = match.index + tag.length;
   }
-  return lines;
-}
+  if (!hidden) pieces.push(html.slice(start));
 
-async function renderSignedPdf(envelope: Envelope, signedAt: Date): Promise<Uint8Array> {
-  const doc = await PDFDocument.create();
-  const font = await doc.embedFont(StandardFonts.Helvetica);
-  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
-  const size = 11;
-  const lineHeight = 15;
-  const margin = 56;
-  const pageSize: [number, number] = [595, 842];
-  const maxWidth = pageSize[0] - margin * 2;
-
-  let page = doc.addPage(pageSize);
-  let y = pageSize[1] - margin;
-  const draw = (line: string, f: PDFFont, s: number): void => {
-    if (y < margin) {
-      page = doc.addPage(pageSize);
-      y = pageSize[1] - margin;
-    }
-    if (line !== '') page.drawText(line, { x: margin, y, size: s, font: f, color: rgb(0, 0, 0) });
-    y -= lineHeight;
-  };
-
-  draw(toLatin1(`Contract ${envelope.contractId}`), bold, 16);
-  y -= 8;
-  for (const line of wrap(toLatin1(htmlToText(envelope.html)), font, size, maxWidth)) {
-    draw(line, font, size);
-  }
-  y -= 16;
-  draw('Electronically signed (fake e-sign provider)', bold, size);
-  draw(toLatin1(`Signer: ${envelope.signer.name} <${envelope.signer.email}>`), font, size);
-  draw(`Signed at: ${signedAt.toISOString()}`, font, size);
-
-  return doc.save();
+  return pieces
+    .join('')
+    .replace(/&(?:[a-z]+|#(?:\d+|x[\da-f]+));/gi, (entity) => {
+      if (Object.hasOwn(ENTITIES, entity)) return ENTITIES[entity] ?? entity;
+      const numeric = /^&#(x)?([\da-f]+);$/i.exec(entity);
+      if (!numeric?.[2]) return entity;
+      const point = Number.parseInt(numeric[2], numeric[1] ? 16 : 10);
+      return point > 0 && point <= 0x10ffff ? String.fromCodePoint(point) : entity;
+    })
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n[ \t\n]*\n/g, '\n\n')
+    .replace(/^[ \t\r\n]+|[ \t\r\n]+$/gu, '');
 }

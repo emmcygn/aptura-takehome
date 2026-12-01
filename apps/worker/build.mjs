@@ -1,4 +1,5 @@
-import { rm } from 'node:fs/promises';
+import { cp, mkdir, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { build } from 'esbuild';
 
 // Bundles the worker into one file with its dependencies, so the image needs
@@ -19,3 +20,12 @@ await build({
   },
   logLevel: 'warning',
 });
+
+// Resolve using the ports package, which owns the font dependency.
+const { resolve } = createRequire(new URL('../../packages/ports/package.json', import.meta.url));
+const fontDir = 'dist/signed-pdf-font';
+await mkdir(fontDir, { recursive: true });
+await Promise.all([
+  cp(resolve('dejavu-fonts-ttf/ttf/DejaVuSans.ttf'), `${fontDir}/DejaVuSans.ttf`),
+  cp(resolve('dejavu-fonts-ttf/LICENSE'), `${fontDir}/LICENSE`),
+]);

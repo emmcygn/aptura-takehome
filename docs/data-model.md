@@ -682,6 +682,39 @@ One agreement sent to one expert.
 address, a statement of work needs rate and dates). Stored so the exact document can be
 re-rendered from `template_version.body + merge_data`. Contains PII.
 
+#### Signed PDF text and font
+
+The contract sender supplies `contractText` and the signing-page HTML from the
+same saved template version and merge data. The plain-text snapshot includes the
+signer's details, address and already-formatted pay terms where the template
+uses them. Format pay with the domain formatter when composing the snapshot and
+put the ISO code beside the amount, for example `£52.50 (GBP) per hour`. For
+per-task and per-case rates, include “This rate does not guarantee any volume of
+work.” in the saved pay terms. The PDF uses the saved wording as text. Older
+envelopes fall back to text extracted from their saved HTML, with support for
+numeric entities and common HTML escapes.
+
+The fake e-sign adapter checks the text and layout before creating an envelope.
+The HTML and combined PDF text each have a limit of 128,000 UTF-16 code units,
+and PDFs have a 20-page limit. The renderer wraps long words within A4 margins
+and produces identical bytes for the same text, signer and signing timestamp.
+
+PDFs use a DejaVu Sans subset for Latin, Greek, Cyrillic, and `£ € $ ₹ ¥`.
+Unsupported characters are printed as Unicode code points, for example
+`[U+540C]` or `[U+1F600]`. This applies to Chinese, Japanese, Korean, Arabic,
+Hebrew, Indic, Thai, Armenian, Georgian and Ethiopic scripts, and to emoji and
+invisible formatting characters.
+An unattached combining mark or a mark beyond the first three on one grapheme
+also uses its code-point label.
+
+In development the font and licence are read from the installed
+`dejavu-fonts-ttf` package (`ttf/DejaVuSans.ttf` and `LICENSE`). API and worker
+builds copy them to their respective `dist/signed-pdf-font/` directories. Both
+runtime images carry them at `/app/signed-pdf-font/DejaVuSans.ttf` and
+`/app/signed-pdf-font/LICENSE`. Asset resolution is relative to the module.
+Each signed PDF also contains the full licence as the `DejaVu-LICENSE.txt`
+attachment.
+
 ### `identity_verifications`
 
 One identity check with a vendor.
