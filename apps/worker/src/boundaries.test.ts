@@ -30,7 +30,12 @@ it('restricts direct core erasure calls to the application erasure transaction',
   const { readdir, readFile } = await import('node:fs/promises');
   const { createSourceFile, forEachChild, isIdentifier, isStringLiteral, ScriptTarget } =
     await import('typescript');
-  const forbidden = new Set(['eraseExpertPersonalData', 'eraseCoreExpertPersonalData']);
+  // `eraseExpert` refuses for now, so nothing else may build its own erasure.
+  const forbidden = new Set([
+    'eraseExpertPersonalData',
+    'eraseCoreExpertPersonalData',
+    'createErasure',
+  ]);
   const directCalls: string[] = [];
   for (const app of ['api', 'worker'] as const) {
     const root = new URL(`../../${app}/src/`, import.meta.url);

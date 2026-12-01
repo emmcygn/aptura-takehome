@@ -67,8 +67,10 @@ includes the other demo accounts.
   EUR (€), USD ($), INR (₹) and JPY (¥). To try these pages, create links on
   a disposable seed database using the [local provider fixture procedure](apps/expert/README.md#create-provider-fixtures-on-the-local-demo-database).
 - The worker retries outbox sends and uses recovery leases for object cleanup.
-  The server has one expert erasure flow that revokes sessions and marks
-  eligible files for cleanup. There is no erasure screen.
+- This version can't erase an expert. There is no erasure screen, and the
+  server's erasure function always refuses without changing anything. It must
+  be finished and tested before this is used with real people's data. See
+  [erasure and retention](docs/data-model.md#deletion-erasure-and-retention).
 
 The full application journey is unfinished. Job publishing, applying, offers,
 onboarding through the pipeline and staffing are still to be wired into the

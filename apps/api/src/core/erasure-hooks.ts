@@ -2,7 +2,6 @@ import { eraseExpertPersonalData, type Db, type EraseExpertOptions } from '@aptu
 import { z } from 'zod';
 import { erasureCleanupQueue } from './erasure-cleanup.js';
 import { validateErasureHooks, type ErasureInput, type NamedErasureHook } from './hooks.js';
-import { erasureHooks, validateModuleHooks } from './module-hooks.js';
 import { retryableTransaction } from './transaction.js';
 
 const userId = z.guid().transform((id) => id.toLowerCase());
@@ -18,7 +17,11 @@ const optionsSchema = z.union([
   }),
 ]);
 
-/** Construct the sole application erasure transaction with its configured module hooks. */
+/**
+ * Builds the erasure transaction from its module hooks. Only tests should use
+ * it while `eraseExpert` refuses. The worker boundary test looks for its name
+ * in other API and worker code. It can miss indirect uses.
+ */
 export function createErasure(hooks: readonly NamedErasureHook[]) {
   const earlyHook = validateErasureHooks(hooks);
   return async (db: Db, expertId: string, options: EraseExpertOptions): Promise<void> => {
@@ -73,8 +76,16 @@ export function createErasure(hooks: readonly NamedErasureHook[]) {
   };
 }
 
-/** Invoke this for both an initial erasure and an approved signed-evidence release. */
-export async function eraseExpert(db: Db, expertId: string, options: EraseExpertOptions) {
-  validateModuleHooks();
-  await createErasure(erasureHooks)(db, expertId, options);
+/**
+ * Always refuses, before using the database. Not every module can erase its
+ * data yet, so running this would leave some of it behind. This covers a first
+ * erasure, a repeat and an approved signed-evidence release.
+ *
+ * Before real people's data is used, finish and test every module's hook. Then
+ * call `validateModuleHooks()` and `createErasure(erasureHooks)` here.
+ */
+export function eraseExpert(
+  ..._request: [db: Db, expertId: string, options: EraseExpertOptions]
+): Promise<never> {
+  return Promise.reject(new Error('Erasure is not available in this version'));
 }

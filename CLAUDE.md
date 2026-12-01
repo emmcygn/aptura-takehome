@@ -45,8 +45,9 @@ coordinates shared changes and the combined browser test.
   strand's page.
 - **Module hooks.** Register recovery, erasure and demo hooks in the owning
   module's `hooks.ts` using the [shared hook types](apps/api/src/core/hooks.ts).
-  The [static catalog](apps/api/src/core/module-hooks.ts) composes them for the
-  worker, erasure and local reset. Keep synthetic fixtures with their module.
+  The [static catalog](apps/api/src/core/module-hooks.ts) composes recovery and
+  demo hooks for the worker and local reset. Erasure hooks are checked but
+  don't run in this version. Keep synthetic fixtures with their module.
   Supply CV bytes with the reserved rows and put repeat-safe post-seed writes
   in `afterCoreSeed`.
 
@@ -58,12 +59,15 @@ coordinates shared changes and the combined browser test.
   [lock order](docs/data-model.md#lock-order) and insert parents before
   children. Use READ COMMITTED for erasure and attempt writes. Retry the whole
   transaction on deadlock or serialization failure.
-- **Erasure.** Call `eraseExpert` from [core/erasure-hooks.ts](apps/api/src/core/erasure-hooks.ts)
-  for erasure and signed evidence release. Never call the low-level database
-  erasure function from a strand. Discover users before locking and remove
-  module data in the shared transaction. Keep required history and signed PDF
-  holds. Queue external cleanup for after commit and recheck eligibility and
-  outstanding upload links. [Erasure and retention](docs/data-model.md#deletion-erasure-and-retention)
+- **Erasure.** This version can't erase anyone or release signed evidence.
+  `eraseExpert` in [core/erasure-hooks.ts](apps/api/src/core/erasure-hooks.ts)
+  always refuses. Don't get around it: never use `createErasure` or the
+  low-level database erasure function in app code. Finish and test every
+  module's erasure **before real people's data is used**. When you build it,
+  discover users before locking and remove module data in the shared
+  transaction. Keep required history and signed PDF holds. Queue external
+  cleanup for after commit and recheck eligibility and outstanding upload
+  links. [Erasure and retention](docs/data-model.md#deletion-erasure-and-retention)
 - **Recovery.** Run bounded batches, honor cancellation and save a durable
   cursor with each batch's effects. Use `recoveryPassFence(signal).write` with
   the original hook signal for all recovery writes. Leave low-level lease

@@ -100,7 +100,10 @@ await db.$client.end();
   data out of payloads, and erasure cannot remove it.
 - Page `events` by `(occurred_at DESC, id DESC)`; events from one transaction share a
   timestamp.
-- To erase a person, call `eraseExpertPersonalData(tx, expertId, { actorUserId })` first in
+- **The app can't erase a person in this version.** Don't use
+  `eraseExpertPersonalData` for a real request, because it clears only the core data. See
+  [erasure and retention](../../docs/data-model.md#deletion-erasure-and-retention). In
+  tests, call `eraseExpertPersonalData(tx, expertId, { actorUserId })` first in
   a READ COMMITTED transaction of its own. Returned keys are deletion candidates.
   Revalidate the committed tombstones, wait until all upload links for each file
   expire, and acknowledge successful purges only where `purged_at IS NULL`.
