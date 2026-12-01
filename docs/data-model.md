@@ -1260,9 +1260,10 @@ Each fix has a test in `packages/db/src/hardening.test.ts`, `erasure.test.ts` or
 
 **Changed after the second review**
 
-A second review, from the code only, found 11 more problems and 3 minor ones. Each was
-reproduced against Postgres before it was fixed, in new migrations, because `ca6df7f` was
-already in use. Tests: `attempt-limit.test.ts`, `frozen-records.test.ts`,
+A second review, from the code only, found 11 more problems and 3 minor ones. The schema,
+erasure and runner problems were reproduced against Postgres before they were fixed; the
+events finding was a wrong claim in the docs, and two minor ones were gaps in the tests. The
+schema fixes are in new migrations because `ca6df7f` was already in use. Tests: `attempt-limit.test.ts`, `frozen-records.test.ts`,
 `erasure-races.test.ts`, `migrate-safety.test.ts`, `plain-owner.test.ts`.
 
 | What was wrong | What it is now |
