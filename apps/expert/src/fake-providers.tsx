@@ -1,5 +1,13 @@
 import { Button, Card, ErrorState, Field, Form, Input, TextLink } from '@aptura/ui';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type RefObject,
+} from 'react';
 import { ProblemText } from './auth';
 import { PageLoading } from './page-view';
 import type { PageProps } from './pages';
@@ -602,6 +610,7 @@ function Status(props: StatusProps) {
     finished && isResult(finished.answer.status) ? results[finished.answer.status] : undefined;
   const moveFocus = finished?.moveFocus;
   const different = finished?.different;
+  const differentAnswerId = useId();
 
   useLayoutEffect(() => {
     if (!result || announced.current) return;
@@ -622,8 +631,13 @@ function Status(props: StatusProps) {
       </p>
       {finished && result ? (
         <Card>
-          {different && <p>A different answer was already saved.</p>}
-          <h2 ref={heading} tabIndex={-1} className="font-heading text-lg">
+          {different && <p id={differentAnswerId}>A different answer was already saved.</p>}
+          <h2
+            ref={heading}
+            tabIndex={-1}
+            aria-describedby={different ? differentAnswerId : undefined}
+            className="font-heading text-lg"
+          >
             {result}
           </h2>
           {finished.detailsUnavailable && <p>Contract details are unavailable.</p>}

@@ -8,7 +8,9 @@ The web stack provisions the buckets and distributions. This checkout has no web
 4. Upload `index.html` last with `Cache-Control: no-cache, max-age=0, must-revalidate`. CloudFront disables edge caching for the default behavior, and the browser receives the shell's revalidation directive for direct and rewritten requests.
 5. After publishing the shell, invalidate `/*` on that site's distribution and wait for completion. This clears cached `/`, `/index.html`, and older viewer URLs for SPA pages, including those cached under the previous policy. Verify the shell headers on `/`, `/index.html`, and a deep link. Open an unknown page and verify the app's not-found view. Verify a current and a previous hashed URL, a missing asset, an allowed root file with no object, and the site's API.
 
-For a build at `./dist`, set `site_bucket` and `distribution_id` to the matching outputs and run these commands in order. All files in `dist/assets/` must be content-hashed. Set `rollback=no` for a normal release or `rollback=yes` for a verified, complete saved rollback build.
+From the repository root, run `pnpm --filter @aptura/expert run build` for Expert or
+`pnpm --filter @aptura/ops run build` for Ops. After the corresponding package build
+succeeds, run the upload commands from that app directory. Set `site_bucket` and `distribution_id` to the matching outputs and run these commands in order. All files in `dist/assets/` must be content-hashed. Set `rollback=no` for a normal release or `rollback=yes` for a verified, complete saved rollback build.
 
 ```sh
 set -e
@@ -50,6 +52,9 @@ Keep hashed files directly readable at their original keys for **at least 365 da
 
 Both sites serve `/assets/*` and the exact root files `/index.html`, `/favicon.ico`, and `/robots.txt` from S3. Both app builds currently ship the HTML entry and bundled files under `assets/`. The favicon and robots files are optional. Missing objects return an origin error, typically HTTP 403 from the private S3 origin. `/api/*` uses the uncached API origin.
 
-The app release checks validate the written files against Vite's bundle. Before publishing, check the output locations too. In both `apps/expert/release-check.ts` and `apps/ops/release-check.ts`, add a path check in the recursive `writeBundle` file validation. Accept files whose relative path starts with `assets/` or equals `index.html`, `favicon.ico`, or `robots.txt`. Reject every other path, including files emitted by Vite or a plugin. Keep the existing checks for bundle membership and file contents.
+After Vite finishes, the package build audits files on disk for allowed paths, secrets,
+server code and source maps. It checks bundle membership and also permits optional
+`favicon.ico` and `robots.txt` copied from `public/`. Publish the audited package
+build output. Direct Vite builds skip this final audit.
 
 For other valid `GET` and `HEAD` paths, CloudFront serves `/index.html` and the app router handles the URL, including unknown pages. New pages need no edge configuration. Dots, valid percent-encoded characters including `%25`, and a trailing slash are accepted. The exact paths `/api` and `/assets` fall under this navigation rule. Paths with malformed initial escapes, encoded separators, control characters, dot segments, repeated slashes, or escapes requiring more than eight additional decoding passes pass through when they reach the rewrite function.

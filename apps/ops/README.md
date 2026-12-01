@@ -11,6 +11,7 @@ production build.
 Run `pnpm --filter @aptura/ops run build` and publish the resulting
 `apps/ops/dist` only after it succeeds. CI's root `pnpm build` runs the same
 package script. It audits the written files after all Vite build hooks finish.
+Direct Vite builds are for development and skip the final release audit.
 
 ## Adding pages
 

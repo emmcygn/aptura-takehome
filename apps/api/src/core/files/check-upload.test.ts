@@ -1,3 +1,9 @@
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { deflateRawSync, deflateSync, crc32 } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { checkUploadBytes, inspectUploadBytes } from './check-upload.js';
@@ -113,7 +119,10 @@ function lzwLiteralCodes(bytes: Uint8Array): Buffer<ArrayBuffer> {
   return encoded;
 }
 
-function streamPdf(encoding: 'png' | 'tiff' | 'run-length' | 'over-limit' = 'png'): Buffer {
+function streamPdf(
+  encoding: 'png' | 'tiff' | 'run-length' | 'over-limit' = 'png',
+  unusedZero = false,
+): Buffer {
   const header = Buffer.from('%PDF-1.7\n');
   const objects = Buffer.concat([
     header,
@@ -127,7 +136,7 @@ function streamPdf(encoding: 'png' | 'tiff' | 'run-length' | 'over-limit' = 'png
       '/Type /ObjStm /N 3 /First 14',
     ),
   ]);
-  const rows = Buffer.alloc(6 * 5);
+  const rows = Buffer.alloc((unusedZero ? 7 : 6) * 5);
   const entries = [
     [0, 0, 65535],
     [1, header.length, 0],
@@ -136,6 +145,7 @@ function streamPdf(encoding: 'png' | 'tiff' | 'run-length' | 'over-limit' = 'png
     [2, 1, 2],
     [1, objects.length, 0],
   ];
+  if (unusedZero) entries.push([1, 0, 0]);
   entries.forEach(([kind = 0, first = 0, second = 0], index) => {
     rows.writeUInt8(kind, index * 5);
     rows.writeUInt16BE(first, index * 5 + 1);
@@ -171,27 +181,42 @@ function streamPdf(encoding: 'png' | 'tiff' | 'run-length' | 'over-limit' = 'png
   }
   const xref = Buffer.concat([
     Buffer.from('5 0 obj\n'),
-    stream(encoded, `/Type /XRef /Size 6 /Root 2 0 R /W [1 2 2] ${filter}`),
+    stream(encoded, `/Type /XRef /Size ${entries.length} /Root 2 0 R /W [1 2 2] ${filter}`),
   ]);
   return Buffer.concat([objects, xref, Buffer.from(`startxref\n${objects.length}\n%%EOF\n`)]);
 }
 
-function hybridPdf(): Buffer {
+function hybridPdf(compressedPage = false): Buffer {
   // A classic reader can resolve the catalog and pages. The supplemental xref
   // adds the metadata object from an object stream.
   const classic = smallPdf().toString('latin1').replace('%PDF-1.4', '%PDF-1.7');
   const tableStart = classic.indexOf('xref\n');
   const objects = Buffer.concat([
-    Buffer.from(classic.slice(0, tableStart) + '4 0 obj\n'),
-    stream(Buffer.from('5 0 << /Title (Synthetic CV) >>'), '/Type /ObjStm /N 1 /First 4'),
+    Buffer.from(
+      classic.slice(0, compressedPage ? classic.indexOf('3 0 obj') : tableStart) + '4 0 obj\n',
+    ),
+    stream(
+      Buffer.from(
+        compressedPage ? '3 0 << /Type /Page /Parent 2 0 R >>' : '5 0 << /Title (Synthetic CV) >>',
+      ),
+      '/Type /ObjStm /N 1 /First 4',
+    ),
   ]);
   const supplemental = Buffer.concat([
     Buffer.from('6 0 obj\n'),
-    stream(Buffer.from([2, 4, 0]), '/Type /XRef /Size 7 /W [1 1 1] /Index [5 1] /Info 5 0 R'),
+    stream(
+      Buffer.from([2, 4, 0]),
+      '/Type /XRef /Size 7 /W [1 1 1] ' +
+        (compressedPage ? '/Index [3 1]' : '/Index [5 1] /Info 5 0 R'),
+    ),
   ]);
-  const metadataEntries = `4 1\n${String(tableStart).padStart(10, '0')} 00000 n \n6 1\n${String(objects.length).padStart(10, '0')} 00000 n \n`;
+  const streamOffset = compressedPage ? classic.indexOf('3 0 obj') : tableStart;
+  const metadataEntries = `4 1\n${String(streamOffset).padStart(10, '0')} 00000 n \n6 1\n${String(objects.length).padStart(10, '0')} 00000 n \n`;
   const table = classic
     .slice(tableStart)
+    .replace(String(classic.indexOf('3 0 obj')).padStart(10, '0') + ' 00000 n', (entry) =>
+      compressedPage ? '0000000000 00000 f' : entry,
+    )
     .replace('trailer\n', metadataEntries + 'trailer\n')
     .replace('/Size 4', `/Size 7 /XRefStm ${objects.length}`)
     .replace(/startxref\n\d+/, `startxref\n${objects.length + supplemental.length}`);
@@ -283,6 +308,125 @@ describe('checking upload bytes', () => {
     ]) {
       expect(checkUploadBytes(bad, PDF, bad.length)).toBe(false);
     }
+  });
+
+  it('accepts unused zero-offset entries in classic tables and xref streams', () => {
+    const classic = Buffer.from(
+      smallPdf().toString().replace('trailer', '5 1\n0000000000 00000 n \ntrailer'),
+    );
+    for (const pdf of [classic, streamPdf('png', true)]) {
+      expect(checkUploadBytes(pdf, PDF, pdf.length)).toBe(true);
+    }
+    const maskedPage = Buffer.from(
+      smallPdf()
+        .toString()
+        .replace(/\d{10} 00000 n (?=\n[^]*trailer)/g, '0000000000 00000 n '),
+    );
+    expect(checkUploadBytes(maskedPage, PDF, maskedPage.length)).toBe(false);
+  });
+
+  it('accepts an empty incremental table with a supplemental stream', () => {
+    const pdf = hybridPdf();
+    const text = pdf.toString('latin1');
+    const previous = /startxref\s+(\d+)/.exec(text)?.[1];
+    const supplemental = /\/XRefStm (\d+)/.exec(text)?.[1];
+    if (previous === undefined || supplemental === undefined) throw new Error('Missing xrefs');
+    // The older main table does not declare this same supplemental stream.
+    const base = text.replace(/\/XRefStm \d+/, (value) => ' '.repeat(value.length));
+    const update = `xref\n0 0\ntrailer << /Size 7 /Prev ${previous} /XRefStm ${supplemental} >>\nstartxref\n${base.length}\n%%EOF\n`;
+    const bytes = Buffer.from(base + update, 'latin1');
+    expect(checkUploadBytes(bytes, PDF, bytes.length)).toBe(true);
+  });
+
+  it('accepts a trailer dictionary without intervening whitespace', () => {
+    const bytes = Buffer.from(smallPdf().toString().replace('trailer\n<<', 'trailer<<'));
+    expect(checkUploadBytes(bytes, PDF, bytes.length)).toBe(true);
+  });
+
+  const withoutXref = (pdf: Buffer) => pdf.toString('latin1').split('xref\n')[0] ?? '';
+
+  it('recovers absent xrefs, wrong offsets and the newest physical objects', () => {
+    const original = smallPdf();
+    const brokenOffset = original.toString().replace(/(\d{10}) 00000 n/, '0000000001 00000 n');
+    const brokenStart = original.toString().replace(/startxref\n\d+/, 'startxref\n1');
+    const compressed = streamPdf()
+      .toString('latin1')
+      .replace(/startxref\n\d+/, 'startxref\n1');
+    const noTable = withoutXref(original) + '%%EOF\n';
+    for (const text of [brokenOffset, brokenStart, compressed, noTable]) {
+      const bytes = Buffer.from(text, 'latin1');
+      expect(checkUploadBytes(bytes, PDF, bytes.length)).toBe(true);
+    }
+    const latest = Buffer.from(
+      withoutXref(original) + '3 0 obj\n<< /Type /Font >>\nendobj\n%%EOF\n',
+    );
+    expect(checkUploadBytes(latest, PDF, latest.length)).toBe(false);
+  });
+
+  it('accepts a page reachable through Kids despite stale Count and Parent metadata', () => {
+    const bytes = Buffer.from(
+      smallPdf()
+        .toString()
+        .replace('/Count 1', '/Count 2')
+        .replace('/Parent 2 0 R', '/Parent 8 0 R'),
+    );
+    expect(inspectUploadBytes(bytes, PDF, bytes.length)).toBe('valid');
+  });
+
+  it('does not recover page headers from stream data, comments, or strings', () => {
+    const page = '3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj';
+    const withoutPage = withoutXref(smallPdf()).replace(/3 0 obj[^]*?endobj\n/, '');
+    for (const object of [
+      Buffer.concat([
+        Buffer.from('8 0 obj\n'),
+        stream(Buffer.from('endstream\nendobj\n' + page), ''),
+      ]).toString(),
+      `8 0 obj\n(nested (string) \\) ${page})\nendobj\n`,
+      `8 0 obj\n<${Buffer.from(page).toString('hex')}>\nendobj\n`,
+      page
+        .split('\n')
+        .map((line) => '%' + line)
+        .join('\n') + '\n',
+    ]) {
+      const bytes = Buffer.from(withoutPage + object + '%%EOF\n');
+      expect(checkUploadBytes(bytes, PDF, bytes.length)).toBe(false);
+    }
+  });
+
+  it('keeps the encrypted reason when startxref is wrong', () => {
+    const bytes = Buffer.from(
+      smallPdf()
+        .toString()
+        .replace('/Root 1 0 R', '/Root 1 0 R /Encrypt 4 0 R')
+        .replace(/startxref\n\d+/, 'startxref\n1'),
+    );
+    expect(inspectUploadBytes(bytes, PDF, bytes.length)).toBe('encrypted_pdf');
+  });
+
+  it('recovers pages when an incremental cross-reference points outside the file', () => {
+    const pdf = updatePdf(smallPdf(), 3, '<< /Type /Page /Parent 2 0 R >>');
+    const bytes = Buffer.from(pdf.toString().replace(/\/Prev \d+/, '/Prev 9999999999'));
+    expect(inspectUploadBytes(bytes, PDF, bytes.length)).toBe('valid');
+  });
+
+  it.each(['[1 3 2]', 'null'])('recovers a cross-reference stream with /W %s', (widths) => {
+    const pdf = streamPdf();
+    const bytes = Buffer.from(
+      pdf.toString('latin1').replace('/W [1 2 2]', '/W ' + widths),
+      'latin1',
+    );
+    expect(bytes.equals(pdf)).toBe(false);
+    expect(inspectUploadBytes(bytes, PDF, bytes.length)).toBe('valid');
+  });
+
+  it('preserves a supplemental compressed page over its classic free entry during recovery', () => {
+    const pdf = hybridPdf(true);
+    expect(inspectUploadBytes(pdf, PDF, pdf.length)).toBe('valid');
+    const bytes = Buffer.from(
+      pdf.toString('latin1').replace(/startxref\n\d+/, 'startxref\n1'),
+      'latin1',
+    );
+    expect(inspectUploadBytes(bytes, PDF, bytes.length)).toBe('valid');
   });
 
   it('accepts small amounts of data around a PDF', () => {
@@ -484,6 +628,52 @@ describe('checking upload bytes', () => {
     await expect(checking).rejects.toThrow('Document check unavailable');
   });
 
+  it('scans local PDF and DOCX files with fixed count output only', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'aptura-cv-check-'));
+    try {
+      const files = {
+        'private-name.pdf': smallPdf(),
+        'broken.pdf': '%PDF-1.7\n%%EOF\n',
+        'password.pdf': smallPdf().toString().replace('/Root 1 0 R', '/Root 1 0 R /Encrypt 4 0 R'),
+        'not-a-pdf.pdf': 'private file contents',
+        'document.docx': zip(document),
+        'other.docx': 'not Word',
+      };
+      for (const [name, bytes] of Object.entries(files)) await writeFile(join(dir, name), bytes);
+      await symlink(join(dir, 'private-name.pdf'), join(dir, 'ignored-link.pdf'));
+      const { stdout, stderr } = await promisify(execFile)(process.execPath, [
+        '--import',
+        'tsx',
+        fileURLToPath(new URL('./check-local-cvs.ts', import.meta.url)),
+        dir,
+      ]);
+      expect(stderr).toBe('');
+      expect(JSON.parse(stdout)).toEqual({
+        pdf: {
+          valid: 1,
+          invalid: 1,
+          encrypted_pdf: 1,
+          wrong_format: 1,
+          too_large: 0,
+          unavailable: 0,
+          unreadable: 0,
+        },
+        docx: {
+          valid: 1,
+          invalid: 0,
+          encrypted_pdf: 0,
+          wrong_format: 1,
+          too_large: 0,
+          unavailable: 0,
+          unreadable: 0,
+        },
+        unreadable_directories: 0,
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('allows UTF-8 text and refuses corrupt text, controls and documents disguised as text', () => {
     const good = Buffer.from('José\nData engineering\t2026');
     expect(checkUploadBytes(good, 'text/plain', good.length)).toBe(true);
@@ -495,6 +685,57 @@ describe('checking upload bytes', () => {
       Buffer.from('  '),
     ]) {
       expect(checkUploadBytes(bad, 'text/plain', bad.length)).toBe(false);
+    }
+  });
+
+  it('allows Word metadata instructions and opaque embedded Office parts', () => {
+    const types = contentTypes.replace(
+      '</Types>',
+      '<Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/></Types>',
+    );
+    const embedded = zip({ '../never-open.xml': '<!DOCTYPE nested>' });
+    const extras = {
+      'customXml/item1.xml': '<?mso-contentType?><FormTemplates/>',
+      'word/comments.xml': '<comments/>',
+      'word/header1.xml': '<header/>',
+      'word/footer1.xml': '<footer/>',
+      'word/media/image1.png': Buffer.from([137, 80, 78, 71]),
+      'word/fonts/font1.odttf': 'font bytes',
+      'word/_rels/document.xml.rels':
+        '<Relationships><Relationship Target="https://example.com" TargetMode="External"/></Relationships>',
+      'word/glossary/document.xml': '<glossary/>',
+      'word/diagrams/data1.xml': '<data/>',
+    };
+    for (const parts of [
+      extras,
+      { 'word/embeddings/Sheet1.xlsx': embedded },
+      {
+        ...extras,
+        'word/embeddings/Sheet1.xlsx': embedded,
+      },
+    ]) {
+      const bytes = zip({
+        ...document,
+        '[Content_Types].xml': types,
+        'word/document.xml': main.replace('<w:body/>', '<w:body><w:ins><w:p/></w:ins></w:body>'),
+        ...parts,
+      });
+      expect(checkUploadBytes(bytes, DOCX, bytes.length)).toBe(true);
+    }
+    const refused: Record<string, string | Buffer>[] = [
+      { 'customXml/item1.xml': '<?mso-contentType?><!DOCTYPE a [<!ENTITY x "text">]><a>&x;</a>' },
+      { 'customXml/item1.xml': '<a>&unknown;</a>' },
+      { 'word/embeddings/Sheet1.xlsm': embedded },
+      { 'word/embeddings/../Sheet1.xlsx': embedded },
+      { 'word/embeddings/Sheet1.xlsx': 'x'.repeat(32 * 1024 * 1024) },
+      {
+        'word/embeddings/Sheet1.xlsx': embedded,
+        '[Content_Types].xml': types.replace('spreadsheetml.sheet', 'macroEnabled'),
+      },
+    ];
+    for (const parts of refused) {
+      const bytes = zip({ ...document, ...parts });
+      expect(checkUploadBytes(bytes, DOCX, bytes.length)).toBe(false);
     }
   });
 

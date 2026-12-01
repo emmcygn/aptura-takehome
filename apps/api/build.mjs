@@ -9,6 +9,7 @@ await build({
   entryPoints: {
     main: 'src/main.ts',
     migrate: 'src/migrate.ts',
+    'check-local-cvs': 'src/core/files/check-local-cvs.ts',
     'verify-upload-worker': 'src/core/files/verify-upload-worker.ts',
   },
   outdir: 'dist',

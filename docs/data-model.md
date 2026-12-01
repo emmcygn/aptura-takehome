@@ -254,17 +254,23 @@ and its metadata. The old PUT grant addresses staging for its entire lifetime.
 
 Confirmation accepts up to 10 MiB for PDF, DOCX and UTF-8 CVs. Supporting documents
 use PDF. A separate worker thread checks the frozen byte snapshot. Each API process
-allows four concurrent checks and each check has a three-second deadline, a 64 MiB
-old-generation heap, a 16 MiB young-generation heap and a 2 MiB stack. Separate byte
-and work limits cover buffers and decoders.
+allows four concurrent checks and four queued checks. Waiting for a slot takes
+at most 500 ms, worker startup takes at most 8 seconds, and inspection takes at
+most 3 seconds after the worker signals readiness. The 11.5-second total fits
+within the 20-second request deadline, which also bounds storage and publication.
+Cancellation stops queued or running checks. Each worker has a 64 MiB old-generation
+heap, a 16 MiB young-generation heap and a 2 MiB stack. Separate byte and work
+limits cover buffers and decoders.
 
 PDF validation follows classic and compressed cross-references, including hybrid,
 linearized and incremental files. Newer revisions supersede older entries, including
-when a revision frees an object. It accepts up to 1 KiB of padding at either end and
-requires a reachable page with consistent parents and counts. Limits are 32 xref
-sections, 100,000 total xref entries, 4,096 page tree nodes, page tree depth 32, 64 KiB
-per structural dictionary and 8 MiB of structural decode work counted across filter
-stages. Structural streams support Flate, LZW, ASCIIHex, ASCII85 and RunLength,
+when a revision frees an object. If the index is missing or damaged, a bounded
+scan recovers top-level objects, skipping strings and streams with verified
+boundaries. It accepts up to 1 KiB of padding at either end and requires a real
+page reachable through the catalog's page tree. Limits are 32 xref sections,
+100,000 xref entries, 100,000 scanned objects, 4,096 page tree nodes, page tree
+depth 32, 64 KiB per structural dictionary and 8 MiB of structural decode work
+counted across filter stages. Structural streams support Flate, LZW, ASCIIHex, ASCII85 and RunLength,
 including TIFF and PNG predictors where applicable. Page content stays opaque.
 Password-protected PDFs return `upload_pdf_encrypted`.
 
@@ -274,8 +280,16 @@ relationships and content types identify the main part. The XML checks use the
 Transitional and Strict WordprocessingML namespaces and UTF-8 or UTF-16, with
 4 MiB per required XML part, at most 128 levels and 256 attributes per element.
 Required declarations must be XML elements. DTDs, custom entities, external
-main-document relationships, macros, ZIP64 and unsafe paths are refused. Strand 2
-owns bounded extraction. The checks never open links, render pages or execute content.
+main-document relationships, macros, ZIP64 and unsafe paths are refused. Optional
+XML parts may contain processing instructions. Embedded macro-free Office
+packages under `word/embeddings/` count toward the expanded byte limit and stay
+opaque. Strand 2 owns bounded extraction. The checks never open links, render
+pages or execute content.
+
+To check local samples in place, run `pnpm --filter @aptura/api run build` and
+`node apps/api/dist/check-local-cvs.js DIRECTORY [DIRECTORY ...]` from the
+repository root. The command reads PDF and DOCX candidates, skips symlinks, and
+prints counts by fixed reason. It writes no copies and reports no filenames.
 
 Local `db:reset` pins seeded application links and writes checked synthetic text
 to fixed `cv/demo/reset-<slot>.txt` keys. A second reset overwrites the same slots.
@@ -2051,9 +2065,10 @@ or DDL rights. The seed creates:
   integrity signals.
 
 Logins are listed in `packages/db/README.md`. Every seed account uses the password in
-`SEED_PASSWORD`. Normal reset materializes synthetic CV bytes through the same bounded
-confirmation path as regular uploads, then attaches them to the seeded profiles. Standalone
-`db:seed` creates metadata. Seeded signed-contract metadata still has no PDF object, and
+`SEED_PASSWORD`. Normal reset checks synthetic CV bytes with the upload checker, writes them
+directly to reserved demo keys, and attaches them to the seeded profiles. Regular
+uploads use a staging grant and confirmation. Standalone `db:seed` creates
+metadata. Seeded signed-contract metadata still has no PDF object, and
 seeded profiles have no embedding. Use a disposable database and uploads bucket for resets.
 
 ## Review decisions

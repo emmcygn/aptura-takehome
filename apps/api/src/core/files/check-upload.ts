@@ -148,10 +148,7 @@ function isDocx(body: Buffer): boolean {
     const decoded =
       method === 0 ? encoded : inflateRawSync(encoded, { maxOutputLength: Math.max(1, size) });
     if (decoded.length !== size || crc32(decoded) !== checksum) return false;
-    if (!directory) {
-      if (/\.(?:xml|rels)$/i.test(normalized)) checkWordXml(decoded);
-      parts.set(normalized, decoded);
-    }
+    if (!directory) parts.set(normalized, decoded);
   }
   occupied.sort((a, b) => a.start - b.start);
   let localEnd = 0;
@@ -176,8 +173,7 @@ function decodeWordXml(bytes: Buffer): string {
 
 function checkWordXml(decoded: Buffer): string {
   const xml = decodeWordXml(decoded);
-  if (hasTextControls(xml) || /<!\s*(?:DOCTYPE|ENTITY)\b/i.test(xml) || /<\?(?!xml\s)/i.test(xml))
-    throw new Error('Unsafe Word XML');
+  if (hasTextControls(xml)) throw new Error('Unsafe Word XML');
   return xml;
 }
 
@@ -185,7 +181,13 @@ function wordPartName(name: string): string | undefined {
   if (name === '[Content_Types].xml') return name.toLowerCase();
   if (!/^[a-z0-9._~!$&'()+,;:=@%/-]+$/i.test(name)) return undefined;
   const segments = name.split('/').map((part) => decodeURIComponent(part));
+  const path = segments.join('/').toLowerCase();
+  const embedding = segments.findIndex((part) => part.toLowerCase() === 'embeddings');
   if (
+    /^[a-z]:/i.test(path) ||
+    (embedding !== -1 &&
+      path !== 'word/embeddings' &&
+      !/^word\/embeddings\/[^/]+\.(?:docx|dotx|pptx|potx|ppsx|xlsx|xltx)$/.test(path)) ||
     segments.some(
       (part) =>
         part === '' ||
@@ -193,11 +195,11 @@ function wordPartName(name: string): string | undefined {
         /[/\\\t\r\n]/.test(part) ||
         hasTextControls(part) ||
         /%(?:2e|2f|5c)/i.test(part) ||
-        /^(?:vbaproject\.bin|activex|embeddings)$/i.test(part),
+        /^(?:vbaproject\.bin|activex)$/i.test(part),
     )
   )
     return undefined;
-  return segments.join('/').toLowerCase();
+  return path;
 }
 
 function hasWordManifests(parts: Map<string, Buffer>): boolean {
@@ -234,7 +236,7 @@ function hasWordManifests(parts: Map<string, Buffer>): boolean {
     mainPart = wordPartName(target);
     return mainPart !== undefined;
   });
-  if (!hasMain || mainPart === undefined) return false;
+  if (!hasMain || mainPart === undefined || mainPart.startsWith('word/embeddings/')) return false;
   const part = mainPart;
   const overrides: string[] = [];
   const defaults: string[] = [];
@@ -252,11 +254,23 @@ function hasWordManifests(parts: Map<string, Buffer>): boolean {
     return false;
   });
   const declared = overrides.length > 0 ? overrides : defaults;
-  return (
-    declared.length === 1 &&
-    declared[0] === mainType &&
-    hasManifestPart(xml(part), [word, strictWord], 'document', (tag) => tag.local === 'body')
-  );
+  if (
+    declared.length !== 1 ||
+    declared[0] !== mainType ||
+    !hasManifestPart(xml(part), [word, strictWord], 'document', (tag) => tag.local === 'body')
+  )
+    return false;
+  for (const [name, data] of parts) {
+    if (
+      name !== part &&
+      name !== '_rels/.rels' &&
+      name !== '[content_types].xml' &&
+      /\.(?:xml|rels)$/.test(name)
+    ) {
+      parseWordXml(checkWordXml(data));
+    }
+  }
+  return true;
 }
 
 function hasManifestPart(
@@ -266,26 +280,37 @@ function hasManifestPart(
   matches: (tag: SaxesTagNS) => boolean,
 ): boolean {
   if (xml === undefined) return false;
-  const parser = new SaxesParser({ xmlns: true });
-  let depth = 0;
   let found = 0;
   let namespace: string | undefined;
-  parser.on('doctype', () => {
-    throw new Error('DTD forbidden');
-  });
-  parser.on('opentag', (tag) => {
-    depth++;
-    if (depth > 128 || Object.keys(tag.attributes).length > 256)
-      throw new Error('XML exceeds limits');
+  parseWordXml(xml, (tag, depth) => {
     if (depth === 1) {
       if (!namespaces.includes(tag.uri) || tag.local !== root) throw new Error('Wrong XML root');
       namespace = tag.uri;
     }
     if (depth === 2 && tag.uri === namespace && matches(tag)) found++;
   });
+  return found === 1;
+}
+
+function parseWordXml(xml: string, manifestTag?: (tag: SaxesTagNS, depth: number) => void) {
+  const parser = new SaxesParser({ xmlns: true });
+  let depth = 0;
+  parser.on('doctype', () => {
+    throw new Error('DTD forbidden');
+  });
+  if (manifestTag !== undefined) {
+    parser.on('processinginstruction', () => {
+      throw new Error('Unexpected Word processing instruction');
+    });
+  }
+  parser.on('opentag', (tag) => {
+    depth++;
+    if (depth > 128 || Object.keys(tag.attributes).length > 256)
+      throw new Error('XML exceeds limits');
+    manifestTag?.(tag, depth);
+  });
   parser.on('closetag', () => {
     depth--;
   });
   parser.write(xml).close();
-  return found === 1;
 }

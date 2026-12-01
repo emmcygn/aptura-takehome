@@ -2839,6 +2839,25 @@ it.each(['status button', 'another control'] as const)(
   },
 );
 
+it('describes a different saved answer when the result heading receives focus', async () => {
+  const returnUrl = location.origin + '/onboarding';
+  let otherAnswerSaved = false;
+  network((path) => {
+    if (path === 'auth.me') return { data: { user: account } };
+    if (path === 'fakeProviders.identity.resolve') throw new TypeError('Lost reply');
+    return { data: { status: otherAnswerSaved ? 'rejected' : 'pending', returnUrl } };
+  });
+  open(`/fake/identity/${identityRef}`);
+  fireEvent.click(await screen.findByRole('button', { name: 'Approve identity check' }));
+  const check = await screen.findByRole('button', { name: 'Check status again' });
+  check.focus();
+  otherAnswerSaved = true;
+  await userEvent.setup().keyboard('{Enter}');
+  const heading = await screen.findByRole('heading', { name: 'Identity check failed.', level: 2 });
+  expect(heading).toHaveFocus();
+  expect(heading).toHaveAccessibleDescription('A different answer was already saved.');
+});
+
 it.each(['never replies', 'replies late'] as const)(
   'recovers from an answer that %s with the same ID and choice',
   async (scenario) => {

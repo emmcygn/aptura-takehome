@@ -114,6 +114,26 @@ async function fixture(run: (root: string) => Promise<void>) {
   }
 }
 
+it('audits and ships the optional root files copied from public', async () => {
+  await fixture(async (root) => {
+    const outDir = resolve(root, 'dist');
+    const publicDir = resolve(root, 'public');
+    await mkdir(publicDir);
+    const files = { 'favicon.ico': 'Synthetic icon', 'robots.txt': 'User-agent: *' };
+    for (const [name, contents] of Object.entries(files)) {
+      await writeFile(resolve(publicDir, name), contents);
+    }
+    await buildRelease({ publicDir, build: { outDir, emptyOutDir: true } });
+    for (const [name, contents] of Object.entries(files)) {
+      expect(await readFile(resolve(outDir, name), 'utf8')).toBe(contents);
+    }
+    await writeFile(resolve(publicDir, 'robots.txt'), '-----BEGIN PRIVATE KEY-----');
+    await expect(buildRelease({ publicDir, build: { outDir, emptyOutDir: true } })).rejects.toThrow(
+      'Possible secret in release file: robots.txt',
+    );
+  });
+});
+
 it.each([
   ['unexpected.map', '{}', /unexpected.*unexpected\.map/i],
   ['unexpected.txt', 'Synthetic release fixture', /unexpected.*unexpected\.txt/i],

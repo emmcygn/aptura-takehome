@@ -47,16 +47,19 @@ async function requireOwner(
   if (!(await ownsLiveFakeState(ctx.db, ref, expertId, kind))) throw notFound();
 }
 
-async function answer<T>(work: Promise<T>): Promise<T> {
+async function answer<T>(log: Context['log'], work: Promise<T>): Promise<T> {
   try {
     return await work;
   } catch (error) {
     if (error instanceof Error && error.name === 'FakeStateUnavailable') throw notFound();
-    throw new AppError({
+    const failure = new AppError({
+      cause: error,
       code: 'SERVICE_UNAVAILABLE',
       reason: 'provider_unavailable',
       message: 'The provider is temporarily unavailable.',
     });
+    log.error({ err: failure }, 'fake provider answer failed');
+    throw failure;
   }
 }
 
@@ -98,7 +101,10 @@ const identityRouter = router({
       const provider = fakeIdentity(ctx);
       await requireOwner(ctx, input.ref, ctx.user.id, 'identity');
       return identityView(
-        await answer(provider.resolve(input.ref, { status: input.outcome }, input.answerId)),
+        await answer(
+          ctx.log,
+          provider.resolve(input.ref, { status: input.outcome }, input.answerId),
+        ),
       );
     }),
 });
@@ -144,7 +150,9 @@ const esignRouter = router({
           message: 'Type your name exactly as it is shown.',
         });
       }
-      return envelopeView(await answer(provider.resolve(input.ref, 'signed', input.answerId)));
+      return envelopeView(
+        await answer(ctx.log, provider.resolve(input.ref, 'signed', input.answerId)),
+      );
     }),
 
   decline: expertProcedure
@@ -152,7 +160,9 @@ const esignRouter = router({
     .mutation(async ({ ctx, input }) => {
       const provider = fakeESign(ctx);
       await requireOwner(ctx, input.ref, ctx.user.id, 'esign');
-      return envelopeView(await answer(provider.resolve(input.ref, 'declined', input.answerId)));
+      return envelopeView(
+        await answer(ctx.log, provider.resolve(input.ref, 'declined', input.answerId)),
+      );
     }),
 });
 

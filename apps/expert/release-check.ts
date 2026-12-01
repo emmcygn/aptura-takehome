@@ -10,7 +10,7 @@ const serverCode =
 const secret =
   /(?:DATABASE_URL|AWS_SECRET_ACCESS_KEY|-----BEGIN [A-Z ]*PRIVATE KEY-----|aptura_session_|AKIA[A-Z0-9]{16}|(?:postgres(?:ql)?|mysql):\/\/[^\s/]+:[^\s/]+@)/;
 
-const rootFiles = new Set(['index.html', 'favicon.ico', 'robots.txt']);
+const optionalRootFiles = new Set(['favicon.ico', 'robots.txt']);
 
 export function releaseCheck(): Plugin {
   let root: string;
@@ -87,9 +87,11 @@ async function checkDirectory(directory: string, expected: Set<string>, prefix =
     if (secret.test(contents)) throw new Error(`Possible secret in release file: ${name}`);
     if (serverCode.test(contents)) throw new Error(`Server code in release file: ${name}`);
     if (/sourceMappingURL/i.test(contents)) throw new Error(`Public source map in: ${name}`);
-    if (!name.startsWith('assets/') && !rootFiles.has(name)) {
+    if (!name.startsWith('assets/') && name !== 'index.html' && !optionalRootFiles.has(name)) {
       throw new Error(`Unexpected release path: ${name}`);
     }
-    if (!expected.delete(name)) throw new Error(`Unexpected release file: ${name}`);
+    if (!expected.delete(name) && !optionalRootFiles.has(name)) {
+      throw new Error(`Unexpected release file: ${name}`);
+    }
   }
 }

@@ -30,6 +30,7 @@ import {
 import { insertUser, useTestDatabase } from '../../testing/database.js';
 import { latch, lockRace, raceErasure, userForUpdate } from '../../testing/lock-race.js';
 import * as cleanupTasks from '../cleanup.js';
+import { createLogger } from '../logger.js';
 import { cleanUpUploads } from '../upload-cleanup.js';
 import { PDF, smallPdf } from '../files/file-test-fixtures.js';
 import { PgFakeStateStore } from './store.js';
@@ -1376,11 +1377,16 @@ it('serializes conflicting creates for two owners on the same opaque operation',
 });
 
 it('keeps a failed PDF attempt pending and returns a generic error', async () => {
-  const owner = await signedIn('expert');
-  const ref = await startContract(owner.id);
+  const output: string[] = [];
+  const app = createTestApp(database.db, {
+    log: createLogger('api', { write: (message) => output.push(message) }),
+  });
+  const owner = await signedIn('expert', app);
+  const ref = await startContract(owner.id, app);
   const answerId = newId();
   const canary = 'private signer and storage details';
-  const upload = vi.spyOn(target.deps.ports.blob, 'put').mockRejectedValueOnce(new Error(canary));
+  const storageError = Object.assign(new Error(canary), { code: 'ETIMEDOUT' });
+  const upload = vi.spyOn(app.deps.ports.blob, 'put').mockRejectedValueOnce(storageError);
   try {
     const sign = () =>
       owner.browser.mutate('expert', 'fakeProviders.esign.sign', {
@@ -1393,7 +1399,12 @@ it('keeps a failed PDF attempt pending and returns a generic error', async () =>
       status: 503,
       error: { data: { reason: 'provider_unavailable' } },
     });
-    expect(JSON.stringify(failed)).not.toContain(canary);
+    expect(failed.raw).not.toContain(canary);
+    expect(failed.raw).not.toContain('ETIMEDOUT');
+    const logs = output.join('');
+    expect(logs).toContain('"err":{"name":"AppError","cause":{"name":"Error","code":"ETIMEDOUT"}}');
+    expect(logs).not.toContain(canary);
+    expect(logs).not.toContain('"stack"');
     expect(
       (await owner.browser.query('expert', 'fakeProviders.esign.status', { ref })).data,
     ).toEqual({ status: 'sent', returnUrl: RETURN_URL });
