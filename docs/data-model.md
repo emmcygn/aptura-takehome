@@ -926,8 +926,12 @@ held-PDF and signed-contract evidence protections use `ENABLE ALWAYS`.
 Use the same eligibility check for immediate jobs, retries and post-expiry sweeps. After
 the retirement transaction commits, select the specific file row for the job, or select
 pending tombstones for the sweep. Wait until every upload grant for that file has expired.
-Use the recorded latest expiry or, if expiry is bounded by design, wait out the full
-maximum lifetime from retirement. Issuers must check availability under a lock that
+Use the recorded latest expiry. If there isn't one but expiry is bounded by design, wait
+out the full maximum lifetime from when a worker first reads the **committed** tombstone.
+Never count from `deleted_at`. It can be the start time of the retiring transaction, and
+another transaction can issue a grant before retirement locks the file. Save the time the
+tombstone was first seen if the wait must survive a restart. Otherwise, start the full
+wait again. Issuers must check availability under a lock that
 conflicts with retirement and must never issue new grants for tombstones. Account for
 uploads started before expiry that can still complete before deleting the object. If an
 expiry or completion bound is unknown, keep the file out of the sweep until it is known.
