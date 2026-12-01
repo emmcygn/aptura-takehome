@@ -84,14 +84,14 @@ interface Journal {
   entries: { tag: string }[];
 }
 
-/** The real migrations up to and including `lastTag`, in a folder of their own. */
-export function migrationsUpTo(lastTag: string): string {
+/** Copy the real migrations through `lastTag`, or stop just before it. */
+export function migrationsUpTo(lastTag: string, { inclusive = true } = {}): string {
   const journal = JSON.parse(
     readFileSync(join(MIGRATIONS_FOLDER, 'meta', '_journal.json'), 'utf8'),
   ) as Journal;
   const end = journal.entries.findIndex((entry) => entry.tag === lastTag);
   if (end === -1) throw new Error(`no migration called ${lastTag}`);
-  const entries = journal.entries.slice(0, end + 1);
+  const entries = journal.entries.slice(0, inclusive ? end + 1 : end);
 
   const folder = mkdtempSync(join(tmpdir(), 'aptura-migrations-'));
   mkdirSync(join(folder, 'meta'));

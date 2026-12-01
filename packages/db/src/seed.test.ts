@@ -3,8 +3,9 @@ import { count, eq, isNull, sql } from 'drizzle-orm';
 import type { PgTable } from 'drizzle-orm/pg-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDb, type Db } from './client.js';
-import { newId } from './ids.js';
+import { eraseExpertPersonalData } from './erasure.js';
 import { APPLICATION_STATUSES } from './enums.js';
+import { newId } from './ids.js';
 import {
   applicationSteps,
   applications,
@@ -12,14 +13,18 @@ import {
   assessments,
   contractTemplateVersions,
   contractTemplates,
+  contracts,
   events,
   expertProfiles,
   files,
   integritySignals,
   jobs,
+  offers,
+  projectAssignments,
   projects,
   users,
 } from './schema/index.js';
+import { seedContractPay } from './seed-contract-pay.js';
 import { SEED_EMAILS, seed, type SeedSummary } from './seed.js';
 import { createTestDatabase, loadTestEnv, type TestDatabase } from './testing/index.js';
 import { wipeDatabase } from './wipe.js';
@@ -48,7 +53,403 @@ async function countRows(table: PgTable): Promise<number> {
   return row?.value ?? 0;
 }
 
+const expectedListings = [
+  {
+    title: 'Clinical trial protocol reviewer',
+    status: 'published',
+    rateMinMinor: 35000,
+    rateMaxMinor: 65000,
+    currency: 'USD',
+    rateUnit: 'case',
+  },
+  {
+    title: 'Commercial contract annotator',
+    status: 'draft',
+    rateMinMinor: 7000,
+    rateMaxMinor: 14000,
+    currency: 'USD',
+    rateUnit: 'hour',
+  },
+  {
+    title: 'Financial model auditor',
+    status: 'published',
+    rateMinMinor: 32000,
+    rateMaxMinor: 58000,
+    currency: 'JPY',
+    rateUnit: 'task',
+  },
+  {
+    title: 'Join the Aptura expert pool',
+    status: 'published',
+    rateMinMinor: 6000,
+    rateMaxMinor: 20000,
+    currency: 'USD',
+    rateUnit: 'hour',
+  },
+  {
+    title: 'Lead protocol reviewer',
+    status: 'published',
+    rateMinMinor: 14000,
+    rateMaxMinor: 22000,
+    currency: 'USD',
+    rateUnit: 'hour',
+  },
+];
+
+const expectedOffers = [
+  {
+    email: 'grace.nakamura@example.com',
+    title: 'Financial model auditor',
+    status: 'sent',
+    contractAmount: null,
+    staffed: false,
+  },
+  {
+    email: 'hugo.almeida@example.com',
+    title: 'Clinical trial protocol reviewer',
+    status: 'accepted',
+    contractAmount: null,
+    staffed: false,
+  },
+  {
+    email: 'ines.castillo@example.com',
+    title: 'Join the Aptura expert pool',
+    status: 'accepted',
+    contractAmount: 'USD 60.00 per hour',
+    staffed: false,
+  },
+  {
+    email: 'jonas.weber@example.com',
+    title: 'Clinical trial protocol reviewer',
+    status: 'accepted',
+    contractAmount: 'USD 350.00 per case',
+    staffed: true,
+  },
+  {
+    email: 'keiko.tanaka@example.com',
+    title: 'Financial model auditor',
+    status: 'accepted',
+    contractAmount: 'JPY 32000 per task',
+    staffed: true,
+  },
+];
+
+function renderContract(body: string, mergeData: unknown): string {
+  if (!mergeData || typeof mergeData !== 'object') throw new Error('Missing merge data');
+  return body.replaceAll(/\{\{([a-z_]+)\}\}/g, (placeholder: string, field: string) => {
+    const value: unknown = Object.getOwnPropertyDescriptor(mergeData, field)?.value;
+    if (typeof value !== 'string') throw new Error(`Missing contract value for ${placeholder}`);
+    return value;
+  });
+}
+
+async function readSeedPay() {
+  const listings = await db
+    .select({
+      id: jobs.id,
+      title: jobs.title,
+      status: jobs.status,
+      projectId: jobs.projectId,
+      rateMinMinor: jobs.rateMinMinor,
+      rateMaxMinor: jobs.rateMaxMinor,
+      currency: jobs.rateCurrency,
+      rateUnit: jobs.rateUnit,
+    })
+    .from(jobs)
+    .orderBy(sql`${jobs.title} COLLATE "C"`);
+  const listingPay = listings.map(({ id: _id, projectId: _projectId, ...terms }) => terms);
+  expect(listingPay).toEqual(expectedListings);
+
+  const offerRows = await db
+    .select({
+      offer: offers,
+      application: applications,
+      email: users.email,
+      sentAtText: sql<string | null>`${offers.sentAt}::text`,
+      respondedAtText: sql<string | null>`${offers.respondedAt}::text`,
+    })
+    .from(offers)
+    .innerJoin(applications, eq(applications.id, offers.applicationId))
+    .innerJoin(users, eq(users.id, applications.expertId))
+    .orderBy(sql`${users.email}::text COLLATE "C"`);
+  const offerEvents = await db
+    .select({
+      subjectId: events.subjectId,
+      type: events.type,
+      payload: events.payload,
+      expertId: events.expertId,
+      subjectType: events.subjectType,
+      occurredAt: sql<string>`${events.occurredAt}::text`,
+    })
+    .from(events)
+    .where(sql`${events.type} LIKE 'offer.%'`);
+  const contractRows = await db
+    .select({
+      contract: contracts,
+      template: contractTemplateVersions,
+    })
+    .from(contracts)
+    .innerJoin(
+      contractTemplateVersions,
+      eq(contracts.templateVersionId, contractTemplateVersions.id),
+    );
+  const assignments = await db
+    .select({
+      assignment: projectAssignments,
+      email: users.email,
+      project: projects.name,
+    })
+    .from(projectAssignments)
+    .innerJoin(users, eq(users.id, projectAssignments.expertId))
+    .innerJoin(projects, eq(projects.id, projectAssignments.projectId));
+
+  expect(offerRows.map(({ email }) => email)).toEqual(expectedOffers.map(({ email }) => email));
+  expect(offerRows).toHaveLength(await countRows(offers));
+  expect(offerEvents).toHaveLength(9);
+  expect(contractRows).toHaveLength(3);
+  expect(assignments).toHaveLength(3);
+  expect(contractRows).toHaveLength(await countRows(contracts));
+  expect(assignments).toHaveLength(await countRows(projectAssignments));
+
+  const offerPay = expectedOffers.map((expected) => {
+    const row = offerRows.find(({ email }) => email === expected.email);
+    const listing = listings.find(({ title }) => title === expected.title);
+    if (!row || !listing) throw new Error('Missing expected demo offer or listing');
+
+    const { offer, application } = row;
+    const { rateMinor, currency, rateUnit } = offer;
+    const pay = { rateMinor, currency, rateUnit };
+    expect(application).toMatchObject({ id: offer.applicationId, jobId: listing.id });
+    expect(offer.projectId).toBe(listing.projectId);
+    expect(offer.status).toBe(expected.status);
+    const { sentAt, respondedAt } = offer;
+    if (!sentAt) throw new Error('Missing demo offer send time');
+    if (expected.status === 'accepted') {
+      if (!respondedAt) throw new Error('Missing demo offer response time');
+      expect(respondedAt.getTime()).toBeGreaterThan(sentAt.getTime());
+    } else {
+      expect(respondedAt).toBeNull();
+    }
+    expect(pay).toEqual({
+      rateMinor: listing.rateMinMinor,
+      currency: listing.currency,
+      rateUnit: listing.rateUnit,
+    });
+
+    const linkedEvents = offerEvents
+      .filter((event) => event.subjectId === offer.id)
+      .sort((left, right) => (left.type < right.type ? -1 : 1));
+    expect(linkedEvents.map((event) => event.type)).toEqual(
+      expected.status === 'accepted' ? ['offer.accepted', 'offer.sent'] : ['offer.sent'],
+    );
+    const eventPay = linkedEvents.map(({ type, payload, expertId, subjectType, occurredAt }) => {
+      expect({ expertId, subjectType }).toEqual({
+        expertId: application.expertId,
+        subjectType: 'offer',
+      });
+      expect(payload).toEqual(
+        type === 'offer.sent'
+          ? { applicationId: application.id, ...pay }
+          : { applicationId: application.id },
+      );
+      expect(occurredAt).toBe(type === 'offer.sent' ? row.sentAtText : row.respondedAtText);
+      return { type, occurredAt, pay: type === 'offer.sent' ? pay : null };
+    });
+
+    const linkedContracts = contractRows.filter(
+      ({ contract }) => contract.expertId === application.expertId,
+    );
+    expect(linkedContracts).toHaveLength(expected.contractAmount === null ? 0 : 1);
+    const contractPay = linkedContracts.map(({ contract, template }) => {
+      expect(contract).toMatchObject({
+        expertId: application.expertId,
+        offerId: offer.id,
+        applicationId: application.id,
+        status: 'signed',
+        templateId: template.templateId,
+      });
+      expect(template.publishedAt).toBeInstanceOf(Date);
+      const { signedAt } = contract;
+      if (!signedAt || !respondedAt) throw new Error('Missing demo signing or response time');
+      expect(signedAt.getTime()).toBeGreaterThan(respondedAt.getTime());
+      expect(contract.signedFileId).toEqual(expect.any(String));
+      const clause =
+        `Fees for this engagement: ${expected.contractAmount}.` +
+        (rateUnit === 'hour' ? '' : ' This rate does not guarantee any volume of work.');
+      expect(contract.mergeData).toMatchObject({
+        rate_minor: rateMinor,
+        currency,
+        rate_unit: rateUnit,
+        pay_terms: clause,
+      });
+      const text = renderContract(template.body, contract.mergeData);
+      expect(text).toContain(clause);
+      return { status: contract.status, signedAt, mergeData: contract.mergeData, text };
+    });
+
+    const linkedAssignments = assignments.filter(
+      ({ assignment }) =>
+        assignment.status === 'active' && assignment.expertId === application.expertId,
+    );
+    expect(linkedAssignments).toHaveLength(expected.staffed ? 1 : 0);
+    const assignmentPay = linkedAssignments.map(({ assignment, project }) => {
+      expect(assignment).toMatchObject({
+        expertId: application.expertId,
+        offerId: offer.id,
+        applicationId: application.id,
+        projectId: offer.projectId,
+      });
+      const signedAt = contractPay[0]?.signedAt;
+      if (!signedAt) throw new Error('Missing demo signing time for assignment');
+      expect(assignment.assignedAt.getTime()).toBeGreaterThan(signedAt.getTime());
+      return { status: assignment.status, assignedAt: assignment.assignedAt, project, pay };
+    });
+    return {
+      email: row.email,
+      listing: listing.title,
+      status: offer.status,
+      sentAt,
+      respondedAt,
+      pay,
+      eventPay,
+      contractPay,
+      assignmentPay,
+    };
+  });
+
+  const priorAssignments = assignments
+    .filter(({ assignment }) => assignment.status !== 'active')
+    .map(({ assignment, email, project }) => ({
+      email,
+      project,
+      status: assignment.status,
+      offerId: assignment.offerId,
+      applicationId: assignment.applicationId,
+    }));
+  expect(priorAssignments).toEqual([
+    {
+      email: 'ines.castillo@example.com',
+      project: 'Financial model evaluation',
+      status: 'removed',
+      offerId: null,
+      applicationId: null,
+    },
+  ]);
+  return { listingPay, offerPay, priorAssignments };
+}
+
 describe('seed', () => {
+  it('preserves exact pay and record links through offers, signed contracts and staffing', async () => {
+    await readSeedPay();
+  });
+
+  it('rebuilds a draft with its own offer terms and a draft with no offer', async () => {
+    await expect(
+      db.transaction(async (tx) => {
+        const [context] = await tx
+          .select({ application: applications, projectId: jobs.projectId, opsId: jobs.createdBy })
+          .from(applications)
+          .innerJoin(jobs, eq(jobs.id, applications.jobId))
+          .innerJoin(users, eq(users.id, applications.expertId))
+          .where(eq(users.email, 'benedikt.larsen@example.com'));
+        const [version] = await tx.select().from(contractTemplateVersions);
+        if (!context || !version) throw new Error('Missing seed application or published template');
+
+        // Ops can draft different terms from the listing and its other offers.
+        const [offer] = await tx
+          .insert(offers)
+          .values({
+            applicationId: context.application.id,
+            projectId: context.projectId,
+            createdBy: context.opsId,
+            rateMinor: 12875,
+            currency: 'USD',
+            rateUnit: 'fixed',
+          })
+          .returning();
+        if (!offer) throw new Error('Missing draft offer');
+
+        const identity = {
+          legal_name: 'Demo Expert',
+          country: 'US',
+          effective_date: '2026-11-30',
+          signer_name: 'Demo Expert',
+        };
+        const drafts = await tx
+          .insert(contracts)
+          .values(
+            [offer, null].map((linkedOffer) => {
+              const pay = seedContractPay(linkedOffer);
+              return {
+                expertId: context.application.expertId,
+                applicationId: linkedOffer?.applicationId ?? null,
+                templateId: version.templateId,
+                templateVersionId: version.id,
+                status: 'draft' as const,
+                offerId: pay.offerId,
+                mergeData: { ...identity, ...pay.mergeData },
+              };
+            }),
+          )
+          .returning();
+        const linked = drafts.find((draft) => draft.offerId === offer.id);
+        const unlinked = drafts.find((draft) => draft.offerId === null);
+        expect(drafts).toHaveLength(2);
+        expect(linked).toMatchObject({ status: 'draft', applicationId: offer.applicationId });
+        expect(unlinked).toMatchObject({ status: 'draft', applicationId: null });
+        expect(linked?.mergeData).toEqual({
+          ...identity,
+          rate_minor: 12875,
+          currency: 'USD',
+          rate_unit: 'fixed',
+          pay_terms: 'Fees for this engagement: USD 128.75 fixed fee.',
+        });
+        expect(renderContract(version.body, linked?.mergeData)).toContain('USD 128.75 fixed fee.');
+        expect(unlinked?.mergeData).toEqual({ ...identity, pay_terms: '' });
+        expect(renderContract(version.body, unlinked?.mergeData)).not.toContain(
+          'Fees for this engagement',
+        );
+        tx.rollback();
+      }),
+    ).rejects.toThrow('Rollback');
+  });
+
+  it('erases signed contract merge data when its retention period has ended', async () => {
+    await expect(
+      db.transaction(async (tx) => {
+        const [row] = await tx
+          .select({ contract: contracts })
+          .from(contracts)
+          .innerJoin(users, eq(users.id, contracts.expertId))
+          .where(eq(users.email, 'jonas.weber@example.com'));
+        if (!row) throw new Error('Missing seeded signed contract');
+        expect(row.contract.holdReleasedAt).toBeNull();
+        expect(row.contract.mergeData).toMatchObject({
+          rate_minor: 35000,
+          currency: 'USD',
+          rate_unit: 'case',
+        });
+
+        await eraseExpertPersonalData(tx, row.contract.expertId, {
+          actorUserId: null,
+          keepSignedContracts: false,
+          approvedSignedContractIds: [row.contract.id],
+        });
+
+        const [erased] = await tx.select().from(contracts).where(eq(contracts.id, row.contract.id));
+        expect(erased).toMatchObject({
+          status: 'signed',
+          offerId: row.contract.offerId,
+          templateVersionId: row.contract.templateVersionId,
+          mergeData: {},
+          signerName: null,
+          holdReleasedAt: expect.any(Date),
+        });
+        tx.rollback();
+      }),
+    ).rejects.toThrow('Rollback');
+  });
+
   it('creates the required minimum of every entity', async () => {
     const byRole = await db
       .select({ role: users.role, value: count() })
@@ -175,6 +576,7 @@ describe('seed', () => {
   });
 
   it('can be wiped, migrated and seeded again (db:reset twice)', async () => {
+    const resets: Awaited<ReturnType<typeof readSeedPay>>[] = [];
     for (let run = 0; run < 2; run += 1) {
       const [owner] = await db.select({ id: users.id }).from(users).limit(1);
       if (!owner) throw new Error('missing seeded owner');
@@ -190,11 +592,13 @@ describe('seed', () => {
       await db.update(files).set({ deletedAt: new Date() }).where(eq(files.id, id));
       await wipeDatabase(db);
       await runMigrations(db);
-      const again = await seed(db, { password: PASSWORD });
+      const again = await seed(db, { password: PASSWORD, now: new Date('2026-11-30T12:00:00Z') });
 
       expect(again.seeded).toBe(true);
       expect(await db.$count(files, eq(files.id, id))).toBe(0);
       expect(await countRows(users)).toBe(14);
+      resets.push(await readSeedPay());
     }
+    expect(resets[1]).toEqual(resets[0]);
   });
 });

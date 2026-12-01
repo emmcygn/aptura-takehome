@@ -1,3 +1,5 @@
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eq, getTableColumns, inArray, sql } from 'drizzle-orm';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -14,7 +16,7 @@ import {
   files,
   users,
 } from './schema/index.js';
-import { seed } from './seed.js';
+import { CA6DF7F_ROW_COUNTS, populateCa6df7f } from './testing/ca6df7f-fixture.js';
 import {
   openTransaction,
   settledOrBlocked,
@@ -30,6 +32,11 @@ import {
   type Rejection,
 } from './testing/fixtures.js';
 import { loadTestEnv } from './testing/index.js';
+import {
+  assertContentsPreserved,
+  readTableContents,
+  tableRowCounts,
+} from './testing/migration-contents.js';
 import {
   CA6DF7F_LAST_TAG,
   createScratchDatabase,
@@ -334,39 +341,33 @@ ${marker === '' ? '' : 'BEGIN;\n--> statement-breakpoint\n'}SELECT 1 / 0;`,
   });
 });
 
+const holdsMigration = '20261201022857_contract_pdf_holds';
+const upgradeThroughHolds = (db: Db) =>
+  runMigrations(db, { migrationsFolder: migrationsUpTo(holdsMigration) });
+
 describe('upgrading a database from ca6df7f', () => {
+  const fileKeysMigration = '20261201010821_drop_replaced_file_keys';
+  const upgradeFileKeys = (db: Db) =>
+    runMigrations(db, { migrationsFolder: migrationsUpTo(fileKeysMigration) });
+
   async function seededAtCa6df7f(): Promise<Db> {
     const db = await emptyDatabase(2);
     await runMigrations(db, { migrationsFolder: migrationsUpTo(CA6DF7F_LAST_TAG) });
-    await seed(db, { password: 'upgrade-test-password' });
+    await populateCa6df7f(db);
     return db;
   }
 
-  /** A hash of every row of every table, so any changed value shows up. */
-  async function contents(db: Db): Promise<Record<string, string>> {
-    const tables = await db.execute<{ name: string }>(
-      sql`SELECT tablename::text AS name FROM pg_tables WHERE schemaname = 'public'`,
-    );
-    const result: Record<string, string> = {};
-    for (const { name } of tables) {
-      const rowJson =
-        name === 'contracts' ? sql`to_jsonb(t) - 'hold_released_at'` : sql`to_jsonb(t)`;
-      const [row] = await db.execute<{ hash: string }>(sql`
-        SELECT count(*) || ':' || coalesce(md5(string_agg(value, '|' ORDER BY value)), '') AS hash
-        FROM (
-          SELECT (${rowJson})::text AS value FROM ${sql.identifier(name)} AS t
-        ) AS serialized
-      `);
-      result[name] = row?.hash ?? '';
-    }
-    return result;
+  async function populatedContents(db: Db) {
+    const tables = await readTableContents(db);
+    expect(tableRowCounts(tables)).toEqual(CA6DF7F_ROW_COUNTS);
+    return tables;
   }
 
   it('keeps every seeded row exactly as it was, and validates the new keys', async () => {
     const db = await seededAtCa6df7f();
-    const before = await contents(db);
+    const before = await populatedContents(db);
 
-    const applied = await runMigrations(db);
+    const applied = await upgradeFileKeys(db);
 
     const keys = await db.execute<{ name: string; valid: boolean; definition: string }>(sql`
       SELECT conname::text AS name, convalidated AS valid, pg_get_constraintdef(oid) AS definition
@@ -377,8 +378,15 @@ describe('upgrading a database from ca6df7f', () => {
       )
       ORDER BY conname
     `);
-    expect(applied).toHaveLength(6);
-    expect(await contents(db)).toEqual(before);
+    expect(applied).toHaveLength(5);
+    assertContentsPreserved(before, await readTableContents(db));
+
+    expect(await upgradeThroughHolds(db)).toHaveLength(1);
+    const seededContracts = before.get('contracts');
+    if (!seededContracts) throw new Error('Missing historical contracts');
+    seededContracts.columns.push('hold_released_at');
+    for (const row of seededContracts.rows.values()) row.hold_released_at = null;
+    assertContentsPreserved(before, await readTableContents(db));
     expect(await db.$count(contracts, sql`${contracts.holdReleasedAt} IS NOT NULL`)).toBe(0);
     expect(keys.map((key) => ({ ...key }))).toEqual([
       {
@@ -396,7 +404,131 @@ describe('upgrading a database from ca6df7f', () => {
     ]);
   });
 
-  /** Ways a ca6df7f database can already break a rule the upgrade adds. */
+  it.each([
+    // A column rewrite changes the message without touching updated_at.
+    [
+      'offers',
+      'ALTER TABLE public.offers ALTER COLUMN message TYPE text USING NULL::text',
+      'field message changed',
+    ],
+    // A DDL rewrite can change an event even with its append-only row trigger enabled.
+    [
+      'events',
+      `ALTER TABLE public.events ALTER COLUMN payload TYPE jsonb
+      USING CASE WHEN type = 'offer.sent' THEN '{}'::jsonb ELSE payload END`,
+      'field payload changed',
+    ],
+    ['project_assignments', 'DELETE FROM public.project_assignments', 'is missing'],
+  ])('detects a destructive earlier migration in %s', async (table, mutation, diagnostic) => {
+    const db = await seededAtCa6df7f();
+    const before = await populatedContents(db);
+    const folder = migrationsUpTo(fileKeysMigration);
+    const file = join(folder, '20261201010800_integrity_rules.sql');
+    // Run the rewrite before this file creates the trigger that depends on offers.message.
+    writeFileSync(file, `${mutation};\n--> statement-breakpoint\n${readFileSync(file, 'utf8')}`);
+
+    expect(await runMigrations(db, { migrationsFolder: folder })).toHaveLength(5);
+
+    const after = await readTableContents(db);
+    const [key] = before.get(table)?.rows.keys() ?? [];
+    if (!key) throw new Error(`Missing historical row in ${table}`);
+    expect(() => assertContentsPreserved(before, after)).toThrow(
+      new Error(`${table} row ${key} ${diagnostic}`),
+    );
+  });
+
+  const ownershipViolations: {
+    rule: string;
+    column: string;
+    diagnostic: string;
+    create: (db: Db) => Promise<string>;
+  }[] = [
+    {
+      rule: 'contracts.signed_file_id points at a file of another user',
+      column: 'contracts.signed_file_id',
+      diagnostic: 'example contract',
+      create: async (db) => {
+        const foreign = await fileOfAnOpsUser(db, 'contract');
+        // Name only columns that exist at ca6df7f. The current schema has newer ones.
+        const [contract] = await db
+          .select({
+            expertId: contracts.expertId,
+            templateId: contracts.templateId,
+            templateVersionId: contracts.templateVersionId,
+          })
+          .from(contracts)
+          .where(sql`signed_file_id IS NOT NULL`);
+        if (!contract) throw new Error('Missing historical signed contract');
+        // At ca6df7f the freeze trigger stops this on a signed contract, so
+        // insert an unsigned one.
+        const id = newId();
+        await db.execute(sql`
+          INSERT INTO public.contracts
+            (id, expert_id, template_id, template_version_id, signed_file_id)
+          VALUES (${id}, ${contract.expertId}, ${contract.templateId},
+                  ${contract.templateVersionId}, ${foreign})
+        `);
+        return id;
+      },
+    },
+    {
+      rule: 'expert_profiles.cv_file_id points at a file of another user',
+      column: 'expert_profiles.cv_file_id',
+      diagnostic: 'example profile',
+      create: async (db) => {
+        const foreign = await fileOfAnOpsUser(db, 'cv');
+        const expert = await makeUser(db, 'expert');
+        await db
+          .update(expertProfiles)
+          .set({ cvFileId: foreign })
+          .where(eq(expertProfiles.userId, expert.id));
+        return expert.id;
+      },
+    },
+  ];
+
+  async function fileOfAnOpsUser(db: Db, kind: 'contract' | 'cv'): Promise<string> {
+    const ops = await makeUser(db, 'ops');
+    const id = newId();
+    await db.insert(files).values({
+      id,
+      ownerUserId: ops.id,
+      kind,
+      storageKey: id,
+      contentType: 'application/pdf',
+      sizeBytes: 1,
+    });
+    return id;
+  }
+
+  for (const { rule, column, diagnostic, create } of ownershipViolations) {
+    it(`stops at the ownership check, preserves every row and names the row: ${rule}`, async () => {
+      const db = await seededAtCa6df7f();
+      const id = await create(db);
+      const before = await readTableContents(db);
+      const folder = migrationsUpTo('20261201010818_file_owner_keys');
+
+      const failure = runMigrations(db, { migrationsFolder: folder });
+      const [message, result] = await Promise.all([messageOf(failure), rejectionOf(failure)]);
+
+      const [state] = await db.execute<{ applied: number; added: number; keys: number }>(sql`
+        SELECT
+          (SELECT count(*) FROM drizzle.__drizzle_migrations)::int AS applied,
+          (SELECT count(*) FROM pg_trigger WHERE tgname = 'users_guard_erasure')::int AS added,
+          (SELECT count(*) FROM pg_constraint WHERE conname IN
+            ('files_id_owner_unique', 'contracts_signed_file_fk', 'expert_profiles_cv_file_fk'))::int AS keys
+      `);
+      expect(result).toEqual({ code: '23514', constraint: 'file_owner_keys_existing_rows' });
+      expect(message).toContain(column);
+      expect(message).toContain(`${diagnostic}: ${id}`);
+      expect(message).not.toContain('SECRET');
+      // Integrity rules and indexes commit before the ownership check runs.
+      expect({ ...state }).toEqual({ applied: 5, added: 1, keys: 0 });
+      assertContentsPreserved(before, await readTableContents(db));
+    });
+  }
+
+  /** Ways a ca6df7f database can already break an integrity rule. */
   const violations: { rule: string; create: (db: Db) => Promise<string> }[] = [
     {
       rule: 'assessment_attempts over the attempt limit',
@@ -462,9 +594,11 @@ describe('upgrading a database from ca6df7f', () => {
     it(`stops, changes nothing and names the row: ${rule}`, async () => {
       const db = await seededAtCa6df7f();
       const id = await create(db);
-      const before = await contents(db);
+      const before = await readTableContents(db);
 
-      const message = await messageOf(runMigrations(db));
+      const message = await messageOf(
+        runMigrations(db, { migrationsFolder: migrationsUpTo('20261201010800_integrity_rules') }),
+      );
 
       const [state] = await db.execute<{ applied: number; added: number }>(sql`
         SELECT
@@ -475,7 +609,7 @@ describe('upgrading a database from ca6df7f', () => {
       expect(message).toContain(id);
       expect(message).not.toContain('SECRET');
       expect({ ...state }).toEqual({ applied: 3, added: 0 });
-      expect(await contents(db)).toEqual(before);
+      assertContentsPreserved(before, await readTableContents(db));
     });
   }
 
@@ -505,7 +639,7 @@ describe('upgrading a database from ca6df7f', () => {
       });
     }
 
-    expect(await runMigrations(db)).toHaveLength(6);
+    expect(await upgradeThroughHolds(db)).toHaveLength(6);
   });
 });
 
@@ -726,7 +860,7 @@ describe('file ownership upgrade', () => {
     await addPdf(writers);
     const deletedAt = new Date();
     await writers.update(files).set({ deletedAt }).where(where);
-    await runMigrations(migrator);
+    await upgradeThroughHolds(migrator);
 
     const attempt = await rejectionOrSuccess(
       writers.update(files).set({ purgedAt: new Date() }).where(where).execute(),
@@ -763,7 +897,7 @@ describe('file ownership upgrade', () => {
 
   it('characterizes erasure preserving legacy cross-owner PDF and CV links in isolation', async () => {
     const { migrator, writers, contract, profile, pdf, cv, addPdf, addCv } = await setup();
-    await runMigrations(migrator);
+    await upgradeThroughHolds(migrator);
     // Simulate illegal historical ownership with the two owner FKs removed in this scratch DB.
     await writers.execute(
       sql`ALTER TABLE public.contracts DROP CONSTRAINT contracts_signed_file_fk`,
