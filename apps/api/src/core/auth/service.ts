@@ -7,6 +7,7 @@ import {
   type UserRole,
 } from '@aptura/db';
 import { eq } from 'drizzle-orm';
+import { z } from 'zod';
 import type { Context } from '../../context.js';
 import { rethrowDatabaseError } from '../../errors.js';
 import { AppError } from '../errors/app-error.js';
@@ -16,6 +17,7 @@ import { checkRequestDeadline } from '../http/deadline.js';
 import type { Site } from '../http/site.js';
 import { consumeRateLimit, resetRateLimit, type RateLimit } from '../rate-limit.js';
 import { retryableTransaction } from '../transaction.js';
+import { accountEmail } from './email.js';
 import { hashPassword, verifyPassword, withPasswordSlot } from './passwords.js';
 import {
   claimStaleSession,
@@ -68,11 +70,14 @@ const accountColumns = {
   fullName: users.fullName,
 };
 
+const accountAddress = z.object({ email: accountEmail });
+
 /** Creates an expert account and signs it in. The database adds the expert's profile. */
 export async function signUp(
   ctx: Context,
   input: { email: string; password: string; fullName: string },
 ): Promise<AccountUser> {
+  const { email } = accountAddress.parse(input);
   const passwordHash = await withPasswordSlot(async () => {
     checkRequestDeadline(ctx.deadline);
     await consumeRateLimit(ctx, SIGN_UP_LIMIT, [rateLimitNetwork(ctx.http.ip)]);
@@ -89,7 +94,7 @@ export async function signUp(
     if (predecessor !== undefined && owner?.role === ctx.site && owner.anonymizedAt === null) {
       await replacePredecessor(tx, predecessor.id, owner);
     }
-    const created = await insertExpert(tx, { ...input, passwordHash });
+    const created = await insertExpert(tx, { ...input, email, passwordHash });
     await lockExpertForPersonalData(tx, created.id);
     await recordEvent(tx, {
       actor: created,

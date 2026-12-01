@@ -12,6 +12,7 @@ import {
   MemoryBlobStore,
   MemoryEmail,
   MemoryQueue,
+  type BlobStore,
   type Ports,
 } from '@aptura/ports';
 import { eq } from 'drizzle-orm';
@@ -31,8 +32,13 @@ import { silentLogger } from './logger.js';
 export const TEST_PASSWORD = 'correct horse battery staple';
 
 /** Ports in memory, except the state that processes share, which is in Postgres. */
-export function createTestPorts(db: Db, env: Env): Ports & { blob: MemoryBlobStore } {
-  const blob = new MemoryBlobStore();
+export function createTestPorts(db: Db, env: Env): TestPorts<MemoryBlobStore>;
+export function createTestPorts<Blob extends BlobStore>(
+  db: Db,
+  env: Env,
+  blob: Blob,
+): TestPorts<Blob>;
+export function createTestPorts(db: Db, env: Env, blob: BlobStore = new MemoryBlobStore()): Ports {
   const store = new PgFakeStateStore(db);
   const dedupe = new PgDedupeStore(db);
   return {
@@ -58,17 +64,25 @@ registerAdapter('esign', TEST_ADAPTER, () => ({
   getStatus: () => Promise.resolve({ status: 'sent' }),
 }));
 
-export interface TestApp {
+type TestPorts<Blob extends BlobStore> = Ports & { blob: Blob };
+
+export interface TestApp<Blob extends BlobStore = MemoryBlobStore> {
   app: FastifyInstance;
-  deps: AppDeps & { ports: Ports & { blob: MemoryBlobStore } };
+  deps: AppDeps & { ports: TestPorts<Blob> };
 }
 
-export function createTestApp(
-  db: Db,
-  options: { env?: Partial<Env>; ports?: Partial<Ports>; log?: AppLogger } = {},
-): TestApp {
+type TestAppOptions<Blob extends BlobStore> = {
+  env?: Partial<Env>;
+  ports?: Partial<TestPorts<Blob>>;
+  log?: AppLogger;
+};
+
+export function createTestApp(db: Db, options?: TestAppOptions<MemoryBlobStore>): TestApp;
+export function createTestApp(db: Db, options: TestAppOptions<BlobStore>): TestApp<BlobStore>;
+export function createTestApp(db: Db, options: TestAppOptions<BlobStore> = {}): TestApp<BlobStore> {
   const env: Env = { ...loadTestEnv(), NODE_ENV: 'test', ...options.env };
-  const ports = createTestPorts(db, env);
+  const { blob, ...overrides } = options.ports ?? {};
+  const ports = createTestPorts(db, env, blob ?? new MemoryBlobStore());
   if (
     env.NODE_ENV === 'production' ||
     env.IDENTITY_PROVIDER !== 'fake' ||
@@ -82,7 +96,7 @@ export function createTestApp(
     if (env.IDENTITY_PROVIDER === TEST_ADAPTER) ports.identity = registered.identity;
     if (env.ESIGN_PROVIDER === TEST_ADAPTER) ports.esign = registered.esign;
   }
-  Object.assign(ports, options.ports);
+  Object.assign(ports, overrides);
   const deps = {
     db,
     env,
@@ -119,7 +133,7 @@ export class TestBrowser {
   readonly cookies = new Map<string, string>();
 
   constructor(
-    private readonly target: TestApp,
+    private readonly target: TestApp<BlobStore>,
     private readonly ip = '127.0.0.1',
   ) {}
 
@@ -187,4 +201,21 @@ type Headers = Record<string, string | undefined>;
 
 function parseJson(body: string): { result?: { data: unknown }; error?: unknown } {
   return JSON.parse(body) as { result?: { data: unknown }; error?: unknown };
+}
+
+/** Replay a browser's cookies on a separate pool without sharing its cookie jar. */
+export async function withTestReplica<T>(
+  db: Db,
+  source: TestBrowser,
+  run: (browser: TestBrowser, target: TestApp<BlobStore>) => Promise<T>,
+  ports?: Partial<Ports>,
+): Promise<T> {
+  const target = createTestApp(db, { ports });
+  const browser = new TestBrowser(target);
+  for (const [key, value] of source.cookies) browser.cookies.set(key, value);
+  try {
+    return await run(browser, target);
+  } finally {
+    await target.app.close();
+  }
 }

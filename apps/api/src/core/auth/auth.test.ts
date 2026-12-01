@@ -1,13 +1,16 @@
 import { createHash } from 'node:crypto';
 import {
-  createDb,
+  eraseExpertPersonalData,
   events,
   expertProfiles,
   rateLimits,
   sessions,
   users,
+  type Db,
   type UserRole,
 } from '@aptura/db';
+import { verify } from '@node-rs/argon2';
+import type * as Argon2 from '@node-rs/argon2';
 import { eq, sql } from 'drizzle-orm';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -16,10 +19,17 @@ import {
   TEST_PASSWORD,
   TestBrowser,
   type TestApp,
+  withTestReplica,
 } from '../../testing/app.js';
 import { useTestDatabase } from '../../testing/database.js';
+import { lockRace, userForUpdate } from '../../testing/lock-race.js';
 import type { Site } from '../http/site.js';
 import { consumeRateLimit } from '../rate-limit.js';
+
+vi.mock('@node-rs/argon2', async (importOriginal) => {
+  const actual = await importOriginal<typeof Argon2>();
+  return { ...actual, verify: vi.fn(actual.verify) };
+});
 
 const database = useTestDatabase();
 const PRODUCTION = {
@@ -82,6 +92,37 @@ describe('sign-up', () => {
       'user.signed_in',
     ]);
     expect(JSON.stringify(recorded)).not.toMatch(/Ada|Example/i);
+  });
+
+  it('reserves the erasure address before an account can claim it', async () => {
+    const first = await new TestBrowser(dev).mutate<{ user: { id: string } }>(
+      'expert',
+      'auth.signUp',
+      newAccount(),
+    );
+    expect(first.status).toBe(200);
+    const id = first.data?.user.id;
+    if (id === undefined) throw new Error('Missing registered account');
+    const erasedEmail = `erased-${id}@erased.invalid`;
+    const claimed = await new TestBrowser(dev).mutate('expert', 'auth.signUp', {
+      ...newAccount(),
+      email: `  ERASED-${id.toUpperCase()}@ErAsEd.InVaLiD  `,
+    });
+    expect(claimed.status).toBe(400);
+    expect(claimed.error?.data).toMatchObject({
+      reason: 'invalid_input',
+      fieldErrors: { email: ['This value is invalid.'] },
+    });
+    expect(claimed.raw).not.toContain(id.toUpperCase());
+    expect(await database.db.select().from(users).where(eq(users.email, erasedEmail))).toEqual([]);
+
+    await database.db.transaction((tx) => eraseExpertPersonalData(tx, id, { actorUserId: null }));
+    const [erased] = await database.db.select().from(users).where(eq(users.id, id));
+    expect(erased).toMatchObject({
+      email: erasedEmail,
+      status: 'deactivated',
+      anonymizedAt: expect.any(Date),
+    });
   });
 
   it('stores an argon2id hash', async () => {
@@ -225,25 +266,26 @@ describe('sign-in and sign-out', () => {
     for (const answer of answers) expect(answer).toEqual(answers[0]);
   });
 
-  it('takes as long for an unknown email or an erased account as for a wrong password', async () => {
+  it('does the same password work for an unknown email or an erased account as for a wrong password', async () => {
     const expert = await insertAccount(database.db, 'expert');
     const erased = await insertAccount(database.db, 'expert');
     await database.db.update(users).set({ passwordHash: '!erased' }).where(eq(users.id, erased.id));
-    const fastest = async (email: string): Promise<number> => {
-      const times: number[] = [];
-      for (let attempt = 0; attempt < 6; attempt += 1) {
-        const start = performance.now();
-        await new TestBrowser(dev).signIn('expert', email, 'wrong password');
-        times.push(performance.now() - start);
-      }
-      return Math.min(...times);
+    // Checks the work itself. Comparing response times fails on a busy machine.
+    const verified = async (email: string) => {
+      vi.mocked(verify).mockClear();
+      const { status } = await new TestBrowser(dev).signIn('expert', email, 'wrong password');
+      expect(status).toBe(401);
+      return vi.mocked(verify).mock.calls.map(([stored, password]) => ({
+        cost: String(stored).split('$').slice(1, 4).join('$'),
+        password,
+      }));
     };
 
-    const known = await fastest(expert.email);
+    const known = await verified(expert.email);
 
-    // Without the decoy hash these take a small fraction of the time.
-    expect(await fastest('nobody@example.test')).toBeGreaterThan(known * 0.6);
-    expect(await fastest(erased.email)).toBeGreaterThan(known * 0.6);
+    expect(known).toEqual([{ cost: 'argon2id$v=19$m=19456,t=2,p=1', password: 'wrong password' }]);
+    expect(await verified('nobody@example.test')).toEqual(known);
+    expect(await verified(erased.email)).toEqual(known);
   });
 
   it('ends at once when the account is no longer active', async () => {
@@ -754,54 +796,45 @@ it('shares expert admission across replicas and reserves the ops site budget', a
   expect((await new TestBrowser(replica, '203.0.113.1').signIn('ops', ops.email)).status).toBe(200);
 });
 
-it('cannot extend A after B revokes A while its renewal is waiting', async () => {
-  const [a, b] = await Promise.all([
-    insertAccount(database.db, 'expert'),
-    insertAccount(database.db, 'expert'),
-  ]);
-  const browser = new TestBrowser(dev);
-  await browser.signIn('expert', a.email);
-  await database.db.execute(sql`
+it.each(['switch', 'renewal'] as const)(
+  'orders a session switch and renewal when %s locks A first',
+  async (first) => {
+    const [a, b] = await Promise.all([
+      insertAccount(database.db, 'expert'),
+      insertAccount(database.db, 'expert'),
+    ]);
+    const browser = new TestBrowser(dev);
+    expect((await browser.signIn('expert', a.email)).status).toBe(200);
+    await database.db.execute(sql`
     UPDATE sessions SET last_seen_at = now() - interval '2 hours' WHERE user_id = ${a.id}
   `);
-  const [original] = await database.db.select().from(sessions).where(eq(sessions.userId, a.id));
-  const renewalDb = createDb(database.url);
-  const replica = createTestApp(renewalDb);
-  const request = new TestBrowser(replica);
-  for (const [key, value] of browser.cookies) request.cookies.set(key, value);
+    const [original] = await database.db.select().from(sessions).where(eq(sessions.userId, a.id));
+    if (original === undefined) throw new Error('Missing session for A');
 
-  let enter!: () => void;
-  let resume!: () => void;
-  const started = new Promise<void>((resolve) => {
-    enter = resolve;
-  });
-  const release = new Promise<void>((resolve) => {
-    resume = resolve;
-  });
-  const transaction = renewalDb.transaction.bind(renewalDb);
-  vi.spyOn(renewalDb, 'transaction').mockImplementationOnce(async (run, options) => {
-    enter();
-    await release;
-    return transaction(run, options);
-  });
-  const old = request.query('expert', 'auth.me');
-  try {
-    await started;
-    expect((await browser.signIn('expert', b.email)).status).toBe(200);
-    resume();
-    expect((await old).setCookies).toEqual([]);
+    const renew = (db: Db) =>
+      withTestReplica(db, browser, (request) => request.query('expert', 'auth.me'));
+    const switchAccount = (db: Db) =>
+      withTestReplica(db, browser, (request) => request.signIn('expert', b.email));
+    const race = { pauseAfter: userForUpdate, userId: a.id, waitsOn: userForUpdate };
+    const [changed, old] =
+      first === 'switch'
+        ? await lockRace(database, { ...race, first: switchAccount, second: renew })
+        : (await lockRace(database, { ...race, first: renew, second: switchAccount })).reverse();
+    expect(changed?.status).toBe(200);
+    expect(old?.status).toBe(200);
+    expect(old?.setCookies).toEqual([]);
     const [revoked] = await database.db.select().from(sessions).where(eq(sessions.userId, a.id));
     expect(revoked?.revokedAt).toBeInstanceOf(Date);
-    expect(revoked?.lastSeenAt).toEqual(original?.lastSeenAt);
-    expect(revoked?.expiresAt).toEqual(original?.expiresAt);
-    expect(await request.query('expert', 'auth.me')).toMatchObject({ data: { user: null } });
-  } finally {
-    resume();
-    await old;
-    await replica.app.close();
-    await renewalDb.$client.end();
-  }
-});
+    if (first === 'switch') {
+      expect(revoked?.lastSeenAt).toEqual(original.lastSeenAt);
+      expect(revoked?.expiresAt).toEqual(original.expiresAt);
+    } else {
+      expect(revoked?.lastSeenAt.getTime()).toBeGreaterThan(original.lastSeenAt.getTime());
+      expect(revoked?.expiresAt.getTime()).toBeGreaterThanOrEqual(original.expiresAt.getTime());
+    }
+    expect(await browser.query('expert', 'auth.me')).toMatchObject({ data: { user: null } });
+  },
+);
 
 it('rejects a streamed logout with a real cookie before revoking it', async () => {
   const account = await insertAccount(database.db, 'expert');

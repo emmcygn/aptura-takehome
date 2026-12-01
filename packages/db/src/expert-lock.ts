@@ -27,22 +27,23 @@ export async function lockExpertForPersonalData(tx: Tx, expertId: string): Promi
 /**
  * Call once, before locking or writing other rows. Pass every expert being
  * written with FOR UPDATE, and users referenced only by FKs (such as an ops
- * event actor) in referenceOnlyUserIds. The two sets are locked in one ID
- * order. A user changing identity or otherwise needing a stronger lock must
- * be locked at that strength up front. See the lock order in docs/data-model.md.
+ * event actor) in referenceOnlyUserIds. Pass users whose non-key fields
+ * authorize the write in shareUserIds. All users are locked in one ID order
+ * at the strongest required mode. See the lock order in docs/data-model.md.
  */
 export async function lockExpertsForPersonalData(
   tx: Tx,
   expertIds: readonly string[],
   referenceOnlyUserIds: readonly string[] = [],
+  shareUserIds: readonly string[] = [],
 ): Promise<void> {
-  const rows = await lockUserRows(tx, expertIds, referenceOnlyUserIds);
+  const rows = await lockUserRows(tx, expertIds, referenceOnlyUserIds, shareUserIds);
   for (const expertId of expertIds) {
     const row = rows.get(expertId.toLowerCase());
     if (row?.role !== 'expert') throw new Error('No expert with the requested ID');
     if (row.anonymizedAt !== null) throw new ExpertErasedError(row.id);
   }
-  for (const id of referenceOnlyUserIds) {
+  for (const id of [...referenceOnlyUserIds, ...shareUserIds]) {
     if (!rows.has(id.toLowerCase())) throw new Error('A referenced user does not exist');
   }
 }
@@ -52,11 +53,13 @@ export async function lockUserRows(
   tx: Tx,
   updateIds: readonly string[],
   referenceOnlyIds: readonly string[],
+  shareIds: readonly string[] = [],
 ) {
   assertTransaction(tx);
-  type Strength = 'update' | 'key share';
+  type Strength = 'update' | 'share' | 'key share';
   const strengths = new Map<string, Strength>();
   for (const id of referenceOnlyIds) strengths.set(id.toLowerCase(), 'key share');
+  for (const id of shareIds) strengths.set(id.toLowerCase(), 'share');
   for (const id of updateIds) strengths.set(id.toLowerCase(), 'update');
   const batches: { strength: Strength; ids: string[] }[] = [];
   for (const [id, strength] of [...strengths].sort(([a], [b]) => (a < b ? -1 : a === b ? 0 : 1))) {

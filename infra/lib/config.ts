@@ -30,7 +30,7 @@ export interface InfraConfig {
   /** Tag of the `api` and `worker` images in ECR. */
   imageTag: string;
 
-  llmProvider: 'fake' | 'anthropic';
+  llmProvider: 'fake' | 'anthropic' | 'unconfigured';
   embeddingProvider: string;
   identityProvider: string;
   esignProvider: string;
@@ -47,6 +47,11 @@ const str = (read: ContextReader, key: string, fallback: string): string => {
   return typeof value === 'string' && value !== '' ? value : fallback;
 };
 
+// ECS runs NODE_ENV=production in every stage. Leave unspecified providers
+// unregistered so synth can run offline and startup names the missing setting.
+const provider = (read: ContextReader, key: string): string =>
+  str(read, key, '').trim() || 'unconfigured';
+
 const strList = (read: ContextReader, key: string): string[] => {
   const value = read(key);
   if (Array.isArray(value)) return value.map(String);
@@ -59,9 +64,9 @@ export function loadConfig(read: ContextReader): InfraConfig {
   if (stage !== 'dev' && stage !== 'staging' && stage !== 'prod') {
     throw new Error(`context "stage" must be dev, staging or prod (got "${stage}")`);
   }
-  const llmProvider = str(read, 'llmProvider', 'fake');
-  if (llmProvider !== 'fake' && llmProvider !== 'anthropic') {
-    throw new Error(`context "llmProvider" must be fake or anthropic (got "${llmProvider}")`);
+  const llmProvider = provider(read, 'llmProvider');
+  if (llmProvider !== 'fake' && llmProvider !== 'anthropic' && llmProvider !== 'unconfigured') {
+    throw new Error('context "llmProvider" must be fake or anthropic');
   }
   const emailDomain = str(read, 'emailDomain', 'example.com');
   const alertEmail = str(read, 'alertEmail', '');
@@ -81,10 +86,10 @@ export function loadConfig(read: ContextReader): InfraConfig {
     alertEmail: alertEmail === '' ? undefined : alertEmail,
     imageTag: str(read, 'imageTag', 'unset'),
     llmProvider,
-    embeddingProvider: str(read, 'embeddingProvider', 'fake'),
-    identityProvider: str(read, 'identityProvider', 'unconfigured'),
-    esignProvider: str(read, 'esignProvider', 'unconfigured'),
-    transcriptionProvider: str(read, 'transcriptionProvider', 'fake'),
+    embeddingProvider: provider(read, 'embeddingProvider'),
+    identityProvider: provider(read, 'identityProvider'),
+    esignProvider: provider(read, 'esignProvider'),
+    transcriptionProvider: provider(read, 'transcriptionProvider'),
   };
   assertDeployable(config);
   return config;

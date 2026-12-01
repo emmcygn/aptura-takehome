@@ -18,6 +18,7 @@ import { confirmUpload, createViewUrl, requestUpload } from './core/files/servic
 import { writeNotifications } from './modules/notifications/write-notifications.js';
 import { createTestApp, insertAccount, TEST_PASSWORD } from './testing/app.js';
 import { insertUser, useTestDatabase } from './testing/database.js';
+import { raceErasure } from './testing/lock-race.js';
 
 const database = useTestDatabase();
 const upload = { purpose: 'document', contentType: 'application/pdf', bytes: 1 } as const;
@@ -39,12 +40,6 @@ function context(db: Db, user: Context['user'], predecessor: string | null = nul
   } satisfies Context;
 }
 
-function erase(db: Db, id: string) {
-  return db.transaction((tx) => eraseExpertPersonalData(tx, id, { actorUserId: null }), {
-    isolationLevel: 'read committed',
-  });
-}
-
 it.each(['before', 'after'] as const)(
   'switches accounts with erasure %s predecessor revocation',
   async (when) => {
@@ -56,62 +51,74 @@ it.each(['before', 'after'] as const)(
     const token = first.http.setToken.mock.calls.at(0)?.at(0);
     if (typeof token !== 'string') throw new Error('Missing predecessor cookie');
     const switching = context(db, previous, token);
-    if (when === 'before') await erase(db, previous.id);
-    await expect(
-      signIn(switching, { email: next.email, password: TEST_PASSWORD }),
-    ).resolves.toMatchObject({
-      id: next.id,
-    });
-    if (when === 'after') await erase(db, previous.id);
+    const { result } = await raceErasure(database, when, previous.id, (db) =>
+      signIn({ ...switching, db }, { email: next.email, password: TEST_PASSWORD }),
+    );
+    expect(result).toMatchObject({ id: next.id });
+    const audit = await db.select().from(events).where(eq(events.expertId, previous.id));
+    expect(audit.filter(({ type }) => type === 'user.signed_out')).toHaveLength(
+      when === 'after' ? 1 : 0,
+    );
     expect(await db.select().from(sessions).where(eq(sessions.userId, previous.id))).toEqual([]);
     expect(await db.select().from(sessions).where(eq(sessions.userId, next.id))).toHaveLength(1);
   },
 );
 
-it.each(['before', 'after'] as const)(
-  'handles erasure %s session renewal and sign-out',
-  async (when) => {
-    const db = database.db;
-    const ctx = context(db, null);
-    const person = await signUp(ctx, {
-      email: `${newId()}@example.test`,
-      password: TEST_PASSWORD,
-      fullName: 'Personal Canary',
-    });
-    const token = ctx.http.setToken.mock.calls.at(0)?.at(0);
-    if (typeof token !== 'string') throw new Error('Missing session cookie');
-    const session = await findSession(db, token);
-    if (!session) throw new Error('Missing new session');
-    if (when === 'before') await erase(db, person.id);
-    expect(await renewSession(db, session)).toBe(when === 'after');
-    await signOut(context(db, person, token));
-    if (when === 'after') await erase(db, person.id);
-    expect(await db.select().from(sessions).where(eq(sessions.userId, person.id))).toEqual([]);
-    await expect(
-      signIn(ctx, { email: person.email, password: TEST_PASSWORD }),
-    ).rejects.toMatchObject({
-      reason: 'invalid_credentials',
-    });
-    const audit = await db.select().from(events).where(eq(events.expertId, person.id));
-    expect(audit.filter(({ type }) => type === 'user.signed_out')).toHaveLength(
-      when === 'after' ? 1 : 0,
+it.each([
+  ['before', 'renewal'],
+  ['after', 'renewal'],
+  ['before', 'sign-out'],
+  ['after', 'sign-out'],
+] as const)('handles erasure %s session %s', async (when, operation) => {
+  const db = database.db;
+  const ctx = context(db, null);
+  const person = await signUp(ctx, {
+    email: `${newId()}@example.test`,
+    password: TEST_PASSWORD,
+    fullName: 'Personal Canary',
+  });
+  const token = ctx.http.setToken.mock.calls.at(0)?.at(0);
+  if (typeof token !== 'string') throw new Error('Missing session cookie');
+  const session = await findSession(db, token);
+  if (!session) throw new Error('Missing new session');
+  const signOutContext = context(db, person, token);
+  if (operation === 'renewal') {
+    const { result } = await raceErasure(database, when, person.id, (db) =>
+      renewSession(db, session),
     );
-  },
-);
+    expect(result).toBe(when === 'after');
+  } else {
+    await raceErasure(database, when, person.id, (db) => signOut({ ...signOutContext, db }));
+  }
+  expect(await db.select().from(sessions).where(eq(sessions.userId, person.id))).toEqual([]);
+  await expect(signIn(ctx, { email: person.email, password: TEST_PASSWORD })).rejects.toMatchObject(
+    {
+      reason: 'invalid_credentials',
+    },
+  );
+  const audit = await db.select().from(events).where(eq(events.expertId, person.id));
+  expect(audit.filter(({ type }) => type === 'user.signed_out')).toHaveLength(
+    when === 'after' && operation === 'sign-out' ? 1 : 0,
+  );
+});
 
 it.each(['before', 'after'] as const)('handles erasure %s upload reservation', async (when) => {
   const db = database.db;
   const owner = await insertUser(db, 'expert');
   const ctx = context(db, owner);
   if (when === 'before') {
-    await erase(db, owner.id);
-    await expect(requestUpload(ctx, owner, upload)).rejects.toMatchObject({
-      name: 'ExpertErasedError',
+    await raceErasure(database, when, owner.id, async (db) => {
+      await expect(requestUpload({ ...ctx, db }, owner, upload)).rejects.toMatchObject({
+        name: 'ExpertErasedError',
+      });
     });
     expect(await db.select().from(files).where(eq(files.ownerUserId, owner.id))).toEqual([]);
   } else {
-    const { fileId } = await requestUpload(ctx, owner, upload);
-    await erase(db, owner.id);
+    const {
+      result: { fileId },
+    } = await raceErasure(database, when, owner.id, (db) =>
+      requestUpload({ ...ctx, db }, owner, upload),
+    );
     const [file] = await db.select().from(files).where(eq(files.id, fileId));
     expect(file).toMatchObject({ deletedAt: expect.any(Date), uploadedAt: null, purgedAt: null });
   }
@@ -125,20 +132,14 @@ it.each(['before', 'after'] as const)('handles erasure %s upload confirmation', 
   const [file] = await db.select().from(files).where(eq(files.id, fileId));
   if (!file) throw new Error('Missing upload');
   await ctx.ports.blob.put(file.storageKey, Buffer.from('x'), upload.contentType);
-  if (when === 'before') {
-    const head = ctx.ports.blob.head.bind(ctx.ports.blob);
-    vi.spyOn(ctx.ports.blob, 'head').mockImplementationOnce(async (key) => {
-      const stored = await head(key);
-      await erase(db, owner.id);
-      return stored;
-    });
-    await expect(confirmUpload(ctx, owner, fileId)).rejects.toMatchObject({
-      name: 'ExpertErasedError',
-    });
-  } else {
-    await confirmUpload(ctx, owner, fileId);
-    await erase(db, owner.id);
-  }
+  await raceErasure(database, when, owner.id, async (db) => {
+    const confirmation = confirmUpload({ ...ctx, db }, owner, fileId);
+    if (when === 'before') {
+      await expect(confirmation).rejects.toMatchObject({ name: 'ExpertErasedError' });
+    } else {
+      await confirmation;
+    }
+  });
   const [saved] = await db.select().from(files).where(eq(files.id, fileId));
   expect(saved?.deletedAt).toBeInstanceOf(Date);
   expect(saved?.uploadedAt).toEqual(when === 'before' ? null : expect.any(Date));
@@ -161,20 +162,14 @@ it.each(['before', 'after'] as const)('handles erasure %s an ops file audit', as
     uploadedAt: new Date(),
   });
   await ctx.ports.blob.put(key, Buffer.from('x'), upload.contentType);
-  if (when === 'before') {
-    const sign = ctx.ports.blob.presignDownload.bind(ctx.ports.blob);
-    vi.spyOn(ctx.ports.blob, 'presignDownload').mockImplementationOnce(async (...args) => {
-      const url = await sign(...args);
-      await erase(db, owner.id);
-      return url;
-    });
-    await expect(createViewUrl(ctx, ops, id, 'document_review')).rejects.toMatchObject({
-      name: 'ExpertErasedError',
-    });
-  } else {
-    await createViewUrl(ctx, ops, id, 'document_review');
-    await erase(db, owner.id);
-  }
+  await raceErasure(database, when, owner.id, async (db) => {
+    const view = createViewUrl({ ...ctx, db }, ops, id, 'document_review');
+    if (when === 'before') {
+      await expect(view).rejects.toMatchObject({ name: 'ExpertErasedError' });
+    } else {
+      await expect(view).resolves.toMatchObject({ url: expect.any(String), expiresInSeconds: 60 });
+    }
+  });
   const audit = await db.select().from(events).where(eq(events.subjectId, id));
   expect(audit.filter(({ type }) => type === 'file.viewed')).toHaveLength(when === 'after' ? 1 : 0);
 });
@@ -193,15 +188,27 @@ it.each(['before', 'after'] as const)(
       subjectType: 'user',
       subjectId: retained.id,
     });
-    if (when === 'before') await erase(db, erased.id);
-    await db.transaction((tx) =>
-      writeNotifications(tx, eventId, [erased.id, retained.id], {
-        channel: 'in_app',
-        title: 'A notification',
-        type: 'test.created',
-      }),
+    await raceErasure(
+      database,
+      when,
+      erased.id,
+      (db) =>
+        db.transaction(async (tx) => {
+          await writeNotifications(tx, eventId, [erased.id, retained.id], {
+            channel: 'in_app',
+            title: 'A notification',
+            type: 'test.created',
+          });
+          const recipients = await tx
+            .select()
+            .from(notifications)
+            .where(eq(notifications.eventId, eventId));
+          expect(recipients.map(({ recipientUserId }) => recipientUserId).sort()).toEqual(
+            (when === 'before' ? [retained.id] : [erased.id, retained.id]).sort(),
+          );
+        }),
+      { writerLock: /select .* from "users" .* in \(\$1, \$2\).* for update$/i },
     );
-    if (when === 'after') await erase(db, erased.id);
     const saved = await db.select().from(notifications).where(eq(notifications.eventId, eventId));
     expect(saved.map(({ recipientUserId }) => recipientUserId)).toEqual([retained.id]);
   },
@@ -234,22 +241,34 @@ it('refuses sign-in when erasure commits after password verification', async () 
   expect(await db.select().from(sessions).where(eq(sessions.userId, person.id))).toEqual([]);
 });
 
-it('registers a new expert even if the predecessor was erased', async () => {
-  const db = database.db;
-  const previous = await insertAccount(db, 'expert');
-  const ctx = context(db, previous);
-  await signIn(ctx, { email: previous.email, password: TEST_PASSWORD });
-  const token = ctx.http.setToken.mock.calls.at(0)?.at(0);
-  if (typeof token !== 'string') throw new Error('Missing predecessor cookie');
-  await erase(db, previous.id);
-  const created = await signUp(context(db, previous, token), {
-    email: `${newId()}@example.test`,
-    password: TEST_PASSWORD,
-    fullName: 'New Expert',
-  });
-  expect(await db.select().from(sessions).where(eq(sessions.userId, previous.id))).toEqual([]);
-  expect(await db.select().from(sessions).where(eq(sessions.userId, created.id))).toHaveLength(1);
-});
+it.each(['before', 'after'] as const)(
+  'registers a new expert with erasure %s predecessor revocation',
+  async (when) => {
+    const db = database.db;
+    const previous = await insertAccount(db, 'expert');
+    const ctx = context(db, previous);
+    await signIn(ctx, { email: previous.email, password: TEST_PASSWORD });
+    const token = ctx.http.setToken.mock.calls.at(0)?.at(0);
+    if (typeof token !== 'string') throw new Error('Missing predecessor cookie');
+    const registering = context(db, previous, token);
+    const { result: created } = await raceErasure(database, when, previous.id, (db) =>
+      signUp(
+        { ...registering, db },
+        {
+          email: `${newId()}@example.test`,
+          password: TEST_PASSWORD,
+          fullName: 'New Expert',
+        },
+      ),
+    );
+    expect(await db.select().from(sessions).where(eq(sessions.userId, previous.id))).toEqual([]);
+    expect(await db.select().from(sessions).where(eq(sessions.userId, created.id))).toHaveLength(1);
+    const audit = await db.select().from(events).where(eq(events.expertId, previous.id));
+    expect(audit.filter(({ type }) => type === 'user.signed_out')).toHaveLength(
+      when === 'after' ? 1 : 0,
+    );
+  },
+);
 
 it('refuses confirmation if the file changes owner during storage verification', async () => {
   const db = database.db;

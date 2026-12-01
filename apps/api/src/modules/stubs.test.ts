@@ -10,12 +10,12 @@ import {
   applications,
   applicationSteps,
   assessments,
-  eraseExpertPersonalData,
   ExpertErasedError,
   events,
   expertProfiles,
   files,
   jobs,
+  lockExpertForPersonalData,
   jobSteps,
   newId,
   outboxMessages,
@@ -24,7 +24,13 @@ import {
   type ApplicationStepState,
   type Db,
 } from '@aptura/db';
-import { SqsQueue, type JobHandlers, type JobMeta, type JobPayloads } from '@aptura/ports';
+import {
+  jobFingerprint,
+  SqsQueue,
+  type JobHandlers,
+  type JobMeta,
+  type JobPayloads,
+} from '@aptura/ports';
 import { and, eq, sql } from 'drizzle-orm';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { completeStubStep } from '../core/steps.js';
@@ -33,9 +39,11 @@ import { relayOnce } from '../core/jobs/relay.js';
 import { defineHandlers } from '../core/jobs/handler.js';
 import { buildJobHandlers } from '../job-handlers.js';
 import { jobRegistry } from '../registry.js';
+import { createSeams } from '../seams.js';
 import { createTestApp, insertAccount, TestBrowser, type TestApp } from '../testing/app.js';
 import { insertUser, useTestDatabase } from '../testing/database.js';
 import { silentLogger } from '../testing/logger.js';
+import { lockRace, raceErasure, userForUpdate } from '../testing/lock-race.js';
 
 const database = useTestDatabase();
 let db: Db;
@@ -193,13 +201,48 @@ describe('profile.parse stub', () => {
     });
   });
 
+  function parseOn(db: Db, cv: { expertId: string; fileId: string }, jobId = newId()) {
+    const run = buildJobHandlers({ ...target.deps, db })['profile.parse'];
+    if (run === undefined) throw new Error('missing parse handler');
+    return run(cv, { jobId, messageId: newId(), attempt: 1 });
+  }
+
+  async function deliveryState(jobId: string) {
+    const receipts = await db
+      .select()
+      .from(processedJobs)
+      .where(eq(processedJobs.jobId, jobId))
+      .orderBy(processedJobs.effect);
+    const outbox = await db.select().from(outboxMessages).where(eq(outboxMessages.id, jobId));
+    return { receipts, outbox };
+  }
+
+  function obsoleteReceipts(jobId: string, cv: { expertId: string; fileId: string }) {
+    return [
+      {
+        jobId,
+        effect: '@delivery',
+        fingerprint: jobFingerprint('profile.parse', cv),
+        processedAt: expect.any(Date),
+      },
+      { jobId, effect: '@obsolete', fingerprint: null, processedAt: expect.any(Date) },
+    ];
+  }
+
   it('finishes without writing when the expert was erased before it ran', async () => {
     const cv = await withCv();
-    await db.transaction((tx) => eraseExpertPersonalData(tx, cv.expertId, { actorUserId: null }));
+    const jobId = newId();
+    await raceErasure(database, 'before', cv.expertId, (db) => parseOn(db, cv, jobId));
 
-    await deliver('profile.parse', cv);
+    const profile = await profileOf(cv.expertId);
+    expect(profile).toMatchObject({ headline: null, parsedCv: null, parsedCvAt: null });
+    expect(await parsedEvents(cv.expertId)).toEqual([]);
+    const saved = await deliveryState(jobId);
+    expect(saved).toEqual({ receipts: obsoleteReceipts(jobId, cv), outbox: [] });
 
-    expect(await profileOf(cv.expertId)).toMatchObject({ headline: null, parsedCv: null });
+    await parseOn(db, cv, jobId);
+    expect(await deliveryState(jobId)).toEqual(saved);
+    expect(await profileOf(cv.expertId)).toEqual(profile);
     expect(await parsedEvents(cv.expertId)).toEqual([]);
   });
 
@@ -222,13 +265,25 @@ describe('profile.parse stub', () => {
         }),
       ]);
       const meta = { jobId, messageId: randomUUID(), attempt: 1 };
+      const initial = await deliveryState(jobId);
       await custom['profile.parse']?.(cv, meta);
-      await custom['profile.parse']?.(cv, meta);
-
-      const [saved] = await db.select().from(outboxMessages).where(eq(outboxMessages.id, jobId));
-      if (source === 'outbox') expect(saved?.completedAt).toBeInstanceOf(Date);
-      const receipts = await db.select().from(processedJobs).where(eq(processedJobs.jobId, jobId));
-      expect(receipts.map(({ effect }) => effect)).toContain('@obsolete');
+      const saved = await deliveryState(jobId);
+      expect(saved.receipts).toEqual(obsoleteReceipts(jobId, cv));
+      if (source === 'outbox') {
+        const [pending] = initial.outbox;
+        expect(pending).toMatchObject({
+          id: jobId,
+          jobName: 'profile.parse',
+          payload: cv,
+          fingerprint: jobFingerprint('profile.parse', cv, 0),
+          completedAt: null,
+        });
+        expect(saved.outbox).toEqual([{ ...pending, completedAt: expect.any(Date) }]);
+      } else {
+        expect(saved.outbox).toEqual([]);
+      }
+      await custom['profile.parse']?.(cv, { ...meta, messageId: randomUUID(), attempt: 2 });
+      expect(await deliveryState(jobId)).toEqual(saved);
       expect(handler).toHaveBeenCalledTimes(1);
       expect((await profileOf(cv.expertId)).parsedCv).toBeNull();
     },
@@ -236,12 +291,22 @@ describe('profile.parse stub', () => {
 
   it('clears a profile parsed before erasure and ignores a subsequent delivery', async () => {
     const cv = await withCv();
-    await deliver('profile.parse', cv);
-    expect((await profileOf(cv.expertId)).parsedCv).toEqual({ stub: true });
-    await db.transaction((tx) => eraseExpertPersonalData(tx, cv.expertId, { actorUserId: null }));
+    const jobId = newId();
+    await raceErasure(database, 'after', cv.expertId, (db) => parseOn(db, cv, jobId), {
+      inspectWriter: async (tx) => {
+        const [profile] = await tx
+          .select()
+          .from(expertProfiles)
+          .where(eq(expertProfiles.userId, cv.expertId));
+        expect(profile?.parsedCv).toEqual({ stub: true });
+      },
+    });
     await deliver('profile.parse', cv);
     expect(await profileOf(cv.expertId)).toMatchObject({ parsedCv: null, parsedCvAt: null });
     expect(await parsedEvents(cv.expertId)).toHaveLength(1);
+    expect(
+      await db.select().from(processedJobs).where(eq(processedJobs.jobId, jobId)),
+    ).toContainEqual(expect.objectContaining({ effect: 'profile.parse/profile.write' }));
   });
 
   it('ignores a confirmed CV detached before delivery', async () => {
@@ -255,28 +320,36 @@ describe('profile.parse stub', () => {
     expect(await parsedEvents(cv.expertId)).toEqual([]);
   });
 
-  it('rechecks the attachment after waiting for a concurrent detach', async () => {
-    const cv = await withCv();
-    let delivery: Promise<void> | undefined;
-    await db.transaction(async (tx) => {
-      await tx
-        .update(expertProfiles)
-        .set({ cvFileId: null })
-        .where(eq(expertProfiles.userId, cv.expertId));
-      delivery = deliver('profile.parse', cv);
-      await vi.waitFor(
-        async () => {
-          const waiting = await db.execute(sql`SELECT 1 FROM pg_stat_activity
-          WHERE datname = current_database() AND wait_event_type = 'Lock'`);
-          expect(waiting).toHaveLength(1);
-        },
-        { timeout: 5_000 },
-      );
-    });
-    await delivery;
-    expect((await profileOf(cv.expertId)).parsedCv).toBeNull();
-    expect(await parsedEvents(cv.expertId)).toEqual([]);
-  });
+  it.each(['detach', 'parse'] as const)(
+    'rechecks a concurrent detach when %s locks first',
+    async (first) => {
+      const cv = await withCv();
+      const parse = (db: Db) => parseOn(db, cv);
+      const detach = (db: Db) =>
+        db.transaction(async (tx) => {
+          await lockExpertForPersonalData(tx, cv.expertId);
+          await tx
+            .update(expertProfiles)
+            .set({ cvFileId: null })
+            .where(eq(expertProfiles.userId, cv.expertId));
+        });
+      if (first === 'detach') {
+        await lockRace(database, { first: detach, second: parse, waitsOn: userForUpdate });
+      } else {
+        await lockRace(database, {
+          first: parse,
+          pauseAfter: userForUpdate,
+          second: detach,
+          waitsOn: userForUpdate,
+        });
+      }
+      expect(await profileOf(cv.expertId)).toMatchObject({
+        cvFileId: null,
+        parsedCv: first === 'detach' ? null : { stub: true },
+      });
+      expect(await parsedEvents(cv.expertId)).toHaveLength(first === 'detach' ? 0 : 1);
+    },
+  );
 
   it('preserves intentionally cleared fields on a fresh delivery', async () => {
     const cv = await withCv();
@@ -341,8 +414,9 @@ describe('assessment step stub', () => {
     return { expertId: expert.id, applicationId, stepId };
   }
 
-  const start = (step: { expertId: string; stepId: string }) => {
-    const runner = target.deps.seams.stepRunners.get('assessment');
+  const applicationLock = /select .* from "applications" .* for update of "applications"$/i;
+  const start = (step: { expertId: string; stepId: string }, connection = db) => {
+    const runner = createSeams({ ...target.deps, db: connection }).stepRunners.get('assessment');
     if (runner === undefined) throw new Error('no assessment runner');
     return runner.start({ applicationStepId: step.stepId, expertId: step.expertId });
   };
@@ -361,15 +435,14 @@ describe('assessment step stub', () => {
 
   it.each(['before', 'after'] as const)('orders erasure %s a stub step pass', async (when) => {
     const step = await withStep('available');
-    const erase = () =>
-      db.transaction((tx) => eraseExpertPersonalData(tx, step.expertId, { actorUserId: null }));
-    if (when === 'before') {
-      await erase();
-      await expect(start(step)).rejects.toMatchObject({ name: 'ExpertErasedError' });
-    } else {
-      await start(step);
-      await erase();
-    }
+    await raceErasure(database, when, step.expertId, async (db) => {
+      const pass = start(step, db);
+      if (when === 'before') {
+        await expect(pass).rejects.toMatchObject({ name: 'ExpertErasedError' });
+      } else {
+        await expect(pass).resolves.toMatchObject({ url: 'http://localhost:5173/applications' });
+      }
+    });
     expect((await stepRow(step.stepId)).status).toBe(when === 'before' ? 'available' : 'passed');
     expect(await completions(step.stepId)).toHaveLength(when === 'before' ? 0 : 1);
   });
@@ -407,31 +480,13 @@ describe('assessment step stub', () => {
 
   it('completes concurrent starts once, with only one notification job', async () => {
     const step = await withStep('available');
-    let enter!: () => void;
-    let resume!: () => void;
-    const bothStarted = new Promise<void>((resolve) => {
-      enter = resolve;
+    const run = (db: Db) => start(step, db);
+    await lockRace(database, {
+      first: run,
+      pauseAfter: applicationLock,
+      second: run,
+      waitsOn: userForUpdate,
     });
-    const release = new Promise<void>((resolve) => {
-      resume = resolve;
-    });
-    const transaction = db.transaction.bind(db);
-    let entrants = 0;
-    const spy = vi.spyOn(db, 'transaction').mockImplementation(async (run, options) => {
-      entrants++;
-      if (entrants === 2) enter();
-      await release;
-      return transaction(run, options);
-    });
-    const starts = Promise.all([start(step), start(step)]);
-    try {
-      await Promise.race([starts, bothStarted]);
-      expect(entrants).toBe(2);
-    } finally {
-      resume();
-      spy.mockRestore();
-      await starts;
-    }
     expect(await stepRow(step.stepId)).toMatchObject({ status: 'passed', score: 100 });
     const [event, duplicate] = await completions(step.stepId);
     expect(event).toBeDefined();
@@ -482,16 +537,38 @@ describe('assessment step stub', () => {
     expect(await completions(step.stepId)).toEqual([]);
   });
 
-  it('records no completion when a close wins before the start', async () => {
-    const step = await withStep('available');
-    await db
-      .update(applications)
-      .set({ status: 'withdrawn', withdrawnAt: new Date() })
-      .where(eq(applications.id, step.applicationId));
-    await start(step);
-    expect((await stepRow(step.stepId)).status).toBe('available');
-    expect(await completions(step.stepId)).toEqual([]);
-  });
+  it.each(['close', 'start'] as const)(
+    'orders a step start when %s locks the application first',
+    async (first) => {
+      const step = await withStep('available');
+      const close = (db: Db) =>
+        db.transaction(async (tx) => {
+          await tx
+            .update(applications)
+            .set({ status: 'withdrawn', withdrawnAt: new Date() })
+            .where(eq(applications.id, step.applicationId));
+        });
+      const run = (db: Db) => start(step, db);
+      if (first === 'close') {
+        await lockRace(database, { first: close, second: run, waitsOn: applicationLock });
+      } else {
+        await lockRace(database, {
+          first: run,
+          pauseAfter: applicationLock,
+          second: close,
+          waitsOn: /update "applications" set "status" = /i,
+        });
+      }
+
+      const [application] = await db
+        .select()
+        .from(applications)
+        .where(eq(applications.id, step.applicationId));
+      expect(application?.status).toBe('withdrawn');
+      expect((await stepRow(step.stepId)).status).toBe(first === 'close' ? 'available' : 'passed');
+      expect(await completions(step.stepId)).toHaveLength(first === 'close' ? 0 : 1);
+    },
+  );
 
   it('refuses a locked step, and reports nothing for a finished one', async () => {
     const locked = await withStep('locked');
