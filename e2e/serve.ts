@@ -123,7 +123,6 @@ export async function startStack(
   cleanup: Cleanup,
   groups: ProcessGroups,
   interrupts: Interrupts,
-  browserPid: () => number | undefined,
 ) {
   const { signal } = interrupts;
   const cwdFor = (app: App | 'api' | 'worker') => join(root, 'apps', app);
@@ -221,7 +220,7 @@ export async function startStack(
     signal.throwIfAborted();
     const child = startProcess(groups, label, cwd, args, env, emptyAwsFile, {
       ready,
-      stopped: () => interrupts.serviceStopped(label, browserPid()),
+      stopped: () => interrupts.serviceStopped(label),
     });
     return within(
       `${label} readiness`,

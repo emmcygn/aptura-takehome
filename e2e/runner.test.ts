@@ -33,7 +33,7 @@ it('passes only documented options and literal spec paths to Playwright', () => 
     chrome: true,
     list: true,
     specs: ['e2e/folder/a.spec.ts'],
-    args: ['/e2e/folder/a\\.spec\\.ts$', '--headed', '--grep=smoke', '--retries=1', '--list'],
+    args: ['--headed', '--grep=smoke', '--retries=1', '--list'],
   });
   for (const args of [
     ['--output', 'dist'],
@@ -62,6 +62,49 @@ function groups() {
   });
   return { alive, kill, owned: new ProcessGroups(kill, 30, 30, 10) };
 }
+
+it('forgets an exited leader’s group before its number can be reused', async () => {
+  vi.useFakeTimers();
+  try {
+    const { alive, kill, owned } = groups();
+    alive.add(42);
+    const release = vi.fn();
+    owned.add(42, 'API', release);
+    owned.recordExit(42);
+    alive.delete(42);
+    await vi.advanceTimersByTimeAsync(250);
+    alive.add(42);
+    kill.mockClear();
+    expect(owned.forceAll()).toEqual([]);
+    expect(kill).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledOnce();
+    expect(alive.has(42)).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('clears exited-leader checks when releasing groups during cleanup', async () => {
+  vi.useFakeTimers();
+  const setCheck = vi.spyOn(globalThis, 'setInterval');
+  try {
+    const { alive, kill, owned } = groups();
+    alive.add(42);
+    owned.add(42, 'API');
+    owned.recordExit(42);
+    expect(setCheck.mock.results[0]?.value.hasRef()).toBe(false);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(kill.mock.calls.length).toBeGreaterThan(1);
+    owned.releaseRemaining();
+    kill.mockClear();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(kill).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    setCheck.mockRestore();
+    vi.useRealTimers();
+  }
+});
 
 it('drains an owned group after the leader exits and leaves other groups alone', async () => {
   vi.useFakeTimers();
@@ -149,11 +192,9 @@ it('starts normal cleanup on the first Ctrl-C and forces and reports survivors o
   expect(forced).toHaveBeenCalledWith(['API (group 42)']);
 });
 
-it('kills Playwright immediately on a service exit even while its stdout is still open', async () => {
-  const { alive, kill, owned } = groups();
+it('reports a service exit even while its stdout is still open', async () => {
+  const { alive, owned } = groups();
   alive.add(42);
-  alive.add(43);
-  owned.add(43, 'Playwright');
   const interrupts = new Interrupts(owned, vi.fn());
   const child = Object.assign(new ChildProcess(), { pid: 42, stdout: new PassThrough() });
   vi.mocked(spawn).mockReturnValueOnce(child);
@@ -168,7 +209,7 @@ it('kills Playwright immediately on a service exit even while its stdout is stil
       '/fake/owned-empty',
       {
         ready: /ready/,
-        stopped: () => interrupts.serviceStopped('API', 43),
+        stopped: () => interrupts.serviceStopped('API'),
       },
     );
     expect(spawn).toHaveBeenLastCalledWith(
@@ -184,12 +225,12 @@ it('kills Playwright immediately on a service exit even while its stdout is stil
     child.stdout.write('ready\n');
     await service.ready;
     child.emit('exit', 1, null);
-    expect(kill).toHaveBeenCalledWith(-43, 'SIGKILL');
     expect(interrupts.signal.reason).toMatchObject({ message: 'API stopped during E2E' });
     expect(alive.has(42)).toBe(true);
   } finally {
     child.stdout.end();
     log.mockRestore();
+    owned.releaseRemaining();
   }
 });
 

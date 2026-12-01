@@ -1,7 +1,10 @@
 import { RunnerError } from './runtime.js';
 
 export class ProcessGroups {
-  private readonly groups = new Map<number, { label: string; release?: () => void }>();
+  private readonly groups = new Map<
+    number,
+    { label: string; release?: () => void; check?: NodeJS.Timeout }
+  >();
 
   constructor(
     private readonly kill: (pid: number, signal: NodeJS.Signals | 0) => void = process.kill,
@@ -24,6 +27,7 @@ export class ProcessGroups {
       return true;
     } catch (error) {
       if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) throw error;
+      clearInterval(group.check);
       this.groups.delete(pid);
       group.release?.();
       return false;
@@ -31,12 +35,17 @@ export class ProcessGroups {
   }
 
   recordExit(pid: number) {
-    try {
-      // Forget the group as soon as it is gone. A surviving descendant keeps it tracked.
-      this.signal(pid, 0);
-    } catch {
-      // Cleanup will attempt to stop the group and report it if we cannot check it.
-    }
+    const group = this.groups.get(pid);
+    if (!group || group.check) return;
+    const check = () => {
+      try {
+        return this.signal(pid, 0);
+      } catch {
+        // Keep checking and let teardown report a group it cannot signal.
+        return true;
+      }
+    };
+    if (check()) group.check = setInterval(check, 250).unref();
   }
 
   force(pid: number) {
@@ -53,16 +62,29 @@ export class ProcessGroups {
     return true;
   }
 
-  async stop(pid: number) {
-    if (!this.signal(pid, 'SIGTERM') || (await this.wait(pid, this.grace))) return;
+  async stop(
+    pid: number,
+    {
+      signal = 'SIGTERM',
+      grace = this.grace,
+      onForce,
+    }: {
+      signal?: NodeJS.Signals;
+      grace?: number;
+      onForce?: () => void;
+    } = {},
+  ) {
+    if (!this.signal(pid, signal) || (await this.wait(pid, grace))) return;
+    onForce?.();
     this.force(pid);
     if (!(await this.wait(pid, this.forcedWait))) {
       throw new RunnerError(`E2E process group ${pid} is still present after SIGKILL`);
     }
   }
 
-  async stopAll() {
-    const results = await Promise.allSettled([...this.groups.keys()].map((pid) => this.stop(pid)));
+  async stopAll(except?: number) {
+    const pids = [...this.groups.keys()].filter((pid) => pid !== except);
+    const results = await Promise.allSettled(pids.map((pid) => this.stop(pid)));
     if (results.some((result) => result.status === 'rejected')) {
       throw new RunnerError('Could not stop every E2E process group');
     }
@@ -80,7 +102,11 @@ export class ProcessGroups {
   }
 
   releaseRemaining() {
-    for (const { release } of this.groups.values()) release?.();
+    for (const { check, release } of this.groups.values()) {
+      clearInterval(check);
+      release?.();
+    }
+    this.groups.clear();
   }
 
   forceAll() {
@@ -118,14 +144,7 @@ export class Interrupts {
     this.controller.abort(new RunnerError(message));
   }
 
-  serviceStopped(label: string, browserPid?: number) {
-    if (this.signal.aborted) return;
-    try {
-      if (browserPid !== undefined) this.groups.force(browserPid);
-    } catch {
-      // The main cleanup still attempts to drain and report the group.
-    } finally {
-      this.finish(`${label} stopped during E2E`);
-    }
+  serviceStopped(label: string) {
+    this.finish(`${label} stopped during E2E`);
   }
 }

@@ -7,7 +7,6 @@ export function parseArgs(input: readonly string[]) {
     const arg = input[index]!;
     if (/^e2e\/(?:[\w-]+\/)*[\w.-]+\.spec\.ts$/.test(arg)) {
       specs.push(arg);
-      args.push('/' + arg.replaceAll('.', '\\.') + '$');
       continue;
     }
     const [option, inline] = arg.split(/=(.*)/s, 2);

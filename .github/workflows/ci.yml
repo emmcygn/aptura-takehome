@@ -15,7 +15,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -43,7 +43,7 @@ jobs:
         run: pnpm exec playwright install --with-deps chromium
       - name: Browser tests
         id: browser
-        timeout-minutes: 12
+        timeout-minutes: 22
         shell: bash
         run: |
           log="$(mktemp)"

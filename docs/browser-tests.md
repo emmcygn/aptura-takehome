@@ -36,10 +36,16 @@ run's empty AWS configuration and credentials file.
 
 Each run migrates and seeds one database, creates an ElasticMQ queue and a
 MinIO bucket, and prints their exact names before creation. A service exit
-stops Playwright and fails the run. Teardown stops the run's process groups,
-then attempts each resource deletion with a deadline. Press Ctrl-C once to
-let teardown finish. Press it again to force-stop the run's groups, print any
-groups still present and exit. Start and cleanup failures name the failed step.
+fails the run and interrupts Playwright so it stops scheduling tests and closes
+its browsers. Playwright has 10 minutes for a full run and 30 seconds for `--list`.
+Teardown gives it five seconds to stop before forcing its process group, then
+stops the services and attempts each resource deletion with a deadline. The
+runner removes the temporary directory after Playwright exits and keeps it if
+Playwright has to be forced. Press Ctrl-C once to let teardown finish. Press it
+again to force-stop the run's groups, print any groups still present and show
+where to look for this run's browser profile. Start and cleanup failures name
+the failed step. A group ID can still be reused in the brief interval between
+checks if the last descendant exits before the runner observes the group is gone.
 
 ## After a forced stop
 
