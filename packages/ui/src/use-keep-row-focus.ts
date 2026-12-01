@@ -6,12 +6,14 @@ const rowSelector = '[data-row-id]';
 /**
  * The table marks its own controls with `data-table-control`, and custom controls use
  * `data-focus-id`. The prefix keeps the two apart, so a custom ID can never match one of ours.
+ * `data-table-control` is internal: only the table may set it. If a custom control sets both,
+ * its custom ID wins.
  */
 function controlKey(control: Element): string | null {
-  const own = control.getAttribute('data-table-control');
-  if (own) return `table:${own}`;
   const custom = control.getAttribute('data-focus-id');
-  return custom ? `custom:${custom}` : null;
+  if (custom) return `custom:${custom}`;
+  const own = control.getAttribute('data-table-control');
+  return own ? `table:${own}` : null;
 }
 
 function markedControls(row: HTMLElement): HTMLElement[] {

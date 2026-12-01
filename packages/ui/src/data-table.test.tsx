@@ -227,13 +227,15 @@ describe('DataTable on narrow screens', () => {
 
   // "menu" is the table's internal name for its own menu, and "row-menu" was its old shared ID.
   it.each([
-    ['menu', false],
-    ['menu', true],
-    ['row-menu', false],
-    ['row-menu', true],
+    ['menu', false, undefined],
+    ['menu', true, undefined],
+    ['row-menu', false, undefined],
+    ['row-menu', true, undefined],
+    ['review', false, 'menu'],
+    ['review', true, 'menu'],
   ])(
-    'never moves focus between a custom control and the built-in menu (ID: %s, starts wide: %s)',
-    (id, wide) => {
+    'never moves focus between a custom control and the built-in menu (ID: %s, starts wide: %s, internal: %s)',
+    (id, wide, internal) => {
       const setWide = stubMatchMedia(wide);
       const builtIn = () => [
         { label: 'Pass', onSelect: () => {} },
@@ -248,7 +250,7 @@ describe('DataTable on narrow screens', () => {
                   id: 'review',
                   header: 'Review',
                   cell: (row) => (
-                    <button type="button" data-focus-id={id}>
+                    <button type="button" data-focus-id={id} data-table-control={internal}>
                       Review options for {row.name}
                     </button>
                   ),
