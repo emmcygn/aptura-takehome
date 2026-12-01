@@ -1,4 +1,4 @@
-import type { Db } from '@aptura/db';
+import type { Db, Tx } from '@aptura/db';
 import { expect, it, vi } from 'vitest';
 import { eraseExpert } from './erasure-hooks.js';
 
@@ -14,4 +14,26 @@ it('rejects unsafe approval input before starting a transaction', async () => {
     }),
   ).rejects.toThrow('Invalid erasure request');
   expect(transaction).not.toHaveBeenCalled();
+});
+
+it('deduplicates opaque cleanup IDs within one erasure queue and scopes keys to that queue', async () => {
+  const { erasureCleanupQueue } = await import('./erasure-cleanup.js');
+  const outbox = await import('./jobs/outbox.js');
+  const enqueue = vi.spyOn(outbox, 'enqueueInTx').mockResolvedValue(expertId);
+  try {
+    const tx = {} as Tx;
+    const first = erasureCleanupQueue(tx);
+    const second = erasureCleanupQueue(tx);
+    for (const queue of [first, first, second])
+      queue.enqueue('notification.dispatch', { eventId: expertId });
+    await first.flush();
+    await first.flush();
+    await second.flush();
+    const keys = enqueue.mock.calls.map((call) => call[3]?.dedupeKey);
+    expect(keys).toHaveLength(5);
+    expect(new Set(keys.slice(0, 4)).size).toBe(1);
+    expect(keys[4]).not.toBe(keys[0]);
+  } finally {
+    enqueue.mockRestore();
+  }
 });

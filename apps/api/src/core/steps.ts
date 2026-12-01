@@ -10,6 +10,7 @@ import {
   jobs,
   newId,
   projects,
+  readAssessmentResultCandidate,
   users,
   type ApplicationStatus,
   type ApplicationStepState,
@@ -62,7 +63,7 @@ export function readTestSteps(
   expertId: string,
   scope:
     | { stepId: string }
-    | { applicationIds: readonly string[] }
+    | { applicationIds: readonly string[]; includePrerequisites?: boolean }
     | {
         assessmentId: string;
         kind: 'assessment' | 'project_test';
@@ -89,7 +90,9 @@ export function readTestSteps(
           : 'applicationIds' in scope
             ? and(
                 inArray(applicationSteps.applicationId, scope.applicationIds),
-                inArray(jobSteps.kind, ['assessment', 'project_test']),
+                scope.includePrerequisites
+                  ? undefined
+                  : inArray(jobSteps.kind, ['assessment', 'project_test']),
               )
             : and(eq(jobSteps.assessmentId, scope.assessmentId), eq(jobSteps.kind, scope.kind)),
       ),
@@ -112,6 +115,7 @@ export async function lockTestStepParents(
     versionIds?: readonly string[];
     projectIds?: readonly string[];
     applicationIds?: readonly string[];
+    stabilizeOrder?: boolean;
   },
 ) {
   const projectIds = [
@@ -164,7 +168,7 @@ export async function lockTestStepParents(
         ),
       )
       .orderBy(asc(jobSteps.id))
-      .for('key share');
+      .for(options.stabilizeOrder ? 'share' : 'key share');
   await tx
     .select({ id: expertProfiles.userId })
     .from(expertProfiles)
@@ -180,7 +184,7 @@ export async function lockTestStepParents(
     await tx
       .select({ id: applications.id })
       .from(applications)
-      .where(inArray(applications.id, applicationIds))
+      .where(and(eq(applications.expertId, expertId), inArray(applications.id, applicationIds)))
       .orderBy(asc(applications.id))
       .for('no key update');
   if (subjectSteps.length) {
@@ -373,4 +377,28 @@ export async function readNewestStepAttempt(tx: Tx, stepId: string, assessmentId
     startedAt,
     state: row.status === 'in_progress' ? ('open' as const) : ('no_result' as const),
   };
+}
+
+/** A saved prerequisite must still match the pass this step would select today. */
+export async function hasCurrentTestPrerequisites(
+  tx: Tx,
+  target: TestStep,
+  expertId: string,
+  clock: string,
+): Promise<boolean> {
+  for (const { step, kind, assessmentId } of await readTestPrerequisites(tx, target)) {
+    if (step.status === 'waived') continue;
+    if (step.status !== 'passed') return false;
+    if (!isTestStep(kind) || assessmentId === null) continue;
+    const sitting = await readNewestStepAttempt(tx, step.id, assessmentId);
+    const candidate = await readAssessmentResultCandidate(tx, { expertId, assessmentId, kind });
+    const selected = chooseTestStepState(sitting, candidate, clock, true);
+    if (
+      selected.status !== 'passed' ||
+      selected.resultAttemptId !== step.resultAttemptId ||
+      selected.resultBaselineId !== step.resultBaselineId
+    )
+      return false;
+  }
+  return true;
 }

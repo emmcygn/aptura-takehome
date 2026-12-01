@@ -19,6 +19,9 @@ import {
 } from '@aptura/api/worker';
 import { buildJobHandlers } from './handlers.js';
 
+// In-flight jobs have a 60-second deadline. Give them time to finish on a restart.
+const RECOVERY_RESTART_DRAIN_MS = 65_000;
+
 try {
   validateModuleHooks();
 } catch {
@@ -96,10 +99,12 @@ if (args.length > 0) {
       leases: postgresRecoveryLeases(deps.db),
       log: deps.log,
       passTimeoutMs: 40_000,
+      onStuck: () => {
+        void restartAfterStuckHook();
+      },
       jitter: (intervalMs) => randomInt(0, Math.min(2_000, Math.floor(intervalMs / 4)) + 1),
     }),
   );
-  recovery.start();
   const running = [
     Promise.resolve().then(() => deps.ports.queue.consume(handlers, stop.signal)),
     runRelay({ db: deps.db, queue: deps.ports.queue, log: deps.log }, stop.signal),
@@ -109,13 +114,29 @@ if (args.length > 0) {
   // Independent of database availability. ECS also detects a frozen event loop.
   const heartbeat = () => writeFileSync('/tmp/aptura-worker-heartbeat', '');
   const heartbeatTimer = setInterval(heartbeat, 15_000).unref();
-  handleProcessEvents(deps.log, async () => {
-    stop.abort();
-    await Promise.all([recovery.stop(), ...running]);
-    clearInterval(heartbeatTimer);
-    if (failed) throw new Error('worker crashed during shutdown');
-    await closeConnections(1);
-  });
+  let draining: Promise<void> | undefined;
+  const drain = () =>
+    (draining ??= (async () => {
+      stop.abort();
+      await Promise.all([recovery.stop(), ...running]);
+      clearInterval(heartbeatTimer);
+      if (failed) throw new Error('worker crashed during shutdown');
+      await closeConnections(1);
+    })());
+  async function restartAfterStuckHook() {
+    deps.log.fatal('worker restarting after stuck recovery pass');
+    const forceExit = setTimeout(() => process.exit(1), RECOVERY_RESTART_DRAIN_MS);
+    try {
+      await drain();
+    } catch {
+      return fail();
+    } finally {
+      clearTimeout(forceExit);
+    }
+    process.exit(1);
+  }
+  handleProcessEvents(deps.log, drain);
+  recovery.start();
 
   heartbeat();
   deps.log.info({ jobs: Object.keys(handlers), env: deps.env.NODE_ENV }, 'worker started');

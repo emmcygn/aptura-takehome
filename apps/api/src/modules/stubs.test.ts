@@ -375,8 +375,11 @@ describe('legacy profile.parse deliveries', () => {
   });
 });
 
-async function withPracticeStep(status: ApplicationStepState = 'available') {
-  const expert = await insertAccount(db, 'expert');
+async function withPracticeStep(
+  status: ApplicationStepState = 'available',
+  existingExpert?: { id: string; email: string },
+) {
+  const expert = existingExpert ?? (await insertAccount(db, 'expert'));
   const [assessmentId, versionId, jobId, jobStepId, applicationId, stepId] = [
     newId(),
     newId(),
@@ -1217,4 +1220,90 @@ it('reconciles a saved hand-in through the real worker process and ElasticMQ', a
       sqs.destroy();
     }
   }
+});
+
+it('enforces database prerequisites even when the target step is marked available', async () => {
+  const step = await withPracticeStep();
+  const saved = await stepRow(step.stepId);
+  if (!saved) throw new Error('Missing practice step');
+  await db.update(jobSteps).set({ position: 2 }).where(eq(jobSteps.id, saved.jobStepId));
+  const requirementId = newId();
+  const prerequisiteId = newId();
+  await db
+    .insert(jobSteps)
+    .values({ id: requirementId, jobId: saved.jobId, position: 1, kind: 'details' });
+  await db.insert(applicationSteps).values({
+    id: prerequisiteId,
+    applicationId: step.applicationId,
+    jobId: saved.jobId,
+    jobStepId: requirementId,
+    status: 'available',
+  });
+  expect(await start(step)).toMatchObject({
+    status: { status: 'blocked', reason: 'step_locked' },
+    attempt: null,
+  });
+  await db
+    .update(applicationSteps)
+    .set({ status: 'waived' })
+    .where(eq(applicationSteps.id, prerequisiteId));
+  expect(await start(step)).toMatchObject({ attempt: { id: expect.any(String) } });
+});
+
+it('ends an inaccessible sitting and starts the replacement atomically', async () => {
+  const prior = await withPracticeStep();
+  const replacement = await withPracticeStep('available', {
+    id: prior.expertId,
+    email: prior.email,
+  });
+  const priorId = await begin(prior);
+  await db
+    .update(applications)
+    .set({ status: 'withdrawn', withdrawnAt: new Date() })
+    .where(eq(applications.id, prior.applicationId));
+  const attempts = () =>
+    db.select().from(assessmentAttempts).where(eq(assessmentAttempts.expertId, prior.expertId));
+  const queued = () =>
+    db
+      .select()
+      .from(outboxMessages)
+      .where(sql`${outboxMessages.payload}->>'attemptId' = ${priorId}`);
+  const before = await queued();
+  const broken = {
+    ...practiceDeps(db),
+    seams: {
+      ...target.deps.seams,
+      attemptProgress: {
+        ...target.deps.seams.attemptProgress,
+        getStartStatus: vi
+          .fn(target.deps.seams.attemptProgress.getStartStatus)
+          .mockImplementationOnce(target.deps.seams.attemptProgress.getStartStatus)
+          .mockRejectedValueOnce(new Error('rollback final response')),
+      },
+    },
+  };
+  await expect(startPractice(broken, prior.expertId, replacement.input)).rejects.toThrow(
+    'rollback final response',
+  );
+  expect(await attempts()).toMatchObject([{ id: priorId, status: 'in_progress', endedAt: null }]);
+  expect(await queued()).toEqual(before);
+
+  const newId = await begin(replacement);
+  expect(await attempts()).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        id: priorId,
+        status: 'expired',
+        endReason: 'access_ended',
+        endedAt: expect.any(Date),
+      }),
+      expect.objectContaining({
+        id: newId,
+        status: 'in_progress',
+        applicationStepId: replacement.stepId,
+      }),
+    ]),
+  );
+  expect(await attempts()).toHaveLength(2);
+  expect(await queued()).toHaveLength(before.length + 1);
 });

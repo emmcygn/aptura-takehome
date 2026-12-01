@@ -116,8 +116,8 @@ export class PgFakeStateStore implements FakeStateStore {
               .values({
                 storageKey: signedKey,
                 cleanupRef: ref,
-                uploadUntil: sql`now()`,
-                nextCleanupAt: sql`now()`,
+                uploadUntil: sql`clock_timestamp()`,
+                nextCleanupAt: sql`clock_timestamp()`,
                 canPromote: false,
                 retryDelete: false,
               })

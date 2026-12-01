@@ -1,11 +1,45 @@
-import { acquireRecoveryLease, releaseRecoveryLease, type Tx } from '@aptura/db';
+import {
+  acquireRecoveryLease,
+  outboxMessages,
+  releaseRecoveryLease,
+  type Db,
+  type Tx,
+} from '@aptura/db';
+import { MemoryQueue } from '@aptura/ports';
+import { eq, sql } from 'drizzle-orm';
+import { expect, it, vi } from 'vitest';
+import { buildJobHandlers } from '../job-handlers.js';
+import { createTestApp } from '../testing/app.js';
+import { silentLogger } from '../testing/logger.js';
+import { relayOnce } from './jobs/relay.js';
 import { recoveryFence } from './recovery/fence.js';
-import { expect, it } from 'vitest';
+
+async function deliverCleanup(db: Db, id: string) {
+  const queue = new MemoryQueue();
+  const app = createTestApp(db);
+  const send = vi.spyOn(queue, 'sendEnvelope');
+  const stop = new AbortController();
+  try {
+    expect((await relayOnce({ db, queue, log: silentLogger })).sent).toBe(1);
+    expect(send.mock.calls.map(([job]) => job.jobId)).toEqual([id]);
+    const consuming = queue.consume(buildJobHandlers(app.deps), stop.signal);
+    try {
+      await vi.waitFor(async () => {
+        const [job] = await db.select().from(outboxMessages).where(eq(outboxMessages.id, id));
+        expect(job?.completedAt).toBeInstanceOf(Date);
+      });
+    } finally {
+      stop.abort();
+      await consuming;
+    }
+  } finally {
+    await app.app.close();
+  }
+}
 
 it('keeps a failed module hook, its queued work and core erasure in one transaction', async () => {
-  const { createDb, events, newId, outboxMessages, users } = await import('@aptura/db');
+  const { createDb, events, newId, users } = await import('@aptura/db');
   const { createTestDatabase, loadTestEnv } = await import('@aptura/db/testing');
-  const { eq } = await import('drizzle-orm');
   const { createErasure } = await import('./erasure-hooks.js');
   const database = await createTestDatabase(loadTestEnv().DATABASE_URL);
   const db = createDb(database.url);
@@ -20,6 +54,7 @@ it('keeps a failed module hook, its queued work and core erasure in one transact
           .update(users)
           .set({ fullName: 'Cleared by module' })
           .where(eq(users.id, relatedId));
+        enqueueCleanup('notification.dispatch', { eventId });
         enqueueCleanup('notification.dispatch', { eventId });
         if (abort) throw new Error('private hook failure');
       },
@@ -45,8 +80,36 @@ it('keeps a failed module hook, its queued work and core erasure in one transact
     expect(await db.select().from(outboxMessages)).toEqual([]);
 
     abort = false;
+    const transaction = db.transaction.bind(db);
+    // Force a database retry after the hook and outbox have both written.
+    const retry = vi.spyOn(db, 'transaction').mockImplementationOnce((work, options) =>
+      transaction(async (tx) => {
+        await work(tx);
+        await tx.execute(sql`DO $$ BEGIN RAISE serialization_failure; END $$`);
+        throw new Error('Missing serialization failure');
+      }, options),
+    );
+    try {
+      await erase(db, id, { actorUserId: null });
+      expect(retry).toHaveBeenCalledTimes(2);
+    } finally {
+      retry.mockRestore();
+    }
+    const [first] = await db.select().from(outboxMessages);
+    if (!first) throw new Error('Missing first erasure job');
+    expect(await db.select().from(outboxMessages)).toHaveLength(1);
+    await deliverCleanup(db, first.id);
     await erase(db, id, { actorUserId: null });
-    await erase(db, id, { actorUserId: null });
+    const queued = await db.select().from(outboxMessages);
+    expect(queued).toHaveLength(2);
+    const second = queued.find((job) => job.id !== first.id);
+    expect(second).toMatchObject({
+      jobName: 'notification.dispatch',
+      payload: { eventId },
+      completedAt: null,
+    });
+    if (!second) throw new Error('Missing second erasure job');
+    await deliverCleanup(db, second.id);
     expect(await readUser(id)).toMatchObject({
       anonymizedAt: expect.any(Date),
       fullName: 'Erased user',
@@ -55,8 +118,9 @@ it('keeps a failed module hook, its queued work and core erasure in one transact
     expect(await db.select().from(events).where(eq(events.expertId, id))).toMatchObject([
       { type: 'user.erased' },
     ]);
-    expect(await db.select().from(outboxMessages)).toMatchObject([
-      { jobName: 'notification.dispatch', payload: { eventId } },
+    expect((await db.select().from(outboxMessages)).map(({ completedAt }) => completedAt)).toEqual([
+      expect.any(Date),
+      expect.any(Date),
     ]);
   } finally {
     await db.$client.end();
@@ -168,7 +232,7 @@ it('keeps signed evidence until its exact contract is approved and keeps one era
   const { seed } = await import('@aptura/db/seed');
   const { createTestDatabase, loadTestEnv } = await import('@aptura/db/testing');
   const { and, eq, isNotNull } = await import('drizzle-orm');
-  const { eraseExpert } = await import('./erasure-hooks.js');
+  const { createErasure } = await import('./erasure-hooks.js');
   const database = await createTestDatabase(loadTestEnv().DATABASE_URL);
   const db = createDb(database.url);
   try {
@@ -193,21 +257,41 @@ it('keeps signed evidence until its exact contract is approved and keeps one era
       return row;
     };
 
-    await eraseExpert(db, signed.expertId, {
+    // The existing ID-only job supplies a transport for the test hook. Both
+    // transactions enqueue the same payload keyed to the signed contract.
+    const erase = createErasure([
+      {
+        name: 'test.signed_cleanup',
+        run: (_tx, { enqueueCleanup }) => {
+          enqueueCleanup('notification.dispatch', { eventId: signed.id });
+          return Promise.resolve();
+        },
+      },
+    ]);
+    await erase(db, signed.expertId, {
       actorUserId: null,
       keepSignedContracts: false,
       approvedSignedContractIds: [newId()],
     });
     expect(await read()).toEqual({ release: null, deleted: null });
+    const [initial] = await db.select().from(outboxMessages);
+    if (!initial) throw new Error('Missing hold cleanup job');
+    await deliverCleanup(db, initial.id);
     const approval = {
       actorUserId: null,
       keepSignedContracts: false as const,
       approvedSignedContractIds: [signed.id],
     };
-    await eraseExpert(db, signed.expertId, approval);
+    await erase(db, signed.expertId, approval);
     const retired = await read();
     expect(retired).toEqual({ release: expect.any(Date), deleted: expect.any(Date) });
-    await eraseExpert(db, signed.expertId, approval);
+    const jobs = await db.select().from(outboxMessages);
+    expect(jobs).toHaveLength(2);
+    const releaseJob = jobs.find(({ id }) => id !== initial.id);
+    if (!releaseJob) throw new Error('Missing release cleanup job');
+    expect(releaseJob).toMatchObject({ completedAt: null, payload: initial.payload });
+    await deliverCleanup(db, releaseJob.id);
+    await erase(db, signed.expertId, approval);
     expect(await read()).toEqual(retired);
     expect(
       await db

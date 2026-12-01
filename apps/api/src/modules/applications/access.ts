@@ -1,18 +1,10 @@
-import {
-  assessmentAttempts,
-  assessmentResults,
-  assessments,
-  expertProfiles,
-  readAssessmentResultCandidate,
-  users,
-  type Tx,
-} from '@aptura/db';
+import { assessmentAttempts, assessments, expertProfiles, users, type Tx } from '@aptura/db';
 import { and, eq } from 'drizzle-orm';
 import type { AccessCheck, AssessmentAccess } from '../../contracts/attempts.js';
 import {
   isOpenTestPhase,
   isTestStep,
-  readTestPrerequisites,
+  hasCurrentTestPrerequisites,
   readTestSteps,
 } from '../../core/steps.js';
 
@@ -64,37 +56,15 @@ async function stepAccess(
       return { ok: false, reason: 'result_pending' };
     }
     if (step.status === 'locked') return { ok: false, reason: 'step_locked' };
-    for (const prior of await readTestPrerequisites(tx, target)) {
-      if (prior.step.status === 'waived') continue;
-      if (prior.step.status !== 'passed') return { ok: false, reason: 'step_locked' };
-      if (!isTestStep(prior.kind) || prior.assessmentId === null) continue;
-      const candidate = await readAssessmentResultCandidate(tx, {
+    if (
+      !(await hasCurrentTestPrerequisites(
+        tx,
+        target,
         expertId,
-        assessmentId: prior.assessmentId,
-        kind: prior.kind,
-      });
-      const source =
-        prior.step.resultAttemptId !== null
-          ? { kind: 'attempt' as const, id: prior.step.resultAttemptId }
-          : prior.step.resultBaselineId !== null
-            ? { kind: 'baseline' as const, id: prior.step.resultBaselineId }
-            : null;
-      if (
-        source === null ||
-        candidate?.source.kind !== source.kind ||
-        candidate.source.id !== source.id ||
-        (
-          await assessmentResults.getPassState(tx, {
-            expertId,
-            assessmentId: prior.assessmentId,
-            stepKind: prior.kind,
-            source,
-            asOf,
-          })
-        ).status !== 'current'
-      ) {
-        return { ok: false, reason: 'step_locked' };
-      }
+        asOf.toISOString().replace('Z', '000Z'),
+      ))
+    ) {
+      return { ok: false, reason: 'step_locked' };
     }
     const [assessment] = await tx
       .select({ status: assessments.status })

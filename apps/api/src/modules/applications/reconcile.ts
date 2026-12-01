@@ -3,7 +3,7 @@ import {
   applicationSteps,
   assessmentAttempts,
   assessmentResultBaselines,
-  assessmentClock,
+  assessmentTimestampText,
   assessments,
   events as eventRows,
   expertStepResults,
@@ -13,19 +13,18 @@ import {
   type TestStepKind,
   type Tx,
 } from '@aptura/db';
-import { and, desc, eq, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, ne, sql } from 'drizzle-orm';
 import type { AttemptProgress } from '../../contracts/attempts.js';
 import { toAttemptProgress } from '../../contracts/attempts.js';
 import { recordModuleEvent, type EventInput } from '../../core/events/record-event.js';
 import {
   chooseTestStepState,
-  currentDecision,
+  hasCurrentTestPrerequisites,
   isOpenTestPhase,
   isTestStep,
   lockAttemptExpert,
   lockTestStepParents,
   readNewestStepAttempt,
-  readTestPrerequisites,
   readTestSteps,
   type TestStepState,
 } from '../../core/steps.js';
@@ -95,24 +94,6 @@ async function projectResult(tx: Tx, key: Key, candidate: Candidate) {
   return saved !== undefined;
 }
 
-async function canUnlock(tx: Tx, target: TestStep, expertId: string, clock: string) {
-  for (const { step, kind, assessmentId } of await readTestPrerequisites(tx, target)) {
-    if (step.status === 'waived') continue;
-    if (step.status !== 'passed') return false;
-    if (isTestStep(kind) && assessmentId !== null) {
-      const candidate = await readAssessmentResultCandidate(tx, { expertId, assessmentId, kind });
-      if (
-        candidate?.status !== 'passed' ||
-        !currentDecision(candidate.decidedAt, candidate.expiresAt, clock) ||
-        (candidate.source.kind === 'attempt' ? step.resultAttemptId : step.resultBaselineId) !==
-          candidate.source.id
-      )
-        return false;
-    }
-  }
-  return true;
-}
-
 async function updateStep(tx: Tx, stepId: string, next: TestStepState) {
   const values = {
     status: next.status,
@@ -179,6 +160,29 @@ async function waitingEvent(tx: Tx, event: EventInput<'step.submitted'>) {
   await recordModuleEvent(tx, events, event);
 }
 
+async function completionEvent(tx: Tx, event: EventInput<'step.completed'>, restored: boolean) {
+  if (restored) {
+    // A prerequisite can relock a completed step without changing its decision.
+    const [previous] = await tx
+      .select({ payload: eventRows.payload })
+      .from(eventRows)
+      .where(and(eq(eventRows.subjectId, event.subjectId), eq(eventRows.type, event.type)))
+      .orderBy(desc(eventRows.occurredAt), desc(eventRows.id))
+      .limit(1);
+    if (previous !== undefined) {
+      const saved = events['step.completed'].schema.safeParse(previous.payload);
+      if (
+        saved.success &&
+        Object.entries(event.payload).every(
+          ([field, value]) => field === 'cause' || saved.data[field] === value,
+        )
+      )
+        return;
+    }
+  }
+  await recordModuleEvent(tx, events, event);
+}
+
 async function reconcileStep(
   tx: Tx,
   target: TestStep,
@@ -195,7 +199,7 @@ async function reconcileStep(
     selected,
     candidate,
     clock,
-    await canUnlock(tx, target, key.expertId, clock),
+    await hasCurrentTestPrerequisites(tx, target, key.expertId, clock),
   );
   const previousSittingId =
     step.status === 'in_progress' && next.status !== 'in_progress'
@@ -245,21 +249,26 @@ async function reconcileStep(
       : previous?.state === 'voided'
         ? 'fallback'
         : 'decision';
-    await recordModuleEvent(tx, events, {
-      ...event,
-      type: 'step.completed',
-      payload: {
-        ...identity,
-        attemptId: decision?.state === 'decided' ? decision.attemptId : null,
-        endReason: decision?.state === 'decided' ? decision.endReason : null,
-        passed: next.status === 'passed',
-        score: next.score,
-        carriedOver: next.carriedOver,
-        cause,
+    await completionEvent(
+      tx,
+      {
+        ...event,
+        type: 'step.completed',
+        payload: {
+          ...identity,
+          attemptId: decision?.state === 'decided' ? decision.attemptId : null,
+          endReason: decision?.state === 'decided' ? decision.endReason : null,
+          passed: next.status === 'passed',
+          score: next.score,
+          carriedOver: next.carriedOver,
+          cause,
+        },
       },
-    });
+      step.status === 'locked',
+    );
   } else if (
     changed &&
+    next.status === 'available' &&
     (step.status === 'passed' || step.status === 'failed' || step.status === 'in_progress')
   ) {
     const cause =
@@ -282,6 +291,28 @@ async function reconcileStep(
   }
 }
 
+async function readLatestProjectSitting(
+  tx: Tx,
+  { expertId, assessmentId }: Key,
+  projectId: string,
+) {
+  const [latest] = await tx
+    .select({ id: assessmentAttempts.id })
+    .from(assessmentAttempts)
+    .where(
+      and(
+        eq(assessmentAttempts.expertId, expertId),
+        eq(assessmentAttempts.assessmentId, assessmentId),
+        eq(assessmentAttempts.projectId, projectId),
+        sql`${assessmentAttempts.applicationStepId} IS NULL`,
+        ne(assessmentAttempts.status, 'voided'),
+      ),
+    )
+    .orderBy(desc(assessmentAttempts.attemptNumber))
+    .limit(1);
+  return latest?.id ?? null;
+}
+
 async function reconcileProjectResult(
   tx: Tx,
   key: Key,
@@ -291,21 +322,6 @@ async function reconcileProjectResult(
   changed: boolean,
   previous: { sourceId: string; projectId: string | null; stepId: string | null } | null,
 ) {
-  const [latest] = await tx
-    .select({ id: assessmentAttempts.id })
-    .from(assessmentAttempts)
-    .where(
-      and(
-        eq(assessmentAttempts.expertId, key.expertId),
-        eq(assessmentAttempts.assessmentId, key.assessmentId),
-        eq(assessmentAttempts.projectId, projectId),
-        sql`${assessmentAttempts.applicationStepId} IS NULL`,
-        ne(assessmentAttempts.status, 'voided'),
-      ),
-    )
-    .orderBy(desc(assessmentAttempts.attemptNumber))
-    .limit(1);
-
   const event = {
     actor: null,
     subjectType: 'project' as const,
@@ -319,7 +335,8 @@ async function reconcileProjectResult(
     assessmentKind,
     stepKind: 'project_test' as const,
   };
-  const progress = latest === undefined ? null : await progressFor(tx, key.expertId, latest.id);
+  const latest = await readLatestProjectSitting(tx, key, projectId);
+  const progress = latest === null ? null : await progressFor(tx, key.expertId, latest);
   if (progress?.state === 'waiting') {
     await waitingEvent(tx, {
       ...event,
@@ -385,13 +402,96 @@ async function reconcileProjectResult(
   });
 }
 
-async function lockAttempt(tx: Tx, attemptId: string) {
-  const [attempt] = await tx
-    .select({ status: assessmentAttempts.status })
+function addSource(attemptIds: Set<string>, baselineIds: Set<string>, source: Candidate) {
+  if (source?.source.kind === 'attempt') attemptIds.add(source.source.id);
+  if (source?.source.kind === 'baseline') baselineIds.add(source.source.id);
+}
+
+async function lockReconcileRows(
+  tx: Tx,
+  key: Key,
+  attemptId: string,
+  participants: readonly TestStep[],
+  projectIds: readonly string[],
+  priorAttemptId: string | undefined,
+) {
+  const attemptIds = new Set([attemptId]);
+  if (priorAttemptId !== undefined) attemptIds.add(priorAttemptId);
+  const baselineIds = new Set<string>();
+  const applicationIds = new Set<string>();
+  const resultKeys = new Map<string, Key>([[`${key.kind}:${key.assessmentId}`, key]]);
+
+  for (const target of participants) {
+    const { step, kind, assessmentId } = target;
+    if (!isTestStep(kind) || assessmentId === null) continue;
+    resultKeys.set(`${kind}:${assessmentId}`, { ...key, kind, assessmentId });
+    const sitting = await readNewestStepAttempt(tx, step.id, assessmentId);
+    if (sitting !== null) attemptIds.add(sitting.id);
+    if (step.resultAttemptId !== null) attemptIds.add(step.resultAttemptId);
+    if (step.resultBaselineId !== null) baselineIds.add(step.resultBaselineId);
+    if (step.status === 'in_progress') {
+      const previous = await readPreviousSittingId(tx, step.id);
+      if (previous !== null) attemptIds.add(previous);
+    }
+  }
+
+  for (const resultKey of resultKeys.values()) {
+    const candidate = await readAssessmentResultCandidate(tx, resultKey);
+    addSource(attemptIds, baselineIds, candidate);
+    if (candidate?.sourceApplicationId != null) applicationIds.add(candidate.sourceApplicationId);
+  }
+  for (const projectId of projectIds) {
+    const latest = await readLatestProjectSitting(tx, key, projectId);
+    if (latest !== null) attemptIds.add(latest);
+  }
+
+  const sources = await tx
+    .select({
+      versionId: assessmentAttempts.assessmentVersionId,
+      projectId: assessmentAttempts.projectId,
+      applicationId: assessmentAttempts.applicationId,
+      stepId: assessmentAttempts.applicationStepId,
+    })
     .from(assessmentAttempts)
-    .where(eq(assessmentAttempts.id, attemptId))
-    .for('no key update');
-  return attempt;
+    .where(inArray(assessmentAttempts.id, [...attemptIds]));
+  const sourceSteps = new Map(participants.map((target) => [target.step.id, target]));
+  for (const source of sources) {
+    if (source.applicationId !== null) applicationIds.add(source.applicationId);
+    if (source.stepId === null || sourceSteps.has(source.stepId)) continue;
+    const [step] = await readTestSteps(tx, key.expertId, { stepId: source.stepId });
+    if (step !== undefined) sourceSteps.set(step.step.id, step);
+  }
+  await lockTestStepParents(tx, key.expertId, [...sourceSteps.values()], {
+    assessmentIds: [...resultKeys.values()].map(({ assessmentId }) => assessmentId),
+    versionIds: sources.map(({ versionId }) => versionId),
+    projectIds: [
+      ...projectIds,
+      ...sources.flatMap(({ projectId }) => (projectId === null ? [] : [projectId])),
+    ],
+    applicationIds: [...applicationIds],
+    stabilizeOrder: true,
+  });
+
+  // Attempt writers serialize on the expert. Use the write lock only for the
+  // trigger, since cutoff can settle it, and lock all sources in UUID order.
+  let triggerStatus: typeof assessmentAttempts.$inferSelect.status | undefined;
+  for (const id of [...attemptIds].sort()) {
+    const [row] = await tx
+      .select({ status: assessmentAttempts.status })
+      .from(assessmentAttempts)
+      .where(eq(assessmentAttempts.id, id))
+      .for(id === attemptId ? 'no key update' : 'key share');
+    if (id === attemptId) triggerStatus = row?.status;
+  }
+  if (baselineIds.size > 0) {
+    await tx
+      .select({ id: assessmentResultBaselines.id })
+      .from(assessmentResultBaselines)
+      .where(inArray(assessmentResultBaselines.id, [...baselineIds]))
+      .orderBy(asc(assessmentResultBaselines.id))
+      .for('key share');
+  }
+  return triggerStatus;
 }
 
 export function reconcileAttempt({ attemptId }: { attemptId: string }, ctx: JobContext) {
@@ -402,7 +502,6 @@ export function reconcileAttempt({ attemptId }: { attemptId: string }, ctx: JobC
         applicationStepId: assessmentAttempts.applicationStepId,
         projectId: assessmentAttempts.projectId,
         assessmentId: assessmentAttempts.assessmentId,
-        assessmentVersionId: assessmentAttempts.assessmentVersionId,
       })
       .from(assessmentAttempts)
       .where(eq(assessmentAttempts.id, attemptId));
@@ -440,7 +539,9 @@ export function reconcileAttempt({ attemptId }: { attemptId: string }, ctx: JobC
     const targets = await readTestSteps(tx, key.expertId, scope);
     const applicationIds = [...new Set(targets.map(({ step }) => step.applicationId))];
     const participants =
-      applicationIds.length === 0 ? [] : await readTestSteps(tx, key.expertId, { applicationIds });
+      applicationIds.length === 0
+        ? []
+        : await readTestSteps(tx, key.expertId, { applicationIds, includePrerequisites: true });
     const initialCandidate = await readAssessmentResultCandidate(tx, key);
     const [candidateBinding] =
       initialCandidate?.source.kind === 'attempt'
@@ -459,44 +560,25 @@ export function reconcileAttempt({ attemptId }: { attemptId: string }, ctx: JobC
         ),
       ),
     ];
-    await lockTestStepParents(tx, key.expertId, participants, {
-      assessmentIds: [
-        key.assessmentId,
-        ...participants.flatMap(({ assessmentId }) =>
-          assessmentId === null ? [] : [assessmentId],
-        ),
-      ],
-      versionIds: [link.assessmentVersionId],
+    const triggerStatus = await lockReconcileRows(
+      tx,
+      key,
+      attemptId,
+      participants,
       projectIds,
-      applicationIds:
-        initialCandidate?.sourceApplicationId == null ? [] : [initialCandidate.sourceApplicationId],
-    });
-    const candidateAttempt =
-      initialCandidate?.source.kind === 'attempt' ? initialCandidate.source.id : null;
-    const attemptIds = [
-      ...new Set(candidateAttempt === null ? [attemptId] : [attemptId, candidateAttempt]),
-    ].sort();
-    let trigger: Awaited<ReturnType<typeof lockAttempt>>;
-    for (const id of attemptIds) {
-      if (id === attemptId) trigger = await lockAttempt(tx, id);
-      else
-        await tx
-          .select({ id: assessmentAttempts.id })
-          .from(assessmentAttempts)
-          .where(eq(assessmentAttempts.id, id))
-          .for('key share');
-    }
-    if (initialCandidate?.source.kind === 'baseline') {
-      await tx
-        .select({ id: assessmentResultBaselines.id })
-        .from(assessmentResultBaselines)
-        .where(eq(assessmentResultBaselines.id, initialCandidate.source.id))
-        .for('key share');
-    }
-    if (trigger === undefined) return;
-    const asOf = await assessmentClock(tx);
-    if (trigger.status === 'in_progress') {
-      await ctx.seams.attemptCutoff.closeIfDue(tx, { attemptId, expertId: key.expertId, asOf });
+      prior?.sourceId,
+    );
+    if (triggerStatus === undefined) return;
+    const [time] = await tx.execute<{ clock: string }>(
+      sql`SELECT ${assessmentTimestampText(sql`clock_timestamp()`)} AS clock`,
+    );
+    if (time === undefined) throw new Error('Assessment clock is unavailable');
+    if (triggerStatus === 'in_progress') {
+      await ctx.seams.attemptCutoff.closeIfDue(tx, {
+        attemptId,
+        expertId: key.expertId,
+        asOf: new Date(time.clock),
+      });
     }
     const [assessment] = await tx
       .select({ kind: assessments.kind })
@@ -522,36 +604,50 @@ export function reconcileAttempt({ attemptId }: { attemptId: string }, ctx: JobC
         );
       }
     }
-    const clock = asOf.toISOString().replace('Z', '000Z');
-    const locked = new Set(targets.map((target) => target.step.id));
-    const current = await readTestSteps(tx, key.expertId, scope);
-    for (const target of current
-      .filter(({ step }) => locked.has(step.id))
-      .sort((a, b) => a.position - b.position)) {
-      await reconcileStep(tx, target, key, candidate, assessment.kind, clock);
-    }
     if (applicationIds.length === 0) return;
-    const participantIds = new Set(participants.map(({ step }) => step.id));
-    const following = await readTestSteps(tx, key.expertId, { applicationIds });
-    for (const target of following) {
-      if (
-        !participantIds.has(target.step.id) ||
-        target.step.status !== 'locked' ||
-        !isOpenTestPhase(target.applicationStatus, target.kind) ||
-        !current.some(
-          (prior) =>
-            prior.step.applicationId === target.step.applicationId &&
-            prior.kind === target.kind &&
-            prior.position < target.position,
-        )
-      )
-        continue;
-      if (await canUnlock(tx, target, key.expertId, clock)) {
+    const locked = new Set(participants.map(({ step }) => step.id));
+    const current = (await readTestSteps(tx, key.expertId, { applicationIds })).filter(
+      ({ step, kind }) => locked.has(step.id) && kind === key.kind,
+    );
+    const firstPosition = new Map<string, number>();
+    for (const { step, position, assessmentId } of current) {
+      if (assessmentId !== key.assessmentId) continue;
+      firstPosition.set(
+        step.applicationId,
+        Math.min(position, firstPosition.get(step.applicationId) ?? Infinity),
+      );
+    }
+    const following = current.filter(
+      ({ step, position }) => position >= (firstPosition.get(step.applicationId) ?? Infinity),
+    );
+    const assessmentIds = [
+      ...new Set(
+        following.flatMap(({ assessmentId }) => (assessmentId === null ? [] : [assessmentId])),
+      ),
+    ];
+    if (assessmentIds.length === 0) return;
+    const kinds = new Map(
+      (
         await tx
-          .update(applicationSteps)
-          .set({ status: 'available' })
-          .where(eq(applicationSteps.id, target.step.id));
-      }
+          .select({ id: assessments.id, kind: assessments.kind })
+          .from(assessments)
+          .where(inArray(assessments.id, assessmentIds))
+      ).map(({ id, kind }) => [id, kind]),
+    );
+
+    for (const participant of following.sort((a, b) => a.position - b.position)) {
+      // Earlier writes in this pass can change the prerequisite state.
+      const [target] = await readTestSteps(tx, key.expertId, { stepId: participant.step.id });
+      if (target === undefined || target.assessmentId === null || target.kind !== key.kind)
+        continue;
+      const assessmentKind = kinds.get(target.assessmentId);
+      if (assessmentKind === undefined) continue;
+      const stepKey = { ...key, assessmentId: target.assessmentId };
+      const stepCandidate =
+        target.assessmentId === key.assessmentId
+          ? candidate
+          : await readAssessmentResultCandidate(tx, stepKey);
+      await reconcileStep(tx, target, stepKey, stepCandidate, assessmentKind, time.clock);
     }
   });
 }

@@ -322,3 +322,102 @@ it('cancels a stalled pass and counts the failure without crediting a late retur
     vi.useRealTimers();
   }
 });
+
+describe('stuck recovery passes', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it.each(['timeout', 'lease loss'] as const)(
+    'repeats the stuck metric and stops scheduling after %s',
+    async (cause) => {
+      const task = hook('recover.stuck', 100);
+      task.run.mockReturnValue(new Promise(() => {}));
+      const other = hook('recover.other', 100);
+      const held = lease();
+      const info = vi.fn();
+      const onStuck = vi.fn();
+      const runner = createRecoveryRunner({
+        db,
+        hooks: [task, other],
+        leases: { tryAcquire: async (name) => (name === task.name ? held : lease()) },
+        log: { ...silentLogger, info },
+        passTimeoutMs: 40,
+        onStuck,
+      });
+      runner.start();
+      await vi.advanceTimersByTimeAsync(0);
+      if (cause === 'lease loss') held.loss.abort();
+      else await vi.advanceTimersByTimeAsync(40);
+      expect(task.run.mock.calls[0]?.[0].signal.aborted).toBe(true);
+      const stuck = () =>
+        info.mock.calls.filter(([fields]) => fields.hook === task.name && fields.stuck === 1);
+      expect(stuck()).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(stuck()).toHaveLength(2);
+      expect(onStuck).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(stuck()).toHaveLength(3);
+      expect(onStuck).toHaveBeenCalledOnce();
+      const passes = other.run.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(other.run).toHaveBeenCalledTimes(passes);
+      expect(onStuck).toHaveBeenCalledOnce();
+      expect(await runner.stop()).toEqual({ unfinished: [task.name] });
+      expect(held.release).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it('does not request restart for failures or a slow hook that responds to cancellation', async () => {
+    const task = hook();
+    const onStuck = vi.fn();
+    task.run.mockRejectedValueOnce(new Error('hook failed')).mockImplementationOnce(
+      ({ signal }) =>
+        new Promise<void>((resolve) =>
+          signal.addEventListener(
+            'abort',
+            () => {
+              setTimeout(resolve, 1_000);
+            },
+            { once: true },
+          ),
+        ),
+    );
+    const runner = createRecoveryRunner({
+      db,
+      hooks: [task],
+      leases: { tryAcquire: async () => lease() },
+      log: silentLogger,
+      passTimeoutMs: 40,
+      onStuck,
+    });
+    runner.start();
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(onStuck).not.toHaveBeenCalled();
+    expect(task.run.mock.calls.length).toBeGreaterThan(2);
+    expect(await runner.stop()).toEqual({ unfinished: [] });
+  });
+});
+
+it('clears the pass deadline when shutdown gives up on a stuck hook', async () => {
+  vi.useFakeTimers();
+  try {
+    const task = hook();
+    task.run.mockReturnValue(new Promise(() => {}));
+    const runner = createRecoveryRunner({
+      db,
+      hooks: [task],
+      leases: { tryAcquire: async () => lease() },
+      log: silentLogger,
+      passTimeoutMs: 40_000,
+    });
+    runner.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const stopping = runner.stop();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await stopping).toEqual({ unfinished: [task.name] });
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});

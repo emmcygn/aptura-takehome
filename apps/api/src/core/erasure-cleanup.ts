@@ -1,4 +1,4 @@
-import type { Tx } from '@aptura/db';
+import { newId, type Tx } from '@aptura/db';
 import { z } from 'zod';
 import { enqueueInTx, type JobInput, type RegisteredJob } from './jobs/outbox.js';
 import { hashKey } from './jobs/dedupe-store.js';
@@ -23,6 +23,7 @@ const idPayload = z.record(
 
 /** Only opaque IDs cross the outbox; handlers re-read records and recheck eligibility. */
 export function erasureCleanupQueue(tx: Tx) {
+  const runId = newId();
   const jobs: (() => Promise<string>)[] = [];
   let closed = false;
   const enqueue: EnqueueErasureCleanup = (name, ids) => {
@@ -34,7 +35,7 @@ export function erasureCleanupQueue(tx: Tx) {
     // Clone the validated IDs so a hook cannot modify its submitted payload.
     const payload = { ...ids };
     const dedupeKey =
-      'erasure:' + hashKey(JSON.stringify([name, Object.entries(parsed.data).sort()]));
+      'erasure:' + hashKey(JSON.stringify([runId, name, Object.entries(parsed.data).sort()]));
     jobs.push(() => enqueueInTx(tx, name, payload, { dedupeKey }));
   };
   return {

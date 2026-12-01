@@ -7,6 +7,8 @@ import { attachRecoveryFence, detachRecoveryFence, type RecoveryFence } from './
 
 const MAX_INTERVAL_MS = 2_147_483_647; // Node clamps larger intervals to 1 ms.
 const SHUTDOWN_MS = 10_000;
+const STUCK_SAMPLE_MS = 5_000;
+const STUCK_GRACE_MS = 10_000;
 
 export interface RecoveryLease {
   /** Abort as soon as ownership can no longer be guaranteed. */
@@ -33,6 +35,10 @@ export interface RecoveryRunner {
 interface Pass {
   controller: AbortController;
   lossListener?: Disposable;
+  deadline?: ReturnType<typeof setTimeout>;
+  stuckSample?: ReturnType<typeof setTimeout>;
+  stuckDeadline?: ReturnType<typeof setTimeout>;
+  pastStuckGrace?: boolean;
 }
 
 interface Schedule {
@@ -51,6 +57,8 @@ export function createRecoveryRunner(deps: {
   log: AppLogger;
   jitter?(intervalMs: number): number;
   passTimeoutMs?: number;
+  /** Request a process restart when a cancelled pass outlives the stuck grace period. */
+  onStuck?(): void;
 }): RecoveryRunner {
   const { db, leases, log } = deps;
   const seen = new Set<string>();
@@ -103,15 +111,25 @@ export function createRecoveryRunner(deps: {
     let completed = false;
     let failed = false;
     let stalled = false;
-    let deadline: ReturnType<typeof setTimeout> | undefined;
     const losePass = () => {
       if (signal.aborted) return;
       stalled = true;
       schedule.failures += 1;
       sample(schedule, true);
+      pass.stuckSample = setTimeout(() => sample(schedule, true), STUCK_SAMPLE_MS);
+      pass.stuckDeadline = setTimeout(() => {
+        sample(schedule, true);
+        if (deps.onStuck === undefined) {
+          pass.stuckSample = setInterval(() => sample(schedule, true), STUCK_SAMPLE_MS);
+          return;
+        }
+        pass.pastStuckGrace = true;
+        void stop();
+        deps.onStuck();
+      }, STUCK_GRACE_MS);
       pass.controller.abort();
     };
-    if (deps.passTimeoutMs !== undefined) deadline = setTimeout(losePass, deps.passTimeoutMs);
+    if (deps.passTimeoutMs !== undefined) pass.deadline = setTimeout(losePass, deps.passTimeoutMs);
     try {
       if (signal.aborted) return;
       lease = await leases.tryAcquire(hook.name, signal);
@@ -138,7 +156,9 @@ export function createRecoveryRunner(deps: {
           if (!signal.aborted) warn(error, hookIndex, 'recovery lease release failed');
         }
       }
-      clearTimeout(deadline);
+      clearTimeout(pass.deadline);
+      clearInterval(pass.stuckSample);
+      clearTimeout(pass.stuckDeadline);
       detachRecoveryFence(signal);
       if (!signal.aborted) {
         if (failed) schedule.failures += 1;
@@ -183,20 +203,23 @@ export function createRecoveryRunner(deps: {
     if (stopping !== undefined) return stopping;
 
     const active = schedules.filter(({ pass }) => pass !== undefined);
-    if (active.length === 0) {
-      stopping = Promise.resolve({ unfinished: [] });
+    const waiting = active.filter(({ pass }) => !pass?.pastStuckGrace);
+    if (waiting.length === 0) {
+      stopping = Promise.resolve({ unfinished: active.map(({ hook }) => hook.name) });
     } else {
       stopping = new Promise((resolve) => {
         const finish = () => {
           clearTimeout(deadline);
           onPassFinished = undefined;
           const unfinished = active.filter(({ pass }) => pass !== undefined);
-          for (const schedule of unfinished) sample(schedule, true);
+          for (const schedule of waiting.filter(({ pass }) => pass !== undefined)) {
+            sample(schedule, true);
+          }
           resolve({ unfinished: unfinished.map(({ hook }) => hook.name) });
         };
         const deadline = setTimeout(finish, SHUTDOWN_MS);
         onPassFinished = () => {
-          if (active.every(({ pass }) => pass === undefined)) finish();
+          if (waiting.every(({ pass }) => pass === undefined)) finish();
         };
       });
     }
@@ -206,6 +229,9 @@ export function createRecoveryRunner(deps: {
       schedule.timer = undefined;
       const { pass } = schedule;
       if (pass === undefined) continue;
+      clearTimeout(pass.deadline);
+      clearInterval(pass.stuckSample);
+      clearTimeout(pass.stuckDeadline);
       pass.lossListener?.[Symbol.dispose]();
       pass.lossListener = undefined;
       pass.controller.abort();

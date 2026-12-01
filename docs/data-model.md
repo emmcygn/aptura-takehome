@@ -2036,6 +2036,8 @@ REVOKE UPDATE, DELETE, TRUNCATE ON events, expert_cv_attachments, fake_operation
 REVOKE TRUNCATE ON files, contracts, assessment_attempts FROM aptura_app, aptura_eraser;
 REVOKE DELETE ON assessment_attempts FROM aptura_app, aptura_eraser;
 REVOKE UPDATE, DELETE, TRUNCATE ON assessment_result_baselines FROM aptura_app, aptura_eraser;
+-- Reconcile explicitly prelocks baseline sources. The append-only trigger rejects updates.
+GRANT UPDATE (id) ON assessment_result_baselines TO aptura_app;
 REVOKE UPDATE, DELETE, TRUNCATE ON assessment_attempt_grants FROM aptura_app, aptura_eraser;
 GRANT UPDATE (reason, input_hash) ON assessment_attempt_grants TO aptura_eraser;
 
@@ -2233,6 +2235,11 @@ envelopes before transport. Modules still need their schema export slots and sch
 contracts. Keep every new event definition with its subject and ownership check. Review the
 meaning of IDs, enum labels, dates and numeric fields before registering them.
 
+Reconcile share-locks requirement rows while reading their positions, and locks
+the attempts, pinned versions and baselines it can use before projecting any
+result. It reevaluates later steps in the same phase in position order, including
+saved decisions and carried passes.
+
 Switch writers to `pipeline.reconcile_attempt` and use current saved attempts. Deploy
 compatible workers before enabling that producer. This foundation has no deployed legacy
 step backlog. Use the outbox recovery command for saved jobs once the platform is deployed.
@@ -2248,6 +2255,11 @@ The erasure owner must persist exact approved signed contract IDs when granting 
 reuse the saved list for any retry. A later approval needs a new decision and list.
 
 ### Recovery hooks and reset
+
+A cancelled pass that remains active emits the stuck metric at cancellation
+and every five seconds. After ten seconds the worker stops taking work, drains
+in-flight jobs, and exits with a failure code for restart. The stuck pass
+retains its lease until it returns or the lease expires.
 
 Add a module's registration in its own `hooks.ts`. Startup validates names and schedules
 in the static module catalog. Each hook gets one `recovery_leases` row with a fresh token

@@ -484,8 +484,8 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
     const quiz = must(assessmentByKind.get('quiz'), 'quiz');
     const written = must(assessmentByKind.get('written'), 'written assessment');
     const interview = must(assessmentByKind.get('video_interview'), 'video interview');
-    const versionOfAssessment = new Map(
-      [quiz, written, interview].map((item) => [item.id, item.versionId]),
+    const assessmentById = new Map(
+      [...assessmentByKind].map(([kind, { id, versionId }]) => [id, { kind, versionId }]),
     );
 
     // --- MSA template ----------------------------------------------------
@@ -761,6 +761,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       let seededOffer: SeedOffer | null = null;
       const assessmentScore = 74 + ((index * 7) % 22);
 
+      const listingProject = jobSeeds[expert.job].project;
       for (const step of stepsByJob[expert.job]) {
         const stepRow: typeof applicationSteps.$inferInsert = {
           id: newId(),
@@ -771,10 +772,22 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
           statusChangedAt: createdAt,
           createdAt,
         };
-        const versionId =
+        const assessment =
           step.assessmentId === null
             ? null
-            : must(versionOfAssessment.get(step.assessmentId), 'version');
+            : must(assessmentById.get(step.assessmentId), 'assessment');
+        const versionId = assessment?.versionId;
+        const completion = {
+          applicationId,
+          projectId:
+            step.kind === 'project_test' && listingProject !== null
+              ? projectIds[listingProject]
+              : null,
+          stepKind: step.kind,
+          assessmentId: step.assessmentId,
+          assessmentKind: assessment?.kind ?? null,
+          carriedOver: false,
+        };
 
         const stepIsDone =
           !blocked &&
@@ -991,12 +1004,19 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
             createdAt: at,
           });
           await recordEvent(tx, {
-            ...(isAssessmentKind(step.kind) ? byOps : step.kind === 'identity' ? system : actor),
+            ...system,
             occurredAt: at,
             type: 'step.completed',
             subjectType: 'application_step',
             subjectId: must(stepRow.id, 'step id'),
-            payload: { applicationId, kind: step.kind, passed: true, score: stepScore },
+            payload: {
+              ...completion,
+              attemptId: sourceAttemptId,
+              endReason: sourceAttemptId === null ? null : 'handed_in',
+              passed: true,
+              score: stepScore,
+              cause: sourceAttemptId === null ? 'proof' : 'decision',
+            },
           });
           continue;
         }
@@ -1094,7 +1114,14 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
             type: 'step.completed',
             subjectType: 'application_step',
             subjectId: must(stepRow.id, 'step id'),
-            payload: { applicationId, kind: step.kind, passed: false, score: 41 },
+            payload: {
+              ...completion,
+              attemptId: sourceAttemptId,
+              endReason: 'handed_in',
+              passed: false,
+              score: 41,
+              cause: 'decision',
+            },
           });
           continue;
         }

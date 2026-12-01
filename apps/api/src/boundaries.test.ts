@@ -442,7 +442,6 @@ it('keeps direct personal-data writes in the reviewed writer functions', () => {
     'core/upload-cleanup.ts:acknowledgeUploadCleanup:files',
     'core/upload-cleanup.ts:claimUploadCleanup:files',
     'modules/applications/reconcile.ts:projectResult:expertStepResults',
-    'modules/applications/reconcile.ts:reconcileAttempt:applicationSteps',
     'modules/applications/reconcile.ts:updateStep:applicationSteps',
     'modules/assessments/practice.ts:settlePracticeAttempt:assessmentAttempts',
     'modules/assessments/practice.ts:startPracticeOnce:assessmentAttempts',
