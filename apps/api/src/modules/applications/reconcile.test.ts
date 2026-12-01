@@ -610,9 +610,12 @@ async function expiringPrerequisite(
   db: Db,
   first: Awaited<ReturnType<typeof orderedApplication>>['first'],
 ) {
-  const [clock] = await db.execute<{ now: Date }>(sql`SELECT clock_timestamp() AS now`);
+  // Raw queries return dates as text, so read the database clock as a number.
+  const [clock] = await db.execute<{ now: number }>(
+    sql`SELECT (extract(epoch FROM clock_timestamp()) * 1000)::float8 AS now`,
+  );
   if (clock === undefined) throw new Error('Missing fixture clock');
-  const expires = new Date(clock.now.getTime() + 6_000);
+  const expires = new Date(clock.now + 6_000);
   const id = await first.addAttempt({ at: new Date(expires.getTime() - 86_400_000) });
   const waitForExpiry = () =>
     vi.waitFor(
