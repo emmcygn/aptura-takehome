@@ -206,6 +206,16 @@ export class ServicesStack extends Stack {
 
     workerTask.addToTaskRolePolicy(
       new iam.PolicyStatement({
+        actions: ['s3:ListBucket'],
+        resources: [data.uploadsBucket.bucketArn],
+        conditions: {
+          StringLike: { 's3:prefix': UPLOAD_PREFIXES.map((prefix) => `${prefix}*`) },
+          NumericEquals: { 's3:max-keys': 1 },
+        },
+      }),
+    );
+    workerTask.addToTaskRolePolicy(
+      new iam.PolicyStatement({
         actions: ['s3:DeleteObject'],
         resources: [data.uploadsBucket.arnForObjects('document/contracts/*')],
       }),

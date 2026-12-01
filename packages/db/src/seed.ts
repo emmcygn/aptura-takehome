@@ -1,6 +1,7 @@
 import { hash } from '@node-rs/argon2';
 import { eq, sql } from 'drizzle-orm';
 import { isReservedAccountEmail } from './account-email.js';
+import { assessmentResults } from './assessment-results.js';
 import type { Db, Tx } from './client.js';
 import type {
   ApplicationStatus,
@@ -900,6 +901,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
           stepRow.startedAt = new Date(at.getTime() - HOUR_MS);
           stepRow.completedAt = at;
           let stepScore: number | null = null;
+          let sourceAttemptId: string | null = null;
           if (isAssessmentKind(step.kind)) {
             stepScore = assessmentScore;
             stepRow.score = stepScore;
@@ -925,7 +927,9 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
               })
               .where(eq(expertProfiles.userId, expertId));
           } else if (isAssessmentKind(step.kind)) {
+            sourceAttemptId = newId();
             await tx.insert(assessmentAttempts).values({
+              id: sourceAttemptId,
               expertId,
               assessmentId: must(step.assessmentId ?? undefined, 'assessment id'),
               assessmentVersionId: must(versionId ?? undefined, 'version id'),
@@ -945,6 +949,10 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
               reviewedAt: at,
               createdAt: stepRow.startedAt,
             });
+            await tx
+              .update(applicationSteps)
+              .set({ resultAttemptId: sourceAttemptId })
+              .where(eq(applicationSteps.id, must(stepRow.id, 'step id')));
           } else if (step.kind === 'identity') {
             await tx.insert(identityVerifications).values({
               expertId,
@@ -978,6 +986,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
             score: stepScore,
             decidedAt: at,
             expiresAt: isAssessmentKind(step.kind) ? new Date(at.getTime() + 365 * DAY_MS) : null,
+            sourceAttemptId,
             sourceApplicationId: applicationId,
             createdAt: at,
           });
@@ -1044,7 +1053,9 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
           stepRow.completedAt = at;
           stepRow.score = 41;
           await tx.insert(applicationSteps).values({ ...stepRow, status: state });
+          const sourceAttemptId = newId();
           await tx.insert(assessmentAttempts).values({
+            id: sourceAttemptId,
             expertId,
             assessmentId: must(step.assessmentId ?? undefined, 'assessment id'),
             assessmentVersionId: must(versionId ?? undefined, 'version id'),
@@ -1062,6 +1073,10 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
             grading: { summary: 'Seeded result.' },
             createdAt: stepRow.startedAt,
           });
+          await tx
+            .update(applicationSteps)
+            .set({ resultAttemptId: sourceAttemptId })
+            .where(eq(applicationSteps.id, must(stepRow.id, 'step id')));
           await tx.insert(expertStepResults).values({
             expertId,
             kind: step.kind,
@@ -1069,6 +1084,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
             status: 'failed',
             score: 41,
             decidedAt: at,
+            sourceAttemptId,
             sourceApplicationId: applicationId,
             createdAt: at,
           });
@@ -1454,12 +1470,13 @@ async function addCarriedOverApplication(
   input: {
     expertId: string;
     jobId: string;
-    steps: { id: string; kind: StepKind }[];
+    steps: { id: string; kind: StepKind; assessmentId: string | null }[];
     at: Date;
   },
 ): Promise<number> {
   const { expertId, jobId, steps, at } = input;
   const applicationId = newId();
+  const current = await assessmentResults.getCurrent(tx, { expertIds: [expertId], asOf: at });
   await tx.insert(applications).values({
     id: applicationId,
     expertId,
@@ -1470,16 +1487,33 @@ async function addCarriedOverApplication(
     createdAt: at,
   });
   await tx.insert(applicationSteps).values(
-    steps.map((step) => ({
-      applicationId,
-      jobId,
-      jobStepId: step.id,
-      status: 'passed' as const,
-      statusChangedAt: at,
-      carriedOver: true,
-      completedAt: at,
-      createdAt: at,
-    })),
+    steps.map((step) => {
+      const result =
+        step.assessmentId === null
+          ? null
+          : must(
+              current.find(
+                (row) =>
+                  row.assessmentId === step.assessmentId &&
+                  row.kind === step.kind &&
+                  row.status === 'passed',
+              ),
+              'current carried assessment pass',
+            );
+      return {
+        applicationId,
+        jobId,
+        jobStepId: step.id,
+        status: 'passed' as const,
+        statusChangedAt: at,
+        carriedOver: true,
+        resultAttemptId: result?.source.kind === 'attempt' ? result.source.id : null,
+        resultBaselineId: result?.source.kind === 'baseline' ? result.source.id : null,
+        score: result?.score ?? null,
+        completedAt: at,
+        createdAt: at,
+      };
+    }),
   );
   await recordEvent(tx, {
     actorUserId: expertId,

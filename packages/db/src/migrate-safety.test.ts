@@ -3,13 +3,12 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eq, getTableColumns, inArray, sql } from 'drizzle-orm';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createDb, type Db } from './client.js';
+import { createDb, type Db, type Tx } from './client.js';
 import { eraseCoreExpertPersonalData } from './erasure.js';
 import { newId } from './ids.js';
 import { NO_TRANSACTION_MARKER, runMigrations } from './migrate.js';
 import {
   applications,
-  assessmentAttempts,
   assessmentVersions,
   contracts,
   expertProfiles,
@@ -346,6 +345,25 @@ const upgradeThroughHolds = (db: Db) =>
   runMigrations(db, { migrationsFolder: migrationsUpTo(holdsMigration) });
 
 describe('upgrading a database from ca6df7f', () => {
+  // The current Drizzle table emits columns added after this fixture's schema.
+  async function insertLegacyAttempt(
+    db: Db | Tx,
+    attempt: {
+      id: string;
+      expertId: string;
+      assessmentId: string;
+      assessmentVersionId: string;
+      attemptNumber: number;
+      status: 'in_progress' | 'expired' | 'voided';
+    },
+  ): Promise<void> {
+    await db.execute(sql`
+      INSERT INTO public.assessment_attempts
+        (id, expert_id, assessment_id, assessment_version_id, attempt_number, status)
+      VALUES (${attempt.id}, ${attempt.expertId}, ${attempt.assessmentId},
+              ${attempt.assessmentVersionId}, ${attempt.attemptNumber}, ${attempt.status})
+    `);
+  }
   const fileKeysMigration = '20261201010821_drop_replaced_file_keys';
   const upgradeFileKeys = (db: Db) =>
     runMigrations(db, { migrationsFolder: migrationsUpTo(fileKeysMigration) });
@@ -538,7 +556,7 @@ describe('upgrading a database from ca6df7f', () => {
         const { assessment, version } = await makeAssessment(db, ops.id, { maxAttempts: 1 });
         const ids = [newId(), newId()] as const;
         for (const [index, id] of ids.entries()) {
-          await db.insert(assessmentAttempts).values({
+          await insertLegacyAttempt(db, {
             id,
             expertId: expert.id,
             assessmentId: assessment.id,
@@ -547,10 +565,9 @@ describe('upgrading a database from ca6df7f', () => {
             status: index === 0 ? 'expired' : 'voided',
           });
         }
-        await db
-          .update(assessmentAttempts)
-          .set({ status: 'expired' })
-          .where(eq(assessmentAttempts.id, ids[1]));
+        await db.execute(sql`
+          UPDATE public.assessment_attempts SET status = 'expired' WHERE id = ${ids[1]}
+        `);
         return ids[1];
       },
     },
@@ -564,12 +581,13 @@ describe('upgrading a database from ca6df7f', () => {
         // Stands in for the race: the trigger is off for this one insert.
         await db.transaction(async (tx) => {
           await tx.execute(sql`SET LOCAL session_replication_role = replica`);
-          await tx.insert(assessmentAttempts).values({
+          await insertLegacyAttempt(tx, {
             id,
             expertId: expert.id,
             assessmentId: assessment.id,
             assessmentVersionId: version.id,
             attemptNumber: 1,
+            status: 'in_progress',
           });
         });
         return id;
@@ -630,7 +648,8 @@ describe('upgrading a database from ca6df7f', () => {
       createdBy: ops.id,
     });
     for (const [index, versionId] of [version.id, laterVersion, laterVersion].entries()) {
-      await db.insert(assessmentAttempts).values({
+      await insertLegacyAttempt(db, {
+        id: newId(),
         expertId: expert.id,
         assessmentId: assessment.id,
         assessmentVersionId: versionId,
