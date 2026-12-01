@@ -5,35 +5,39 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: pgvector/pgvector:pg16
-        env:
-          POSTGRES_USER: aptura
-          POSTGRES_PASSWORD: aptura
-          POSTGRES_DB: aptura
-        ports:
-          - 5433:5432
-        options: >-
-          --health-cmd "pg_isready -U aptura -d aptura"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      DATABASE_URL: postgres://aptura:aptura@localhost:5433/aptura
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: Install Postgres extensions
-        run: psql "$DATABASE_URL" -f docker/postgres/init.sql
+      - name: Start and initialize local services
+        id: compose
+        run: pnpm dev:up
       - run: pnpm lint
+      - run: pnpm format:check
       - run: pnpm typecheck
       - run: pnpm test
+      - run: pnpm build
+      - run: pnpm infra:synth
+      - name: Show service logs
+        if: ${{ failure() && steps.compose.outcome != '' && steps.compose.outcome != 'skipped' }}
+        run: docker compose logs --no-color
+      - name: Stop local services
+        if: ${{ always() && steps.compose.outcome != '' && steps.compose.outcome != 'skipped' }}
+        run: pnpm dev:down
