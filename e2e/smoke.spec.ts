@@ -97,7 +97,8 @@ async function expectPage(page: Page, app: App, [path, title]: readonly [string,
   await expect(heading(page, title)).toBeVisible();
   await expect(page).toHaveTitle(`${title} | ${apps[app].product}`);
   await expect(page.getByRole('status').filter({ hasText: /^Loading / })).toHaveCount(0);
-  await expect(page.getByRole('alert')).toHaveCount(0);
+  // A page can keep an empty alert, so screen readers announce text added to it later.
+  await expect(page.getByRole('alert').filter({ hasText: /\S/ })).toHaveCount(0);
 }
 
 async function expectNoOverflow(page: Page) {

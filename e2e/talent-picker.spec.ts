@@ -14,7 +14,11 @@ const PROJECT = 'Financial model evaluation';
 const EMPTY = 'Skills and fields appear here once the expert confirms or adds them.';
 
 async function expectNoSidewaysScroll(page: Page) {
-  const { scrollWidth, clientWidth } = await page.evaluate(() => document.documentElement);
+  // Return plain numbers: an element's sizes don't survive the trip back from the browser.
+  const { scrollWidth, clientWidth } = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    clientWidth: document.documentElement.clientWidth,
+  }));
   expect(scrollWidth).toBeLessThanOrEqual(clientWidth);
 }
 
