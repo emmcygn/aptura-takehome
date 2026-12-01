@@ -1,3 +1,5 @@
+import { z } from 'zod';
+import { MemoryBlobStore } from './adapters/memory-blob.js';
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { FakeIdentity } from './adapters/fake-identity.js';
@@ -23,19 +25,35 @@ function unavailable(): Promise<never> {
   return Promise.reject(new Error('Test adapter called unexpectedly'));
 }
 
-registerAdapter('llm', 'production-test', () => ({ generateObject: unavailable }));
-registerAdapter('embedding', 'production-test', () => ({ dimensions: 1024, embed: unavailable }));
-registerAdapter('transcription', 'production-test', () => ({ transcribe: unavailable }));
-registerAdapter('identity', 'production-test', () => ({
-  createSession: unavailable,
-  cleanup: unavailable,
-  getResult: unavailable,
-}));
-registerAdapter('esign', 'production-test', () => ({
-  createEnvelope: unavailable,
-  cleanup: unavailable,
-  getStatus: unavailable,
-}));
+registerAdapter('llm', 'production-test', () => ({ generateObject: unavailable }), {
+  productionApproved: true,
+});
+registerAdapter('embedding', 'production-test', () => ({ dimensions: 1024, embed: unavailable }), {
+  productionApproved: true,
+});
+registerAdapter('transcription', 'production-test', () => ({ transcribe: unavailable }), {
+  productionApproved: true,
+});
+registerAdapter(
+  'identity',
+  'production-test',
+  () => ({
+    createSession: unavailable,
+    cleanup: unavailable,
+    getResult: unavailable,
+  }),
+  { productionApproved: true },
+);
+registerAdapter(
+  'esign',
+  'production-test',
+  () => ({
+    createEnvelope: unavailable,
+    cleanup: unavailable,
+    getStatus: unavailable,
+  }),
+  { productionApproved: true },
+);
 
 describe('buildContainer', () => {
   it('wires every port with fakes for the provider-selected ones', async () => {
@@ -84,7 +102,7 @@ describe('buildContainer', () => {
   });
 
   it('lets a registered adapter be selected by env', () => {
-    const embedding = new FakeEmbedding();
+    const embedding = new FakeEmbedding({ NODE_ENV: 'test' });
     registerAdapter('embedding', 'registry-test', () => embedding);
     expect(buildContainer(testEnv({ EMBEDDING_PROVIDER: 'registry-test' })).embedding).toBe(
       embedding,
@@ -140,7 +158,9 @@ describe('buildContainer', () => {
   });
 
   it('refuses to register the same adapter twice', () => {
-    expect(() => registerAdapter('llm', 'fake', () => new FakeLlm())).toThrow(/already registered/);
+    expect(() => registerAdapter('llm', 'fake', () => new FakeLlm({ NODE_ENV: 'test' }))).toThrow(
+      /already registered/,
+    );
   });
 });
 
@@ -156,12 +176,14 @@ it('refuses fake identity and e-sign implementations even under another name in 
   registerAdapter(
     'identity',
     'fake-identity-alias',
-    ({ env }) => new FakeIdentity({ expertAppUrl: env.EXPERT_APP_URL }),
+    ({ env }) => new FakeIdentity({ env, expertAppUrl: env.EXPERT_APP_URL }),
+    { productionApproved: true },
   );
   registerAdapter(
     'esign',
     'fake-esign-alias',
-    ({ env, blob }) => new FakeESign({ expertAppUrl: env.EXPERT_APP_URL, blob }),
+    ({ env, blob }) => new FakeESign({ env, expertAppUrl: env.EXPERT_APP_URL, blob }),
+    { productionApproved: true },
   );
   const env = testEnv({
     ...productionAdapters,
@@ -182,13 +204,13 @@ it('refuses fake identity and e-sign implementations even under another name in 
 });
 
 it.each([
-  ['llm', 'LLM_PROVIDER', () => new FakeLlm()],
-  ['embedding', 'EMBEDDING_PROVIDER', () => new FakeEmbedding()],
-  ['transcription', 'TRANSCRIPTION_PROVIDER', () => new FakeTranscription()],
+  ['llm', 'LLM_PROVIDER', () => new FakeLlm({ NODE_ENV: 'test' })],
+  ['embedding', 'EMBEDDING_PROVIDER', () => new FakeEmbedding({ NODE_ENV: 'test' })],
+  ['transcription', 'TRANSCRIPTION_PROVIDER', () => new FakeTranscription({ NODE_ENV: 'test' })],
 ] as const)(
   'rejects a production %s fake under its default name and an alias',
   (kind, setting, factory) => {
-    registerAdapter(kind, 'production-alias', factory);
+    registerAdapter(kind, 'production-alias', factory, { productionApproved: true });
     // Keep the other settings registered so missing configuration cannot mask the alias.
     const env = testEnv(productionAdapters);
     for (const name of ['fake', 'production-alias']) {
@@ -203,3 +225,128 @@ it.each([
     }
   },
 );
+
+it('rejects wrappers around all five fakes at production startup', () => {
+  const local = buildContainer(testEnv());
+  registerAdapter('llm', 'wrapped-fake', () => ({
+    generateObject: local.llm.generateObject.bind(local.llm),
+  }));
+  registerAdapter('embedding', 'wrapped-fake', () => ({
+    dimensions: 1024,
+    embed: local.embedding.embed.bind(local.embedding),
+  }));
+  registerAdapter('transcription', 'wrapped-fake', () => ({
+    transcribe: local.transcription.transcribe.bind(local.transcription),
+  }));
+  registerAdapter('identity', 'wrapped-fake', () => ({
+    createSession: local.identity.createSession.bind(local.identity),
+    getResult: local.identity.getResult.bind(local.identity),
+    cleanup: local.identity.cleanup.bind(local.identity),
+  }));
+  registerAdapter('esign', 'wrapped-fake', () => ({
+    createEnvelope: local.esign.createEnvelope.bind(local.esign),
+    getStatus: local.esign.getStatus.bind(local.esign),
+    cleanup: local.esign.cleanup.bind(local.esign),
+  }));
+  for (const setting of [
+    'LLM_PROVIDER',
+    'EMBEDDING_PROVIDER',
+    'TRANSCRIPTION_PROVIDER',
+    'IDENTITY_PROVIDER',
+    'ESIGN_PROVIDER',
+  ] as const) {
+    expect(() =>
+      buildContainer(testEnv({ ...productionAdapters, [setting]: 'wrapped-fake' })),
+    ).toThrow(new RegExp(setting));
+  }
+});
+
+it('rejects direct construction of every fake with the checked production environment', () => {
+  const env = testEnv(productionAdapters);
+  const expertAppUrl = env.EXPERT_APP_URL;
+  const blob = new MemoryBlobStore();
+  for (const construct of [
+    () => new FakeLlm(env),
+    () => new FakeEmbedding(env),
+    () => new FakeTranscription(env),
+    () => new FakeIdentity({ env, expertAppUrl }),
+    () => new FakeESign({ env, expertAppUrl, blob }),
+  ]) {
+    expect(construct).toThrow('Fake providers are disabled in production');
+  }
+});
+
+it('blocks every fake even when an approved adapter delegates to one built earlier', async () => {
+  const local = buildContainer(testEnv());
+  const approval = { productionApproved: true } as const;
+  registerAdapter(
+    'llm',
+    'approved-wrapper-test',
+    () => ({
+      generateObject: (input) => local.llm.generateObject(input),
+    }),
+    approval,
+  );
+  registerAdapter(
+    'embedding',
+    'approved-wrapper-test',
+    () => ({
+      dimensions: 1024,
+      async embed(input) {
+        await Promise.resolve();
+        return local.embedding.embed(input);
+      },
+    }),
+    approval,
+  );
+  registerAdapter(
+    'transcription',
+    'approved-wrapper-test',
+    () => ({
+      transcribe: (key) => local.transcription.transcribe(key),
+    }),
+    approval,
+  );
+  registerAdapter(
+    'identity',
+    'approved-wrapper-test',
+    () => ({
+      createSession: (input) => local.identity.createSession(input),
+      cleanup: (id) => local.identity.cleanup(id),
+      getResult: (ref) => local.identity.getResult(ref),
+    }),
+    approval,
+  );
+  registerAdapter(
+    'esign',
+    'approved-wrapper-test',
+    () => ({
+      createEnvelope: (input) => local.esign.createEnvelope(input),
+      cleanup: (id, options) => local.esign.cleanup(id, options),
+      getStatus: (ref) => local.esign.getStatus(ref),
+    }),
+    approval,
+  );
+  const name = 'approved-wrapper-test';
+  const ports = buildContainer(
+    testEnv({
+      ...productionAdapters,
+      LLM_PROVIDER: name,
+      EMBEDDING_PROVIDER: name,
+      TRANSCRIPTION_PROVIDER: name,
+      IDENTITY_PROVIDER: name,
+      ESIGN_PROVIDER: name,
+    }),
+    { dedupe: new MemoryDedupeStore() },
+  );
+  for (const invoke of [
+    async () =>
+      ports.llm.generateObject({ purpose: 'unit', system: '', prompt: '', schema: z.string() }),
+    async () => ports.embedding.embed(['unit']),
+    async () => ports.transcription.transcribe('unit'),
+    async () => ports.identity.getResult('unit'),
+    async () => ports.esign.getStatus('unit'),
+  ]) {
+    await expect(invoke()).rejects.toThrow('Fake providers are disabled in production');
+  }
+});

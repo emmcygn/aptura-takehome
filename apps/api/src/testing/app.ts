@@ -41,14 +41,20 @@ export function createTestPorts<Blob extends BlobStore>(
 export function createTestPorts(db: Db, env: Env, blob: BlobStore = new MemoryBlobStore()): Ports {
   const store = new PgFakeStateStore(db);
   const dedupe = new PgDedupeStore(db);
+  const providers =
+    env.NODE_ENV === 'production'
+      ? buildContainer(env, { dedupe })
+      : {
+          llm: new FakeLlm(env),
+          embedding: new FakeEmbedding(env),
+          identity: new FakeIdentity({ env, expertAppUrl: env.EXPERT_APP_URL, store }),
+          esign: new FakeESign({ env, expertAppUrl: env.EXPERT_APP_URL, blob, store }),
+          transcription: new FakeTranscription(env),
+        };
   return {
+    ...providers,
     blob,
     queue: new MemoryQueue({ dedupe }),
-    llm: new FakeLlm(),
-    embedding: new FakeEmbedding(),
-    identity: new FakeIdentity({ expertAppUrl: env.EXPERT_APP_URL, store }),
-    esign: new FakeESign({ expertAppUrl: env.EXPERT_APP_URL, blob, store }),
-    transcription: new FakeTranscription(),
     email: new MemoryEmail(),
     dedupe,
   };
@@ -74,7 +80,6 @@ export function createTestApp(db: Db, options: TestAppOptions<BlobStore>): TestA
 export function createTestApp(db: Db, options: TestAppOptions<BlobStore> = {}): TestApp<BlobStore> {
   const env: Env = { ...loadTestEnv(), NODE_ENV: 'test', ...options.env };
   const { blob, ...overrides } = options.ports ?? {};
-  const ports = createTestPorts(db, env, blob ?? new MemoryBlobStore());
   if (
     env.NODE_ENV === 'production' ||
     env.IDENTITY_PROVIDER !== 'fake' ||
@@ -89,12 +94,13 @@ export function createTestApp(db: Db, options: TestAppOptions<BlobStore> = {}): 
       env.EMBEDDING_PROVIDER = TEST_ADAPTER;
       env.TRANSCRIPTION_PROVIDER = TEST_ADAPTER;
     }
+  }
+  const ports = createTestPorts(db, env, blob ?? new MemoryBlobStore());
+  if (
+    env.NODE_ENV !== 'production' &&
+    (env.IDENTITY_PROVIDER === TEST_ADAPTER || env.ESIGN_PROVIDER === TEST_ADAPTER)
+  ) {
     const registered = buildContainer(env, { dedupe: ports.dedupe });
-    if (env.NODE_ENV === 'production') {
-      ports.llm = registered.llm;
-      ports.embedding = registered.embedding;
-      ports.transcription = registered.transcription;
-    }
     if (env.IDENTITY_PROVIDER === TEST_ADAPTER) ports.identity = registered.identity;
     if (env.ESIGN_PROVIDER === TEST_ADAPTER) ports.esign = registered.esign;
   }

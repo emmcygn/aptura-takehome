@@ -1,3 +1,5 @@
+import type { Env } from '@aptura/config';
+import { assertFakeAllowed } from './fake-environment.js';
 import type { TranscriptionPort } from '../transcription.js';
 import { SeededRng } from './seeded.js';
 
@@ -14,10 +16,15 @@ const SENTENCES = [
 
 /** Canned, deterministic transcript derived from the file key. */
 export class FakeTranscription implements TranscriptionPort {
+  constructor(private readonly env: Pick<Env, 'NODE_ENV'>) {
+    assertFakeAllowed(env);
+  }
+
   transcribe(fileKey: string): Promise<{
     text: string;
     segments: { startMs: number; endMs: number; text: string }[];
   }> {
+    assertFakeAllowed(this.env);
     const rng = SeededRng.fromText('transcription', fileKey);
     const count = rng.int(3, 6);
     let cursor = 0;

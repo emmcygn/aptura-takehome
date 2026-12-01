@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
-import { crc32, inflateRawSync } from 'node:zlib';
+import { crc32, inflateRawSync, inflateSync } from 'node:zlib';
+import { SaxesParser, type SaxesTagNS } from 'saxes';
 import { UPLOAD_LIMITS } from '@aptura/ports';
 
 const DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
@@ -8,7 +9,8 @@ const MAX_ZIP_ENTRIES = 512;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 
 export function checkUploadBytes(bytes: Uint8Array, contentType: string, size: number): boolean {
-  if (size !== bytes.byteLength || size < 1 || size > UPLOAD_LIMITS['cv/'].maxBytes) return false;
+  if (size !== bytes.byteLength || size < 1 || size > UPLOAD_LIMITS['staging/cv/'].maxBytes)
+    return false;
   const body = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   try {
     switch (contentType) {
@@ -53,25 +55,8 @@ function isPdf(body: Buffer): boolean {
   const endOffset = body.length - tail.length + end.index;
   if (offset < 9 || offset >= endOffset) return false;
 
-  // PDF streams are opaque here. Inspect the cross-reference structure without
-  // expanding content or resolving links. Strand 2 owns bounded extraction.
   const crossReference = body.toString('latin1', offset, endOffset);
-  if (!crossReference.startsWith('xref')) {
-    const streamStart = crossReference.indexOf('stream');
-    if (streamStart < 0 || streamStart > 8192) return false;
-    const dictionary = crossReference.slice(0, streamStart);
-    const length = /\/Length\s+(\d{1,10})\b/.exec(dictionary)?.[1];
-    const start = /^(?:\r\n|\n)/.exec(crossReference.slice(streamStart + 6, streamStart + 8));
-    if (length === undefined || start === null || Number(length) < 1) return false;
-    const stop = streamStart + 6 + start[0].length + Number(length);
-    return (
-      /^\d{1,10}[ \t]+\d{1,5}[ \t]+obj\s*<</.test(dictionary) &&
-      /\/Type\s*\/XRef\b/.test(dictionary) &&
-      hasPdfRoot(dictionary) &&
-      /\/W\s*\[\s*\d{1,2}\s+\d{1,2}\s+\d{1,2}\s*\]/.test(dictionary) &&
-      /^(?:\r\n?|\n)?endstream\s+endobj\s*$/.test(crossReference.slice(stop))
-    );
-  }
+  if (!crossReference.startsWith('xref')) return hasCompressedPdfPages(body, offset, endOffset);
 
   const line = /([^\r\n]*)(?:\r\n?|\n|$)/y;
   const nextLine = () => line.exec(crossReference)?.[1];
@@ -82,17 +67,12 @@ function isPdf(body: Buffer): boolean {
     const current = nextLine();
     if (current?.trim() === 'trailer') {
       const trailer = crossReference.slice(line.lastIndex);
-      if (trailer.length > 8192 || !hasPdfRoot(trailer)) return false;
-      const root = /\/Root\s+(\d{1,10})\s+(\d{1,5})\s+R\b/.exec(trailer);
-      const catalogOffset = objects.get(Number(root?.[1]) + ':' + Number(root?.[2]));
-      if (catalogOffset === undefined) return false;
-      const catalog = body.toString(
-        'latin1',
-        catalogOffset,
-        Math.min(catalogOffset + 8192, offset),
+      if (trailer.length > 8192) return false;
+      const root = pdfRoot(pdfDictionary(trailer));
+      return (
+        root !== undefined &&
+        hasPdfPages(root, (ref) => readPdfObject(body, offset, objects.get(ref)))
       );
-      const endObject = catalog.indexOf('endobj');
-      return endObject !== -1 && /\/Type\s*\/Catalog\b/.test(catalog.slice(0, endObject));
     }
     const section = /^(\d{1,10})[ \t]+(\d{1,5})[ \t]*$/.exec(current ?? '');
     if (section === null) return false;
@@ -123,13 +103,347 @@ function isPdf(body: Buffer): boolean {
   return false;
 }
 
-function hasPdfRoot(dictionary: string): boolean {
-  return (
-    /^\s*<<[\s\S]*>>\s*$/.test(dictionary.replace(/^\d+\s+\d+\s+obj\s*/, '')) &&
-    /\/Root\s+\d{1,10}\s+\d{1,5}\s+R\b/.test(dictionary) &&
-    /\/Size\s+[1-9]\d{0,9}\b/.test(dictionary) &&
-    !/\/Encrypt\b/.test(dictionary)
+type PdfValue = string | PdfValue[] | Map<string, PdfValue>;
+
+function pdfDictionary(source: string): Map<string, PdfValue> | undefined {
+  // Tokenize only bounded structural dictionaries. Strings, comments and names
+  // remain distinct, so a nested or quoted /Pages cannot satisfy the catalog.
+  source = source.replaceAll(String.fromCharCode(0), ' ');
+  const tokens =
+    /%[^\r\n]*|[\t\n\f\r ]+|<<|>>|\[|\]|\(|<[^<>]*>|\/[^[\]()<>/%\t\n\f\r ]+|[^[\]()<>/%\t\n\f\r ]+/y;
+  const values: string[] = [];
+  while (tokens.lastIndex < source.length) {
+    const token = tokens.exec(source)?.[0];
+    if (token === undefined) return undefined;
+    if (/^[%\t\n\f\r ]/.test(token)) continue;
+    if (token === '(') {
+      let depth = 1;
+      while (depth > 0 && tokens.lastIndex < source.length) {
+        const ch = source[tokens.lastIndex++];
+        if (ch === '\\') tokens.lastIndex++;
+        else if (ch === '(') depth++;
+        else if (ch === ')') depth--;
+      }
+      if (depth !== 0) return undefined;
+      values.push('string');
+    } else {
+      values.push(
+        token.startsWith('/')
+          ? token.replace(/#([0-9a-f]{2})/gi, (_, hex: string) =>
+              String.fromCharCode(parseInt(hex, 16)),
+            )
+          : token,
+      );
+    }
+  }
+  let cursor = 0;
+  function read(depth: number): PdfValue {
+    const token = values[cursor++];
+    if (token === undefined || depth > 32) throw new Error('Invalid PDF dictionary');
+    if (token === '<<') {
+      const dictionary = new Map<string, PdfValue>();
+      while (values[cursor] !== '>>') {
+        const key = values[cursor++];
+        if (!key?.startsWith('/') || dictionary.has(key)) throw new Error('Invalid PDF key');
+        dictionary.set(key, read(depth + 1));
+      }
+      cursor++;
+      return dictionary;
+    }
+    if (token === '[') {
+      const array: PdfValue[] = [];
+      while (values[cursor] !== ']') array.push(read(depth + 1));
+      cursor++;
+      return array;
+    }
+    const generation = values[cursor];
+    if (
+      /^\d{1,10}$/.test(token) &&
+      generation !== undefined &&
+      /^\d{1,5}$/.test(generation) &&
+      values[cursor + 1] === 'R'
+    ) {
+      cursor += 2;
+      return Number(token) + ':' + Number(generation);
+    }
+    if (/^(?:\/[\s\S]+|<[^<>]*>|string|true|false|null|[+-]?(?:\d+\.?\d*|\.\d+))$/.test(token))
+      return token;
+    throw new Error('Invalid PDF value');
+  }
+  const result = read(0);
+  return cursor === values.length && result instanceof Map ? result : undefined;
+}
+
+function readPdfObject(body: Buffer, end: number, offset: number | undefined) {
+  if (offset === undefined) return undefined;
+  const object = /^\d+\s+\d+\s+obj\s*([\s\S]*?)\bendobj\b/.exec(
+    body.toString('latin1', offset, Math.min(end, offset + 8192)),
   );
+  return object?.[1] === undefined ? undefined : pdfDictionary(object[1]);
+}
+
+function pdfRoot(dictionary: Map<string, PdfValue> | undefined): string | undefined {
+  const root = dictionary?.get('/Root');
+  const size = pdfInteger(dictionary?.get('/Size'));
+  return dictionary !== undefined &&
+    isPdfReference(root) &&
+    size !== undefined &&
+    size > 0 &&
+    size <= 100_000 &&
+    !dictionary.has('/Encrypt') &&
+    !dictionary.has('/Prev') &&
+    !dictionary.has('/XRefStm')
+    ? root
+    : undefined;
+}
+
+function pdfInteger(value: PdfValue | undefined): number | undefined {
+  return typeof value === 'string' && /^\d{1,10}$/.test(value) ? Number(value) : undefined;
+}
+
+function isPdfReference(value: PdfValue | undefined): value is string {
+  return typeof value === 'string' && /^\d{1,10}:\d{1,5}$/.test(value);
+}
+
+function hasPdfPages(
+  root: string,
+  lookup: (ref: string) => Map<string, PdfValue> | undefined,
+): boolean {
+  const catalog = lookup(root);
+  const pages = catalog?.get('/Pages');
+  if (catalog?.get('/Type') !== '/Catalog' || !isPdfReference(pages)) return false;
+  const visited = new Set([root]);
+  function walk(ref: string, parent: string | null, depth: number): number {
+    if (depth > 32 || visited.size >= 4096 || visited.has(ref))
+      throw new Error('Invalid PDF page tree');
+    visited.add(ref);
+    const dictionary = lookup(ref);
+    if (parent !== null && dictionary?.get('/Parent') !== parent)
+      throw new Error('Invalid PDF page parent');
+    if (parent !== null && dictionary?.get('/Type') === '/Page') return 1;
+    const kids = dictionary?.get('/Kids');
+    if (dictionary?.get('/Type') !== '/Pages' || !Array.isArray(kids))
+      throw new Error('Invalid PDF page node');
+    let count = 0;
+    for (const child of kids) {
+      if (!isPdfReference(child)) throw new Error('Invalid PDF page reference');
+      count += walk(child, ref, depth + 1);
+    }
+    if (String(count) !== dictionary.get('/Count')) throw new Error('Invalid PDF page count');
+    return count;
+  }
+  return walk(pages, null, 0) > 0;
+}
+
+function readPdfStream(body: Buffer, offset: number, end: number, limit: number) {
+  const prefix = /^(\d{1,10})\s+(\d{1,5})\s+obj\s*(<<[\s\S]*?>>)\s*stream(?:\r\n|\n)/.exec(
+    body.toString('latin1', offset, Math.min(end, offset + 8192)),
+  );
+  if (prefix?.[3] === undefined) throw new Error('Invalid PDF stream');
+  const dictionary = pdfDictionary(prefix[3]);
+  const size = pdfInteger(dictionary?.get('/Length'));
+  const start = offset + prefix[0].length;
+  if (
+    dictionary === undefined ||
+    size === undefined ||
+    start + size >= end ||
+    !/^(?:\r\n?|\n)?endstream\s+endobj\b/.test(
+      body.toString('latin1', start + size, Math.min(end, start + size + 40)),
+    )
+  )
+    throw new Error('Invalid PDF stream bounds');
+  const encoded = body.subarray(start, start + size);
+  const filter = dictionary.get('/Filter');
+  let bytes: Buffer;
+  if (filter === '/FlateDecode' && limit > 0)
+    bytes = inflateSync(encoded, { maxOutputLength: limit });
+  else if (filter === undefined && size <= limit) bytes = encoded;
+  else throw new Error('Unsupported PDF stream filter or size');
+  return { dictionary, bytes, ref: Number(prefix[1]) + ':' + Number(prefix[2]) };
+}
+
+function pdfIntegers(value: PdfValue | undefined): number[] {
+  if (!Array.isArray(value)) throw new Error('Expected PDF integer array');
+  return value.map((item) => {
+    const number = pdfInteger(item);
+    if (number === undefined) throw new Error('Expected PDF integer');
+    return number;
+  });
+}
+
+function decodeXrefRows(bytes: Buffer, width: number, rows: number, params: PdfValue | undefined) {
+  if (
+    params === undefined ||
+    (params instanceof Map && pdfInteger(params.get('/Predictor')) === 1)
+  ) {
+    if (bytes.length !== rows * width) throw new Error('Invalid PDF cross-reference size');
+    return bytes;
+  }
+  if (!(params instanceof Map)) throw new Error('Invalid PDF cross-reference parameters');
+  const predictor = pdfInteger(params.get('/Predictor'));
+  if (
+    predictor === undefined ||
+    predictor < 10 ||
+    predictor > 15 ||
+    pdfInteger(params.get('/Columns')) !== width ||
+    (params.has('/Colors') && pdfInteger(params.get('/Colors')) !== 1) ||
+    (params.has('/BitsPerComponent') && pdfInteger(params.get('/BitsPerComponent')) !== 8) ||
+    bytes.length !== rows * (width + 1)
+  )
+    throw new Error('Unsupported PDF cross-reference predictor');
+  const result = Buffer.alloc(rows * width);
+  for (let row = 0; row < rows; row++) {
+    const filter = bytes.readUInt8(row * (width + 1));
+    for (let col = 0; col < width; col++) {
+      const index = row * width + col;
+      const left = col > 0 ? result.readUInt8(index - 1) : 0;
+      const up = row > 0 ? result.readUInt8(index - width) : 0;
+      const aboveLeft = col > 0 && row > 0 ? result.readUInt8(index - width - 1) : 0;
+      let delta: number;
+      switch (filter) {
+        case 0:
+          delta = 0;
+          break;
+        case 1:
+          delta = left;
+          break;
+        case 2:
+          delta = up;
+          break;
+        case 3:
+          delta = (left + up) >> 1;
+          break;
+        case 4: {
+          const estimate = left + up - aboveLeft;
+          const a = Math.abs(estimate - left);
+          const b = Math.abs(estimate - up);
+          const c = Math.abs(estimate - aboveLeft);
+          delta = a <= b && a <= c ? left : b <= c ? up : aboveLeft;
+          break;
+        }
+        default:
+          throw new Error('Invalid PDF predictor row');
+      }
+      result.writeUInt8((bytes.readUInt8(row * (width + 1) + 1 + col) + delta) & 255, index);
+    }
+  }
+  return result;
+}
+
+type PdfEntry = { offset: number } | { stream: string; index: number };
+
+function hasCompressedPdfPages(body: Buffer, offset: number, end: number): boolean {
+  let remaining = 8 * 1024 * 1024;
+  const crossReference = readPdfStream(body, offset, end, remaining);
+  remaining -= crossReference.bytes.length;
+  const { dictionary } = crossReference;
+  const root = pdfRoot(dictionary);
+  if (root === undefined || dictionary.get('/Type') !== '/XRef') return false;
+  const widths = pdfIntegers(dictionary.get('/W'));
+  const rowWidth = widths.reduce((sum, width) => sum + width, 0);
+  if (widths.length !== 3 || widths.some((width) => width > 6) || rowWidth === 0) return false;
+  const size = pdfInteger(dictionary.get('/Size')) ?? 0;
+  const index = dictionary.has('/Index') ? pdfIntegers(dictionary.get('/Index')) : [0, size];
+  if (index.length % 2 !== 0) return false;
+  const sections: { start: number; count: number }[] = [];
+  let rows = 0;
+  let previousEnd = 0;
+  while (sections.length * 2 < index.length) {
+    const start = index[sections.length * 2] ?? 0;
+    const count = index[sections.length * 2 + 1] ?? 0;
+    if (start < previousEnd || count === 0 || start + count > size) return false;
+    previousEnd = start + count;
+    rows += count;
+    sections.push({ start, count });
+  }
+  const bytes = decodeXrefRows(
+    crossReference.bytes,
+    rowWidth,
+    rows,
+    dictionary.get('/DecodeParms'),
+  );
+  let position = 0;
+  const entries = new Map<string, PdfEntry>();
+  for (const { start, count } of sections) {
+    for (let id = start; id < start + count; id++) {
+      const [type, first, second] = widths.map((width, field) => {
+        if (width === 0) return field === 0 ? 1 : 0;
+        const value = bytes.readUIntBE(position, width);
+        position += width;
+        return value;
+      });
+      if (first === undefined || second === undefined) return false;
+      if (type === 0) continue;
+      if (type === 1 && first >= 9 && first <= offset && second <= 65535) {
+        entries.set(id + ':' + second, { offset: first });
+      } else if (type === 2 && first > 0 && first < size) {
+        entries.set(id + ':0', { stream: first + ':0', index: second });
+      } else return false;
+    }
+  }
+  const objectStreams = new Map<
+    string,
+    { source: string; objects: { id: number; start: number }[] }
+  >();
+  return hasPdfPages(root, (ref) => {
+    const entry = entries.get(ref);
+    if (entry === undefined) return undefined;
+    if ('offset' in entry) {
+      const start = body.toString('latin1', entry.offset, entry.offset + 32);
+      const header = /^(\d{1,10})\s+(\d{1,5})\s+obj\b/.exec(start);
+      if (header === null || Number(header[1]) + ':' + Number(header[2]) !== ref) return undefined;
+      return readPdfObject(body, offset, entry.offset);
+    }
+    let stream = objectStreams.get(entry.stream);
+    if (stream === undefined) {
+      const location = entries.get(entry.stream);
+      if (location === undefined || !('offset' in location)) return undefined;
+      const unpacked = readPdfStream(body, location.offset, offset, remaining);
+      remaining -= unpacked.bytes.length;
+      const { dictionary, bytes } = unpacked;
+      const count = pdfInteger(dictionary.get('/N'));
+      const first = pdfInteger(dictionary.get('/First'));
+      if (
+        unpacked.ref !== entry.stream ||
+        dictionary.get('/Type') !== '/ObjStm' ||
+        dictionary.has('/DecodeParms') ||
+        count === undefined ||
+        count > 4096 ||
+        first === undefined ||
+        first > bytes.length ||
+        first > 64 * 1024
+      )
+        return undefined;
+      const header = bytes.toString('latin1', 0, first).trim().split(/\s+/);
+      if (header.length !== count * 2) return undefined;
+      const objects: { id: number; start: number }[] = [];
+      const ids = new Set<number>();
+      let previousStart = -1;
+      for (let i = 0; i < header.length; i += 2) {
+        const id = pdfInteger(header[i]);
+        const start = pdfInteger(header[i + 1]);
+        if (
+          id === undefined ||
+          ids.has(id) ||
+          start === undefined ||
+          start <= previousStart ||
+          first + start >= bytes.length
+        )
+          return undefined;
+        ids.add(id);
+        previousStart = start;
+        objects.push({ id, start });
+      }
+      stream = { source: bytes.toString('latin1', first), objects };
+      objectStreams.set(entry.stream, stream);
+    }
+    const object = stream.objects[entry.index];
+    if (object === undefined || object.id + ':0' !== ref) return undefined;
+    const end = stream.objects[entry.index + 1]?.start ?? stream.source.length;
+    return end - object.start <= 8192
+      ? pdfDictionary(stream.source.slice(object.start, end))
+      : undefined;
+  });
 }
 
 function isDocx(body: Buffer): boolean {
@@ -218,7 +532,7 @@ function isDocx(body: Buffer): boolean {
         name === '_rels/.rels' ||
         name === 'word/document.xml'
       ) {
-        if (xml.length > 4 * 1024 * 1024 || !hasBalancedXml(xml)) return false;
+        if (xml.length > 4 * 1024 * 1024) return false;
         manifests.set(name, xml);
       }
     }
@@ -233,64 +547,61 @@ function isDocx(body: Buffer): boolean {
 }
 
 function hasWordManifests(parts: Map<string, string>): boolean {
-  const types = parts.get('[Content_Types].xml') ?? '';
-  const rels = parts.get('_rels/.rels') ?? '';
-  const main = parts.get('word/document.xml') ?? '';
-  const wordRelationship = Array.from(rels.matchAll(/<Relationship\s[^<>]*\/>/g)).some(
-    ([tag]) =>
-      /\bType\s*=\s*["']http:\/\/schemas\.openxmlformats\.org\/officeDocument\/2006\/relationships\/officeDocument["']/.test(
-        tag,
-      ) &&
-      /\bTarget\s*=\s*["']word\/document\.xml["']/.test(tag) &&
-      !/\bTargetMode\b/.test(tag),
-  );
+  const types = 'http://schemas.openxmlformats.org/package/2006/content-types';
+  const relationships = 'http://schemas.openxmlformats.org/package/2006/relationships';
+  const word = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+  const officeDocument =
+    'http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument';
   return (
-    /^\s*(?:<\?xml[^?]*\?>\s*)?<Types\b[^<>]*xmlns\s*=\s*["']http:\/\/schemas\.openxmlformats\.org\/package\/2006\/content-types["'][^<>]*>[\s\S]*<\/Types>\s*$/.test(
+    hasManifestPart(
+      parts.get('[Content_Types].xml'),
       types,
+      'Types',
+      'Override',
+      (tag) =>
+        tag.attributes.PartName?.value === '/word/document.xml' &&
+        tag.attributes.ContentType?.value ===
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml',
     ) &&
-    /<Override\s(?=[^<>]*\bPartName\s*=\s*["']\/word\/document\.xml["'])(?=[^<>]*\bContentType\s*=\s*["']application\/vnd\.openxmlformats-officedocument\.wordprocessingml\.document\.main\+xml["'])[^<>]*\/>/.test(
-      types,
+    hasManifestPart(
+      parts.get('_rels/.rels'),
+      relationships,
+      'Relationships',
+      'Relationship',
+      (tag) =>
+        tag.attributes.Type?.value === officeDocument &&
+        ['/word/document.xml', 'word/document.xml'].includes(tag.attributes.Target?.value ?? '') &&
+        (tag.attributes.TargetMode === undefined || tag.attributes.TargetMode.value === 'Internal'),
     ) &&
-    /^\s*(?:<\?xml[^?]*\?>\s*)?<Relationships\b[^<>]*xmlns\s*=\s*["']http:\/\/schemas\.openxmlformats\.org\/package\/2006\/relationships["'][^<>]*>[\s\S]*<\/Relationships>\s*$/.test(
-      rels,
-    ) &&
-    wordRelationship &&
-    /^\s*(?:<\?xml[^?]*\?>\s*)?<w:document\b[^<>]*xmlns:w\s*=\s*["']http:\/\/schemas\.openxmlformats\.org\/wordprocessingml\/2006\/main["'][^<>]*>\s*<w:body(?:\s|\/?>)[\s\S]*<\/w:document>\s*$/.test(
-      main,
-    )
+    hasManifestPart(parts.get('word/document.xml'), word, 'document', 'body', () => true)
   );
 }
 
-// Format recognition only. Match XML element boundaries in the required
-// manifests without resolving namespace imports, entities, or relationships.
-function hasBalancedXml(xml: string): boolean {
-  const parts =
-    /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?xml\s+[^?]*\?>|<\/?[A-Za-z_][\w.:-]*(?:\s+[A-Za-z_][\w.:-]*\s*=\s*(?:"[^"<]*"|'[^'<]*'))*\s*\/?>|[^<]+/gy;
-  const openTags: string[] = [];
-  let offset = 0;
-  let roots = 0;
-  while (offset < xml.length) {
-    const token = parts.exec(xml)?.[0];
-    if (token === undefined) return false;
-    offset += token.length;
-    if (token.startsWith('<!--') || token.startsWith('<?xml')) continue;
-    if (token.startsWith('<![CDATA[')) {
-      if (openTags.length === 0) return false;
-      continue;
-    }
-    if (!token.startsWith('<')) {
-      if (openTags.length === 0 && token.trim() !== '') return false;
-      continue;
-    }
-    const name = /^<\/?([\w.:-]+)/.exec(token)?.[1];
-    if (name === undefined) return false;
-    if (token.startsWith('</')) {
-      if (!/^<\/[\w.:-]+\s*>$/.test(token) || openTags.pop() !== name) return false;
-      continue;
-    }
-    if (openTags.length === 0) roots++;
-    if (!token.endsWith('/>')) openTags.push(name);
-    if (openTags.length > 128 || roots > 1) return false;
-  }
-  return roots === 1 && openTags.length === 0;
+function hasManifestPart(
+  xml: string | undefined,
+  namespace: string,
+  root: string,
+  child: string,
+  matches: (tag: SaxesTagNS) => boolean,
+): boolean {
+  if (xml === undefined) return false;
+  const parser = new SaxesParser({ xmlns: true });
+  let depth = 0;
+  let found = 0;
+  parser.on('doctype', () => {
+    throw new Error('DTD forbidden');
+  });
+  parser.on('opentag', (tag) => {
+    depth++;
+    if (depth > 128 || Object.keys(tag.attributes).length > 256)
+      throw new Error('XML exceeds limits');
+    if (depth === 1 && (tag.uri !== namespace || tag.local !== root))
+      throw new Error('Wrong XML root');
+    if (depth === 2 && tag.uri === namespace && tag.local === child && matches(tag)) found++;
+  });
+  parser.on('closetag', () => {
+    depth--;
+  });
+  parser.write(xml).close();
+  return found === 1;
 }

@@ -12,6 +12,7 @@ import {
   contracts,
   expertProfiles,
   files,
+  isWorkerOwnedFileKey,
   identityVerifications,
   integritySignals,
   notes,
@@ -36,7 +37,7 @@ export type EraseExpertOptions = {
 );
 
 export interface EraseExpertResult {
-  /** Unmanaged pending tombstone keys. After commit and upload expiry, delete and acknowledge each purge once. */
+  /** Caller-owned pending tombstone keys. Delete after commit and upload expiry, then acknowledge the purge. */
   storageKeys: string[];
   /** Unfiled fake PDF keys already scheduled for the fake PDF worker. */
   fakePdfKeys: string[];
@@ -231,9 +232,10 @@ export async function eraseCoreExpertPersonalData(
     .returning({
       storageKey: files.storageKey,
       purgedAt: files.purgedAt,
-      unmanaged: (additionalErasure !== undefined ? notExists(managedUpload) : sql`true`).mapWith(
-        Boolean,
-      ),
+      callerOwned: (additionalErasure === undefined
+        ? sql`true`
+        : sql`NOT (${isWorkerOwnedFileKey()}) AND NOT EXISTS (${managedUpload})`
+      ).mapWith(Boolean),
     });
 
   await tx
@@ -300,7 +302,7 @@ export async function eraseCoreExpertPersonalData(
 
   return {
     storageKeys: erasedFiles
-      .filter((file) => file.purgedAt === null && file.unmanaged)
+      .filter((file) => file.purgedAt === null && file.callerOwned)
       .map((file) => file.storageKey),
     fakePdfKeys,
     identityChecks,

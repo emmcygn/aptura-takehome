@@ -15,7 +15,7 @@ import {
   type Db,
   type UserRole,
 } from '@aptura/db';
-import { S3BlobStore, UPLOAD_LIMITS, type BlobStore } from '@aptura/ports';
+import { BlobPutRejectedError, S3BlobStore, UPLOAD_LIMITS, type BlobStore } from '@aptura/ports';
 import { and, eq, like, sql } from 'drizzle-orm';
 import { pino } from 'pino';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -111,7 +111,7 @@ describe('requestUpload', () => {
 
     const upload = await requested(expert, { bytes: 1234 });
 
-    const key = `cv/${expert.id}/${upload.fileId}`;
+    const key = `staging/cv/${expert.id}/${upload.fileId}`;
     expect(presign).toHaveBeenCalledWith({ key, contentType: PDF, maxBytes: 1234 });
     expect(upload.headers).toMatchObject({ 'Content-Type': PDF, 'Content-Length': '1234' });
     expect(await fileRow(upload.fileId)).toMatchObject({
@@ -125,7 +125,7 @@ describe('requestUpload', () => {
 
   it.each([
     ['a 200 MB CV', { bytes: 200 * 1024 * 1024 }, 'upload_too_large'],
-    ['one byte too many', { bytes: UPLOAD_LIMITS['cv/'].maxBytes + 1 }, 'upload_too_large'],
+    ['one byte too many', { bytes: UPLOAD_LIMITS['staging/cv/'].maxBytes + 1 }, 'upload_too_large'],
     ['an .exe', { contentType: 'application/x-msdownload' }, 'upload_type_not_allowed'],
     ['a video as a CV', { contentType: 'video/mp4' }, 'upload_type_not_allowed'],
     ['an empty file', { bytes: 0 }, 'invalid_input'],
@@ -147,10 +147,10 @@ describe('requestUpload', () => {
 
   it('accepts the three CV types at the size limit', async () => {
     const expert = await signedIn('expert');
-    for (const contentType of UPLOAD_LIMITS['cv/'].contentTypes) {
+    for (const contentType of UPLOAD_LIMITS['staging/cv/'].contentTypes) {
       const result = await request(expert, {
         contentType,
-        bytes: UPLOAD_LIMITS['cv/'].maxBytes,
+        bytes: UPLOAD_LIMITS['staging/cv/'].maxBytes,
       });
       expect(result.status).toBe(200);
     }
@@ -211,7 +211,7 @@ describe('confirmUpload', () => {
 
     expect(signal).toBeInstanceOf(AbortSignal);
     expect(get.mock.calls).toEqual([
-      [`document/${expert.id}/${fileId}`, { maxBytes: smallPdf().byteLength, signal }],
+      [`staging/document/${expert.id}/${fileId}`, { maxBytes: smallPdf().byteLength, signal }],
     ]);
     expect(get.mock.lastCall?.[1]?.signal).toBe(signal);
   });
@@ -706,10 +706,9 @@ it('keeps staging until grant expiry plus the completion bound, then retires aba
   const { fileId, key } = await stagedText(person);
   const db = database.db;
   const blob = target.deps.ports.blob;
-  const sweep = (stagingPutCompletionMs: number | null) =>
+  const sweep = () =>
     cleanUpUploads(db, blob, {
       limit: 100,
-      stagingPutCompletionMs,
       signal: new AbortController().signal,
     });
   const schedule = (delay: number) =>
@@ -719,26 +718,25 @@ it('keeps staging until grant expiry plus the completion bound, then retires aba
       .where(eq(uploadObjects.storageKey, key));
 
   await schedule(-10);
-  await sweep(null);
-  await sweep(30_000);
+  await sweep();
   expect(await blob.head(key)).toBeDefined();
   expect((await fileRow(fileId)).deletedAt).toBeNull();
   await blob.put(key, Buffer.from('late'), 'text/plain');
-  await schedule(-31);
+  await schedule(-901);
   const remove = vi
     .spyOn(blob, 'delete')
     .mockRejectedValueOnce(new Error('private backend detail'));
-  await expect(sweep(30_000)).rejects.toThrow(/^Upload cleanup did not finish its batch$/);
+  await expect(sweep()).rejects.toThrow(/^Upload cleanup did not finish its batch$/);
   expect((await fileRow(fileId)).deletedAt).toBeInstanceOf(Date);
   expect(await blob.head(key)).toBeDefined();
   await schedule(-1);
-  await sweep(30_000);
+  await sweep();
   expect(await blob.head(key)).toBeUndefined();
   expect((await fileRow(fileId)).purgedAt).toBeInstanceOf(Date);
   remove.mockRestore();
 });
 
-it('waits for a full grant lifetime after expiry and catches an arbitrarily late staging PUT', async () => {
+it('waits for a full grant lifetime after expiry and probes staging exactly three more times, then finishes', async () => {
   const person = await signedIn('expert');
   const { fileId, key } = await stagedText(person);
   const { db } = database;
@@ -747,7 +745,6 @@ it('waits for a full grant lifetime after expiry and catches an arbitrarily late
   const sweep = () =>
     cleanUpUploads(db, blob, {
       limit: 100,
-      stagingPutCompletionMs: null,
       signal: new AbortController().signal,
     });
   const schedule = (secondsAgo: number) =>
@@ -765,15 +762,22 @@ it('waits for a full grant lifetime after expiry and catches an arbitrarily late
   await sweep();
   expect((await fileRow(fileId)).purgedAt).toBeInstanceOf(Date);
   expect(await blob.head(key)).toBeUndefined();
-  await schedule(1);
+  for (const delay of [60, 300, 1800]) {
+    const [pending] = await db
+      .select()
+      .from(uploadObjects)
+      .where(eq(uploadObjects.storageKey, key));
+    expect(pending?.nextCleanupAt?.getTime()).toBeGreaterThan(Date.now() + (delay - 2) * 1000);
+    await blob.put(key, Buffer.from('late'), 'text/plain');
+    await schedule(1);
+    await sweep();
+    expect(await blob.head(key)).toBeUndefined();
+  }
+  const [finished] = await db.select().from(uploadObjects).where(eq(uploadObjects.storageKey, key));
+  expect(finished?.nextCleanupAt).toBeNull();
+  await blob.put(key, Buffer.from('after the last probe'), 'text/plain');
   await sweep();
-  expect(remove.mock.calls.filter(([removed]) => removed === key)).toHaveLength(1);
-
-  await blob.put(key, Buffer.from('late'), 'text/plain');
-  await schedule(1);
-  await sweep();
-  expect(await blob.head(key)).toBeUndefined();
-  expect(remove.mock.calls.filter(([removed]) => removed === key)).toHaveLength(2);
+  expect(remove.mock.calls.filter(([removed]) => removed === key)).toHaveLength(4);
 });
 
 it('waits for the erasure user lock and routes an attached CV to just one cleanup owner', async () => {
@@ -791,7 +795,6 @@ it('waits for the erasure user lock and routes an attached CV to just one cleanu
   const sweep = (db: Db) =>
     cleanUpUploads(db, blob, {
       limit: 100,
-      stagingPutCompletionMs: null,
       signal: new AbortController().signal,
     });
   // Make the old staging reservation due independently of whether erasure has committed.
@@ -860,7 +863,6 @@ it('retries a fenced final copy after a late PUT following erasure', async () =>
     const sweep = () =>
       cleanUpUploads(db, blob, {
         limit: 100,
-        stagingPutCompletionMs: null,
         signal: new AbortController().signal,
       });
 
@@ -874,12 +876,53 @@ it('retries a fenced final copy after a late PUT following erasure', async () =>
     await sweep();
     expect(await blob.head(final)).toBeUndefined();
     expect(await fileRow(fileId)).toMatchObject({ storageKey: key, checkedAt: null });
+    const [finished] = await db
+      .select()
+      .from(uploadObjects)
+      .where(eq(uploadObjects.storageKey, final));
+    expect(finished).toMatchObject({ writeSettledAt: expect.any(Date), nextCleanupAt: null });
   } finally {
     resume.resolve();
     put.mockRestore();
     await confirmPending.catch(() => undefined);
   }
 });
+
+it.each(['rejected', 'unknown'] as const)(
+  'finishes an unpublished candidate with a %s PUT result',
+  async (outcome) => {
+    const person = await signedIn('expert');
+    const { fileId } = await stagedText(person);
+    const { db } = database;
+    const blob = target.deps.ports.blob;
+    const failure =
+      outcome === 'rejected' ? new BlobPutRejectedError() : new Error('lost write reply');
+    vi.spyOn(blob, 'put').mockRejectedValueOnce(failure);
+    await expect(confirmUpload(serviceContext(db, person), person, fileId)).rejects.toMatchObject({
+      reason: 'upload_unavailable',
+    });
+    const candidates = () =>
+      db
+        .select()
+        .from(uploadObjects)
+        .where(and(eq(uploadObjects.fileId, fileId), eq(uploadObjects.kind, 'candidate')));
+    const [candidate] = await candidates();
+    expect(candidate?.writeStartedAt).toBeInstanceOf(Date);
+    expect(candidate?.writeSettledAt).toEqual(outcome === 'rejected' ? expect.any(Date) : null);
+    if (candidate === undefined) throw new Error('Missing candidate');
+    const attempts = outcome === 'rejected' ? 1 : 4;
+    for (let step = 0; step < attempts; step++) {
+      await db
+        .update(uploadObjects)
+        .set({ nextCleanupAt: new Date(0) })
+        .where(eq(uploadObjects.storageKey, candidate.storageKey));
+      await cleanUpUploads(db, blob, { limit: 100, signal: new AbortController().signal });
+      const [current] = await candidates();
+      expect(current?.cleanupAttempts).toBe(step + 1);
+      expect(current?.nextCleanupAt).toEqual(step + 1 === attempts ? null : expect.any(Date));
+    }
+  },
+);
 
 it.each(['before', 'after'] as const)(
   'serializes erasure %s confirmation publication',
@@ -911,7 +954,6 @@ it.each(['before', 'after'] as const)(
     if (when === 'after') {
       await cleanUpUploads(database.db, target.deps.ports.blob, {
         limit: 100,
-        stagingPutCompletionMs: null,
         signal: new AbortController().signal,
       });
       expect(await target.deps.ports.blob.head(file.storageKey)).toBeUndefined();
@@ -966,7 +1008,7 @@ it.each(['before', 'after'] as const)('serializes confirmation %s submission', a
   await db.insert(applications).values({ id: applicationId, jobId, expertId: person.id });
   const submit = (activeDb: Db) =>
     activeDb.transaction(async (tx) => {
-      await tx.select().from(users).where(eq(users.id, person.id)).for('update');
+      await tx.select().from(users).where(eq(users.id, person.id)).for('no key update');
       await tx
         .select()
         .from(expertProfiles)
@@ -986,13 +1028,13 @@ it.each(['before', 'after'] as const)('serializes confirmation %s submission', a
       pauseAfter: userForUpdate,
       skipMatches: 2,
       userId: person.id,
-      waitsOn: userForUpdate,
+      waitsOn: /select .* from "users" .* for no key update$/i,
     });
   } else {
     await lockRace(database, {
       first: submit,
       second: finalize,
-      pauseAfter: userForUpdate,
+      pauseAfter: /select .* from "users" .* for no key update$/i,
       userId: person.id,
       waitsOn: userForUpdate,
     });
@@ -1037,7 +1079,6 @@ it('persists the first observation of a committed legacy tombstone before waitin
   const sweep = () =>
     cleanUpUploads(db, blob, {
       limit: 100,
-      stagingPutCompletionMs: 30_000,
       signal: new AbortController().signal,
     });
   await sweep();
@@ -1075,5 +1116,55 @@ it('keeps bounded-storage errors and private keys out of the HTTP response and l
     expect(text).not.toContain(canary);
     expect(text).not.toContain(staging);
     expect(text).not.toContain(upload.url);
+  }
+});
+
+it('cleans a settled competing final copy in one pass and keeps the winning copy', async () => {
+  const person = await signedIn('expert');
+  const { fileId } = await stagedText(person);
+  const { db } = database;
+  const blob = target.deps.ports.blob;
+  const firstPut = latch();
+  const resume = latch();
+  const put = blob.put.bind(blob);
+  const write = vi
+    .spyOn(blob, 'put')
+    .mockImplementationOnce(async (key, body, mediaType, signal) => {
+      await put(key, body, mediaType, signal);
+      firstPut.resolve();
+      await resume.promise;
+    });
+  const context = serviceContext(db, person);
+  const first = confirmUpload(context, person, fileId);
+  try {
+    await Promise.race([firstPut.promise, first]);
+    await confirmUpload(context, person, fileId);
+    const winner = (await fileRow(fileId)).storageKey;
+    const loser = write.mock.calls[0]?.[0];
+    expect(loser).toBeDefined();
+    expect(winner).not.toBe(loser);
+    if (loser === undefined) throw new Error('Missing losing copy');
+    resume.resolve();
+    await first;
+    await db
+      .update(uploadObjects)
+      .set({ nextCleanupAt: new Date(0) })
+      .where(eq(uploadObjects.storageKey, loser));
+    await cleanUpUploads(db, blob, { limit: 100, signal: new AbortController().signal });
+    const [deleted] = await db
+      .select()
+      .from(uploadObjects)
+      .where(eq(uploadObjects.storageKey, loser));
+    expect(deleted).toMatchObject({
+      cleanupAttempts: 1,
+      nextCleanupAt: null,
+      writeSettledAt: expect.any(Date),
+    });
+    expect(await blob.head(loser)).toBeUndefined();
+    expect(await blob.head(winner)).toMatchObject({ sizeBytes: 4 });
+    expect((await fileRow(fileId)).storageKey).toBe(winner);
+  } finally {
+    resume.resolve();
+    await first.catch(() => undefined);
   }
 });

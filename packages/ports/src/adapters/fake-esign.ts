@@ -1,6 +1,8 @@
+import type { Env } from '@aptura/config';
+import { assertFakeAllowed } from './fake-environment.js';
 import { randomUUID } from 'node:crypto';
 import { PDFDocument, StandardFonts, rgb, type PDFFont } from 'pdf-lib';
-import type { BlobStore } from '../blob.js';
+import { BlobPutRejectedError, type BlobStore } from '../blob.js';
 import type { ESignPort } from '../esign.js';
 import { ProviderRequestIdReusedError } from '../identity.js';
 import {
@@ -10,6 +12,7 @@ import {
   isRecord,
   safeReturnUrl,
   type FakeStateStore,
+  type FakePdfClaim,
 } from './fake-state.js';
 
 const PDF_PUT_TIMEOUT_MS = 10_000;
@@ -35,7 +38,16 @@ export class FakeESign implements ESignPort {
   private readonly store: FakeStateStore;
   private readonly blob: BlobStore;
 
-  constructor(opts: { expertAppUrl: string; blob: BlobStore; store?: FakeStateStore }) {
+  private readonly env: Pick<Env, 'NODE_ENV'>;
+
+  constructor(opts: {
+    env: Pick<Env, 'NODE_ENV'>;
+    expertAppUrl: string;
+    blob: BlobStore;
+    store?: FakeStateStore;
+  }) {
+    assertFakeAllowed(opts.env);
+    this.env = opts.env;
     this.expertAppUrl = opts.expertAppUrl.replace(/\/+$/, '');
     this.blob = opts.blob;
     this.store = opts.store ?? new MemoryFakeStateStore();
@@ -48,6 +60,7 @@ export class FakeESign implements ESignPort {
     signer: { name: string; email: string };
     returnUrl: string;
   }): Promise<{ providerRef: string; signUrl: string }> {
+    assertFakeAllowed(this.env);
     const returnUrl = safeReturnUrl(a.returnUrl, this.expertAppUrl);
     const providerRef = operationReference('env', a.operationId);
     const {
@@ -83,12 +96,13 @@ export class FakeESign implements ESignPort {
     operationId: string,
     { retainPdfKey }: { retainPdfKey: string | null },
   ): Promise<void> {
+    assertFakeAllowed(this.env);
     const ref = operationReference('env', operationId);
-    const keys = await this.store.cleanup(ref, retainPdfKey);
+    const claims = await this.store.cleanup(ref, retainPdfKey);
     let failure: { error: unknown } | undefined;
-    for (const key of keys) {
+    for (const claim of claims) {
       try {
-        await this.deleteArtifact(ref, key);
+        await this.deleteArtifact(claim);
       } catch (error) {
         failure ??= { error };
       }
@@ -133,7 +147,11 @@ export class FakeESign implements ESignPort {
     } catch (error) {
       // The PUT could still land. Fence promotion and leave the durable key
       // for delayed deletion or erasure, even if an immediate delete could run.
-      await this.store.abandonArtifact(providerRef, key).catch(() => undefined);
+      if (error instanceof BlobPutRejectedError) {
+        await this.discardArtifact(providerRef, key).catch(() => undefined);
+      } else {
+        await this.store.abandonArtifact(providerRef, key).catch(() => undefined);
+      }
       throw error;
     }
     try {
@@ -155,6 +173,7 @@ export class FakeESign implements ESignPort {
 
   /** What the fake signing page shows; undefined for an unknown ref. */
   async getEnvelope(providerRef: string): Promise<Envelope | undefined> {
+    assertFakeAllowed(this.env);
     const envelope = await this.store.get(providerRef);
     if (envelope === undefined) return undefined;
     if (!isEnvelope(envelope)) return undefined;
@@ -169,18 +188,21 @@ export class FakeESign implements ESignPort {
   private async discardArtifact(providerRef: string, key: string): Promise<void> {
     // An ambiguous write can have promoted the artifact. A missing reservation
     // can mean promotion or erasure, so only delete after fencing promotion.
-    if (!(await this.store.abandonArtifact(providerRef, key, true))) return;
-    await this.deleteArtifact(providerRef, key);
+    const claim = await this.store.abandonArtifact(providerRef, key, true);
+    if (claim !== null) await this.deleteArtifact(claim);
   }
 
-  private async deleteArtifact(ref: string, key: string): Promise<void> {
+  private async deleteArtifact(claim: FakePdfClaim): Promise<void> {
     try {
-      if ((await this.blob.head(key)) !== undefined) await this.blob.delete(key);
+      if ((await this.blob.head(claim.key)) !== undefined) {
+        if (!(await this.store.extendArtifactClaim(claim))) return;
+        await this.blob.delete(claim.key);
+      }
     } catch (error) {
-      await this.store.releaseArtifact(ref, key, false).catch(() => undefined);
+      await this.store.releaseArtifact(claim, false).catch(() => undefined);
       throw error;
     }
-    await this.store.releaseArtifact(ref, key);
+    await this.store.releaseArtifact(claim);
   }
 
   private async require(providerRef: string): Promise<Envelope> {

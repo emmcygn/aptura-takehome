@@ -15,6 +15,25 @@ describe('S3BlobStore reads with a controlled client', () => {
     return { blob, send: vi.spyOn(client, 'send') };
   }
 
+  it('distinguishes a rejected S3 PUT from an ambiguous timeout even when both return 400', async () => {
+    const { blob, send } = controlledRead();
+    const badDigest = new S3ServiceException({
+      name: 'BadDigest',
+      $fault: 'client',
+      $metadata: { httpStatusCode: 400 },
+    });
+    const timeout = new S3ServiceException({
+      name: 'RequestTimeout',
+      $fault: 'client',
+      $metadata: { httpStatusCode: 400 },
+    });
+    send.mockRejectedValueOnce(badDigest).mockRejectedValueOnce(timeout);
+    await expect(blob.put(key, new Uint8Array([1]), 'application/pdf')).rejects.toMatchObject({
+      name: 'BlobPutRejectedError',
+    });
+    await expect(blob.put(key, new Uint8Array([1]), 'application/pdf')).rejects.toBe(timeout);
+  });
+
   function s3Body(stream: Readable) {
     return Object.assign(stream, {
       async transformToByteArray() {
@@ -256,7 +275,7 @@ describe('S3BlobStore presigned URLs', () => {
   it('upload URL has no checksum params and signs exactly host, content-type, content-length', async () => {
     const blob = new S3BlobStore(testEnv());
     const { url } = await blob.presignUpload({
-      key: 'cv/test-presign-shape/a.pdf',
+      key: 'staging/cv/test-presign-shape/a.pdf',
       contentType: 'application/pdf',
       maxBytes: 1234,
     });

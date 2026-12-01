@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { FakeTranscription } from './fake-transcription.js';
 
-const t = new FakeTranscription();
+const t = new FakeTranscription({ NODE_ENV: 'test' });
 
 describe('FakeTranscription', () => {
   it('is deterministic per file key', async () => {

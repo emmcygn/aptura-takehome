@@ -44,11 +44,13 @@ it('runs one fake PDF batch and one upload batch before sleeping and stops on sh
 
 it('cancels an in-flight object probe on shutdown without starting the next batch', async () => {
   const stop = new AbortController();
-  const execute = vi
-    .fn()
-    .mockResolvedValue([
-      { storage_key: 'document/contracts/test.pdf', retry_delete: true, lease_until: '2026-12-01' },
-    ]);
+  const execute = vi.fn().mockResolvedValue([
+    {
+      storage_key: 'document/contracts/test.pdf',
+      retry_delete: true,
+      cleanup_token: 'test-token',
+    },
+  ]);
   const db: Db = Object.assign(createDb('postgres://unit:unit@localhost/unit'), { execute });
   const blob = {
     head: vi.fn(

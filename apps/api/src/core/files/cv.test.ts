@@ -15,15 +15,19 @@ import {
 } from '@aptura/db';
 import { eq, sql } from 'drizzle-orm';
 import { describe, expect, it, vi } from 'vitest';
-import { seed, getDemoCvContents } from '@aptura/db/seed';
+import { runLocalReset } from '@aptura/db/reset';
+import { getDemoCvContents } from '@aptura/db/seed';
 import { buildJobHandlers } from '../../job-handlers.js';
 import { createTestApp } from '../../testing/app.js';
 import { BoundedTestBlob } from './file-test-fixtures.js';
 import { insertUser, useTestDatabase } from '../../testing/database.js';
+import { toTrpcError } from '../../errors.js';
+import { TRPCError } from '@trpc/server';
 import { lockRace, raceErasure, userForUpdate } from '../../testing/lock-race.js';
 import { cvContracts, materializeDemoCv } from '../../modules/experts/cv-service.js';
 
 const database = useTestDatabase();
+const userForNoKeyUpdate = /select .* from "users" .* for no key update$/i;
 const refused = (reason: string) => ({ status: 'refused', reason });
 
 async function fixture() {
@@ -57,7 +61,11 @@ async function fixture() {
     cvContracts.attachCv(activeDb, { expertId: expert.id, fileId });
   const submit = (id: string, activeDb = db) =>
     activeDb.transaction(async (tx) => {
-      const [account] = await tx.select().from(users).where(eq(users.id, expert.id)).for('update');
+      const [account] = await tx
+        .select()
+        .from(users)
+        .where(eq(users.id, expert.id))
+        .for('no key update');
       if (account?.status !== 'active') return false;
       await tx
         .select()
@@ -153,14 +161,14 @@ describe('CV attachment and exact application evidence', () => {
           second: apply,
           userId: expert.id,
           pauseAfter: userForUpdate,
-          waitsOn: userForUpdate,
+          waitsOn: userForNoKeyUpdate,
         });
       } else {
         await lockRace(database, {
           first: apply,
           second: select,
           userId: expert.id,
-          pauseAfter: userForUpdate,
+          pauseAfter: userForNoKeyUpdate,
           waitsOn: userForUpdate,
         });
       }
@@ -188,8 +196,12 @@ describe('CV attachment and exact application evidence', () => {
     const { expert, file, draft, attach, submit } = await fixture();
     const application = await draft();
     await attach(await file());
-    const { result } = await raceErasure(database, when, expert.id, (db) =>
-      submit(application, db),
+    const { result } = await raceErasure(
+      database,
+      when,
+      expert.id,
+      (db) => submit(application, db),
+      { writerLock: userForNoKeyUpdate },
     );
     expect(result).toBe(when === 'after');
     expect(await getApplicationCv(database.db, application)).toMatchObject({
@@ -228,44 +240,61 @@ it('acknowledges reversed and post-erasure deliveries without writing substitute
   expect(await read()).toMatchObject({ cvFileId: null, parsedCv: null, parsedCvAt: null });
 });
 
-it('pins demo application evidence and publishes the actual demo files on reset', async () => {
-  const db = database.db;
-  await seed(db, { password: 'a made-up password for this test' });
-  const contents = await getDemoCvContents(db);
-  expect(contents.length).toBeGreaterThan(0);
-  const [submission] = await db
-    .select({ id: applications.id })
-    .from(applications)
-    .where(
-      eq(applications.cvFileId, contents[0]?.fileId ?? '00000000-0000-4000-8000-000000000000'),
-    );
-  expect(submission).toBeDefined();
-  if (submission === undefined) throw new Error('Missing demo application');
-  expect(await getApplicationCv(db, submission.id)).toMatchObject({
-    state: 'missing',
-    fileId: null,
-  });
-
+it('opens seeded application CVs and reuses only reserved objects over two full resets', async () => {
+  const { db } = database;
   const blob = new BoundedTestBlob();
   const { deps } = createTestApp(db, { ports: { blob } });
-  for (const cv of contents) await materializeDemoCv(deps, cv);
-  for (const cv of contents) await materializeDemoCv(deps, cv);
-  expect(await getApplicationCv(db, submission.id)).toMatchObject({
-    state: 'available',
-    fileId: contents[0]?.fileId,
-  });
-  for (const cv of contents) {
-    const [file] = await db.select().from(files).where(eq(files.id, cv.fileId));
-    expect(file).toMatchObject({ sizeBytes: cv.bytes.length, checkedAt: expect.any(Date) });
-    if (file === undefined) throw new Error('Missing demo file');
-    expect(
-      await blob.get(file.storageKey, {
-        maxBytes: cv.bytes.length,
-        signal: new AbortController().signal,
-      }),
-    ).toEqual(cv.bytes);
+  const unrelated = 'cv/other/original.txt';
+  await blob.put(unrelated, Buffer.from('keep'), 'text/plain');
+  const put = vi.spyOn(blob, 'put');
+  const remove = vi.spyOn(blob, 'delete');
+  let previousKeys: string[] | undefined;
+  for (let pass = 0; pass < 2; pass++) {
+    put.mockClear();
+    await runLocalReset(
+      db,
+      { ...deps.env, SEED_PASSWORD: 'a made-up password for this test' },
+      async () => {
+        const contents = await getDemoCvContents(db);
+        const first = contents[0];
+        if (first === undefined) throw new Error('Missing demo CVs');
+        const [submission] = await db
+          .select({ id: applications.id })
+          .from(applications)
+          .where(eq(applications.cvFileId, first.fileId));
+        if (submission === undefined) throw new Error('Missing demo application');
+        expect(await getApplicationCv(db, submission.id)).toMatchObject({
+          state: 'missing',
+          fileId: null,
+        });
+        for (const cv of contents) await materializeDemoCv(deps, cv);
+        for (const cv of contents) await materializeDemoCv(deps, cv);
+        expect(await getApplicationCv(db, submission.id)).toMatchObject({
+          state: 'available',
+          fileId: first.fileId,
+        });
+        for (const cv of contents) {
+          const [file] = await db.select().from(files).where(eq(files.id, cv.fileId));
+          expect(file).toMatchObject({ sizeBytes: cv.bytes.length, checkedAt: expect.any(Date) });
+          if (file === undefined) throw new Error('Missing demo file');
+          expect(
+            await blob.get(file.storageKey, {
+              maxBytes: cv.bytes.length,
+              signal: new AbortController().signal,
+            }),
+          ).toEqual(cv.bytes);
+        }
+        const keys = put.mock.calls.map(([key]) => key).sort();
+        expect(new Set(keys).size).toBe(contents.length);
+        expect(keys.every((key) => /^cv\/demo\/reset-\d+\.txt$/.test(key))).toBe(true);
+        if (previousKeys !== undefined) expect(keys).toEqual(previousKeys);
+        previousKeys = keys;
+      },
+    );
   }
-});
+  expect(remove).not.toHaveBeenCalled();
+  expect(await blob.head(unrelated)).toMatchObject({ sizeBytes: 4 });
+}, 30_000);
 
 it('limits keyset pages to one statement and at most 100 rows', async () => {
   const { expert } = await fixture();
@@ -330,4 +359,102 @@ it('keeps the submitted link and attachment history immutable when the file is m
     state: 'missing',
     fileId: null,
   });
+});
+
+it('refuses a direct submit while erasure holds only the user lock', async () => {
+  const { expert, file, draft, attach } = await fixture();
+  const id = await draft();
+  await attach(await file());
+  await lockRace(database, {
+    first: (db) =>
+      db.transaction((tx) => eraseExpertPersonalData(tx, expert.id, { actorUserId: null })),
+    pauseAfter: userForUpdate,
+    userId: expert.id,
+    second: async (db) => {
+      const save = db
+        .update(applications)
+        .set({ submittedAt: new Date(), status: 'submitted' })
+        .where(eq(applications.id, id));
+      const failure: unknown = await save.then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(failure).toMatchObject({
+        cause: { code: '55P03', constraint_name: 'applications_cv_user_busy' },
+      });
+      expect(
+        toTrpcError(new TRPCError({ code: 'INTERNAL_SERVER_ERROR', cause: failure })).code,
+      ).toBe('CONFLICT');
+    },
+    waitsOn: null,
+  });
+  const [row] = await database.db.select().from(applications).where(eq(applications.id, id));
+  expect(row).toMatchObject({ submittedAt: null, cvFileId: null });
+});
+
+it('waits for file-only retirement and captures no CV when the retirement commits', async () => {
+  const { file, draft, attach, submit } = await fixture();
+  const fileId = await file();
+  const id = await draft();
+  await attach(fileId);
+  await lockRace(database, {
+    first: (db) =>
+      db.transaction(async (tx) => {
+        await tx.update(files).set({ deletedAt: new Date() }).where(eq(files.id, fileId));
+      }),
+    second: (db) => submit(id, db),
+    waitsOn: /update "applications"/i,
+  });
+  expect(await getApplicationCv(database.db, id)).toMatchObject({ state: 'no_cv', fileId: null });
+});
+
+it('captures a CV while another transaction only holds an expert foreign-key lock', async () => {
+  const { expert, file, draft, attach, submit } = await fixture();
+  const fileId = await file();
+  const id = await draft();
+  await attach(fileId);
+  await lockRace(database, {
+    first: (db) =>
+      db.transaction(async (tx) => {
+        await tx
+          .update(jobs)
+          .set({ createdBy: expert.id })
+          .where(eq(jobs.id, sql`(select job_id from applications where id = ${id}::uuid)`));
+      }),
+    second: async (db) => {
+      expect(await submit(id, db)).toBe(true);
+    },
+    waitsOn: null,
+  });
+  expect(await getApplicationCv(database.db, id)).toMatchObject({ state: 'available', fileId });
+});
+
+it('locks the owner before publishing a local demo CV', async () => {
+  const { db } = database;
+  const owner = await insertUser(db, 'expert');
+  const fileId = newId();
+  const bytes = Buffer.from('synthetic CV');
+  await db.insert(files).values({
+    id: fileId,
+    ownerUserId: owner.id,
+    kind: 'cv',
+    storageKey: 'cv/demo/reset-99.txt',
+    sizeBytes: bytes.length,
+    contentType: 'text/plain',
+  });
+  const { deps } = createTestApp(db);
+  await lockRace(database, {
+    first: (db) =>
+      db.transaction((tx) => eraseExpertPersonalData(tx, owner.id, { actorUserId: null })),
+    pauseAfter: userForUpdate,
+    userId: owner.id,
+    second: async (db) => {
+      await expect(
+        materializeDemoCv({ ...deps, db }, { fileId, bytes, contentType: 'text/plain' }),
+      ).rejects.toMatchObject({ reason: 'file_not_found' });
+    },
+    waitsOn: userForUpdate,
+  });
+  const [file] = await db.select().from(files).where(eq(files.id, fileId));
+  expect(file).toMatchObject({ checkedAt: null, deletedAt: expect.any(Date) });
 });

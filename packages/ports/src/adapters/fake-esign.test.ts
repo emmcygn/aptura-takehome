@@ -6,7 +6,14 @@ import { MemoryBlobStore } from './memory-blob.js';
 
 function make(): { esign: FakeESign; blob: MemoryBlobStore } {
   const blob = new MemoryBlobStore();
-  return { blob, esign: new FakeESign({ expertAppUrl: 'http://localhost:5173/', blob }) };
+  return {
+    blob,
+    esign: new FakeESign({
+      env: { NODE_ENV: 'test' },
+      expertAppUrl: 'http://localhost:5173/',
+      blob,
+    }),
+  };
 }
 
 const envelope = {
@@ -92,7 +99,12 @@ describe('FakeESign', () => {
 
     function makeRecording(store = new MemoryFakeStateStore()) {
       const blob = new RecordingBlobStore();
-      const esign = new FakeESign({ expertAppUrl: 'http://localhost:5173', blob, store });
+      const esign = new FakeESign({
+        env: { NODE_ENV: 'test' },
+        expertAppUrl: 'http://localhost:5173',
+        blob,
+        store,
+      });
       return { blob, store, esign };
     }
 
@@ -175,7 +187,12 @@ describe('htmlToText', () => {
 it('records an artifact key before writing even when the PUT response is lost', async () => {
   const store = new MemoryFakeStateStore();
   const blob = new MemoryBlobStore();
-  const esign = new FakeESign({ expertAppUrl: 'http://localhost:5173', blob, store });
+  const esign = new FakeESign({
+    env: { NODE_ENV: 'test' },
+    expertAppUrl: 'http://localhost:5173',
+    blob,
+    store,
+  });
   const { providerRef } = await esign.createEnvelope(envelope);
   const put = blob.put.bind(blob);
   const failure = new Error('PUT answer lost');
@@ -220,6 +237,7 @@ it('leaves a promoted PDF alone when the signing reply and envelope are both los
   }
   const blob = new MemoryBlobStore();
   const esign = new FakeESign({
+    env: { NODE_ENV: 'test' },
     expertAppUrl: 'http://localhost:5173',
     blob,
     store: new LostAndErasedStore(),
@@ -233,7 +251,12 @@ it('leaves a promoted PDF alone when the signing reply and envelope are both los
 it('keeps an ambiguous PUT discoverable even when immediate deletion would succeed', async () => {
   const store = new MemoryFakeStateStore();
   const blob = new MemoryBlobStore();
-  const esign = new FakeESign({ expertAppUrl: 'http://localhost:5173', blob, store });
+  const esign = new FakeESign({
+    env: { NODE_ENV: 'test' },
+    expertAppUrl: 'http://localhost:5173',
+    blob,
+    store,
+  });
   const { providerRef } = await esign.createEnvelope(envelope);
   const put = blob.put.bind(blob);
   let key = '';
@@ -270,7 +293,12 @@ it('cancels a PUT that stops replying and leaves its key when storage lands it l
   vi.useFakeTimers();
   const store = new MemoryFakeStateStore();
   const blob = new MemoryBlobStore();
-  const esign = new FakeESign({ expertAppUrl: 'http://localhost:5173', blob, store });
+  const esign = new FakeESign({
+    env: { NODE_ENV: 'test' },
+    expertAppUrl: 'http://localhost:5173',
+    blob,
+    store,
+  });
   const put = blob.put.bind(blob);
   let entered!: (entry: { key: string; stop: AbortSignal | undefined }) => void;
   let resume!: () => void;
@@ -389,7 +417,7 @@ it('retries deleting a signed PDF when cleanup committed but the reply was lost'
   const store = new MemoryFakeStateStore();
   const blob = new MemoryBlobStore();
   const options = { expertAppUrl: 'http://localhost:5173', blob, store };
-  const esign = new FakeESign(options);
+  const esign = new FakeESign({ ...options, env: { NODE_ENV: 'test' } });
   const { providerRef } = await esign.createEnvelope(envelope);
   const { signedPdfKey } = await esign.resolve(providerRef, 'signed');
   if (signedPdfKey === undefined) throw new Error('Expected signed PDF');
@@ -403,20 +431,76 @@ it('retries deleting a signed PDF when cleanup committed but the reply was lost'
     'cleanup reply lost',
   );
   expect(await blob.head(signedPdfKey)).toBeDefined();
-  await new FakeESign(options).cleanup(envelope.operationId, { retainPdfKey: null });
-  expect(await blob.head(signedPdfKey)).toBeUndefined();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 300_001);
+  try {
+    await new FakeESign({ ...options, env: { NODE_ENV: 'test' } }).cleanup(envelope.operationId, {
+      retainPdfKey: null,
+    });
+    expect(await blob.head(signedPdfKey)).toBeUndefined();
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 it('does not issue a second object delete when a fenced cleanup key is already absent', async () => {
   const blob = new MemoryBlobStore();
   const store = new MemoryFakeStateStore();
-  const key = 'document/contracts/settled.pdf';
-  vi.spyOn(store, 'cleanup').mockResolvedValue([key]);
   const remove = vi.spyOn(blob, 'delete');
-  const esign = new FakeESign({ expertAppUrl: 'http://localhost:5173', blob, store });
-
-  await blob.put(key, new Uint8Array([1]), 'application/pdf');
+  const esign = new FakeESign({
+    env: { NODE_ENV: 'test' },
+    expertAppUrl: 'http://localhost:5173',
+    blob,
+    store,
+  });
+  const { providerRef } = await esign.createEnvelope(envelope);
+  const { signedPdfKey: key } = await esign.resolve(providerRef, 'signed');
+  expect(key).toBeDefined();
   await esign.cleanup(envelope.operationId, { retainPdfKey: null });
   await esign.cleanup(envelope.operationId, { retainPdfKey: null });
   expect(remove.mock.calls).toEqual([[key]]);
+});
+
+it('keeps a replacement in-memory PDF claim intact when an expired claimant finishes', async () => {
+  const store = new MemoryFakeStateStore();
+  const { blob } = make();
+  const esign = new FakeESign({
+    env: { NODE_ENV: 'test' },
+    expertAppUrl: 'http://localhost:5173',
+    blob,
+    store,
+  });
+  const { providerRef } = await esign.createEnvelope(envelope);
+  await esign.resolve(providerRef, 'signed');
+  const [old] = await store.cleanup(providerRef, null);
+  if (old === undefined) throw new Error('Missing original claim');
+  expect(await store.cleanup(providerRef, null)).toEqual([]);
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 300_001);
+  try {
+    expect(await store.extendArtifactClaim(old)).toBe(false);
+    const [current] = await store.cleanup(providerRef, null);
+    if (current === undefined) throw new Error('Missing replacement claim');
+    expect(current.token).not.toBe(old.token);
+    expect(await store.extendArtifactClaim(old)).toBe(false);
+    await store.releaseArtifact(old, false);
+    await store.releaseArtifact(old);
+    expect(await store.extendArtifactClaim(current)).toBe(true);
+    await store.releaseArtifact(current, false);
+    expect(await store.cleanup(providerRef, null)).toHaveLength(1);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it('records a settled in-memory PUT without stealing a live deletion claim', async () => {
+  const store = new MemoryFakeStateStore();
+  const ref = 'fake-env-49dd344f-63ef-4a9f-8779-0fee85a5cc21';
+  const key = 'document/contracts/first.pdf';
+  await store.create(ref, { status: 'sent' });
+  expect(await store.reserveArtifact(ref, key)).toBe(true);
+  const [first] = await store.cleanup(ref, null);
+  if (first === undefined) throw new Error('Missing original claim');
+  expect(await store.abandonArtifact(ref, key, true)).toBeNull();
+  expect(await store.extendArtifactClaim(first)).toBe(true);
+  await store.releaseArtifact(first);
+  expect(await store.cleanup(ref, null)).toEqual([]);
 });

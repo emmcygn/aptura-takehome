@@ -1,10 +1,11 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import { fakePdfArtifacts, type Db } from '@aptura/db';
+import type { Db } from '@aptura/db';
 import type { BlobStore } from '@aptura/ports';
-import { and, eq, sql, type SQL } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { withWorkerDeadline, WorkerDeadlineError } from './jobs/worker-deadline.js';
 import type { RecoveryHook } from './hooks.js';
 import type { AppLogger } from './logger.js';
+import { extendPdfArtifactClaim, finishPdfArtifactClaim } from './fake-providers/store.js';
 import { cleanUpUploads } from './upload-cleanup.js';
 
 const BATCH_SIZE = 1_000;
@@ -96,8 +97,7 @@ export async function cleanUpFakePdfs(
   const rows = await db.execute<{
     storage_key: string;
     retry_delete: boolean;
-    lease_until: string;
-    within_upload_window: boolean;
+    cleanup_token: string;
   }>(sql`
     WITH due AS MATERIALIZED (
       SELECT artifact.storage_key FROM fake_pdf_artifacts AS artifact
@@ -109,49 +109,26 @@ export async function cleanUpFakePdfs(
     UPDATE fake_pdf_artifacts AS artifact
     SET cleanup_ref = coalesce(artifact.cleanup_ref, artifact.envelope_ref),
         envelope_ref = NULL, can_promote = false,
-        next_cleanup_at = now() + interval '5 minutes'
+        cleanup_token = gen_random_uuid(), next_cleanup_at = clock_timestamp() + interval '5 minutes'
     FROM due WHERE artifact.storage_key = due.storage_key
-    RETURNING artifact.storage_key, artifact.retry_delete,
-      artifact.next_cleanup_at::text AS lease_until,
-      artifact.upload_until > clock_timestamp() AS within_upload_window
+    RETURNING artifact.storage_key, artifact.retry_delete, artifact.cleanup_token
   `);
   const results = await Promise.allSettled(
-    rows.map(async ({ storage_key, retry_delete, lease_until, within_upload_window }) => {
-      const stillHeld = and(
-        eq(fakePdfArtifacts.storageKey, storage_key),
-        sql`${fakePdfArtifacts.nextCleanupAt} = ${lease_until}::timestamptz`,
-      );
+    rows.map(async ({ storage_key: key, retry_delete: unknownPut, cleanup_token: token }) => {
+      const claim = { key, token, unknownPut };
       try {
         signal.throwIfAborted();
-        if ((await blob.head(storage_key, signal)) !== undefined) {
+        if ((await blob.head(key, signal)) !== undefined) {
+          if (!(await extendPdfArtifactClaim(db, claim))) return;
           signal.throwIfAborted();
-          await blob.delete(storage_key, signal);
+          await blob.delete(key, signal);
         }
       } catch (error) {
-        if (!signal.aborted) {
-          // The batch stopped handling this key. Requeue it behind older due work.
-          await db
-            .update(fakePdfArtifacts)
-            .set({ nextCleanupAt: sql`clock_timestamp()` })
-            .where(stillHeld);
-        }
+        if (!signal.aborted) await finishPdfArtifactClaim(db, claim, false);
         throw error;
       }
       signal.throwIfAborted();
-      if (retry_delete) {
-        await db
-          .update(fakePdfArtifacts)
-          .set({
-            // An early erasure probe may finish before the reserved PUT.
-            // Check again at the end of that window before switching to daily probes.
-            nextCleanupAt: within_upload_window
-              ? sql`greatest(${fakePdfArtifacts.uploadUntil}, clock_timestamp())`
-              : sql`clock_timestamp() + interval '1 day'`,
-          })
-          .where(stillHeld);
-      } else {
-        await db.delete(fakePdfArtifacts).where(stillHeld);
-      }
+      await finishPdfArtifactClaim(db, claim, true);
     }),
   );
   const failed = results.find((result) => result.status === 'rejected');
@@ -162,10 +139,9 @@ export async function cleanUpFakePdfs(
 export function uploadCleanupHook(blob: Pick<BlobStore, 'delete' | 'head'>): RecoveryHook {
   return {
     name: 'uploads.cleanup',
-    intervalMs: 60_000,
-    batchSize: 8,
-    run: ({ db, limit, signal }) =>
-      cleanUpUploads(db, blob, { limit, signal, stagingPutCompletionMs: null }),
+    intervalMs: 10_000,
+    batchSize: 64,
+    run: ({ db, limit, signal }) => cleanUpUploads(db, blob, { limit, signal }),
   };
 }
 

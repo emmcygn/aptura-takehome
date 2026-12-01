@@ -1,5 +1,5 @@
 {
-  "id": "acd0bd5e-8fa7-4482-ad03-4dc8518214dc",
+  "id": "cf952cbf-92e9-4334-aa9d-ee7ebdee0d0b",
   "prevId": "fc482e6d-b735-42b8-9b56-962f952fda04",
   "version": "7",
   "dialect": "postgresql",
@@ -485,6 +485,19 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
+        },
+        "write_settled_at": {
+          "name": "write_settled_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "cleanup_attempts": {
+          "name": "cleanup_attempts",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
         },
         "cleanup_token": {
           "name": "cleanup_token",

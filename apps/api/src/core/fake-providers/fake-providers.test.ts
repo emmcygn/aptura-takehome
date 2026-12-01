@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Env } from '@aptura/config';
 import {
   contracts,
@@ -15,6 +16,7 @@ import {
   type Db,
   type UserRole,
 } from '@aptura/db';
+import { FILE_KINDS } from '@aptura/db/enums';
 import { FakeESign, FakeIdentity } from '@aptura/ports';
 import { and, eq, sql } from 'drizzle-orm';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -29,6 +31,7 @@ import { insertUser, useTestDatabase } from '../../testing/database.js';
 import { latch, lockRace, raceErasure, userForUpdate } from '../../testing/lock-race.js';
 import * as cleanupTasks from '../cleanup.js';
 import { cleanUpUploads } from '../upload-cleanup.js';
+import { PDF, smallPdf } from '../files/file-test-fixtures.js';
 import { PgFakeStateStore } from './store.js';
 
 const database = useTestDatabase();
@@ -53,8 +56,13 @@ function adapters(db: Db) {
   const store = new PgFakeStateStore(db);
   const expertAppUrl = target.deps.env.EXPERT_APP_URL;
   return {
-    identity: new FakeIdentity({ expertAppUrl, store }),
-    esign: new FakeESign({ expertAppUrl, store, blob: target.deps.ports.blob }),
+    identity: new FakeIdentity({ env: { NODE_ENV: 'test' }, expertAppUrl, store }),
+    esign: new FakeESign({
+      env: { NODE_ENV: 'test' },
+      expertAppUrl,
+      store,
+      blob: target.deps.ports.blob,
+    }),
   };
 }
 
@@ -170,6 +178,7 @@ describe('fake identity page', () => {
     expect(first.data).toEqual({ status: 'rejected', returnUrl: RETURN_URL });
     expect(second.data).toEqual(first.data);
     const worker = new FakeIdentity({
+      env: { NODE_ENV: 'test' },
       expertAppUrl: 'http://localhost:5173',
       store: new PgFakeStateStore(database.db),
     });
@@ -638,6 +647,15 @@ it('deletes a PDF that lands after the first erasure probe and retries failed cl
       FROM fake_pdf_artifacts WHERE storage_key = ${key}
     `);
     expect(record).toMatchObject({ envelope_ref: null, can_promote: false, retry_delete: true });
+    for (let remaining = 0; remaining < 2; remaining++) {
+      await due();
+      await cleanup();
+    }
+    const [finished] = await database.db
+      .select()
+      .from(fakePdfArtifacts)
+      .where(eq(fakePdfArtifacts.storageKey, key));
+    expect(finished).toMatchObject({ nextCleanupAt: null, cleanupAttempts: 4 });
   } finally {
     resume();
     await signing;
@@ -871,7 +889,16 @@ it('returns only the owner’s identity status and replays a changed answer unde
   expect((await status(other.browser)).error?.data.reason).toBe('not_found');
   const first = await answer('approved');
   expect(first.data).toEqual({ status: 'approved', returnUrl: RETURN_URL });
+  const savedAnswer = () => new PgFakeStateStore(database.db).get(ref);
   expect((await answer('rejected')).data).toEqual(first.data);
+  await expect(savedAnswer()).resolves.toMatchObject({ answerId });
+  const compete = await owner.browser.mutate('expert', 'fakeProviders.identity.resolve', {
+    ref,
+    answerId: newId(),
+    outcome: 'rejected',
+  });
+  expect(compete.data).toEqual(first.data);
+  await expect(savedAnswer()).resolves.toMatchObject({ answerId });
   expect((await status(owner.browser)).data).toEqual(first.data);
   const expired = await startIdentity(other.id);
   await database.db
@@ -903,7 +930,16 @@ it('replays a saved decline from sign with the same ID and exposes no PDF key in
     signature: 'A different name',
   });
   expect(declined.data).toEqual({ status: 'declined', returnUrl: RETURN_URL });
+  const savedAnswer = () => new PgFakeStateStore(database.db).get(ref);
   expect(replay.data).toEqual(declined.data);
+  await expect(savedAnswer()).resolves.toMatchObject({ answerId });
+  const compete = await owner.browser.mutate('expert', 'fakeProviders.esign.sign', {
+    ref,
+    answerId: newId(),
+    signature: 'A different name',
+  });
+  expect(compete.data).toEqual(declined.data);
+  await expect(savedAnswer()).resolves.toMatchObject({ answerId });
   expect((await status(owner.browser)).data).toEqual(declined.data);
 });
 
@@ -1149,7 +1185,7 @@ it.each([true, false])(
     const remove = vi.spyOn(blob, 'delete');
     const cleanup = async (db: Db) => {
       const signal = new AbortController().signal;
-      await cleanUpUploads(db, blob, { limit: 100, stagingPutCompletionMs: null, signal });
+      await cleanUpUploads(db, blob, { limit: 100, signal });
       await cleanupTasks.cleanUpFakePdfs(db, blob, signal);
     };
 
@@ -1166,7 +1202,11 @@ it.each([true, false])(
           approvedSignedContractIds: [contract.id],
         }),
       );
-      expect(released.storageKeys).toEqual([key]);
+      const documentedCaller = async () => {
+        for (const owned of released.storageKeys) {
+          if (await blob.head(owned)) await blob.delete(owned);
+        }
+      };
       // A share lock on the file isolates the retirement claim from the user lock.
       await lockRace(database, {
         first: (db) =>
@@ -1177,10 +1217,13 @@ it.each([true, false])(
               .where(eq(files.storageKey, key))
               .for('share');
           }),
-        second: cleanup,
+        second: async (db) => {
+          await Promise.all([cleanup(db), documentedCaller()]);
+        },
         waitsOn:
           /select "id", "owner_user_id", "storage_key", "deleted_at" from "files" .* for no key update$/i,
       });
+      expect(released.storageKeys).toEqual([]);
     }
     await erase(db, owner.id);
     await cleanup(db);
@@ -1295,7 +1338,7 @@ it('retries cleanup after erasure and preserves filed evidence and its deleted-f
       approvedSignedContractIds: [contract.id],
     }),
   );
-  expect(released.storageKeys).toContain(signedPdfKey);
+  expect(released.storageKeys).not.toContain(signedPdfKey);
   await esign.cleanup(operationId, { retainPdfKey: null });
   expect(await blob.head(signedPdfKey)).toBeDefined();
   expect(
@@ -1371,4 +1414,422 @@ it('expires unlinked provider state without letting a late create reuse the oper
   await expect(identity.createSession(input)).rejects.toMatchObject({
     name: 'FakeStateUnavailable',
   });
+});
+
+it.each(FILE_KINDS)(
+  'serves held %s PDFs only through contract review after erasure and stops after release',
+  async (kind) => {
+    const { db } = database;
+    const owner = await signedIn('expert');
+    const ops = await signedIn('ops');
+    const contractId = await makeContract(owner.id);
+    const fileId = newId();
+    const bytes = smallPdf();
+    const key = `document/contracts/${newId()}.pdf`;
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    await target.deps.ports.blob.put(key, bytes, PDF);
+    await db.insert(files).values({
+      id: fileId,
+      ownerUserId: owner.id,
+      kind,
+      storageKey: key,
+      contentType: PDF,
+      sizeBytes: bytes.length,
+      sha256: hash,
+      uploadedAt: new Date(),
+      checkedAt: kind === 'document' || kind === 'cv' ? new Date() : null,
+    });
+    await db
+      .update(contracts)
+      .set({ status: 'signed', signedAt: new Date(), signedFileId: fileId, signedSha256: hash })
+      .where(eq(contracts.id, contractId));
+    const view = (actor: typeof ops, role: UserRole) =>
+      actor.browser.mutate<{ url: string }>(role, 'files.viewContractPdf', { contractId });
+    expect((await ops.browser.mutate('ops', 'files.createViewUrl', { fileId })).status).toBe(404);
+    expect((await owner.browser.mutate('expert', 'files.viewCvOriginal', { fileId })).status).toBe(
+      404,
+    );
+    expect((await view(owner, 'expert')).status).toBe(200);
+    await erase(db, owner.id);
+    expect((await view(owner, 'expert')).status).toBe(401);
+    const opened = await view(ops, 'ops');
+    expect(opened.status).toBe(200);
+    const url = opened.data?.url;
+    if (url === undefined) throw new Error('Missing download URL');
+    expect(await target.deps.ports.blob.get(new URL(url).pathname.slice(1))).toEqual(
+      Uint8Array.from(bytes),
+    );
+    const audits = await db
+      .select()
+      .from(events)
+      .where(and(eq(events.subjectId, fileId), eq(events.type, 'file.viewed')));
+    expect(audits.map(({ payload }) => payload)).toContainEqual({
+      fileId,
+      purpose: 'contract_review',
+    });
+    await db.transaction((tx) =>
+      eraseExpertPersonalData(tx, owner.id, {
+        actorUserId: null,
+        keepSignedContracts: false,
+        approvedSignedContractIds: [contractId],
+      }),
+    );
+    expect((await view(ops, 'ops')).status).toBe(404);
+  },
+);
+
+it.each(['explicit', 'worker'] as const)(
+  'prevents an expired %s PDF claimant from deleting or releasing a replacement claim',
+  async (first) => {
+    const { db } = database;
+    const owner = await insertUser(db, 'expert');
+    const ref = await startContract(owner.id);
+    const esign = adapters(db).esign;
+    const { signedPdfKey: key } = await esign.resolve(ref, 'signed', newId());
+    if (key === undefined) throw new Error('Missing signed PDF');
+    await erase(db, owner.id);
+    const blob = target.deps.ports.blob;
+    const oldHead = latch();
+    const newHead = latch();
+    const resumeOld = latch();
+    const resumeNew = latch();
+    const head = blob.head.bind(blob);
+    const remove = vi.spyOn(blob, 'delete');
+    let targetHeads = 0;
+    vi.spyOn(blob, 'head').mockImplementation(async (storageKey, signal) => {
+      if (storageKey === key) {
+        targetHeads++;
+        if (targetHeads === 1) {
+          oldHead.resolve();
+          await resumeOld.promise;
+        } else if (targetHeads === 2) {
+          newHead.resolve();
+          await resumeNew.promise;
+        }
+      }
+      return head(storageKey, signal);
+    });
+    const expire = () =>
+      db
+        .update(fakePdfArtifacts)
+        .set({ nextCleanupAt: new Date(0) })
+        .where(eq(fakePdfArtifacts.storageKey, key));
+    const runWorker = () => cleanupTasks.cleanUpFakePdfs(db, blob, new AbortController().signal);
+    await expire();
+    const original =
+      first === 'explicit'
+        ? esign.cleanup(ref.slice('fake-env-'.length), { retainPdfKey: null })
+        : runWorker();
+    let replacement: Promise<number> | undefined;
+    try {
+      await Promise.race([oldHead.promise, original]);
+      expect(targetHeads).toBe(1);
+      await expire();
+      replacement = runWorker();
+      await Promise.race([newHead.promise, replacement]);
+      expect(targetHeads).toBe(2);
+      const readClaim = () =>
+        db.select().from(fakePdfArtifacts).where(eq(fakePdfArtifacts.storageKey, key));
+      const newerClaim = await readClaim();
+      resumeOld.resolve();
+      await original;
+      expect(await readClaim()).toEqual(newerClaim);
+      expect(remove.mock.calls.filter(([deleted]) => deleted === key)).toEqual([]);
+    } finally {
+      resumeOld.resolve();
+      resumeNew.resolve();
+      await Promise.all([original, replacement]);
+    }
+    expect(await blob.head(key)).toBeUndefined();
+    expect(remove.mock.calls.filter(([deleted]) => deleted === key)).toEqual([
+      [key, expect.any(AbortSignal)],
+    ]);
+  },
+);
+
+it('checks the PDF claim token on every acknowledgement and extension', async () => {
+  const { db } = database;
+  const owner = await insertUser(db, 'expert');
+  const ref = await startContract(owner.id);
+  const result = await adapters(db).esign.resolve(ref, 'signed', newId());
+  const key = result.signedPdfKey;
+  if (key === undefined) throw new Error('Missing PDF');
+  const store = new PgFakeStateStore(db);
+  const [old] = await store.cleanup(ref, null);
+  if (old === undefined) throw new Error('Missing original claim');
+  expect(await store.cleanup(ref, null)).toEqual([]);
+  const expire = () =>
+    db
+      .update(fakePdfArtifacts)
+      .set({ nextCleanupAt: new Date(0) })
+      .where(eq(fakePdfArtifacts.storageKey, key));
+  await expire();
+  expect(await store.extendArtifactClaim(old)).toBe(false);
+  const [replacement] = await store.cleanup(ref, null);
+  if (replacement === undefined) throw new Error('Missing replacement claim');
+  expect(replacement.token).not.toBe(old.token);
+  const read = () => db.select().from(fakePdfArtifacts).where(eq(fakePdfArtifacts.storageKey, key));
+  const before = await read();
+  expect(await store.extendArtifactClaim(old)).toBe(false);
+  await store.releaseArtifact(old, false);
+  await store.releaseArtifact(old);
+  expect(await read()).toEqual(before);
+  expect(await store.extendArtifactClaim(replacement)).toBe(true);
+  await store.releaseArtifact(replacement, false);
+  const [released] = await read();
+  expect(released?.cleanupToken).toBeNull();
+});
+
+it.each([
+  ['erase', 'mutation-first'],
+  ['erase', 'view-first'],
+  ['release', 'mutation-first'],
+  ['release', 'view-first'],
+] as const)(
+  'orders HTTP contract review and %s (%s) under the signer lock',
+  async (action, order) => {
+    const { db } = database;
+    const owner = await insertUser(db, 'expert');
+    const ops = await signedIn('ops');
+    const contractId = await makeContract(owner.id);
+    const fileId = newId();
+    await db.insert(files).values({
+      id: fileId,
+      ownerUserId: owner.id,
+      kind: 'document',
+      storageKey: `document/contracts/${fileId}.pdf`,
+      contentType: 'application/pdf',
+      sizeBytes: 20,
+      uploadedAt: new Date(),
+      checkedAt: new Date(),
+    });
+    await db
+      .update(contracts)
+      .set({ status: 'signed', signedAt: new Date(), signedFileId: fileId })
+      .where(eq(contracts.id, contractId));
+    if (action === 'release') await erase(db, owner.id);
+    const mutation = (db: Db) =>
+      db.transaction((tx) =>
+        eraseExpertPersonalData(
+          tx,
+          owner.id,
+          action === 'erase'
+            ? { actorUserId: null }
+            : {
+                actorUserId: null,
+                keepSignedContracts: false,
+                approvedSignedContractIds: [contractId],
+              },
+        ),
+      );
+    const read = (db: Db) =>
+      withTestReplica(db, ops.browser, (browser) =>
+        browser.mutate('ops', 'files.viewContractPdf', { contractId }),
+      );
+    const result =
+      order === 'mutation-first'
+        ? (
+            await lockRace(database, {
+              first: mutation,
+              second: read,
+              pauseAfter: userForUpdate,
+              userId: owner.id,
+              waitsOn: /select .* from "users" .* for share$/i,
+            })
+          )[1]
+        : (
+            await lockRace(database, {
+              first: read,
+              second: mutation,
+              pauseAfter: /select .* from "contracts" .* for share$/i,
+              waitsOn: userForUpdate,
+            })
+          )[0];
+    const denied = action === 'release' && order === 'mutation-first';
+    expect(result.status).toBe(denied ? 404 : 200);
+    const audits = await db
+      .select()
+      .from(events)
+      .where(and(eq(events.subjectId, fileId), eq(events.type, 'file.viewed')));
+    expect(audits.map(({ payload }) => payload)).toEqual(
+      denied ? [] : [{ fileId, purpose: 'contract_review' }],
+    );
+  },
+);
+
+it.each(['profile', 'contract', 'file'] as const)(
+  'locks the %s row at its own HTTP contract authorization step',
+  async (row) => {
+    const { db } = database;
+    const owner = await insertUser(db, 'expert');
+    const ops = await signedIn('ops');
+    const contractId = await makeContract(owner.id);
+    const fileId = newId();
+    await db.insert(files).values({
+      id: fileId,
+      ownerUserId: owner.id,
+      kind: 'contract',
+      storageKey: `document/contracts/${fileId}.pdf`,
+      contentType: 'application/pdf',
+      sizeBytes: 20,
+      uploadedAt: new Date(),
+    });
+    await db
+      .update(contracts)
+      .set({ status: 'signed', signedAt: new Date(), signedFileId: fileId })
+      .where(eq(contracts.id, contractId));
+    const wait = {
+      profile: /select .* from "expert_profiles" .* for key share$/i,
+      contract: /select .* from "contracts" .* for share$/i,
+      file: /select .* from "files" .* for share$/i,
+    };
+    const [, result] = await lockRace(database, {
+      first: (db) =>
+        db.transaction(async (tx) => {
+          if (row === 'profile')
+            await tx.execute(
+              sql`SELECT 1 FROM public.expert_profiles WHERE user_id = ${owner.id}::uuid FOR UPDATE`,
+            );
+          if (row === 'contract')
+            await tx
+              .select({ id: contracts.id })
+              .from(contracts)
+              .where(eq(contracts.id, contractId))
+              .for('no key update');
+          if (row === 'file')
+            await tx
+              .select({ id: files.id })
+              .from(files)
+              .where(eq(files.id, fileId))
+              .for('no key update');
+        }),
+      second: (db) =>
+        withTestReplica(db, ops.browser, (browser) =>
+          browser.mutate('ops', 'files.viewContractPdf', { contractId }),
+        ),
+      inspectWhileBlocked: async (tx) => {
+        if (row === 'profile') {
+          // An audit's later FK prelock can mask a missing profile prelock.
+          // The reader must still be ahead of both the contract and file here.
+          await tx.execute(
+            sql`SELECT 1 FROM public.contracts WHERE id = ${contractId}::uuid FOR NO KEY UPDATE NOWAIT`,
+          );
+        }
+      },
+      waitsOn: wait[row],
+    });
+    expect(result.status).toBe(200);
+  },
+);
+
+it('refuses to put a hold on a staging object, even through direct SQL', async () => {
+  const { db } = database;
+  const owner = await signedIn('expert');
+  const reserved = await owner.browser.mutate<{ fileId: string }>('expert', 'files.requestUpload', {
+    purpose: 'document',
+    contentType: 'application/pdf',
+    bytes: 20,
+  });
+  const fileId = reserved.data?.fileId;
+  if (fileId === undefined) throw new Error('Missing staged file');
+  const contractId = await makeContract(owner.id);
+  await expect(
+    db
+      .update(contracts)
+      .set({
+        status: 'signed',
+        signedAt: new Date(),
+        signedFileId: fileId,
+      })
+      .where(eq(contracts.id, contractId)),
+  ).rejects.toMatchObject({
+    cause: { constraint_name: 'contracts_signed_file_available' },
+  });
+  await expect(
+    db
+      .update(files)
+      .set({
+        uploadedAt: new Date(),
+        checkedAt: new Date(),
+      })
+      .where(eq(files.id, fileId)),
+  ).rejects.toMatchObject({
+    cause: { constraint_name: 'files_staging_key_reserved' },
+  });
+});
+
+it('makes a PDF delete already in flight when its claim expires harmless', async () => {
+  const { db } = database;
+  const owner = await insertUser(db, 'expert');
+  const ref = await startContract(owner.id);
+  const esign = adapters(db).esign;
+  const { signedPdfKey: key } = await esign.resolve(ref, 'signed', newId());
+  if (key === undefined) throw new Error('Missing signed PDF');
+  await erase(db, owner.id);
+  const blob = target.deps.ports.blob;
+  const unrelated = `document/contracts/${newId()}-signed.pdf`;
+  await blob.put(unrelated, Buffer.from('another object'), 'application/pdf');
+  const started = latch();
+  const resume = latch();
+  const remove = blob.delete.bind(blob);
+  const deletion = vi.spyOn(blob, 'delete').mockImplementationOnce(async (objectKey) => {
+    expect(objectKey).toBe(key);
+    started.resolve();
+    await resume.promise;
+    await remove(objectKey);
+  });
+  const original = esign.cleanup(ref.slice('fake-env-'.length), { retainPdfKey: null });
+  try {
+    await Promise.race([started.promise, original]);
+    expect(deletion).toHaveBeenCalledWith(key);
+    await db
+      .update(fakePdfArtifacts)
+      .set({ nextCleanupAt: new Date(0) })
+      .where(eq(fakePdfArtifacts.storageKey, key));
+    await cleanupTasks.cleanUpFakePdfs(db, blob, new AbortController().signal);
+    expect(await blob.head(key)).toBeUndefined();
+    expect(
+      await db.select().from(fakePdfArtifacts).where(eq(fakePdfArtifacts.storageKey, key)),
+    ).toEqual([]);
+  } finally {
+    resume.resolve();
+    await original;
+  }
+  expect(await blob.head(key)).toBeUndefined();
+  expect(await blob.head(unrelated)).toMatchObject({ sizeBytes: 14 });
+  expect(deletion.mock.calls.filter(([deleted]) => deleted === key)).toEqual([
+    [key],
+    [key, expect.any(AbortSignal)],
+  ]);
+});
+
+it('records a settled PDF write without taking another operation’s lease or ending a stale probe', async () => {
+  const { db } = database;
+  const owner = await insertUser(db, 'expert');
+  const ref = await startContract(owner.id);
+  const store = new PgFakeStateStore(db);
+  const key = `document/contracts/${newId()}-signed.pdf`;
+  expect(await store.reserveArtifact(ref, key)).toBe(true);
+  const [claim] = await store.cleanup(ref, null);
+  if (claim === undefined) throw new Error('Missing PDF claim');
+  expect(claim.unknownPut).toBe(true);
+  const read = async () =>
+    (await db.select().from(fakePdfArtifacts).where(eq(fakePdfArtifacts.storageKey, key)))[0];
+  const before = await read();
+  expect(await store.abandonArtifact(`fake-env-${newId()}`, key, true)).toBeNull();
+  expect(await read()).toEqual(before);
+  expect(await store.abandonArtifact(ref, key, true)).toBeNull();
+  expect(await read()).toEqual({ ...before, retryDelete: false });
+  await store.releaseArtifact(claim);
+  const next = await read();
+  expect(next).toMatchObject({
+    retryDelete: false,
+    cleanupToken: null,
+    nextCleanupAt: expect.any(Date),
+  });
+  const [final] = await store.cleanup(ref, null);
+  if (final === undefined) throw new Error('Missing settled PDF claim');
+  expect(final.unknownPut).toBe(false);
+  await store.releaseArtifact(final);
+  expect(await read()).toBeUndefined();
 });

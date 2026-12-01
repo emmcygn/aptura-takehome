@@ -1,6 +1,6 @@
 {
-  "id": "50801603-d3ea-4b93-a61c-ff3d51cd1a2e",
-  "prevId": "acd0bd5e-8fa7-4482-ad03-4dc8518214dc",
+  "id": "d1a6efca-61af-4098-bf0c-eb81a14681d8",
+  "prevId": "cf952cbf-92e9-4334-aa9d-ee7ebdee0d0b",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -485,6 +485,19 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
+        },
+        "write_settled_at": {
+          "name": "write_settled_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "cleanup_attempts": {
+          "name": "cleanup_attempts",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
         },
         "cleanup_token": {
           "name": "cleanup_token",
@@ -6291,6 +6304,19 @@
           "primaryKey": false,
           "notNull": false
         },
+        "cleanup_token": {
+          "name": "cleanup_token",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "cleanup_attempts": {
+          "name": "cleanup_attempts",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
         "upload_until": {
           "name": "upload_until",
           "type": "timestamp with time zone",
@@ -6301,7 +6327,7 @@
           "name": "next_cleanup_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
-          "notNull": true
+          "notNull": false
         },
         "can_promote": {
           "name": "can_promote",

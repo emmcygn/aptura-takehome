@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { bigint, check, index, pgTable, text, unique, uuid } from 'drizzle-orm/pg-core';
+import { bigint, check, index, integer, pgTable, text, unique, uuid } from 'drizzle-orm/pg-core';
 import { FILE_KINDS } from '../enums.js';
 import { createdAt, id, inList, sha256Hex, timestamptz } from './columns.js';
 import { users } from './identity.js';
@@ -50,6 +50,12 @@ export const files = pgTable(
   ],
 );
 
+/** Retired final-prefix keys swept by the worker even before it creates a reservation. */
+export function isWorkerOwnedFileKey() {
+  return sql`${files.storageKey} ~ '^(cv|document|video)/'
+    AND ${files.storageKey} <> ${files.kind} || '/' || ${files.ownerUserId} || '/' || ${files.id}`;
+}
+
 export type File = typeof files.$inferSelect;
 export type NewFile = typeof files.$inferInsert;
 
@@ -67,6 +73,9 @@ export const uploadObjects = pgTable(
     nextCleanupAt: timestamptz('next_cleanup_at'),
     /** Durable fence before starting an external PUT. */
     writeStartedAt: timestamptz('write_started_at'),
+    /** Set only after a definite reply from storage. */
+    writeSettledAt: timestamptz('write_settled_at'),
+    cleanupAttempts: integer('cleanup_attempts').default(0).notNull(),
     /** Once set, the key is permanently fenced from publication. */
     cleanupToken: uuid('cleanup_token'),
   },

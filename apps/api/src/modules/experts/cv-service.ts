@@ -6,13 +6,12 @@ import {
   listApplicationCvs,
   lockUserRows,
   users,
-  uploadObjects,
   type Db,
 } from '@aptura/db';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import type { Context } from '../../context.js';
 import { checkUploadBytes } from '../../core/files/check-upload.js';
-import { confirmUpload } from '../../core/files/service.js';
+import { lockFileUsers, recordCheckedUpload } from '../../core/files/service.js';
 import type { AttachCvResult, CvContracts, CvIntake } from '../../contracts/cv.js';
 import { recordModuleEvent } from '../../core/events/record-event.js';
 import { enqueueInTx } from '../../core/jobs/outbox.js';
@@ -128,25 +127,16 @@ export async function materializeDemoCv(
   const [file] = await ctx.db
     .select({
       ownerId: files.ownerUserId,
-      stagingKey: uploadObjects.storageKey,
+      storageKey: files.storageKey,
       checkedAt: files.checkedAt,
       sizeBytes: files.sizeBytes,
       contentType: files.contentType,
-      stagingWritable: sql<boolean>`${uploadObjects.cleanupToken} IS NULL AND
-      ${uploadObjects.nextCleanupAt} > clock_timestamp() + interval '20 seconds'`,
     })
     .from(files)
-    .innerJoin(
-      uploadObjects,
-      and(
-        eq(uploadObjects.fileId, files.id),
-        eq(uploadObjects.kind, 'staging'),
-        sql`${uploadObjects.storageKey} = 'cv/demo/' || ${files.ownerUserId} || '/' || ${files.id}`,
-      ),
-    )
     .where(and(eq(files.id, input.fileId), eq(files.kind, 'cv'), isNull(files.deletedAt)));
   if (
     file === undefined ||
+    !/^cv\/demo\/reset-\d+\.txt$/.test(file.storageKey) ||
     file.contentType !== input.contentType ||
     !checkUploadBytes(input.bytes, input.contentType, file.sizeBytes)
   ) {
@@ -154,10 +144,9 @@ export async function materializeDemoCv(
   }
   const owner = { id: file.ownerId, role: 'expert' } as const;
   if (file.checkedAt === null) {
-    if (!file.stagingWritable) throw new Error('Demo CV storage reservation expired');
     try {
       await ctx.ports.blob.put(
-        file.stagingKey,
+        file.storageKey,
         input.bytes,
         input.contentType,
         AbortSignal.timeout(20_000),
@@ -165,7 +154,25 @@ export async function materializeDemoCv(
     } catch {
       throw new Error('Demo CV storage is temporarily unavailable');
     }
-    await confirmUpload(ctx, owner, input.fileId);
+    await retryableTransaction(ctx.db, async (tx) => {
+      await lockFileUsers(tx, owner, owner);
+      const [published] = await tx
+        .update(files)
+        .set({ uploadedAt: sql`clock_timestamp()`, checkedAt: sql`clock_timestamp()` })
+        .where(
+          and(
+            eq(files.id, input.fileId),
+            eq(files.ownerUserId, owner.id),
+            eq(files.storageKey, file.storageKey),
+            isNull(files.checkedAt),
+            isNull(files.deletedAt),
+          ),
+        )
+        .returning({ id: files.id });
+      if (published !== undefined) {
+        await recordCheckedUpload(tx, owner, { ...published, kind: 'cv' });
+      }
+    });
   }
   const result = await attachCv(
     ctx.db,

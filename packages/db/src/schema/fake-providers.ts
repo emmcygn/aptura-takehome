@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { boolean, check, index, jsonb, pgTable, text, uuid } from 'drizzle-orm/pg-core';
+import { boolean, check, index, integer, jsonb, pgTable, text, uuid } from 'drizzle-orm/pg-core';
 import { createdAt, jsonObject, timestamptz } from './columns.js';
 import { expertProfiles } from './experts.js';
 
@@ -45,8 +45,10 @@ export const fakePdfArtifacts = pgTable(
     envelopeRef: text('envelope_ref'),
     // Keeps cleanup by operation repeatable after the key is detached.
     cleanupRef: text('cleanup_ref'),
+    cleanupToken: uuid('cleanup_token'),
+    cleanupAttempts: integer('cleanup_attempts').default(0).notNull(),
     uploadUntil: timestamptz('upload_until').notNull(),
-    nextCleanupAt: timestamptz('next_cleanup_at').notNull(),
+    nextCleanupAt: timestamptz('next_cleanup_at'),
     // An aborted client cannot prove that storage will never finish the PUT.
     canPromote: boolean('can_promote').notNull(),
     retryDelete: boolean('retry_delete').notNull(),

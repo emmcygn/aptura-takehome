@@ -7,13 +7,14 @@ import {
   ExpertErasedError,
   lockExpertForPersonalData,
   lockUserRows,
+  newId,
   identityVerifications,
   users,
   type Db,
   type Tx,
 } from '@aptura/db';
-import { FAKE_PDF_RESERVATION_MS, type FakeStateStore } from '@aptura/ports';
-import { and, eq, gt, lte, notExists, or, sql } from 'drizzle-orm';
+import { FAKE_PDF_RESERVATION_MS, type FakeStateStore, type FakePdfClaim } from '@aptura/ports';
+import { and, eq, gt, notExists, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { retryableTransaction } from '../transaction.js';
 
@@ -80,7 +81,7 @@ export class PgFakeStateStore implements FakeStateStore {
     return result.value;
   }
 
-  async cleanup(ref: string, _retainPdfKey: string | null): Promise<string[]> {
+  async cleanup(ref: string, _retainPdfKey: string | null): Promise<FakePdfClaim[]> {
     for (;;) {
       const keys = await retryableTransaction(this.db, async (tx) => {
         const row = await readState(tx, ref);
@@ -214,8 +215,13 @@ export class PgFakeStateStore implements FakeStateStore {
     });
   }
 
-  async abandonArtifact(ref: string, key: string, uploadSettled = false): Promise<boolean> {
-    const updated = await this.db
+  async abandonArtifact(
+    ref: string,
+    key: string,
+    uploadSettled = false,
+  ): Promise<FakePdfClaim | null> {
+    const token = newId();
+    const [updated] = await this.db
       .update(fakePdfArtifacts)
       .set({
         canPromote: false,
@@ -223,7 +229,8 @@ export class PgFakeStateStore implements FakeStateStore {
           ? {
               cleanupRef: ref,
               envelopeRef: null,
-              retryDelete: sql`${fakePdfArtifacts.envelopeRef} IS NULL AND ${fakePdfArtifacts.retryDelete}`,
+              retryDelete: false,
+              cleanupToken: token,
               nextCleanupAt: pdfCleanupLease,
             }
           : {}),
@@ -231,39 +238,93 @@ export class PgFakeStateStore implements FakeStateStore {
       .where(
         and(
           eq(fakePdfArtifacts.storageKey, key),
-          uploadSettled
-            ? or(
-                eq(fakePdfArtifacts.envelopeRef, ref),
-                and(
-                  eq(fakePdfArtifacts.cleanupRef, ref),
-                  lte(fakePdfArtifacts.nextCleanupAt, sql`clock_timestamp()`),
-                ),
-              )
-            : eq(fakePdfArtifacts.envelopeRef, ref),
+          uploadSettled ? cleanupAvailable(ref) : eq(fakePdfArtifacts.envelopeRef, ref),
         ),
       )
       .returning({ key: fakePdfArtifacts.storageKey });
-    return updated.length > 0;
+    if (uploadSettled && updated === undefined) {
+      // An erasure/worker claim can win while the PUT is completing. Record the
+      // definite reply without touching its token or lease; its next probe ends it.
+      await this.db
+        .update(fakePdfArtifacts)
+        .set({
+          retryDelete: false,
+          nextCleanupAt: sql`coalesce(${fakePdfArtifacts.nextCleanupAt}, clock_timestamp())`,
+        })
+        .where(and(eq(fakePdfArtifacts.storageKey, key), eq(fakePdfArtifacts.cleanupRef, ref)));
+    }
+    return updated !== undefined && uploadSettled ? { key, token, unknownPut: false } : null;
   }
 
-  async releaseArtifact(ref: string, key: string, deleted = true): Promise<void> {
-    const claimed = and(
-      eq(fakePdfArtifacts.storageKey, key),
-      eq(fakePdfArtifacts.cleanupRef, ref),
-      eq(fakePdfArtifacts.canPromote, false),
-    );
-    if (deleted) {
-      const removed = await this.db
-        .delete(fakePdfArtifacts)
-        .where(and(claimed, eq(fakePdfArtifacts.retryDelete, false)))
-        .returning({ key: fakePdfArtifacts.storageKey });
-      if (removed.length > 0) return;
-    }
-    await this.db
-      .update(fakePdfArtifacts)
-      .set({ nextCleanupAt: sql`clock_timestamp()` })
-      .where(claimed);
+  extendArtifactClaim(claim: FakePdfClaim): Promise<boolean> {
+    return extendPdfArtifactClaim(this.db, claim);
   }
+
+  releaseArtifact(claim: FakePdfClaim, deleted = true): Promise<void> {
+    return finishPdfArtifactClaim(this.db, claim, deleted);
+  }
+}
+
+function cleanupAvailable(ref: string) {
+  return or(
+    eq(fakePdfArtifacts.envelopeRef, ref),
+    and(
+      eq(fakePdfArtifacts.cleanupRef, ref),
+      sql`${fakePdfArtifacts.nextCleanupAt} <= clock_timestamp()`,
+    ),
+  );
+}
+
+function holdsClaim({ key, token }: FakePdfClaim) {
+  return and(
+    eq(fakePdfArtifacts.storageKey, key),
+    eq(fakePdfArtifacts.cleanupToken, token),
+    gt(fakePdfArtifacts.nextCleanupAt, sql`clock_timestamp()`),
+  );
+}
+
+export async function extendPdfArtifactClaim(db: Db, claim: FakePdfClaim): Promise<boolean> {
+  const [updated] = await db
+    .update(fakePdfArtifacts)
+    .set({ nextCleanupAt: pdfCleanupLease })
+    .where(holdsClaim(claim))
+    .returning({ key: fakePdfArtifacts.storageKey });
+  return updated !== undefined;
+}
+
+export async function finishPdfArtifactClaim(
+  db: Db,
+  claim: FakePdfClaim,
+  deleted: boolean,
+): Promise<void> {
+  if (!deleted) {
+    await db
+      .update(fakePdfArtifacts)
+      .set({ cleanupToken: null, nextCleanupAt: sql`clock_timestamp()` })
+      .where(holdsClaim(claim));
+    return;
+  }
+  if (!claim.unknownPut) {
+    await db.delete(fakePdfArtifacts).where(holdsClaim(claim));
+    return;
+  }
+  // A definite PUT reply during HEAD requires one more probe. Otherwise an
+  // empty HEAD could have run just before the completed write appeared.
+  await db
+    .update(fakePdfArtifacts)
+    .set({
+      cleanupToken: null,
+      nextCleanupAt: sql`CASE
+        WHEN NOT ${fakePdfArtifacts.retryDelete} THEN clock_timestamp()
+        WHEN ${fakePdfArtifacts.uploadUntil} > clock_timestamp() THEN ${fakePdfArtifacts.uploadUntil}
+        WHEN ${fakePdfArtifacts.cleanupAttempts} = 0 THEN clock_timestamp() + interval '1 minute'
+        WHEN ${fakePdfArtifacts.cleanupAttempts} = 1 THEN clock_timestamp() + interval '5 minutes'
+        WHEN ${fakePdfArtifacts.cleanupAttempts} = 2 THEN clock_timestamp() + interval '30 minutes'
+        ELSE NULL END`,
+      cleanupAttempts: sql`${fakePdfArtifacts.cleanupAttempts} +
+      CASE WHEN ${fakePdfArtifacts.uploadUntil} > clock_timestamp() THEN 0 ELSE 1 END`,
+    })
+    .where(holdsClaim(claim));
 }
 
 async function reserveOperation(tx: Tx, ref: string): Promise<boolean> {
@@ -273,33 +334,26 @@ async function reserveOperation(tx: Tx, ref: string): Promise<boolean> {
   return rows.length > 0;
 }
 
-async function fenceArtifacts(tx: Tx, ref: string): Promise<string[]> {
+async function fenceArtifacts(tx: Tx, ref: string): Promise<FakePdfClaim[]> {
   const filed = tx
     .select({ id: files.id })
     .from(files)
     .where(eq(files.storageKey, fakePdfArtifacts.storageKey));
-  const artifacts = await tx
+  return tx
     .update(fakePdfArtifacts)
     .set({
       canPromote: false,
       cleanupRef: ref,
       envelopeRef: null,
+      cleanupToken: sql`gen_random_uuid()`,
       nextCleanupAt: pdfCleanupLease,
     })
-    .where(
-      and(
-        or(
-          eq(fakePdfArtifacts.envelopeRef, ref),
-          and(
-            eq(fakePdfArtifacts.cleanupRef, ref),
-            lte(fakePdfArtifacts.nextCleanupAt, sql`clock_timestamp()`),
-          ),
-        ),
-        notExists(filed),
-      ),
-    )
-    .returning({ key: fakePdfArtifacts.storageKey });
-  return artifacts.map(({ key }) => key);
+    .where(and(cleanupAvailable(ref), notExists(filed)))
+    .returning({
+      key: fakePdfArtifacts.storageKey,
+      token: sql<string>`${fakePdfArtifacts.cleanupToken}`,
+      unknownPut: fakePdfArtifacts.retryDelete,
+    });
 }
 
 async function readState(db: Db | Tx, ref: string, forWrite = false) {

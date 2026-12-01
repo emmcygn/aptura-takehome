@@ -1,3 +1,4 @@
+import { FakeInProductionError, inProductionProvider } from './adapters/fake-environment.js';
 import type { Env } from '@aptura/config';
 import { FakeESign } from './adapters/fake-esign.js';
 import { FakeEmbedding } from './adapters/fake-embedding.js';
@@ -68,7 +69,10 @@ const FAKE_IMPLEMENTATIONS = {
 };
 
 const providerKinds = Object.keys(PROVIDER_VARS) as AdapterKind[];
-const registry = new Map<string, AdapterFactory<AdapterKind>>();
+const registry = new Map<
+  string,
+  { factory: AdapterFactory<AdapterKind>; productionApproved: boolean }
+>();
 
 function registryKey(kind: AdapterKind, name: string): string {
   return `${kind}:${name}`;
@@ -82,40 +86,44 @@ export function registerAdapter<K extends AdapterKind>(
   kind: K,
   name: string,
   factory: AdapterFactory<K>,
+  options?: { productionApproved: true },
 ): void {
   const key = registryKey(kind, name);
   if (registry.has(key)) throw new Error(`adapter already registered: ${kind} "${name}"`);
-  registry.set(key, factory as AdapterFactory<AdapterKind>);
+  registry.set(key, { factory, productionApproved: options?.productionApproved === true });
 }
 
-registerAdapter('llm', 'fake', () => new FakeLlm());
-registerAdapter('embedding', 'fake', () => new FakeEmbedding());
+registerAdapter('llm', 'fake', ({ env }) => new FakeLlm(env));
+registerAdapter('embedding', 'fake', ({ env }) => new FakeEmbedding(env));
 registerAdapter(
   'identity',
   'fake',
-  ({ env, fakeState }) => new FakeIdentity({ expertAppUrl: env.EXPERT_APP_URL, store: fakeState }),
+  ({ env, fakeState }) =>
+    new FakeIdentity({ env, expertAppUrl: env.EXPERT_APP_URL, store: fakeState }),
 );
 registerAdapter(
   'esign',
   'fake',
   ({ env, blob, fakeState }) =>
-    new FakeESign({ expertAppUrl: env.EXPERT_APP_URL, blob, store: fakeState }),
+    new FakeESign({ env, expertAppUrl: env.EXPERT_APP_URL, blob, store: fakeState }),
 );
-registerAdapter('transcription', 'fake', () => new FakeTranscription());
+registerAdapter('transcription', 'fake', ({ env }) => new FakeTranscription(env));
 
 type ProviderSetting = (typeof PROVIDER_VARS)[AdapterKind];
 
 class ProviderConfigurationError extends Error {
   constructor(
     readonly setting: ProviderSetting,
-    readonly problem: 'fake' | 'unregistered' | 'initialization',
+    readonly problem: 'fake' | 'unregistered' | 'initialization' | 'approval',
   ) {
     super(
       problem === 'fake'
         ? `${setting} cannot be fake in production.`
         : problem === 'unregistered'
           ? `${setting} must select a registered adapter.`
-          : `The adapter selected by ${setting} could not start.`,
+          : problem === 'approval'
+            ? `${setting} must select an adapter approved for production.`
+            : `The adapter selected by ${setting} could not start.`,
     );
     this.name = setting;
   }
@@ -123,18 +131,35 @@ class ProviderConfigurationError extends Error {
 
 function resolveAdapter<K extends AdapterKind>(kind: K, ctx: AdapterContext): AdapterKinds[K] {
   const variable = PROVIDER_VARS[kind];
-  const factory = registry.get(registryKey(kind, ctx.env[variable] ?? ''));
-  if (factory === undefined) throw new ProviderConfigurationError(variable, 'unregistered');
+  const entry = registry.get(registryKey(kind, ctx.env[variable] ?? ''));
+  if (entry === undefined) throw new ProviderConfigurationError(variable, 'unregistered');
   let adapter: AdapterKinds[AdapterKind];
   try {
-    adapter = factory(ctx);
-  } catch {
-    throw new ProviderConfigurationError(variable, 'initialization');
+    adapter =
+      ctx.env.NODE_ENV === 'production'
+        ? inProductionProvider(() => entry.factory(ctx))
+        : entry.factory(ctx);
+  } catch (error) {
+    throw new ProviderConfigurationError(
+      variable,
+      error instanceof FakeInProductionError ? 'fake' : 'initialization',
+    );
   }
   if (ctx.env.NODE_ENV === 'production' && adapter instanceof FAKE_IMPLEMENTATIONS[kind]) {
     throw new ProviderConfigurationError(variable, 'fake');
   }
-  return adapter as AdapterKinds[K];
+  if (ctx.env.NODE_ENV !== 'production') return adapter as AdapterKinds[K];
+  // A production adapter can delegate to an object created before startup.
+  // Propagate the checked environment through its synchronous and async calls.
+  const facade = Object.create(Object.getPrototypeOf(adapter)) as AdapterKinds[K];
+  return new Proxy(facade, {
+    get(_target, property: string | symbol) {
+      const value: unknown = inProductionProvider(() => Reflect.get(adapter, property, adapter));
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]): unknown =>
+        inProductionProvider(() => Reflect.apply(value, adapter, args));
+    },
+  }) as AdapterKinds[K];
 }
 
 export interface ContainerOptions {
@@ -156,9 +181,11 @@ export function buildContainer(env: Env, opts: ContainerOptions = {}): Ports {
     for (const kind of providerKinds) {
       const setting = PROVIDER_VARS[kind];
       if (env[setting] === 'fake') throw new ProviderConfigurationError(setting, 'fake');
-      if (!registry.has(registryKey(kind, env[setting] ?? ''))) {
+      const entry = registry.get(registryKey(kind, env[setting] ?? ''));
+      if (entry === undefined) {
         throw new ProviderConfigurationError(setting, 'unregistered');
       }
+      if (!entry.productionApproved) throw new ProviderConfigurationError(setting, 'approval');
     }
   }
   const logger = opts.logger ?? consoleLogger;

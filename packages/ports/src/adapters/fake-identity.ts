@@ -1,3 +1,5 @@
+import type { Env } from '@aptura/config';
+import { assertFakeAllowed } from './fake-environment.js';
 import { ProviderRequestIdReusedError, type IdentityPort } from '../identity.js';
 import {
   FakeStateUnavailable,
@@ -27,7 +29,11 @@ export class FakeIdentity implements IdentityPort {
   private readonly expertAppUrl: string;
   private readonly store: FakeStateStore;
 
-  constructor(opts: { expertAppUrl: string; store?: FakeStateStore }) {
+  private readonly env: Pick<Env, 'NODE_ENV'>;
+
+  constructor(opts: { env: Pick<Env, 'NODE_ENV'>; expertAppUrl: string; store?: FakeStateStore }) {
+    assertFakeAllowed(opts.env);
+    this.env = opts.env;
     this.expertAppUrl = opts.expertAppUrl.replace(/\/+$/, '');
     this.store = opts.store ?? new MemoryFakeStateStore();
   }
@@ -37,6 +43,7 @@ export class FakeIdentity implements IdentityPort {
     expertId: string;
     returnUrl: string;
   }): Promise<{ providerRef: string; url: string }> {
+    assertFakeAllowed(this.env);
     const returnUrl = safeReturnUrl(a.returnUrl, this.expertAppUrl);
     const providerRef = operationReference('idv', a.operationId);
     const saved = await this.store.create(providerRef, {
@@ -57,6 +64,7 @@ export class FakeIdentity implements IdentityPort {
   }
 
   async cleanup(operationId: string): Promise<void> {
+    assertFakeAllowed(this.env);
     await this.store.cleanup(operationReference('idv', operationId), null);
   }
 
@@ -88,6 +96,7 @@ export class FakeIdentity implements IdentityPort {
 
   /** What the fake identity page shows; undefined for an unknown ref. */
   async getSession(providerRef: string): Promise<IdentitySession | undefined> {
+    assertFakeAllowed(this.env);
     const session = await this.store.get(providerRef);
     if (session === undefined) return undefined;
     if (!isIdentitySession(session)) return undefined;

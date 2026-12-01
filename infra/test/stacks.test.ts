@@ -58,7 +58,9 @@ const hostedProviders = [
 
 registerProviderStandIns('infra-test');
 const unexpected = (): Promise<never> => Promise.reject(new Error('Unexpected provider call'));
-registerAdapter('llm', 'anthropic', () => ({ generateObject: unexpected }));
+registerAdapter('llm', 'anthropic', () => ({ generateObject: unexpected }), {
+  productionApproved: true,
+});
 describe.each([undefined, '', '  '] as const)('provider context %j', (missing) => {
   it.each(hostedProviders)('fails startup for %s in both containers', (key, setting) => {
     const providers = Object.fromEntries(hostedProviders.map(([key, , value]) => [key, value]));
@@ -183,6 +185,29 @@ describe('infrastructure (dev defaults)', () => {
       });
     });
 
+    it('expires only staging current objects, versions, markers and incomplete uploads', () => {
+      dev.data.hasResourceProperties('AWS::S3::Bucket', {
+        LifecycleConfiguration: {
+          Rules: Match.arrayWith([
+            {
+              Id: 'expire-staging-objects',
+              Prefix: 'staging/',
+              Status: 'Enabled',
+              ExpirationInDays: 2,
+              NoncurrentVersionExpiration: { NoncurrentDays: 2 },
+              AbortIncompleteMultipartUpload: { DaysAfterInitiation: 2 },
+            },
+            {
+              Id: 'expire-staging-delete-markers',
+              Prefix: 'staging/',
+              Status: 'Enabled',
+              ExpiredObjectDeleteMarker: true,
+            },
+          ]),
+        },
+      });
+    });
+
     it('allows browser PUT uploads from both front-end origins only', () => {
       dev.data.hasResourceProperties('AWS::S3::Bucket', {
         CorsConfiguration: {
@@ -190,6 +215,7 @@ describe('infrastructure (dev defaults)', () => {
             Match.objectLike({
               AllowedMethods: Match.arrayWith(['PUT', 'GET']),
               AllowedOrigins: ['https://experts.example.com', 'https://ops.example.com'],
+              AllowedHeaders: ['Content-Type', 'Content-Length'],
               ExposedHeaders: ['ETag'],
             }),
           ],
@@ -354,37 +380,40 @@ describe('infrastructure (dev defaults)', () => {
             Effect: 'Allow',
             Resource: { 'Fn::ImportValue': expect.stringMatching(/Uploads/) },
             Condition: {
-              StringLike: { 's3:prefix': ['cv/*', 'document/*', 'video/*'] },
+              StringLike: {
+                's3:prefix':
+                  service === 'api'
+                    ? ['staging/cv/*', 'staging/document/*']
+                    : ['cv/*', 'document/*', 'video/*', 'staging/cv/*', 'staging/document/*'],
+              },
               NumericEquals: { 's3:max-keys': 1 },
             },
           },
         ]);
-        const cleanup = s3.filter((statement) => statement['Action'] === 's3:DeleteObject');
-        expect(cleanup).toHaveLength(service === 'worker' ? 1 : 0);
-        if (service === 'worker') {
-          expect(cleanup).toEqual([
-            {
-              Action: 's3:DeleteObject',
-              Effect: 'Allow',
-              Resource: ['cv/*', 'document/*', 'video/*'].map((prefix) => ({
-                'Fn::Join': [
-                  '',
-                  [{ 'Fn::ImportValue': expect.stringMatching(/Uploads/) }, '/' + prefix],
-                ],
-              })),
-            },
-          ]);
-        }
-        for (const statement of s3.filter(
-          (statement) => !list.includes(statement) && !cleanup.includes(statement),
-        )) {
-          const resources = JSON.stringify(statement['Resource']);
-          expect(resources).toContain('/cv/*');
-          expect(resources).toContain('/document/*');
-          expect(resources).toContain('/video/*');
-          // bucket-wide ARN (no object path) would allow ListBucket etc.
-          expect(asArray(statement['Resource'])).toHaveLength(3);
-        }
+        const grants = (actions: string | string[], prefixes: string[]) => ({
+          Action: actions,
+          Effect: 'Allow',
+          Resource: prefixes.map((prefix) => ({
+            'Fn::Join': [
+              '',
+              [{ 'Fn::ImportValue': expect.stringMatching(/Uploads/) }, '/' + prefix],
+            ],
+          })),
+        });
+        const read = ['cv/*', 'document/*', 'video/*', 'staging/cv/*', 'staging/document/*'];
+        expect(s3.filter((statement) => !list.includes(statement))).toEqual(
+          service === 'api'
+            ? [
+                grants('s3:GetObject', [...read, 'contracts/*']),
+                grants('s3:PutObject', [
+                  'staging/cv/*',
+                  'staging/document/*',
+                  'cv/final/*',
+                  'document/final/*',
+                ]),
+              ]
+            : [grants(['s3:GetObject', 's3:DeleteObject'], read)],
+        );
         const queueActions = sqs.flatMap((statement) => asArray(statement['Action'])).sort();
         expect(queueActions).toEqual(
           service === 'api'

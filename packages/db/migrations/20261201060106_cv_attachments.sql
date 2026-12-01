@@ -4,6 +4,8 @@ CREATE TABLE "upload_objects" (
 	"kind" text NOT NULL,
 	"next_cleanup_at" timestamp with time zone,
 	"write_started_at" timestamp with time zone,
+	"write_settled_at" timestamp with time zone,
+	"cleanup_attempts" integer DEFAULT 0 NOT NULL,
 	"cleanup_token" uuid,
 	CONSTRAINT "upload_objects_kind_check" CHECK ("kind" IN ('staging', 'legacy_staging', 'candidate'))
 );
@@ -96,8 +98,13 @@ BEGIN
 
   -- Submitters prelock this user before any child row. NOWAIT also prevents
   -- an out-of-order direct writer from deadlocking with erasure.
-  SELECT u.anonymized_at INTO erased_at
-    FROM public.users AS u WHERE u.id = NEW.expert_id FOR UPDATE NOWAIT;
+  BEGIN
+    SELECT u.anonymized_at INTO erased_at
+      FROM public.users AS u WHERE u.id = NEW.expert_id FOR NO KEY UPDATE NOWAIT;
+  EXCEPTION WHEN lock_not_available THEN
+    RAISE EXCEPTION 'Application CV selection is busy'
+      USING ERRCODE = 'lock_not_available', CONSTRAINT = 'applications_cv_user_busy';
+  END;
   IF NOT FOUND OR erased_at IS NOT NULL THEN
     -- Existing history may acquire a submission timestamp after erasure.
     -- Leave its CV empty and let the personal-data guard check the other fields.
@@ -116,7 +123,7 @@ BEGIN
       ON f.id = p.cv_file_id AND f.owner_user_id = p.user_id
     WHERE p.user_id = NEW.expert_id AND f.kind = 'cv' AND f.deleted_at IS NULL
       AND (f.checked_at IS NOT NULL OR (
-        f.id = seed_cv AND f.storage_key = 'cv/demo/' || f.owner_user_id || '/' || f.id
+        f.id = seed_cv AND f.storage_key ~ '^cv/demo/reset-[0-9]+[.]txt$'
       ))
     FOR SHARE OF f;
   RETURN NEW;
@@ -172,7 +179,10 @@ BEGIN
     IF (NEW.storage_key, NEW.file_id, NEW.kind) IS NOT DISTINCT FROM
        (OLD.storage_key, OLD.file_id, OLD.kind)
        AND (OLD.cleanup_token IS NULL OR NEW.cleanup_token IS NOT NULL)
-       AND (OLD.write_started_at IS NULL OR NEW.write_started_at IS NOT DISTINCT FROM OLD.write_started_at) THEN
+       AND (OLD.write_started_at IS NULL OR NEW.write_started_at IS NOT DISTINCT FROM OLD.write_started_at)
+       AND (OLD.write_settled_at IS NULL OR NEW.write_settled_at IS NOT DISTINCT FROM OLD.write_settled_at)
+       AND (NEW.write_settled_at IS NULL OR NEW.write_started_at IS NOT NULL)
+       AND NEW.cleanup_attempts >= OLD.cleanup_attempts THEN
       RETURN NEW;
     END IF;
   END IF;
@@ -190,4 +200,60 @@ FOR EACH STATEMENT EXECUTE FUNCTION public.guard_upload_object_reservation();
 ALTER TABLE public.upload_objects ENABLE ALWAYS TRIGGER upload_objects_guard;
 --> statement-breakpoint
 ALTER TABLE public.upload_objects ENABLE ALWAYS TRIGGER upload_objects_no_truncate;
+--> statement-breakpoint
+-- Lifecycle expiry is unconditional for staging/. Keep that namespace out of
+-- checked files and legal holds, including for direct database writers.
+CREATE FUNCTION public.guard_client_staging_key() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  IF NEW.kind NOT IN ('cv', 'document', 'video')
+      OR NEW.storage_key <> 'staging/' || NEW.kind || '/' || NEW.owner_user_id || '/' || NEW.id
+      OR NEW.uploaded_at IS NOT NULL OR NEW.checked_at IS NOT NULL THEN
+    RAISE EXCEPTION 'staging keys are reserved for pending uploads'
+      USING ERRCODE = 'restrict_violation', CONSTRAINT = 'files_staging_key_reserved';
+  END IF;
+  RETURN NEW;
+END
+$$;
+--> statement-breakpoint
+CREATE TRIGGER files_guard_client_staging_key
+BEFORE INSERT OR UPDATE OF storage_key, owner_user_id, id, kind, uploaded_at, checked_at
+ON public.files FOR EACH ROW WHEN (NEW.storage_key LIKE 'staging/%')
+EXECUTE FUNCTION public.guard_client_staging_key();
+--> statement-breakpoint
+ALTER TABLE public.files ENABLE ALWAYS TRIGGER files_guard_client_staging_key;
+--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION public.require_available_contract_pdf() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+  deleted timestamptz;
+  object_key text;
+BEGIN
+  IF NEW.signed_file_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+  IF TG_OP = 'UPDATE'
+     AND (NEW.signed_file_id, NEW.expert_id, NEW.signed_at)
+       IS NOT DISTINCT FROM (OLD.signed_file_id, OLD.expert_id, OLD.signed_at)
+     AND NOT (NEW.status = 'signed' AND NEW.status <> OLD.status)
+  THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT deleted_at, storage_key INTO deleted, object_key
+  FROM public.files WHERE id = NEW.signed_file_id FOR SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'contract evidence must use an existing file'
+      USING ERRCODE = 'foreign_key_violation',
+            CONSTRAINT = 'contracts_signed_file_fk', TABLE = 'contracts';
+  END IF;
+  IF deleted IS NOT NULL OR object_key LIKE 'staging/%' THEN
+    RAISE EXCEPTION 'contract evidence must use an available final file'
+      USING ERRCODE = 'restrict_violation',
+            CONSTRAINT = 'contracts_signed_file_available', TABLE = 'contracts';
+  END IF;
+  RETURN NEW;
+END
+$$;
 -- END HAND-WRITTEN CV ATTACHMENTS SQL.

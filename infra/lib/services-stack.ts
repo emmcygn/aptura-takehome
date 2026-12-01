@@ -12,7 +12,7 @@ import * as sns from 'aws-cdk-lib/aws-sns';
 import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
 import type { Construct } from 'constructs';
 import { isProd, type InfraConfig } from './config.js';
-import { UPLOAD_PREFIXES, type DataStack } from './data-stack.js';
+import { FINAL_UPLOAD_PREFIXES, STAGING_UPLOAD_PREFIXES, type DataStack } from './data-stack.js';
 import { API_PORT, type NetworkStack } from './network-stack.js';
 
 export interface ServicesStackProps extends StackProps {
@@ -79,7 +79,9 @@ export class ServicesStack extends Stack {
       );
     }
 
-    const objectArns = UPLOAD_PREFIXES.map((p) => data.uploadsBucket.arnForObjects(`${p}*`));
+    const objectArns = (prefixes: readonly string[]) =>
+      prefixes.map((prefix) => data.uploadsBucket.arnForObjects(`${prefix}*`));
+    const cleanupPrefixes = [...FINAL_UPLOAD_PREFIXES, ...STAGING_UPLOAD_PREFIXES];
 
     const serviceLogGroup = (name: 'Api' | 'Worker') =>
       new logs.LogGroup(this, `${name}LogGroup`, {
@@ -93,7 +95,6 @@ export class ServicesStack extends Stack {
     const taskDefinition = (
       name: 'Api' | 'Worker',
       repository: DataStack['apiRepository'],
-      objectActions: string[],
       queueActions: string[],
     ): ecs.FargateTaskDefinition => {
       const lower = name.toLowerCase();
@@ -170,56 +171,52 @@ export class ServicesStack extends Stack {
         });
       }
 
-      // Least privilege: object access only under the upload prefixes, and the one jobs queue.
-      definition.addToTaskRolePolicy(
-        new iam.PolicyStatement({ actions: objectActions, resources: objectArns }),
-      );
       definition.addToTaskRolePolicy(
         new iam.PolicyStatement({ actions: queueActions, resources: [data.queue.queueArn] }),
       );
       return definition;
     };
 
-    const apiTask = taskDefinition(
-      'Api',
-      data.apiRepository,
-      ['s3:GetObject', 's3:PutObject', 's3:DeleteObject'],
-      ['sqs:GetQueueAttributes'],
-    );
-    // A HEAD 403 needs an existence probe scoped to one upload key.
+    const apiTask = taskDefinition('Api', data.apiRepository, ['sqs:GetQueueAttributes']);
+    const workerTask = taskDefinition('Worker', data.workerRepository, [
+      'sqs:ReceiveMessage',
+      'sqs:DeleteMessage',
+      'sqs:SendMessage',
+    ]);
     apiTask.addToTaskRolePolicy(
       new iam.PolicyStatement({
-        actions: ['s3:ListBucket'],
-        resources: [data.uploadsBucket.bucketArn],
-        conditions: {
-          StringLike: { 's3:prefix': UPLOAD_PREFIXES.map((prefix) => `${prefix}*`) },
-          NumericEquals: { 's3:max-keys': 1 },
-        },
+        actions: ['s3:GetObject'],
+        resources: objectArns([...cleanupPrefixes, 'contracts/']),
       }),
     );
-    const workerTask = taskDefinition(
-      'Worker',
-      data.workerRepository,
-      ['s3:GetObject', 's3:PutObject'],
-      ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:SendMessage'],
-    );
-
-    workerTask.addToTaskRolePolicy(
+    apiTask.addToTaskRolePolicy(
       new iam.PolicyStatement({
-        actions: ['s3:ListBucket'],
-        resources: [data.uploadsBucket.bucketArn],
-        conditions: {
-          StringLike: { 's3:prefix': UPLOAD_PREFIXES.map((prefix) => `${prefix}*`) },
-          NumericEquals: { 's3:max-keys': 1 },
-        },
+        actions: ['s3:PutObject'],
+        resources: objectArns([...STAGING_UPLOAD_PREFIXES, 'cv/final/', 'document/final/']),
       }),
     );
     workerTask.addToTaskRolePolicy(
       new iam.PolicyStatement({
-        actions: ['s3:DeleteObject'],
-        resources: objectArns,
+        actions: ['s3:GetObject', 's3:DeleteObject'],
+        resources: objectArns(cleanupPrefixes),
       }),
     );
+    // HEAD on a missing key needs a one-key existence probe.
+    for (const [task, prefixes] of [
+      [apiTask, STAGING_UPLOAD_PREFIXES],
+      [workerTask, cleanupPrefixes],
+    ] as const) {
+      task.addToTaskRolePolicy(
+        new iam.PolicyStatement({
+          actions: ['s3:ListBucket'],
+          resources: [data.uploadsBucket.bucketArn],
+          conditions: {
+            StringLike: { 's3:prefix': prefixes.map((prefix) => `${prefix}*`) },
+            NumericEquals: { 's3:max-keys': 1 },
+          },
+        }),
+      );
+    }
 
     const privateSubnets: ec2.SubnetSelection = {
       subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS,

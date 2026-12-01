@@ -3,7 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { FakeIdentity } from './fake-identity.js';
 import { MemoryFakeStateStore } from './fake-state.js';
 
-const make = (): FakeIdentity => new FakeIdentity({ expertAppUrl: 'http://localhost:5173' });
+const make = (): FakeIdentity =>
+  new FakeIdentity({ env: { NODE_ENV: 'test' }, expertAppUrl: 'http://localhost:5173' });
 
 describe('FakeIdentity', () => {
   it('creates a session whose url points at the fake identity page', async () => {
@@ -105,7 +106,10 @@ describe('FakeIdentity', () => {
 it.each(['https://other.example/', '//other.example/', '/\\other.example/', 'javascript:alert(1)'])(
   'refuses an unsafe expert return destination %s',
   async (returnUrl) => {
-    const idv = new FakeIdentity({ expertAppUrl: 'http://localhost:5173' });
+    const idv = new FakeIdentity({
+      env: { NODE_ENV: 'test' },
+      expertAppUrl: 'http://localhost:5173',
+    });
     await expect(
       idv.createSession({ operationId: randomUUID(), expertId: 'e1', returnUrl }),
     ).rejects.toThrow(/return URL/);
@@ -147,10 +151,10 @@ it('recovers the same session after the create commit reply is lost', async () =
     throw new Error('create reply lost');
   });
   const options = { expertAppUrl: 'http://localhost:5173', store };
-  const worker = new FakeIdentity(options);
+  const worker = new FakeIdentity({ ...options, env: { NODE_ENV: 'test' } });
   const input = { operationId: randomUUID(), expertId: 'e1', returnUrl: '/apply' };
   await expect(worker.createSession(input)).rejects.toThrow('create reply lost');
-  const replay = new FakeIdentity(options);
+  const replay = new FakeIdentity({ ...options, env: { NODE_ENV: 'test' } });
   await expect(replay.createSession(input)).resolves.toMatchObject({
     providerRef: `fake-idv-${input.operationId}`,
   });

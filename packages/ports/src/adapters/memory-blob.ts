@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   assertUploadAllowed,
   BlobNotFoundError,
+  BlobPutRejectedError,
   BlobTooLargeError,
   DEFAULT_DOWNLOAD_TTL_SECONDS,
   getBlobReadLimit,
@@ -52,7 +53,7 @@ export class MemoryBlobStore implements BlobStore {
   }
 
   put(key: string, body: Uint8Array, contentType: string, signal?: AbortSignal): Promise<void> {
-    signal?.throwIfAborted();
+    if (signal?.aborted) return Promise.reject(new BlobPutRejectedError());
     this.objects.set(key, { body: body.slice(), contentType });
     return Promise.resolve();
   }

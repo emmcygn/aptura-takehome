@@ -245,28 +245,34 @@ the attachment history after erasure. Its rows contain IDs and the first attachm
 timestamp.
 
 `upload_objects` reserves presigned staging keys and unique final candidates,
-with the owning file ID, kind, next cleanup time, write-start timestamp and
-cleanup token. Confirmation reserves a candidate before storage I/O, validates the
+with the owning file ID, kind, next cleanup time, write-start and write-settled
+timestamps, completed probe count and cleanup token. Confirmation reserves a candidate before storage I/O, validates the
 bounded download, and records write-start before the final PUT. It sends the same
 bytes it checked. Publication changes the file's key under lock and removes the
 candidate's cleanup deadline in the same transaction. The DB freezes the checked key
 and its metadata. The old PUT grant addresses staging for its entire lifetime.
 
-Confirmation accepts up to 10 MiB for PDFs, DOCX and UTF-8 CVs. Supporting documents
-use PDF. The validity checks inspect the PDF header, trailer and cross-reference
-structure and do not expand PDF streams. DOCX verification inspects at most 512
-parts and 32 MiB after inflation, checks local/central ZIP metadata, checksums
-and Word package manifests, and rejects DTDs. The main document must be an internal part. This
-limited format check can reject valid variants such as ZIP64 or Word archives with
-data descriptors and PDF revisions with a catalog outside the final classic cross-reference table. It does not validate PDF page trees, compressed PDF object
-content, or XML semantics. Strand 2 owns bounded extraction and its resource and
-page limits. Checks never open links or render or execute document content.
+Confirmation accepts up to 10 MiB for PDF, DOCX and UTF-8 CVs. Supporting documents
+use PDF. PDF checks follow the catalog's actual page tree, require at least one page,
+and reject cycles, repeated references, inconsistent parent links and counts, and missing
+objects. They resolve classic cross-references and supported Flate xref and object streams,
+with at most 100,000 xref entries, 4,096 tree nodes, depth 32 and 8 MiB of decoded structural
+streams. Encrypted, incremental and hybrid PDFs and unsupported structural stream filters
+must be exported as a fresh supported PDF. Content streams stay opaque.
 
-`db:reset` composes the seed's `getDemoCvContents` with the API demo CV
-materializer. Seed rows reserve their staged text files and pin the corresponding
-application link. Those links become available only after the seed bytes pass
-normal checked publication. Existing file metadata never becomes checked from a
-timestamp backfill.
+DOCX checks up to 512 ZIP parts and 32 MiB expanded, with matching headers, offsets
+and checksums. The three required manifests use strict UTF-8, namespace-aware XML,
+with a 4 MiB limit per manifest and at most 128 levels and 256 attributes per element.
+Required parts must appear as actual elements in the required namespaces. Comments,
+CDATA and text do not supply elements. DTDs, custom entities, external main-document
+relationships, macros, ZIP64 and ZIP data descriptors are refused. Standard XML
+character escapes are accepted. Strand 2 owns bounded extraction. These checks never
+open links, render pages or execute content.
+
+Local `db:reset` pins seeded application links and writes checked synthetic text
+to fixed `cv/demo/reset-<slot>.txt` keys. A second reset overwrites the same slots.
+Stop the local API and worker while resetting, and use a disposable database and bucket.
+The production API cannot write these keys and reset refuses production.
 
 ### `projects`
 
@@ -1020,17 +1026,20 @@ Explicit cleanup does the same fencing and attempts deletion after commit. The
 opaque `cleanup_ref` lets a retry find a detached artifact. A signed or deleted
 file with a `files` row follows the file hold and tombstone policy.
 
-The worker claims due unfiled keys in batches of eight, fences promotion and deletes after
-the claim commits. A key with a file row follows the file tombstone procedure. A crashed
-claim is due again after five minutes. A known storage failure makes the key eligible for
-the next pass. Abandoned reservations are first due after the reservation window and a
-30-second grace period. Erasure makes attached reservations due immediately. If a probe
-starts before the window closes, the worker schedules another at the end of the window. A
-successful PUT response settles the only request. For a timed-out or ambiguous PUT, the
-SDK can cancel the client and local socket, but S3 or a compatible endpoint can still
-finish server-side. The worker keeps those key-only records and deletes again daily
-after successful cleanup. These deletes address the current key on versioned storage.
-Version-aware purging, including repeated delete markers, remains T5b work.
+The worker claims due unfiled keys in batches of eight and fences promotion.
+Each claim gets a fresh token and five-minute lease. Explicit cleanup and the
+worker check the token and lease when they extend after HEAD, release a failure
+or finish. A request that was already sent just before lease loss can reach
+storage. It can only delete the same permanently fenced, unfiled object key.
+A stale response cannot update a new claim.
+
+Abandoned reservations first become due after the upload window and a 30-second
+grace period. Erasure makes detached reservations due immediately. An early probe
+rechecks at the end of the upload window. A definite PUT response ends cleanup
+after deletion or an absence check. An ambiguous PUT receives at most three more
+probes, delayed by 1, 5 and 30 minutes, after which the durable fence remains
+without a due date. The final-prefix residual risk is described in
+[Object deletion](#object-deletion).
 
 ## Database functions and triggers
 
@@ -1132,8 +1141,12 @@ Share-lock the file when reserving and arming a checked copy. For publication,
 reacquire the user locks, then lock the file `FOR UPDATE` to change its unique key.
 Take the candidate ledger row after its parent file. Attachment takes the
 expert `FOR UPDATE`, the profile `FOR NO KEY UPDATE` and the CV `FOR SHARE`.
-Submission takes the expert `FOR UPDATE`, prelocks its profile for reference
-and locks the application before sharing the checked CV.
+A submit that only captures a CV takes the expert `FOR NO KEY UPDATE`, prelocks
+its profile for reference and locks the application before sharing the checked file.
+Take a stronger user lock first if another write needs it. The trigger uses
+`FOR NO KEY UPDATE NOWAIT` on the expert and `FOR SHARE OF f` on the CV.
+A concurrent foreign-key-only `KEY SHARE` is compatible. Trigger contention maps
+to HTTP 409 `application_cv_busy`, which a submit caller can retry.
 
 An event-only writer still prelocks any `actor_user_id` user and any user whose profile
 it references `FOR KEY SHARE`, followed by the referenced profile `FOR KEY SHARE`.
@@ -1228,8 +1241,9 @@ calling the function. Plan any additional user locks as part of the initial orde
 Recordings and other large objects are covered by the file retirement step. Fake provider
 state is deleted in the same transaction, and unfiled PDFs retain key-only cleanup records.
 Erasure reports these separately as `fakePdfKeys`. The fake PDF worker owns those deletions
-after commit. Use `storageKeys` only with the file tombstone eligibility
-checks below.
+after commit. `storageKeys` contains caller-owned file tombstones only. It
+excludes every worker-owned key even before a worker claims it. Apply the
+eligibility checks below to the caller-owned keys after commit.
 
 ### No personal data after erasure
 
@@ -1290,6 +1304,10 @@ unmanaged keys whose upload mechanism or expiry is unknown.
 SELECT f.id, f.storage_key
 FROM public.files AS f
 WHERE f.deleted_at IS NOT NULL AND f.purged_at IS NULL
+  AND NOT (
+    f.storage_key ~ '^(cv|document|video)/'
+    AND f.storage_key <> f.kind || '/' || f.owner_user_id || '/' || f.id
+  )
   AND NOT EXISTS (
     SELECT 1 FROM public.upload_objects AS o WHERE o.file_id = f.id AND o.storage_key = f.storage_key
   )
@@ -1299,28 +1317,43 @@ WHERE f.deleted_at IS NOT NULL AND f.purged_at IS NULL
   );
 ```
 
-The general tombstone sweep also excludes keys in `upload_objects` for the
-same file. Erasure omits those keys from `storageKeys` because the upload worker
-already owns them. It requeues published final keys on retirement.
+The upload worker owns keys reserved in `upload_objects` and retired keys under
+`cv/`, `document/` and `video/` other than the canonical old presign shape
+`<kind>/<owner UUID>/<file UUID>`. That shape is worker-owned when recorded in
+the legacy ledger. Keep both worker categories out of any caller-side sweep.
+The worker locks the user and file, checks holds, and saves a reservation before
+deleting unmanaged final-prefix tombstones. Filed PDFs follow file retention.
+Unfiled fake PDFs use their own worker and are never in `storageKeys`.
 
-For new staging keys the worker uses the conservative expiry saved after signing (900
-seconds). For legacy staging it first observes a committed tombstone and saves a full
-900-second lifetime from that observation. A supplied `stagingPutCompletionMs` is a verified
-storage or ingress bound and adds to either wait. With `null` the worker first deletes only
-after an additional 900-second grace, then probes daily under the existing durable fence.
-Presign expiry bounds the start of a PUT. A request that starts in time can still finish
-after the grace, so the worker probes for a late object and deletes only when one exists.
-The probe queue and permanent reservation history grow with the number of staging keys.
-The worker limits each batch, and settled late writes are removed when their key is reached.
-Retiring those probes needs an enforced transfer deadline or storage lifecycle for a dedicated
-staging namespace. A fenced unpublished candidate with a possibly in-flight PUT also gets
-daily probes. Current-key deletion leaves older versions to the bucket lifecycle.
+New presigned keys use `staging/cv/` or `staging/document/` and are never
+published. Database triggers prevent marking staging as checked or linking it as
+contract evidence. S3 expires current and noncurrent versions and aborts incomplete
+multipart uploads at two days. A separate `staging/` rule removes expired
+delete markers. Two days exceeds the 15-minute grant, 15-minute transfer grace
+and 20-second confirmation deadline. MinIO has no configured lifecycle rule.
+A PUT that completes after the worker's final check can remain in the local
+bucket. Dispose of that bucket with the local environment.
 
-The same upload worker discovers unmanaged file tombstones in `cv/`, `document/` and
-`video/`, outside the canonical historical upload-key shape. Under the user and file locks it
-rechecks that there is no hold and claims the key by inserting a durable cleanup reservation.
-The file and fake-PDF scans exclude each other's keys: an existing file row puts the PDF
-under file retention, and an unfiled PDF stays with the fake PDF worker.
+The first staging delete follows the saved grant expiry and 15-minute grace.
+Legacy keys with unknown expiry wait 30 minutes from the first observation of
+their committed tombstone. Successful attempts have at most three follow-up
+probes after 1, 5 and 30 minutes. A definite final PUT success or rejection ends
+its candidate's cleanup after the next successful deletion or absence check.
+An unknown PUT uses the same fixed schedule. A definite reply reported after an
+absence check can schedule one final cleanup. The queue clears finished records
+while retaining reservations as fences. S3's staging lifecycle covers later
+staging writes. An ambiguous final-prefix or pre-migration PUT that completes
+after the final probe falls outside that rule. Current-key deletion leaves
+noncurrent final versions to the existing 90-day lifecycle.
+
+One healthy worker can start up to 64 upload visits per 10-second cycle plus batch
+execution time, around 384/minute for short batches. Work is limited to eight
+concurrent keys. With both sequential batch budgets fully used, a 50-second cycle
+that completes all 64 visits still handles about 77/minute. The documented
+per-actor limits are 30 grants and 60 confirmations per 15 minutes. Counting
+four visits for every grant and every confirmation gives a conservative 24
+visits/minute per continuously rate-limited actor, before deletes and failures.
+Aggregate throughput depends on the number of active actors and storage latency.
 
 Apply the per-file upload expiry check before using any selected key. Revalidate queued
 keys against these conditions, including keys returned by erasure. After the object
@@ -1547,12 +1580,13 @@ Notes for whoever builds search and runs the database:
   migrations. Existing releases have no durable proof, so the new column starts null on
   every contract. Reapply a verified historical approval through the erasure workflow
   with its exact contract IDs if it needs to be recorded.
-- After `20261201045045_assessment_results`, apply `20261201050358_cv_attachments` and
-  then `20261201050430_fake_operations`. Run them with existing writers paused. CV DDL
+- After `20261201045045_assessment_results`, apply `20261201060106_cv_attachments` and
+  then `20261201060107_fake_operations`. Run them with existing writers paused and verify that the newly reserved
+  `staging/` namespace is unused outside pending uploads before enabling its lifecycle. CV DDL
   takes locks on `files` and `applications` through validation and index creation. The
   backfill reserves canonical old upload keys, leaves old bytes unchecked, and leaves
   historical application links null. The provider migration reserves valid old fake
-  references and leaves existing PDF reservations intact. The CV trigger functions use
+  references and leaves existing PDF reservations intact with zero completed probes and no claim token. The CV trigger functions use
   `pg_catalog, pg_temp` and qualify application tables explicitly.
 - **Databases built from the first baseline (`6ca6500`)** cannot be migrated forward. The
   runner recognises them by their journal timestamps and stops before it changes anything.
@@ -1657,14 +1691,16 @@ Every AWS stage runs with `NODE_ENV=production`. Set the CDK context
 `llmProvider`, `embeddingProvider`, `identityProvider`, `esignProvider`, and
 `transcriptionProvider` for that stage. CDK uses `unconfigured` for each omitted
 or blank setting. Synth still works without credentials, and API and worker startup
-name the first unregistered provider setting. The AWS service requires registered
-identity and e-sign adapters and their stage-specific credentials. Selecting `fake`
-for either of those two adapters fails production startup. Local and test runtime
-defaults are fake. The migration task does not construct these adapters.
+name the first missing or unapproved provider setting. Production requires an
+explicitly approved registration for each of the five providers and any
+stage-specific credentials. Built-in fakes reject production construction and
+calls, including calls through a registered wrapper. Local and test defaults are
+fake. The migration task does not construct providers.
 
 The API uses a one-result S3 list under the exact upload key only when a HEAD returns an
-ambiguous 403. Its task role limits listing to `cv/`, `document/` and `video/` prefixes and
-`s3:max-keys = 1`.
+ambiguous 403. Its role lists only `staging/cv/` and `staging/document/`. The
+worker can list those staging prefixes and the existing `cv/`, `document/` and
+`video/` cleanup prefixes. Both grants require `s3:max-keys = 1`.
 
 WAF metrics are enabled with request sampling disabled. The uploads bucket omits access
 logs, which can contain presigned URLs. PostgreSQL exports operational logs with routine
@@ -2094,7 +2130,7 @@ Switch writers to `pipeline.reconcile_attempt` and use current saved attempts. D
 compatible workers before enabling that producer. This foundation has no deployed legacy
 step backlog. Use the outbox recovery command for saved jobs once the platform is deployed.
 The existing worker object-cleanup loop runs one fake-PDF batch and one upload batch on
-startup and then every minute. The upload batch is also exposed as a recovery hook for the
+startup and then after each bounded cycle and a ten-second pause. The upload batch is also exposed as a recovery hook for the
 future Postgres lease. Fake PDF and upload claims already use durable per-key leases. Drain
 workers that still write placeholder profile facts before deploying this build. The
 compatibility `profile.parse` handler acknowledges deliveries without writing facts.
@@ -2113,8 +2149,12 @@ records link issuance for both experts and ops. The ops actor's `FOR SHARE`
 lock serializes authorization with suspension. The same lock covers upload
 reservation and confirmation. A link issued before later erasure
 is usable while its 60-second signature remains valid and the object is available.
-The generic ops file route uses `document_review` for opening a file as a document.
-The expert's own-file route uses `self_service`. The reader normalizes historical kind-based
+The generic files routes refuse signed evidence regardless of its stored file kind.
+For the contract route, lock the active actor and signer in user-ID order, then the
+profile, contract and PDF. Recheck the signed link, hold and PDF before recording
+the audit. Active ops can review a retained hold after the signer is erased, with
+`contract_review` and no signer data in the payload. Experts use `self_service`
+while their account and the hold are active. The reader normalizes historical kind-based
 payloads using the recorded actor role.
 
 ### Assessment results migration

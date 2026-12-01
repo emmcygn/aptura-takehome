@@ -1,5 +1,5 @@
 import { hash } from '@node-rs/argon2';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull, like, sql } from 'drizzle-orm';
 import { isReservedAccountEmail } from './account-email.js';
 import { assessmentResults } from './assessment-results.js';
 import type { Db, Tx } from './client.js';
@@ -32,7 +32,6 @@ import {
   offers,
   projectAssignments,
   projects,
-  uploadObjects,
   users,
 } from './schema/index.js';
 import { seedContractPay, type SeedOffer } from './seed-contract-pay.js';
@@ -912,7 +911,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
           await tx.insert(applicationSteps).values(stepRow);
 
           if (step.kind === 'cv') {
-            update.cvFileId = await addCv(tx, { expertId, expert, at });
+            update.cvFileId = await addCv(tx, { expertId, expert, at, slot: index });
           } else if (step.kind === 'details') {
             await tx
               .update(expertProfiles)
@@ -1393,49 +1392,46 @@ export async function getDemoCvContents(db: Db): Promise<
   }[]
 > {
   const rows = await db
-    .select({ fileId: files.id, email: users.email })
+    .select({ fileId: files.id, storageKey: files.storageKey, email: users.email })
     .from(files)
     .innerJoin(users, eq(users.id, files.ownerUserId))
-    .innerJoin(
-      uploadObjects,
+    .where(
       and(
-        eq(uploadObjects.fileId, files.id),
-        eq(uploadObjects.kind, 'staging'),
-        sql`${uploadObjects.storageKey} = 'cv/demo/' || ${files.ownerUserId} || '/' || ${files.id}`,
+        eq(files.kind, 'cv'),
+        like(files.storageKey, 'cv/demo/reset-%'),
+        isNull(files.deletedAt),
+        isNull(users.anonymizedAt),
       ),
-    )
-    .where(and(eq(files.kind, 'cv'), isNull(files.deletedAt), isNull(users.anonymizedAt)));
-  const demos = new Map(EXPERTS.map((expert) => [expert.email, expert]));
-  return rows.flatMap(({ fileId, email }) => {
-    const expert = demos.get(email);
-    return expert === undefined
+    );
+  const demos = new Map(EXPERTS.map((expert, slot) => [expert.email, { expert, slot }]));
+  return rows.flatMap(({ fileId, storageKey, email }) => {
+    const demo = demos.get(email);
+    return demo === undefined || storageKey !== demoCvKey(demo.slot)
       ? []
-      : [{ fileId, bytes: seedCvBytes(expert), contentType: 'text/plain' as const }];
+      : [{ fileId, bytes: seedCvBytes(demo.expert), contentType: 'text/plain' as const }];
   });
+}
+
+function demoCvKey(slot: number): string {
+  return `cv/demo/reset-${slot}.txt`;
 }
 
 async function addCv(
   tx: Tx,
-  input: { expertId: string; expert: ExpertSeed; at: Date },
+  input: { expertId: string; expert: ExpertSeed; at: Date; slot: number },
 ): Promise<string> {
-  const { expertId, expert, at } = input;
+  const { expertId, expert, at, slot } = input;
   const fileId = newId();
-  const stagingKey = `cv/demo/${expertId}/${fileId}`;
+
   await tx.insert(files).values({
     id: fileId,
     ownerUserId: expertId,
     kind: 'cv',
-    storageKey: stagingKey,
+    storageKey: demoCvKey(slot),
     contentType: 'text/plain',
     sizeBytes: seedCvBytes(expert).byteLength,
     originalFilename: `${expert.fullName.replaceAll(' ', '_')}_CV.txt`,
     createdAt: at,
-  });
-  await tx.insert(uploadObjects).values({
-    fileId,
-    storageKey: stagingKey,
-    kind: 'staging',
-    nextCleanupAt: sql`clock_timestamp() + interval '1 day'`,
   });
   await tx
     .update(expertProfiles)

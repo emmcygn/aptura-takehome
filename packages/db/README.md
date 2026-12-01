@@ -22,6 +22,11 @@ existing **local development database** must run `pnpm db:reset`. Confirm the co
 database is your own disposable local instance before running the command. Shared databases
 must use the deployment migration process.
 
+Stop the API and worker before resetting. Use a disposable uploads bucket.
+Seeded CVs overwrite fixed keys under `cv/demo/`. MinIO has no staging expiry
+rule, so a presigned PUT that completes after the final cleanup probe can remain
+until the local bucket is disposed of.
+
 ## Seed logins
 
 Every account uses the password in `SEED_PASSWORD` (see `.env.example`).

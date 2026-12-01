@@ -1,23 +1,26 @@
-import { contracts, files, lockUserRows, newId, uploadObjects, type Db, type Tx } from '@aptura/db';
+import {
+  contracts,
+  files,
+  isWorkerOwnedFileKey,
+  lockUserRows,
+  newId,
+  uploadObjects,
+  type Db,
+  type Tx,
+} from '@aptura/db';
 import { UPLOAD_TTL_SECONDS, type BlobStore } from '@aptura/ports';
 import { and, eq, isNotNull, isNull, ne, notExists, or, sql } from 'drizzle-orm';
 
 type CleanupOptions = {
   limit: number;
   signal: AbortSignal;
-  /** Enforced PUT completion bound. Null uses one grant lifetime of grace and keeps probing. */
-  stagingPutCompletionMs: number | null;
 };
 
 const now = sql`clock_timestamp()`;
 const shortly = sql`clock_timestamp() + interval '5 minutes'`;
-const tomorrow = sql`clock_timestamp() + interval '1 day'`;
+const PROBE_DELAYS_SECONDS = [60, 300, 1800] as const;
 
-function stagingGraceSeconds(bound: number | null): number {
-  return bound === null ? UPLOAD_TTL_SECONDS : bound / 1000;
-}
-
-function due(bound: number | null) {
+function due() {
   return and(
     isNotNull(uploadObjects.nextCleanupAt),
     sql`${uploadObjects.nextCleanupAt} <= ${now}`,
@@ -25,7 +28,7 @@ function due(bound: number | null) {
       eq(uploadObjects.kind, 'candidate'),
       eq(uploadObjects.kind, 'legacy_staging'),
       isNotNull(uploadObjects.cleanupToken),
-      sql`${uploadObjects.nextCleanupAt} <= ${now} - make_interval(secs => ${stagingGraceSeconds(bound)})`,
+      sql`${uploadObjects.nextCleanupAt} <= ${now} - make_interval(secs => ${UPLOAD_TTL_SECONDS})`,
     ),
   );
 }
@@ -48,8 +51,7 @@ type Target = { fileId: string; ownerId: string; storageKey: string; managed: bo
 /** The generic upload API can only sign the canonical key reserved by the upload migration. */
 function unmanagedTombstone() {
   return sql`${files.deletedAt} IS NOT NULL AND ${files.purgedAt} IS NULL
-    AND ${files.storageKey} ~ '^(cv|document|video)/'
-    AND ${files.storageKey} <> ${files.kind} || '/' || ${files.ownerUserId} || '/' || ${files.id}`;
+    AND ${isWorkerOwnedFileKey()}`;
 }
 
 /**
@@ -59,17 +61,11 @@ function unmanagedTombstone() {
 export async function cleanUpUploads(
   db: Db,
   blob: Pick<BlobStore, 'delete' | 'head'>,
-  { limit, signal, stagingPutCompletionMs }: CleanupOptions,
+  { limit, signal }: CleanupOptions,
 ): Promise<void> {
   if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('Invalid cleanup limit');
-  if (
-    stagingPutCompletionMs !== null &&
-    (!Number.isSafeInteger(stagingPutCompletionMs) || stagingPutCompletionMs < 0)
-  ) {
-    throw new RangeError('Invalid staging PUT completion bound');
-  }
   signal.throwIfAborted();
-  const ready = due(stagingPutCompletionMs);
+  const ready = due();
   const batchSize = Math.min(limit, 100);
   const targets = await db.execute<Target>(sql`
     SELECT "fileId", "ownerId", "storageKey", managed FROM (
@@ -92,14 +88,13 @@ export async function cleanUpUploads(
   `);
 
   let failed = false;
-  for (const target of targets) {
+  const handle = async (target: Target) => {
     signal.throwIfAborted();
     try {
-      const leased = await db.transaction(
-        (tx) => claimUploadCleanup(tx, target, stagingPutCompletionMs),
-        { isolationLevel: 'read committed' },
-      );
-      if (leased === null) continue;
+      const leased = await db.transaction((tx) => claimUploadCleanup(tx, target), {
+        isolationLevel: 'read committed',
+      });
+      if (leased === null) return;
       signal.throwIfAborted();
       if (leased.deleteObject && (await blob.head(target.storageKey, signal)) !== undefined) {
         signal.throwIfAborted();
@@ -113,6 +108,9 @@ export async function cleanUpUploads(
       // Keep the lease for retry. Never log object addresses or SDK errors.
       failed = true;
     }
+  };
+  for (let start = 0; start < targets.length; start += 8) {
+    await Promise.all(targets.slice(start, start + 8).map(handle));
   }
   signal.throwIfAborted();
   if (failed) throw new Error('Upload cleanup did not finish its batch');
@@ -121,7 +119,7 @@ export async function cleanUpUploads(
 async function acknowledgeUploadCleanup(
   tx: Tx,
   target: Target,
-  leased: { token: string; repeat: boolean },
+  leased: { token: string; delay: number | undefined },
 ) {
   await lockUserRows(tx, [target.ownerId], []);
   const [file] = await tx
@@ -132,7 +130,13 @@ async function acknowledgeUploadCleanup(
   if (file?.ownerUserId !== target.ownerId) return;
   const [updated] = await tx
     .update(uploadObjects)
-    .set({ nextCleanupAt: leased.repeat ? tomorrow : null })
+    .set({
+      cleanupAttempts: sql`${uploadObjects.cleanupAttempts} + 1`,
+      nextCleanupAt:
+        leased.delay === undefined
+          ? null
+          : sql`clock_timestamp() + make_interval(secs => ${leased.delay})`,
+    })
     .where(
       and(
         eq(uploadObjects.storageKey, target.storageKey),
@@ -150,7 +154,7 @@ async function acknowledgeUploadCleanup(
   }
 }
 
-async function claimUploadCleanup(tx: Tx, target: Target, bound: number | null) {
+async function claimUploadCleanup(tx: Tx, target: Target) {
   await lockUserRows(tx, [target.ownerId], []);
   const [file] = await tx
     .select({
@@ -189,13 +193,13 @@ async function claimUploadCleanup(tx: Tx, target: Target, bound: number | null) 
       })
       .onConflictDoNothing()
       .returning({ key: uploadObjects.storageKey });
-    return reserved === undefined ? null : { token, deleteObject: true, repeat: false };
+    return reserved === undefined ? null : { token, deleteObject: true, delay: undefined };
   }
   const key = eq(uploadObjects.storageKey, target.storageKey);
   const [object] = await tx
     .select()
     .from(uploadObjects)
-    .where(and(key, due(bound)))
+    .where(and(key, due()))
     .for('no key update');
   if (object === undefined) return null;
   const currentKey = file.storageKey === target.storageKey;
@@ -222,7 +226,7 @@ async function claimUploadCleanup(tx: Tx, target: Target, bound: number | null) 
       .update(uploadObjects)
       .set({
         cleanupToken: token,
-        nextCleanupAt: sql`clock_timestamp() + make_interval(secs => ${UPLOAD_TTL_SECONDS + stagingGraceSeconds(bound)})`,
+        nextCleanupAt: sql`clock_timestamp() + make_interval(secs => ${2 * UPLOAD_TTL_SECONDS})`,
       })
       .where(key);
     return null;
@@ -232,10 +236,10 @@ async function claimUploadCleanup(tx: Tx, target: Target, bound: number | null) 
   return {
     token,
     deleteObject: !unpublished || object.writeStartedAt !== null,
-    // Storage may complete an ambiguous write after cancellation or process
-    // death. Keep retrying its delete even after a successful response.
-    repeat:
-      (unpublished && object.writeStartedAt !== null) ||
-      (object.kind !== 'candidate' && bound === null),
+    delay:
+      object.kind !== 'candidate' ||
+      (unpublished && object.writeStartedAt !== null && object.writeSettledAt === null)
+        ? PROBE_DELAYS_SECONDS[object.cleanupAttempts]
+        : undefined,
   };
 }

@@ -1,4 +1,12 @@
-import { applicationSteps, applications, files, jobSteps, sessions, users } from '@aptura/db';
+import {
+  applicationSteps,
+  applications,
+  contracts,
+  files,
+  jobSteps,
+  sessions,
+  users,
+} from '@aptura/db';
 import { and, eq, isNotNull, isNull } from 'drizzle-orm';
 import { coreEvents } from '../core-events.js';
 import { withEventChecks, type EventSubjectCheck } from '../registry/define-events.js';
@@ -21,6 +29,21 @@ const checkFile: EventSubjectCheck = async (tx, event, payload) => {
   const ownsFile = event.actor.id === file.ownerId;
   if (!ownsFile && !(viewing && event.actor.role === 'ops')) return false;
   if (event.expertId !== (file.role === 'expert' ? file.ownerId : undefined)) return false;
+  if (viewing && payload['purpose'] === 'contract_review') {
+    const [held] = await tx
+      .select({ id: contracts.id })
+      .from(contracts)
+      .where(
+        and(
+          eq(contracts.signedFileId, event.subjectId),
+          eq(contracts.expertId, file.ownerId),
+          isNotNull(contracts.signedAt),
+          isNull(contracts.holdReleasedAt),
+        ),
+      )
+      .limit(1);
+    if (held === undefined) return false;
+  }
   return viewing
     ? payload['fileId'] === event.subjectId &&
         (event.actor.role === 'expert'

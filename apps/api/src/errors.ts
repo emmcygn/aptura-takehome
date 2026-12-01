@@ -118,6 +118,14 @@ export function toAppError(error: unknown): AppError | undefined {
   }
   if (database === undefined) return undefined;
   const { sqlState, constraint } = database;
+  if (sqlState === '55P03' && constraint === 'applications_cv_user_busy') {
+    return new AppError({
+      code: 'CONFLICT',
+      reason: 'application_cv_busy',
+      message: 'Your CV is being updated. Please retry the submission.',
+      cause: error,
+    });
+  }
   if (sqlState === '23001' && constraint === 'expert_personal_data_erased') {
     return new AppError({ ...expertErased, cause: error });
   }

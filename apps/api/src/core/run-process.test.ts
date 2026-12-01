@@ -16,8 +16,10 @@ it('allows registered production test adapters through API and worker startup va
     cleanup: () => Promise.resolve(),
     getStatus: () => Promise.resolve({ status: 'sent' as const }),
   };
-  registerAdapter('identity', 'process-test-identity', () => identity);
-  registerAdapter('esign', 'process-test-esign', () => esign);
+  registerAdapter('identity', 'process-test-identity', () => identity, {
+    productionApproved: true,
+  });
+  registerAdapter('esign', 'process-test-esign', () => esign, { productionApproved: true });
   registerProviderStandIns('process-test');
   const env = loadEnv({
     NODE_ENV: 'production',
@@ -41,7 +43,8 @@ it('allows registered production test adapters through API and worker startup va
   for (const service of ['api', 'worker'] as const) {
     const deps = createProcessDeps(service, () => createDeps(service, env));
     try {
-      expect(deps.ports).toMatchObject({ identity, esign });
+      expect(await deps.ports.identity.getResult('reference')).toEqual({ status: 'pending' });
+      expect(await deps.ports.esign.getStatus('reference')).toEqual({ status: 'sent' });
     } finally {
       await deps.db.$client.end();
     }

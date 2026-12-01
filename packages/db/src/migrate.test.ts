@@ -340,8 +340,8 @@ describe('migrations folder', () => {
     };
     expect(journal.entries.slice(-3).map(({ tag }) => tag)).toEqual([
       '20261201045045_assessment_results',
-      '20261201050358_cv_attachments',
-      '20261201050430_fake_operations',
+      '20261201060106_cv_attachments',
+      '20261201060107_fake_operations',
     ]);
     expect(journal.entries.map(({ idx }) => idx)).toEqual(journal.entries.map((_, idx) => idx));
     expect(journal.entries.map(({ tag }) => `${tag}.sql`).sort()).toEqual(

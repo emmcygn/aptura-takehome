@@ -7,6 +7,7 @@ import {
   files,
   getApplicationCv,
   lockExpertsForPersonalData,
+  lockUserRows,
   newId,
   uploadObjects,
   users,
@@ -14,7 +15,7 @@ import {
   type Tx,
   type UserRole,
 } from '@aptura/db';
-import { assertUploadAllowed, UPLOAD_TTL_SECONDS } from '@aptura/ports';
+import { assertUploadAllowed, BlobPutRejectedError, UPLOAD_TTL_SECONDS } from '@aptura/ports';
 import { and, eq, gt, isNotNull, isNull, sql } from 'drizzle-orm';
 import type { Context } from '../../context.js';
 import { rethrowDatabaseError } from '../errors/database-connection.js';
@@ -88,7 +89,7 @@ export async function requestUpload(
   const fileId = newId();
   // Only ids: a file name is personal data, and the user controls it.
   const upload = {
-    key: `${input.purpose}/${user.id}/${fileId}`,
+    key: `staging/${input.purpose}/${user.id}/${fileId}`,
     contentType: input.contentType,
     maxBytes: input.bytes,
   };
@@ -182,6 +183,7 @@ export async function confirmUpload(
           eq(uploadObjects.fileId, file.id),
           eq(uploadObjects.storageKey, file.storageKey),
           eq(uploadObjects.kind, 'staging'),
+          eq(uploadObjects.storageKey, `staging/${file.kind}/${user.id}/${file.id}`),
           isNull(uploadObjects.cleanupToken),
         ),
       );
@@ -242,12 +244,32 @@ export async function confirmUpload(
     return true;
   }).catch(rethrowDatabaseError);
   if (!shouldCopy) return;
-  await storageOperation(() => blob.put(candidate, body, file.contentType, signal), signal);
+  try {
+    if (signal.aborted) throw new BlobPutRejectedError();
+    await blob.put(candidate, body, file.contentType, signal);
+  } catch (error) {
+    if (error instanceof BlobPutRejectedError) await markWriteSettled(ctx, candidate);
+    checkRequestDeadline(signal);
+    throw uploadUnavailable();
+  }
+  await markWriteSettled(ctx, candidate);
 
   await retryableTransaction(ctx.db, async (tx) => {
     await publishCheckedUpload(tx, user, file, candidate, body.byteLength);
     checkRequestDeadline(signal);
   }).catch(rethrowDatabaseError);
+}
+
+async function markWriteSettled(ctx: Pick<Context, 'db'>, key: string): Promise<void> {
+  await ctx.db
+    .update(uploadObjects)
+    .set({
+      writeSettledAt: sql`clock_timestamp()`,
+      nextCleanupAt: sql`CASE WHEN ${uploadObjects.cleanupToken} IS NOT NULL AND ${uploadObjects.nextCleanupAt} IS NULL
+        THEN clock_timestamp() ELSE ${uploadObjects.nextCleanupAt} END`,
+    })
+    .where(and(eq(uploadObjects.storageKey, key), isNull(uploadObjects.writeSettledAt)))
+    .catch(rethrowDatabaseError);
 }
 
 async function publishCheckedUpload(
@@ -283,6 +305,10 @@ async function publishCheckedUpload(
       checkedAt: sql`clock_timestamp()`,
     })
     .where(eq(files.id, file.id));
+  await recordCheckedUpload(tx, user, file);
+}
+
+export async function recordCheckedUpload(tx: Tx, user: User, file: Pick<File, 'id' | 'kind'>) {
   await recordEvent(tx, {
     actor: user,
     type: 'file.uploaded',
@@ -371,13 +397,21 @@ export async function viewContractPdf(ctx: Context, user: User, contractId: stri
 
 async function authorizeView(db: Context['db'] | Tx, user: User, file: File, scope: ViewScope) {
   if (
-    file.kind !== scope.kind ||
+    (scope.kind !== 'contract' && file.kind !== scope.kind) ||
     file.deletedAt !== null ||
     file.uploadedAt === null ||
     (user.role === 'expert' && user.id !== file.ownerUserId)
   )
     throw fileNotFound();
-  if (scope.kind !== 'contract' && file.checkedAt === null) throw fileNotFound();
+  if (scope.kind !== 'contract') {
+    if (file.checkedAt === null) throw fileNotFound();
+    const [signed] = await db
+      .select({ id: contracts.id })
+      .from(contracts)
+      .where(and(eq(contracts.signedFileId, file.id), isNotNull(contracts.signedAt)))
+      .limit(1);
+    if (signed !== undefined) throw fileNotFound();
+  }
 
   if (scope.kind === 'contract') {
     const [contract] = await db
@@ -390,7 +424,7 @@ async function authorizeView(db: Context['db'] | Tx, user: User, file: File, sco
           eq(contracts.signedFileId, file.id),
           isNotNull(contracts.signedAt),
           isNull(contracts.holdReleasedAt),
-          eq(contracts.signedSha256, file.sha256 ?? ''),
+          sql`${contracts.signedSha256} IS NOT DISTINCT FROM ${file.sha256}::text`,
         ),
       );
     if (contract === undefined || file.contentType !== 'application/pdf') throw fileNotFound();
@@ -447,7 +481,34 @@ async function issueView(
   checkRequestDeadline(ctx.deadline);
   // Reauthorize under the same user locks as erasure before releasing the URL.
   await retryableTransaction(ctx.db, async (tx) => {
-    await lockFileUsers(tx, user, { id: file.ownerUserId, role });
+    if (scope.kind === 'contract') {
+      const people = await lockUserRows(tx, [], [], [user.id, file.ownerUserId]);
+      const owner = people.get(file.ownerUserId);
+      const [actor] = await tx
+        .select({ status: users.status, role: users.role, anonymizedAt: users.anonymizedAt })
+        .from(users)
+        .where(eq(users.id, user.id));
+      if (
+        owner?.role !== 'expert' ||
+        actor?.status !== 'active' ||
+        actor.role !== user.role ||
+        actor.anonymizedAt !== null
+      )
+        throw fileNotFound();
+      await tx
+        .select({ id: expertProfiles.userId })
+        .from(expertProfiles)
+        .where(eq(expertProfiles.userId, owner.id))
+        .for('key share');
+      const [link] = await tx
+        .select({ fileId: contracts.signedFileId, releasedAt: contracts.holdReleasedAt })
+        .from(contracts)
+        .where(and(eq(contracts.id, scope.contractId), eq(contracts.expertId, owner.id)))
+        .for('share');
+      if (link?.fileId !== fileId || link.releasedAt !== null) throw fileNotFound();
+    } else {
+      await lockFileUsers(tx, user, { id: file.ownerUserId, role });
+    }
     const [current] = await tx.select().from(files).where(eq(files.id, fileId)).for('share');
     if (
       current === undefined ||
@@ -469,7 +530,7 @@ async function issueView(
   return { url, expiresInSeconds: VIEW_TTL_SECONDS };
 }
 
-async function lockFileUsers(tx: Tx, actor: User, owner: User): Promise<void> {
+export async function lockFileUsers(tx: Tx, actor: User, owner: User): Promise<void> {
   const participants = [actor, owner];
   const expertIds = [
     ...new Set(participants.filter(({ role }) => role === 'expert').map(({ id }) => id)),
