@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { App } from 'aws-cdk-lib';
 import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -595,15 +596,22 @@ describe('infrastructure (dev defaults)', () => {
       for (const distribution of distributions) {
         const config = asJson(asJson(distribution['Properties'])['DistributionConfig']);
         const behaviors = config['CacheBehaviors'] as Json[];
-        expect(behaviors).toHaveLength(1);
-        expect(behaviors[0]?.['PathPattern']).toBe('/api/*');
-        expect(behaviors[0]?.['ViewerProtocolPolicy']).toBe('redirect-to-https');
+        expect(behaviors[0]).toMatchObject({
+          PathPattern: '/api/*',
+          ViewerProtocolPolicy: 'redirect-to-https',
+          AllowedMethods: ['GET', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'POST', 'DELETE'],
+          CachePolicyId: '4135ea2d-6df8-44a3-9df3-4b5a84be39ad',
+          OriginRequestPolicyId: 'b689b0a8-53d0-40ab-baf2-68738e2966ac',
+          ResponseHeadersPolicyId: '67f7725c-6f97-4210-82d7-5512b31e9d03',
+        });
+        expect(behaviors[0]?.['FunctionAssociations']).toBeUndefined();
         expect(asJson(config['ViewerCertificate'])['MinimumProtocolVersion']).toBe('TLSv1.2_2021');
         const origins = config['Origins'] as Json[];
         const apiOrigin = origins.find(
           (origin) => origin['DomainName'] === 'api-origin.example.com',
         );
         expect(apiOrigin).toBeDefined();
+        expect(behaviors[0]?.['TargetOriginId']).toBe(apiOrigin?.['Id']);
         expect(asJson(apiOrigin?.['CustomOriginConfig'])['OriginProtocolPolicy']).toBe(
           'https-only',
         );
@@ -640,7 +648,155 @@ describe('infrastructure (dev defaults)', () => {
         const config = asJson(asJson(distribution['Properties'])['DistributionConfig']);
         expect(config['CustomErrorResponses']).toBeUndefined();
       }
-      dev.web.resourceCountIs('AWS::CloudFront::Function', 1);
+    });
+
+    function distributionConfig(site: 'expert' | 'ops'): Json {
+      const domain = site === 'expert' ? 'experts.example.com' : 'ops.example.com';
+      const configs = Object.values(dev.web.findResources('AWS::CloudFront::Distribution')).map(
+        (resource) => asJson(asJson(resource['Properties'])['DistributionConfig']),
+      );
+      const config = configs.find((item) => (item['Aliases'] as string[]).includes(domain));
+      expect(config).toBeDefined();
+      return asJson(config);
+    }
+
+    it.each(['expert', 'ops'] as const)(
+      'uses separate cache behaviors for %s pages and assets',
+      (site) => {
+        const config = distributionConfig(site);
+        const pages = asJson(config['DefaultCacheBehavior']);
+        const securityHeaders = '67f7725c-6f97-4210-82d7-5512b31e9d03';
+        expect(pages).toMatchObject({
+          CachePolicyId: '4135ea2d-6df8-44a3-9df3-4b5a84be39ad',
+          ResponseHeadersPolicyId: securityHeaders,
+        });
+        expect(pages['FunctionAssociations']).toMatchObject([{ EventType: 'viewer-request' }]);
+        const origin = (config['Origins'] as Json[]).find(
+          (item) => item['Id'] === pages['TargetOriginId'],
+        );
+        expect(origin?.['OriginAccessControlId']).toBeDefined();
+
+        const behaviors = config['CacheBehaviors'] as Json[];
+        expect(behaviors.map((behavior) => behavior['PathPattern'])).toEqual([
+          '/api/*',
+          '/assets/*',
+        ]);
+        const assets = asJson(behaviors[1]);
+        expect(assets).toMatchObject({
+          TargetOriginId: pages['TargetOriginId'],
+          ViewerProtocolPolicy: 'redirect-to-https',
+          ResponseHeadersPolicyId: securityHeaders,
+          Compress: true,
+        });
+        expect(assets['FunctionAssociations']).toBeUndefined();
+        const cachePolicies = dev.web.findResources('AWS::CloudFront::CachePolicy');
+        const assetPolicy = cachePolicies[String(asJson(assets['CachePolicyId'])['Ref'])];
+        expect(asJson(assetPolicy?.['Properties'])['CachePolicyConfig']).toMatchObject({
+          MinTTL: 0,
+          DefaultTTL: 0,
+          MaxTTL: 31_536_000,
+        });
+      },
+    );
+
+    it('preserves the current web objects without a release or lifecycle deletion', () => {
+      const buckets = Object.values(dev.web.findResources('AWS::S3::Bucket'));
+      expect(buckets).toHaveLength(2);
+      for (const bucket of buckets) {
+        expect(asJson(bucket['Properties'])['LifecycleConfiguration']).toEqual({
+          Rules: [{ NoncurrentVersionExpiration: { NoncurrentDays: 30 }, Status: 'Enabled' }],
+        });
+      }
+      dev.web.resourceCountIs('Custom::CDKBucketDeployment', 0);
+      dev.web.resourceCountIs('Custom::S3AutoDeleteObjects', 0);
+    });
+
+    it.each([
+      [
+        'expert',
+        [
+          '/sign-up',
+          '/applications',
+          '/profile/',
+          '/fake/identity/ref.1',
+          '/fake/sign/a%20b.%C3%A9',
+        ],
+        ['/applicants', '/search', '/fake/identity', '/fake/sign/ref/extra'],
+      ],
+      [
+        'ops',
+        [
+          '/applicants',
+          '/assessments',
+          '/experts',
+          '/search',
+          '/applicants/person.1',
+          '/applicants/a%20b/review/',
+        ],
+        ['/sign-up', '/profile', '/fake/sign/ref', '/applicants/person/extra'],
+      ],
+    ] as const)('executes the deployed %s viewer-request handler', (site, pages, otherPaths) => {
+      const behavior = asJson(distributionConfig(site)['DefaultCacheBehavior']);
+      const [association] = behavior['FunctionAssociations'] as Json[];
+      const [functionId, attribute] = asJson(association?.['FunctionARN'])[
+        'Fn::GetAtt'
+      ] as string[];
+      expect(attribute).toBe('FunctionARN');
+      const functions = dev.web.findResources('AWS::CloudFront::Function');
+      const code = asJson(functions[functionId ?? '']?.['Properties'])['FunctionCode'];
+      if (typeof code !== 'string') throw new Error('Expected inline CloudFront function code');
+      const handler = runInNewContext(`${code}\nhandler`, {}, { timeout: 1000 }) as (event: {
+        request: { method: string; uri: string; querystring: Json };
+      }) => unknown;
+
+      function check(uri: string, expectedUri: string, method = 'GET') {
+        const querystring = { return: { value: '%2Fjobs' } };
+        expect(handler({ request: { method, uri, querystring } }), uri).toEqual({
+          method,
+          uri: expectedUri,
+          querystring,
+        });
+      }
+
+      for (const uri of ['/', '/sign-in', '/jobs', '/projects/', '/onboarding', ...pages]) {
+        check(uri, '/index.html');
+      }
+      check('/sign-in', '/index.html', 'HEAD');
+      check('/sign-in', '/sign-in', 'POST');
+      for (const uri of [
+        ...otherPaths,
+        '/index.html',
+        '/robots.txt',
+        '/favicon.ico',
+        '/LICENSE',
+        '/app-Abc12345.js',
+        '/assets',
+        '/assets/',
+        '/assets/missing',
+        '/assets/missing.js',
+        '/assets//jobs',
+        '/api',
+        '/api/',
+        '/api/trpc/auth.me',
+        '/api/missing',
+        '',
+        '//',
+        '/jobs//',
+        'jobs',
+        '/jobs/.',
+        '/jobs/../sign-in',
+        '/jobs\\',
+        '/fake/sign/%',
+        '/fake/sign/%2F',
+        '/fake/sign/%5c',
+        '/fake/sign/%2e%2e',
+        '/applicants/%FF',
+        '/applicants/%252F',
+        '/applicants/%00',
+        '/unknown',
+      ]) {
+        check(uri, uri);
+      }
     });
   });
 

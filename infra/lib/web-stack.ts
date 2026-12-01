@@ -14,20 +14,41 @@ export interface WebStackProps extends StackProps {
   data: DataStack;
 }
 
-/**
- * Deep links such as /candidates/42 have no file in S3. Rewrite extensionless
- * paths to the SPA shell. This is a viewer-request function on the default
- * behavior only, so it cannot touch /api/*. (A distribution-wide 404 -> index.html
- * error response would turn real API 404s and 403s into HTML.)
- */
-const SPA_REWRITE = `function handler(event) {
+const SPA_ROUTES = {
+  expert:
+    /^\/(?:(?:sign-in|sign-up|jobs|applications|onboarding|projects|profile|fake\/(?:identity|sign)\/[^/]+)\/?)?$/,
+  ops: /^\/(?:(?:sign-in|jobs|applicants(?:\/[^/]+(?:\/review)?)?|assessments|onboarding|projects|experts|search)\/?)?$/,
+};
+
+// Match only navigation routes on the default behavior. Check segments without
+// decoding the forwarded URI, so malformed paths and encoded separators stay
+// with the origin instead of acquiring a different routing meaning at the edge.
+function spaRewrite(site: keyof typeof SPA_ROUTES): string {
+  return String.raw`function handler(event) {
   var request = event.request;
-  var last = request.uri.substring(request.uri.lastIndexOf('/') + 1);
-  if (last.indexOf('.') === -1) {
-    request.uri = '/index.html';
+  if ((request.method !== 'GET' && request.method !== 'HEAD') ||
+      !${SPA_ROUTES[site]}.test(request.uri)) {
+    return request;
   }
+
+  var segments = request.uri.replace(/\/$/, '').split('/').slice(1);
+  for (var i = 0; i < segments.length; i++) {
+    var raw = segments[i];
+    if (/[?#]/.test(raw)) return request;
+    try {
+      var decoded = decodeURIComponent(raw);
+      if (decoded === '.' || decoded === '..' || /[\\\/%\x00-\x1f\x7f]/.test(decoded)) {
+        return request;
+      }
+    } catch (error) {
+      return request;
+    }
+  }
+
+  request.uri = '/index.html';
   return request;
 }`;
+}
 
 /** Tells the API which distribution a request came through (`expert` or `ops`). */
 export const EDGE_HEADER = 'X-Aptura-Edge';
@@ -49,9 +70,12 @@ export class WebStack extends Stack {
       'CloudFrontCertificate',
       config.cloudfrontCertificateArn,
     );
-    const spaRewrite = new cloudfront.Function(this, 'SpaRewrite', {
-      code: cloudfront.FunctionCode.fromInline(SPA_REWRITE),
-      runtime: cloudfront.FunctionRuntime.JS_2_0,
+    const assetCache = new cloudfront.CachePolicy(this, 'AssetCache', {
+      minTtl: Duration.seconds(0),
+      defaultTtl: Duration.seconds(0),
+      maxTtl: Duration.days(365),
+      enableAcceptEncodingBrotli: true,
+      enableAcceptEncodingGzip: true,
     });
 
     const bucket = (name: string): s3.Bucket =>
@@ -88,8 +112,13 @@ export class WebStack extends Stack {
       domain: string,
       edge: 'expert' | 'ops',
       webAclArn: string,
-    ): cloudfront.Distribution =>
-      new cloudfront.Distribution(this, name, {
+    ): cloudfront.Distribution => {
+      const siteOrigin = origins.S3BucketOrigin.withOriginAccessControl(siteBucket);
+      const rewrite = new cloudfront.Function(this, `${name}SpaRewrite`, {
+        code: cloudfront.FunctionCode.fromInline(spaRewrite(edge)),
+        runtime: cloudfront.FunctionRuntime.JS_2_0,
+      });
+      return new cloudfront.Distribution(this, name, {
         comment: `aptura-${config.stage} ${name}`,
         domainNames: [domain],
         certificate,
@@ -101,13 +130,13 @@ export class WebStack extends Stack {
           : cloudfront.PriceClass.PRICE_CLASS_100,
         webAclId: webAclArn,
         defaultBehavior: {
-          origin: origins.S3BucketOrigin.withOriginAccessControl(siteBucket),
+          origin: siteOrigin,
           viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
-          cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
+          cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
           responseHeadersPolicy: cloudfront.ResponseHeadersPolicy.SECURITY_HEADERS,
           compress: true,
           functionAssociations: [
-            { function: spaRewrite, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST },
+            { function: rewrite, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST },
           ],
         },
         additionalBehaviors: {
@@ -121,8 +150,16 @@ export class WebStack extends Stack {
             originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
             responseHeadersPolicy: cloudfront.ResponseHeadersPolicy.SECURITY_HEADERS,
           },
+          '/assets/*': {
+            origin: siteOrigin,
+            viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+            cachePolicy: assetCache,
+            responseHeadersPolicy: cloudfront.ResponseHeadersPolicy.SECURITY_HEADERS,
+            compress: true,
+          },
         },
       });
+    };
 
     // ---- Ops: IP allow-list. Default action is block, so an empty list means nobody gets in.
     const allowedIps = new wafv2.CfnIPSet(this, 'OpsAllowedIps', {
