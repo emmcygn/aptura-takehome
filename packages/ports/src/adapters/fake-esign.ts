@@ -85,7 +85,15 @@ export class FakeESign implements ESignPort {
   ): Promise<void> {
     const ref = operationReference('env', operationId);
     const keys = await this.store.cleanup(ref, retainPdfKey);
-    for (const key of keys) await this.deleteArtifact(ref, key);
+    let failure: { error: unknown } | undefined;
+    for (const key of keys) {
+      try {
+        await this.deleteArtifact(ref, key);
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+    if (failure !== undefined) throw failure.error;
   }
 
   async getStatus(
@@ -166,7 +174,12 @@ export class FakeESign implements ESignPort {
   }
 
   private async deleteArtifact(ref: string, key: string): Promise<void> {
-    if ((await this.blob.head(key)) !== undefined) await this.blob.delete(key);
+    try {
+      if ((await this.blob.head(key)) !== undefined) await this.blob.delete(key);
+    } catch (error) {
+      await this.store.releaseArtifact(ref, key, false).catch(() => undefined);
+      throw error;
+    }
     await this.store.releaseArtifact(ref, key);
   }
 

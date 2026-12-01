@@ -97,6 +97,7 @@ export async function cleanUpFakePdfs(
     storage_key: string;
     retry_delete: boolean;
     lease_until: string;
+    within_upload_window: boolean;
   }>(sql`
     WITH due AS MATERIALIZED (
       SELECT artifact.storage_key FROM fake_pdf_artifacts AS artifact
@@ -110,24 +111,43 @@ export async function cleanUpFakePdfs(
         envelope_ref = NULL, can_promote = false,
         next_cleanup_at = now() + interval '5 minutes'
     FROM due WHERE artifact.storage_key = due.storage_key
-    RETURNING artifact.storage_key, artifact.retry_delete, artifact.next_cleanup_at::text AS lease_until
+    RETURNING artifact.storage_key, artifact.retry_delete,
+      artifact.next_cleanup_at::text AS lease_until,
+      artifact.upload_until > clock_timestamp() AS within_upload_window
   `);
   const results = await Promise.allSettled(
-    rows.map(async ({ storage_key, retry_delete, lease_until }) => {
+    rows.map(async ({ storage_key, retry_delete, lease_until, within_upload_window }) => {
       const stillHeld = and(
         eq(fakePdfArtifacts.storageKey, storage_key),
         sql`${fakePdfArtifacts.nextCleanupAt} = ${lease_until}::timestamptz`,
       );
-      signal.throwIfAborted();
-      if ((await blob.head(storage_key)) !== undefined) {
+      try {
         signal.throwIfAborted();
-        await blob.delete(storage_key);
+        if ((await blob.head(storage_key, signal)) !== undefined) {
+          signal.throwIfAborted();
+          await blob.delete(storage_key, signal);
+        }
+      } catch (error) {
+        if (!signal.aborted) {
+          // The batch stopped handling this key. Requeue it behind older due work.
+          await db
+            .update(fakePdfArtifacts)
+            .set({ nextCleanupAt: sql`clock_timestamp()` })
+            .where(stillHeld);
+        }
+        throw error;
       }
       signal.throwIfAborted();
       if (retry_delete) {
         await db
           .update(fakePdfArtifacts)
-          .set({ nextCleanupAt: sql`now() + interval '1 day'` })
+          .set({
+            // An early erasure probe may finish before the reserved PUT.
+            // Check again at the end of that window before switching to daily probes.
+            nextCleanupAt: within_upload_window
+              ? sql`greatest(${fakePdfArtifacts.uploadUntil}, clock_timestamp())`
+              : sql`clock_timestamp() + interval '1 day'`,
+          })
           .where(stillHeld);
       } else {
         await db.delete(fakePdfArtifacts).where(stillHeld);

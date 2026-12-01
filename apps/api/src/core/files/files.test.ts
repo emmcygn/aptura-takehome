@@ -101,7 +101,8 @@ const fileEvents = (fileId: string) =>
   database.db
     .select()
     .from(events)
-    .where(and(eq(events.subjectId, fileId), like(events.type, 'file.%')));
+    .where(and(eq(events.subjectId, fileId), like(events.type, 'file.%')))
+    .orderBy(events.occurredAt, events.id);
 
 describe('requestUpload', () => {
   it('signs exactly the declared size and type, under a key made of ids only', async () => {
@@ -204,9 +205,15 @@ describe('confirmUpload', () => {
   it('checks stored bytes without calling the unbounded reader', async () => {
     const expert = await signedIn('expert');
     const get = vi.spyOn(target.deps.ports.blob, 'get');
-    await uploaded(expert);
+    const put = vi.spyOn(target.deps.ports.blob, 'put');
+    const fileId = await uploaded(expert);
+    const [, , , signal] = put.mock.lastCall ?? [];
 
-    expect(get).not.toHaveBeenCalled();
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(get.mock.calls).toEqual([
+      [`document/${expert.id}/${fileId}`, { maxBytes: smallPdf().byteLength, signal }],
+    ]);
+    expect(get.mock.lastCall?.[1]?.signal).toBe(signal);
   });
 
   it('refuses a missing object, another size and another type', async () => {
@@ -810,7 +817,7 @@ it('waits for the erasure user lock and routes an attached CV to just one cleanu
   expect(await blob.head(staging)).toBeUndefined();
   expect(await blob.head(final)).toBeUndefined();
   expect(remove.mock.calls.filter(([key]) => key === final || key === staging).sort()).toEqual(
-    [[final], [staging]].sort(),
+    [final, staging].sort().map((key) => [key, expect.any(AbortSignal)]),
   );
   expect(
     await database.db

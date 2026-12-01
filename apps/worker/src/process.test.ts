@@ -9,8 +9,17 @@ import {
   GetQueueAttributesCommand,
   SQSClient,
 } from '@aws-sdk/client-sqs';
-import { createDb, expertProfiles, files, newId, outboxMessages, users } from '@aptura/db';
+import {
+  createDb,
+  expertProfiles,
+  files,
+  newId,
+  outboxMessages,
+  processedJobs,
+  users,
+} from '@aptura/db';
 import { createTestDatabase, loadTestEnv } from '@aptura/db/testing';
+import { jobFingerprint } from '@aptura/ports';
 import { eq, sql } from 'drizzle-orm';
 import { expect, it, vi } from 'vitest';
 
@@ -37,7 +46,7 @@ function startWorker(
   return { child, exited, output: () => output };
 }
 
-it('drains a blocked handler, acknowledges its delivery and exits on SIGTERM', async () => {
+it('drains a blocked job delivery, acknowledges it and exits on SIGTERM', async () => {
   const env = loadTestEnv();
   const database = await createTestDatabase(env.DATABASE_URL);
   const db = createDb(database.url, { max: 2 });
@@ -78,14 +87,24 @@ it('drains a blocked handler, acknowledges its delivery and exits on SIGTERM', a
       .where(eq(expertProfiles.userId, expertId));
 
     await db.transaction(async (tx) => {
-      await tx.select({ id: users.id }).from(users).where(eq(users.id, expertId)).for('update');
-      await db
-        .insert(outboxMessages)
-        .values({ id, jobName: 'profile.parse', payload: { expertId, fileId } });
+      const jobName = 'profile.parse';
+      const payload = { expertId, fileId };
+      // Legacy parsing no longer locks the expert. Block the real delivery
+      // receipt on its unique key without blocking the relay or a cleanup scan.
+      await tx.insert(processedJobs).values({
+        jobId: id,
+        effect: '@delivery',
+        fingerprint: jobFingerprint(jobName, payload),
+      });
+      const [blocker] = await tx.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
+      if (blocker === undefined) throw new Error('Missing receipt lock holder');
+      await db.insert(outboxMessages).values({ id, jobName, payload });
       await vi.waitFor(
         async () => {
           const waiting = await db.execute(sql`SELECT 1 FROM pg_stat_activity
-          WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%for update%'`);
+          WHERE datname = current_database() AND wait_event_type = 'Lock'
+            AND ${blocker.pid} = ANY(pg_blocking_pids(pid))
+            AND query LIKE 'insert into "processed_jobs"%'`);
           expect(waiting).toHaveLength(1);
           const [row] = await db.select().from(outboxMessages).where(eq(outboxMessages.id, id));
           expect(row?.sentAt).toBeInstanceOf(Date);
@@ -99,6 +118,7 @@ it('drains a blocked handler, acknowledges its delivery and exits on SIGTERM', a
         timeout: 5_000,
       });
       expect(worker.output()).not.toContain('"msg":"job done"');
+      expect(worker.child.exitCode).toBeNull();
     });
 
     let code: number | null | undefined;
@@ -106,13 +126,17 @@ it('drains a blocked handler, acknowledges its delivery and exits on SIGTERM', a
       code = value;
     });
     await vi.waitFor(() => expect(code).toBe(0), { timeout: 10_000 });
-    expect(worker.output()).toContain(`"jobId":"${id}"`);
-    expect(worker.output()).toContain('"msg":"shut down"');
+    const output = worker.output();
+    expect(output).toContain(`"jobId":"${id}"`);
+    expect(output.indexOf('"msg":"job done"')).toBeGreaterThan(
+      output.indexOf('"msg":"shutting down"'),
+    );
+    expect(output.indexOf('"msg":"shut down"')).toBeGreaterThan(output.indexOf('"msg":"job done"'));
     const [profile] = await db
       .select()
       .from(expertProfiles)
       .where(eq(expertProfiles.userId, expertId));
-    expect(profile?.parsedCv).toEqual({ stub: true });
+    expect(profile?.parsedCv).toBeNull();
     const [completed] = await db.select().from(outboxMessages).where(eq(outboxMessages.id, id));
     expect(completed?.completedAt).toBeInstanceOf(Date);
     await vi.waitFor(

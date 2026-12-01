@@ -79,6 +79,7 @@ CREATE FUNCTION public.capture_application_cv() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   seed_cv uuid := NEW.cv_file_id;
+  erased_at timestamptz;
 BEGIN
   IF TG_OP = 'UPDATE' AND OLD.submitted_at IS NOT NULL THEN
     IF NEW.cv_file_id IS DISTINCT FROM OLD.cv_file_id
@@ -92,18 +93,23 @@ BEGIN
 
   NEW.cv_file_id := NULL;
   IF NEW.submitted_at IS NULL THEN RETURN NEW; END IF;
-  IF current_setting('transaction_isolation') <> 'read committed' THEN
-    RAISE EXCEPTION 'CV selection requires READ COMMITTED'
-      USING ERRCODE = 'invalid_transaction_state', CONSTRAINT = 'applications_cv_read_committed';
-  END IF;
 
   -- Submitters prelock this user before any child row. NOWAIT also prevents
   -- an out-of-order direct writer from deadlocking with erasure.
-  PERFORM 1 FROM public.users AS u WHERE u.id = NEW.expert_id
-    AND u.anonymized_at IS NULL FOR UPDATE NOWAIT;
-  IF NOT FOUND THEN
+  SELECT u.anonymized_at INTO erased_at
+    FROM public.users AS u WHERE u.id = NEW.expert_id FOR UPDATE NOWAIT;
+  IF NOT FOUND OR erased_at IS NOT NULL THEN
+    -- Existing history may acquire a submission timestamp after erasure.
+    -- Leave its CV empty and let the personal-data guard check the other fields.
+    IF FOUND AND TG_OP = 'UPDATE' AND OLD.expert_id = NEW.expert_id AND seed_cv IS NULL THEN
+      RETURN NEW;
+    END IF;
     RAISE EXCEPTION 'Application account is unavailable'
       USING ERRCODE = 'restrict_violation', CONSTRAINT = 'expert_personal_data_erased';
+  END IF;
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'CV selection requires READ COMMITTED'
+      USING ERRCODE = 'invalid_transaction_state', CONSTRAINT = 'applications_cv_read_committed';
   END IF;
   SELECT f.id INTO NEW.cv_file_id
     FROM public.expert_profiles AS p JOIN public.files AS f

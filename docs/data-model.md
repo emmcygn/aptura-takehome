@@ -1020,8 +1020,12 @@ Explicit cleanup does the same fencing and attempts deletion after commit. The
 opaque `cleanup_ref` lets a retry find a detached artifact. A signed or deleted
 file with a `files` row follows the file hold and tombstone policy.
 
-The worker claims due unfiled keys in batches of eight, fences promotion and deletes after the claim commits. A key with a file row follows the file tombstone procedure. A crashed claim is due again after five minutes. The first
-scheduled cleanup runs after the reservation window and a 30-second grace period. A
+The worker claims due unfiled keys in batches of eight, fences promotion and deletes after
+the claim commits. A key with a file row follows the file tombstone procedure. A crashed
+claim is due again after five minutes. A known storage failure makes the key eligible for
+the next pass. Abandoned reservations are first due after the reservation window and a
+30-second grace period. Erasure makes attached reservations due immediately. If a probe
+starts before the window closes, the worker schedules another at the end of the window. A
 successful PUT response settles the only request. For a timed-out or ambiguous PUT, the
 SDK can cancel the client and local socket, but S3 or a compatible endpoint can still
 finish server-side. The worker keeps those key-only records and deletes again daily
@@ -1255,7 +1259,7 @@ still works. Tables covered:
 | `assessment_attempts`               | `responses` or `grading` that are not empty. Status and scores are allowed                                                                                            |
 | `identity_verifications`            | any insert (it brings a new vendor reference); a new vendor reference or result detail. A status alone is allowed                                                     |
 | `integrity_signals` (either expert) | `evidence` or `resolution_note` that are not empty                                                                                                                    |
-| `applications`                      | a `decline_reason`; a new expert. Declining without a reason is allowed                                                                                               |
+| `applications`                      | a `decline_reason`; changing the expert; capturing a CV. An existing application can record its first submission timestamp after erasure with an empty CV link.       |
 | `offers` (through the application)  | a `message`                                                                                                                                                           |
 | `project_assignments`               | a `role_title` or `removal_note`                                                                                                                                      |
 | `notifications` (recipient)         | any insert, so **leave erased recipients out of a fan-out**: one of them fails the whole statement; changes to recipient, content or `last_error`                     |

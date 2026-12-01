@@ -223,32 +223,46 @@ export class PgFakeStateStore implements FakeStateStore {
           ? {
               cleanupRef: ref,
               envelopeRef: null,
-              retryDelete: false,
+              retryDelete: sql`${fakePdfArtifacts.envelopeRef} IS NULL AND ${fakePdfArtifacts.retryDelete}`,
               nextCleanupAt: pdfCleanupLease,
             }
           : {}),
       })
-      .where(and(eq(fakePdfArtifacts.storageKey, key), eq(fakePdfArtifacts.envelopeRef, ref)))
+      .where(
+        and(
+          eq(fakePdfArtifacts.storageKey, key),
+          uploadSettled
+            ? or(
+                eq(fakePdfArtifacts.envelopeRef, ref),
+                and(
+                  eq(fakePdfArtifacts.cleanupRef, ref),
+                  lte(fakePdfArtifacts.nextCleanupAt, sql`clock_timestamp()`),
+                ),
+              )
+            : eq(fakePdfArtifacts.envelopeRef, ref),
+        ),
+      )
       .returning({ key: fakePdfArtifacts.storageKey });
     return updated.length > 0;
   }
 
-  async releaseArtifact(ref: string, key: string): Promise<void> {
+  async releaseArtifact(ref: string, key: string, deleted = true): Promise<void> {
     const claimed = and(
       eq(fakePdfArtifacts.storageKey, key),
       eq(fakePdfArtifacts.cleanupRef, ref),
       eq(fakePdfArtifacts.canPromote, false),
     );
-    const removed = await this.db
-      .delete(fakePdfArtifacts)
-      .where(and(claimed, eq(fakePdfArtifacts.retryDelete, false)))
-      .returning({ key: fakePdfArtifacts.storageKey });
-    if (removed.length === 0) {
-      await this.db
-        .update(fakePdfArtifacts)
-        .set({ nextCleanupAt: sql`clock_timestamp()` })
-        .where(and(claimed, eq(fakePdfArtifacts.retryDelete, true)));
+    if (deleted) {
+      const removed = await this.db
+        .delete(fakePdfArtifacts)
+        .where(and(claimed, eq(fakePdfArtifacts.retryDelete, false)))
+        .returning({ key: fakePdfArtifacts.storageKey });
+      if (removed.length > 0) return;
     }
+    await this.db
+      .update(fakePdfArtifacts)
+      .set({ nextCleanupAt: sql`clock_timestamp()` })
+      .where(claimed);
   }
 }
 

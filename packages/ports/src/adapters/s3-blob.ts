@@ -233,8 +233,13 @@ export class S3BlobStore implements BlobStore {
     );
   }
 
-  async head(key: string): Promise<{ sizeBytes: number; contentType: string } | undefined> {
-    const abortSignal = AbortSignal.timeout(IO_TIMEOUT_MS);
+  async head(
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<{ sizeBytes: number; contentType: string } | undefined> {
+    const timeout = AbortSignal.timeout(IO_TIMEOUT_MS);
+    const abortSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+    abortSignal.throwIfAborted();
     try {
       const out = await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }), {
         abortSignal,
@@ -269,9 +274,12 @@ export class S3BlobStore implements BlobStore {
     );
   }
 
-  async delete(key: string): Promise<void> {
+  async delete(key: string, signal?: AbortSignal): Promise<void> {
+    const timeout = AbortSignal.timeout(IO_TIMEOUT_MS);
+    const abortSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+    abortSignal.throwIfAborted();
     await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }), {
-      abortSignal: AbortSignal.timeout(IO_TIMEOUT_MS),
+      abortSignal,
     });
   }
 }

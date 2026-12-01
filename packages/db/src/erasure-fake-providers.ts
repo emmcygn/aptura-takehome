@@ -23,7 +23,12 @@ export async function eraseFakeProviderStates(tx: Tx, expertId: string): Promise
     .where(eq(files.storageKey, fakePdfArtifacts.storageKey));
   const pending = await tx
     .update(fakePdfArtifacts)
-    .set({ cleanupRef: sql`${fakePdfArtifacts.envelopeRef}`, envelopeRef: null, canPromote: false })
+    .set({
+      cleanupRef: sql`${fakePdfArtifacts.envelopeRef}`,
+      envelopeRef: null,
+      canPromote: false,
+      nextCleanupAt: sql`clock_timestamp()`,
+    })
     .where(
       and(
         inArray(

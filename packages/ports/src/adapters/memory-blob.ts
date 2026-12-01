@@ -57,18 +57,20 @@ export class MemoryBlobStore implements BlobStore {
     return Promise.resolve();
   }
 
-  head(key: string): Promise<{ sizeBytes: number; contentType: string } | undefined> {
+  async head(
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<{ sizeBytes: number; contentType: string } | undefined> {
+    signal?.throwIfAborted();
     const found = this.objects.get(key);
-    return Promise.resolve(
-      found === undefined
-        ? undefined
-        : { sizeBytes: found.body.byteLength, contentType: found.contentType },
-    );
+    return found === undefined
+      ? undefined
+      : { sizeBytes: found.body.byteLength, contentType: found.contentType };
   }
 
-  delete(key: string): Promise<void> {
+  async delete(key: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     this.objects.delete(key);
-    return Promise.resolve();
   }
 
   /**

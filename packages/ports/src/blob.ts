@@ -20,9 +20,12 @@ export interface BlobStore {
   get(key: string, options?: BlobReadOptions): Promise<Uint8Array>;
   put(key: string, body: Uint8Array, contentType: string, signal?: AbortSignal): Promise<void>;
   /** Size and declared media type, without checking bytes. Undefined when missing. */
-  head(key: string): Promise<{ sizeBytes: number; contentType: string } | undefined>;
+  head(
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<{ sizeBytes: number; contentType: string } | undefined>;
   /** Deletes the current key. On versioned storage, retained versions require a separate purge. */
-  delete(key: string): Promise<void>;
+  delete(key: string, signal?: AbortSignal): Promise<void>;
 }
 
 export class BlobTooLargeError extends Error {

@@ -544,7 +544,7 @@ it('preserves an aged PDF reservation through cleanup so erasure can collect it 
   expect(await target.deps.ports.blob.head(key)).toBeUndefined();
 });
 
-it('deletes a PDF that lands after successful erasure deletion and retries failed cleanup', async () => {
+it('deletes a PDF that lands after the first erasure probe and retries failed cleanup', async () => {
   const owner = await signedIn('expert');
   const ref = await startContract(owner.id);
   const blob = target.deps.ports.blob;
@@ -574,10 +574,23 @@ it('deletes a PDF that lands after successful erasure deletion and retries faile
       eraseExpertPersonalData(tx, owner.id, { actorUserId: null }),
     );
     expect(erased.fakePdfKeys).toContain(key);
-    await blob.delete(key);
+    const signal = new AbortController().signal;
+    const worker = createTestApp(database.db);
+    const cleanup = () => cleanupTasks.cleanUpFakePdfs(worker.deps.db, blob, signal);
+    const [claim] = await database.db.execute<{ due: boolean }>(sql`
+      SELECT next_cleanup_at <= clock_timestamp() AS due
+      FROM fake_pdf_artifacts WHERE storage_key = ${key}
+    `);
+    expect(claim?.due).toBe(true);
+    const head = vi.spyOn(blob, 'head');
+    await cleanup();
+    expect(head.mock.calls.some(([probed]) => probed === key)).toBe(true);
     expect(await blob.head(key)).toBeUndefined();
     resume();
-    expect((await signing).status).toBe(500);
+    expect(await signing).toMatchObject({
+      status: 503,
+      error: { data: { reason: 'provider_unavailable' } },
+    });
     expect(await blob.head(key)).toBeDefined();
     expect(
       await database.db.select().from(fakePdfArtifacts).where(eq(fakePdfArtifacts.storageKey, key)),
@@ -585,19 +598,32 @@ it('deletes a PDF that lands after successful erasure deletion and retries faile
 
     const due = () =>
       database.db.execute(sql`
-      UPDATE fake_pdf_artifacts SET next_cleanup_at = CASE
+      UPDATE fake_pdf_artifacts SET upload_until = CASE
+        WHEN storage_key = ${key} THEN now() - interval '1 second'
+        ELSE upload_until
+      END, next_cleanup_at = CASE
         WHEN storage_key = ${key} THEN now() - interval '1 second'
         ELSE greatest(next_cleanup_at, now() + interval '10 minutes')
       END
     `);
-    const signal = new AbortController().signal;
-    const worker = createTestApp(database.db);
-    const cleanup = () => cleanupTasks.cleanUpFakePdfs(worker.deps.db, blob, signal);
-    const deletion = vi.spyOn(blob, 'delete').mockRejectedValueOnce(new Error('storage down'));
+    const deleteObject = blob.delete.bind(blob);
+    let failed = false;
+    const deletion = vi.spyOn(blob, 'delete').mockImplementation(async (objectKey, abort) => {
+      if (objectKey === key && !failed) {
+        failed = true;
+        throw new Error('storage down');
+      }
+      await deleteObject(objectKey, abort);
+    });
+    const [followUp] = await database.db.execute<{ scheduled: boolean }>(sql`
+      SELECT next_cleanup_at = upload_until AS scheduled
+      FROM fake_pdf_artifacts WHERE storage_key = ${key}
+    `);
+    expect(followUp?.scheduled).toBe(true);
+    // Advance beyond the upload window, then let the real claim handle the retry.
     await due();
     await expect(cleanup()).rejects.toThrow('storage down');
     expect(await blob.head(key)).toBeDefined();
-    await due();
     expect(await cleanup()).toBeGreaterThan(0);
     expect(await blob.head(key)).toBeUndefined();
 
@@ -812,7 +838,7 @@ it('waits on the expert when erasure starts during the signature PUT', async () 
     .from(fakePdfArtifacts)
     .where(eq(fakePdfArtifacts.storageKey, key));
   expect(cleanup).toMatchObject({ envelopeRef: null, canPromote: false, retryDelete: true });
-  expect(await blob.head(key)).toBeDefined();
+  expect(await blob.head(key)).toBeUndefined();
 });
 
 it('makes erasure wait for a pending fake PDF reservation and keeps its cleanup key', async () => {
@@ -1074,6 +1100,9 @@ it.each(['upload', 'cleanup'] as const)(
       upload.mockRestore();
     }
     expect(key).not.toBe('');
+    if (order === 'cleanup') {
+      await cleanupTasks.cleanUpFakePdfs(database.db, blob, new AbortController().signal);
+    }
     expect(await blob.head(key)).toBeUndefined();
     expect(await adapters(database.db).esign.getEnvelope(ref)).toBeUndefined();
   },
@@ -1156,7 +1185,9 @@ it.each([true, false])(
     await erase(db, owner.id);
     await cleanup(db);
     expect(await blob.head(key)).toBeUndefined();
-    expect(remove.mock.calls.filter(([deleted]) => deleted === key)).toEqual([[key]]);
+    expect(remove.mock.calls.filter(([deleted]) => deleted === key)).toEqual([
+      [key, expect.any(AbortSignal)],
+    ]);
     expect(
       await db
         .select()
@@ -1241,6 +1272,14 @@ it('retries cleanup after erasure and preserves filed evidence and its deleted-f
   });
   await blob.put(candidate, new Uint8Array([1]), 'application/pdf');
   await erase(database.db, owner.id);
+  vi.spyOn(blob, 'delete').mockImplementationOnce(async (key) => {
+    expect(key).toBe(candidate);
+    throw new Error('storage down');
+  });
+  await expect(esign.cleanup(operationId, { retainPdfKey: signedPdfKey })).rejects.toThrow(
+    'storage down',
+  );
+  expect(await blob.head(candidate)).toBeDefined();
   await esign.cleanup(operationId, { retainPdfKey: signedPdfKey });
   expect(await blob.head(candidate)).toBeUndefined();
   expect(await blob.head(signedPdfKey)).toBeDefined();

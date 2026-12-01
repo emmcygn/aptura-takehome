@@ -15,8 +15,8 @@ export interface FakeStateStore {
   reserveArtifact(ref: string, key: string): Promise<boolean>;
   /** Fences a reserved artifact against promotion before deleting its bytes. */
   abandonArtifact(ref: string, key: string, uploadSettled?: boolean): Promise<boolean>;
-  /** Forgets a reservation only after its temporary object is deleted. */
-  releaseArtifact(ref: string, key: string): Promise<void>;
+  /** Releases the claim and retains the key for retry if deletion failed. */
+  releaseArtifact(ref: string, key: string, deleted?: boolean): Promise<void>;
 }
 
 export class MemoryFakeStateStore implements FakeStateStore {
@@ -112,7 +112,8 @@ export class MemoryFakeStateStore implements FakeStateStore {
     return Promise.resolve(true);
   }
 
-  releaseArtifact(ref: string, key: string): Promise<void> {
+  releaseArtifact(ref: string, key: string, deleted = true): Promise<void> {
+    if (!deleted) return Promise.resolve();
     const value = this.values.get(artifactRef(key));
     if (
       isRecord(value) &&

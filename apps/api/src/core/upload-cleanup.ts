@@ -101,9 +101,9 @@ export async function cleanUpUploads(
       );
       if (leased === null) continue;
       signal.throwIfAborted();
-      if (leased.deleteObject && (await blob.head(target.storageKey)) !== undefined) {
+      if (leased.deleteObject && (await blob.head(target.storageKey, signal)) !== undefined) {
         signal.throwIfAborted();
-        await blob.delete(target.storageKey);
+        await blob.delete(target.storageKey, signal);
       }
       signal.throwIfAborted();
       await db.transaction((tx) => acknowledgeUploadCleanup(tx, target, leased), {
