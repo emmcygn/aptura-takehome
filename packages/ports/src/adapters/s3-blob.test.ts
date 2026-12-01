@@ -111,7 +111,10 @@ describe('S3BlobStore reads with a controlled client', () => {
     });
     send
       .mockRejectedValueOnce(forbidden)
-      .mockImplementationOnce(async () => ({ Contents: [{ Key: key + '-other' }] }))
+      .mockImplementationOnce(async () => ({
+        IsTruncated: true,
+        Contents: [{ Key: key + '-first' }],
+      }))
       .mockRejectedValueOnce(forbidden)
       .mockImplementationOnce(async () => ({ Contents: [{ Key: key }] }))
       .mockRejectedValueOnce(forbidden)
@@ -121,6 +124,27 @@ describe('S3BlobStore reads with a controlled client', () => {
     expect(send.mock.calls[1]?.[0]).toMatchObject({ input: { Prefix: key, MaxKeys: 1 } });
     await expect(blob.get(key)).rejects.toMatchObject({ name: 'BlobReadError' });
     await expect(blob.get(key)).rejects.toMatchObject({ name: 'BlobReadError' });
+  });
+
+  it.each([
+    [{ IsTruncated: false }, 'BlobNotFoundError'],
+    [{ IsTruncated: true, Contents: [] }, 'BlobReadError'],
+    [{ Contents: [] }, 'BlobReadError'],
+    [{ IsTruncated: true, Contents: [{}] }, 'BlobReadError'],
+    [{ IsTruncated: false, Contents: [{ Key: 'different/prefix' }] }, 'BlobReadError'],
+    [{ IsTruncated: true, Contents: [{ Key: key }] }, 'BlobReadError'],
+  ])('classifies a masked 403 using the first list page (%j)', async (listing, name) => {
+    const { blob, send } = controlledRead();
+    send
+      .mockRejectedValueOnce(
+        new S3ServiceException({
+          name: 'AccessDenied',
+          $fault: 'client',
+          $metadata: { httpStatusCode: 403 },
+        }),
+      )
+      .mockImplementationOnce(async () => listing);
+    await expect(blob.get(key)).rejects.toMatchObject({ name });
   });
 
   it('does not send a request for a pre-aborted read', async () => {

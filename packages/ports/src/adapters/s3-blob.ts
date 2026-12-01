@@ -257,10 +257,15 @@ export class S3BlobStore implements BlobStore {
         abortSignal,
       })
       .catch(() => undefined);
+    if (listing === undefined) return false;
+    const first = listing.Contents?.[0];
+    if (first !== undefined) {
+      return typeof first.Key === 'string' && first.Key.startsWith(key) && first.Key !== key;
+    }
     return (
-      listing !== undefined &&
-      !listing.IsTruncated &&
-      !listing.Contents?.some(({ Key }) => Key === key)
+      listing.IsTruncated === false &&
+      (listing.KeyCount ?? 0) === 0 &&
+      (listing.CommonPrefixes?.length ?? 0) === 0
     );
   }
 

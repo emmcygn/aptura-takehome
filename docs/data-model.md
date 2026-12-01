@@ -386,7 +386,8 @@ makes one-click re-apply work: a new application copies passed, unexpired result
   at or before `asOf` whose expiry is null or strictly beyond `asOf`. This applies to
   both outcomes and keeps null scores. The read can join rank and staffing facts in the
   same statement snapshot. On the first page use `statement_timestamp()`; subsequent
-  pages use the saved `asOf`. `rankedAssessmentResultsSql` selects the newest valid row
+  pages use the saved `asOf`. `getCurrent` orders by expert and assessment, then newest
+  decision, project-test priority and descending result ID. `rankedAssessmentResultsSql` selects the newest valid row
   across kinds per expert and assessment, preferring `project_test` on a tie and then
   the greatest result ID.
 - `getPassState` looks up the exact source even after the projection moves, so Start and
@@ -501,10 +502,19 @@ A decision is a `graded` or `expired` row with both `passed` and `graded_at`. On
 uses the pinned version and counts UTC days from that instant. An undecided
 `expired` row consumes a try. `voided` is terminal and returns the try while retaining
 the record. New writers supply progress explicitly. The migration initializes historical
-progress from the saved state, submission and decision times, with one normalization instant
-where neither an end nor a decision time survived. Use the stored end time and the pinned cooldown
-for retakes. Use the maximum historical attempt number, including voids, for numbering.
-The cutoff is the saved due time plus 5,000 milliseconds, inclusive at equality.
+progress from the saved state and submission time. Expired and voided attempts imported
+without a submission retain an unknown end (`ended_at IS NULL`). A scheduled due time
+and a grading timestamp cannot establish when the sitting ended. Unknown ends contribute
+no cooldown and remain unknown on corrections, erasure and voids. The progress check
+permits that historical state. The write trigger records an end on new transitions and
+preserves terminal end times. Cooldown uses the most recent known non-voided end and its
+pinned version. Numbering includes voided attempts.
+
+The cutoff applies to open attempts at the saved due time plus 5,000 milliseconds,
+inclusive at equality. Evaluate the exact timestamp in SQL for writes and comparisons.
+A reader using the millisecond command clock can wait until the first representable
+millisecond at or after the cutoff. Command readers carry PostgreSQL timestamp text
+through comparisons and writes. Current-result and progress views may render JavaScript dates.
 
 ### `assessment_attempt_grants`
 
@@ -995,11 +1005,20 @@ checks every function in `public`; add
    `sessions` → `fake_provider_states` → `fake_pdf_artifacts` → `notifications`. Erasure already locks any shared integrity
    signal rows by ID and inserts its new event after the other writes.
 
-Grant and void writes serialize on the expert's `FOR NO KEY UPDATE` lock. Grant takes
-`FOR SHARE` on the active ops actor in the same ascending user-ID order so the role/status
-check survives the write. A transaction assigning an attempt as a step's source locks
-the existing step first under this order. When creating a new step and its attempt,
-insert the step, insert the attempt, and then set the step's source.
+Grant and limited Start serialize on the expert's `FOR NO KEY UPDATE` lock.
+Grant takes `FOR SHARE` on the active ops actor in ascending user-ID order so the
+role/status check survives the write. Applications void through `voidAssessmentAttempt`.
+It discovers the owner, locks the expert `FOR UPDATE` and FK-only users `FOR KEY SHARE`
+in ascending order, then locks and rechecks the attempt. Include any stronger actor lock
+needed by the caller's authorization or writes in the initial user lock plan.
+
+Raw SQL voids must follow the same user-first order, recheck ownership and erasure, and
+use READ COMMITTED. The trigger also locks and checks the expert as a backstop. An
+unlocked raw UPDATE already holds the attempt when its trigger requests the expert.
+It can deadlock with erasure or any user-first writer updating the same attempt.
+A transaction assigning an attempt as a step's source locks the existing step first
+under this order. When creating a new step and its attempt, insert the step, insert
+the attempt, and then set the step's source.
 
 3. Insert new parents before their children, for example a new event before its
    notification. When a new parent needs another existing row, prelock that existing

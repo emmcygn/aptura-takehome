@@ -1,10 +1,28 @@
-import { and, eq, inArray, isNotNull, sql, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
 import type { Db, Tx } from './client.js';
+import { assertTransaction, lockUserRows } from './expert-lock.js';
 import { assessmentAttempts, assessments, assessmentVersions, users } from './schema/index.js';
 
-/** Use the persisted due time and the same grace period for every cutoff check. */
-export function getAttemptCutoff(dueAt: Date | null): Date | null {
-  return dueAt === null ? null : new Date(dueAt.getTime() + 5_000);
+const cutoffGraceMs = 5_000;
+
+/** Encode a database instant without going through the driver's Date decoder. */
+export function assessmentTimestampText<T extends string | null = string>(
+  value: SQLWrapper,
+): SQL<T> {
+  return sql<T>`to_char((${value}) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+}
+
+/** Use the exact cutoff for SQL predicates and timestamp writes. */
+export function assessmentAttemptCutoffSql(dueAt: SQLWrapper): SQL {
+  return sql`(${dueAt} + ${sql.raw(String(cutoffGraceMs))} * interval '1 millisecond')`;
+}
+
+/** Return the first millisecond at which the command's sampled clock reaches cutoff. */
+export function getAttemptCutoff(dueAt: Date | string | null): Date | null {
+  if (dueAt === null) return null;
+  const dueMs = dueAt instanceof Date ? dueAt.getTime() : Date.parse(dueAt);
+  const subMillisecond = typeof dueAt === 'string' && /\.\d{3}\d*[1-9]\d*Z$/.test(dueAt);
+  return new Date(dueMs + cutoffGraceMs + Number(subMillisecond));
 }
 
 export function assessmentAttemptsRemainingSql(
@@ -62,14 +80,14 @@ export async function readSavedAssessmentAttempts(
       assessmentKind: assessments.kind,
       versionId: assessmentAttempts.assessmentVersionId,
       attemptNumber: assessmentAttempts.attemptNumber,
-      startedAt: assessmentAttempts.startedAt,
-      dueAt: assessmentAttempts.dueAt,
-      submittedAt: assessmentAttempts.submittedAt,
-      decidedAt: assessmentAttempts.gradedAt,
+      startedAt: assessmentTimestampText<string>(assessmentAttempts.startedAt),
+      dueAt: assessmentTimestampText<string | null>(assessmentAttempts.dueAt),
+      submittedAt: assessmentTimestampText<string | null>(assessmentAttempts.submittedAt),
+      decidedAt: assessmentTimestampText<string | null>(assessmentAttempts.gradedAt),
       status: assessmentAttempts.status,
       awaiting: assessmentAttempts.awaiting,
       endReason: assessmentAttempts.endReason,
-      endedAt: assessmentAttempts.endedAt,
+      endedAt: assessmentTimestampText<string | null>(assessmentAttempts.endedAt),
       failureCode: assessmentAttempts.failureCode,
       passed: assessmentAttempts.passed,
       score: assessmentAttempts.finalScore,
@@ -111,16 +129,17 @@ export async function nextAssessmentAttemptNumber(
   return (last?.attemptNumber ?? 0) + 1;
 }
 
-/** Cooldown remains pinned to the most recent non-voided end, even after a grant. */
+/** Exact retry instant from the most recent known non-voided end and its pinned cooldown. */
 export async function readAssessmentRetryAt(
   tx: Tx,
   expertId: string,
   assessmentId: string,
-): Promise<Date | null> {
+): Promise<string | null> {
   const [row] = await tx
     .select({
-      endedAt: assessmentAttempts.endedAt,
-      cooldown: assessmentVersions.retakeCooldownHours,
+      retryAt: assessmentTimestampText<string | null>(sql`
+        ${assessmentAttempts.endedAt} + nullif(${assessmentVersions.retakeCooldownHours}, 0) * interval '1 hour'
+      `),
     })
     .from(assessmentAttempts)
     .innerJoin(
@@ -137,8 +156,7 @@ export async function readAssessmentRetryAt(
     )
     .orderBy(sql`${assessmentAttempts.endedAt} DESC`, sql`${assessmentAttempts.attemptNumber} DESC`)
     .limit(1);
-  if (row?.endedAt == null || row.cooldown == null || row.cooldown === 0) return null;
-  return new Date(row.endedAt.getTime() + row.cooldown * 3_600_000);
+  return row?.retryAt ?? null;
 }
 
 /** Sample the database clock after taking the command's locks. */
@@ -152,4 +170,47 @@ export async function assessmentClock(tx: Tx): Promise<Date> {
     .from(sql`(VALUES (1)) AS clock_source(unused)`);
   if (row === undefined) throw new Error('Assessment clock is unavailable');
   return row.asOf;
+}
+
+/**
+ * Void a saved attempt after locking its owner and any users referenced by the caller.
+ * The caller authorizes the correction and records its event in this transaction.
+ * Call before locking other rows, or with the complete user lock set already held.
+ */
+export async function voidAssessmentAttempt(
+  tx: Tx,
+  attemptId: string,
+  referenceOnlyUserIds: readonly string[] = [],
+): Promise<'voided' | 'already_voided' | 'not_found' | 'erased'> {
+  assertTransaction(tx);
+  if (
+    typeof attemptId !== 'string' ||
+    !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(attemptId)
+  ) {
+    return 'not_found';
+  }
+  const [owner] = await tx
+    .select({ expertId: assessmentAttempts.expertId })
+    .from(assessmentAttempts)
+    .where(eq(assessmentAttempts.id, attemptId));
+  if (owner === undefined) return 'not_found';
+
+  const people = await lockUserRows(tx, [owner.expertId], referenceOnlyUserIds);
+  const expert = people.get(owner.expertId);
+  if (expert?.role !== 'expert') return 'not_found';
+  if (expert.anonymizedAt !== null) return 'erased';
+
+  const [attempt] = await tx
+    .select({ expertId: assessmentAttempts.expertId, status: assessmentAttempts.status })
+    .from(assessmentAttempts)
+    .where(eq(assessmentAttempts.id, attemptId))
+    .for('no key update');
+  if (attempt?.expertId !== owner.expertId) return 'not_found';
+  if (attempt.status === 'voided') return 'already_voided';
+
+  await tx
+    .update(assessmentAttempts)
+    .set({ status: 'voided' })
+    .where(eq(assessmentAttempts.id, attemptId));
+  return 'voided';
 }

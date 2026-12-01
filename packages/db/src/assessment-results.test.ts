@@ -1,5 +1,6 @@
 import { eq, sql } from 'drizzle-orm';
 import { afterAll, describe, expect, inject, it } from 'vitest';
+import { voidAssessmentAttempt } from './assessment-attempts.js';
 import {
   assessmentResults,
   rankedAssessmentResultsSql,
@@ -9,7 +10,6 @@ import { createDb } from './client.js';
 import { eraseExpertPersonalData } from './erasure.js';
 import { newId } from './ids.js';
 import {
-  applications,
   assessmentAttempts,
   assessmentResultBaselines,
   assessmentVersions,
@@ -98,10 +98,7 @@ describe('assessment result examples', () => {
       .set({ passed: true })
       .where(eq(assessmentAttempts.id, attemptId));
     expect(await current()).toHaveLength(1);
-    await db
-      .update(assessmentAttempts)
-      .set({ status: 'voided' })
-      .where(eq(assessmentAttempts.id, attemptId));
+    expect(await db.transaction((tx) => voidAssessmentAttempt(tx, attemptId))).toBe('voided');
     expect(await current()).toEqual([]);
     expect(await pass({ kind: 'attempt', id: attemptId })).toEqual({ status: 'not_a_pass' });
     expect(await candidate()).toMatchObject({ source: { kind: 'baseline', id: baselineId } });
@@ -113,13 +110,9 @@ describe('assessment result examples', () => {
     });
   });
 
-  it('V11: expiry fences a late read before and after ready while preserving the saved decision', async () => {
-    const { application, resultId, current } = await makeAssessmentResultExample(db);
-    expect(await current(expiresAt)).toEqual([]);
-    await db
-      .update(applications)
-      .set({ status: 'ready', submittedAt: decidedAt })
-      .where(eq(applications.id, application.id));
+  it('V11 reader: excludes an expired projection and retains the saved decision', async () => {
+    const { resultId, current } = await makeAssessmentResultExample(db);
+    expect(await current()).toHaveLength(1);
     expect(await current(expiresAt)).toEqual([]);
     expect(
       await db.select().from(expertStepResults).where(eq(expertStepResults.id, resultId)),
@@ -146,8 +139,8 @@ describe('assessment result examples', () => {
 });
 
 it('keeps both kinds in the reader and ranks the latest decision once per assessment', async () => {
-  const { key, current } = await makeAssessmentResultExample(db);
-  const baselineId = newId();
+  const { key, current, baselineId, resultId } = await makeAssessmentResultExample(db);
+  const ordinaryBaselineId = newId();
   const ordinary = {
     ...key,
     kind: 'assessment' as const,
@@ -155,9 +148,19 @@ it('keeps both kinds in the reader and ranks the latest decision once per assess
     decidedAt,
     updatedAt: decidedAt,
   };
-  await db.insert(assessmentResultBaselines).values({ ...ordinary, id: baselineId });
-  await db.insert(expertStepResults).values({ ...ordinary, sourceBaselineId: baselineId });
-  expect(await current()).toHaveLength(2);
+  // Insert the tied projections in the opposite order from the expected result.
+  await db.delete(expertStepResults).where(eq(expertStepResults.id, resultId));
+  await db.insert(assessmentResultBaselines).values({ ...ordinary, id: ordinaryBaselineId });
+  await db.insert(expertStepResults).values({ ...ordinary, sourceBaselineId: ordinaryBaselineId });
+  await db.insert(expertStepResults).values({
+    ...key,
+    id: resultId,
+    sourceBaselineId: baselineId,
+    status: 'passed',
+    decidedAt,
+    expiresAt,
+  });
+  expect(await current()).toMatchObject([{ kind: 'project_test' }, { kind: 'assessment' }]);
   const rank = (asOf: Date) =>
     db.execute<{ kind: string; status: string }>(
       rankedAssessmentResultsSql({
@@ -170,7 +173,7 @@ it('keeps both kinds in the reader and ranks the latest decision once per assess
   expect([...(await rank(expiresAt))]).toMatchObject([{ kind: 'assessment', status: 'failed' }]);
 });
 
-it('looks up an older decision by attempt after projection replacement and removes a sourceless projection after voids', async () => {
+it('looks up an older decision by attempt and permits projection deletion after the last source is voided', async () => {
   const expert = await makeUser(db, 'expert');
   const ops = await makeUser(db, 'ops');
   const project = await makeProject(db, ops.id);
@@ -215,23 +218,22 @@ it('looks up an older decision by attempt after projection replacement and remov
   expect(await pass(first!.id, expiresAt)).toEqual({ status: 'expired', decidedAt, expiresAt });
   expect(await pass(second!.id, expiresAt)).toMatchObject({ status: 'current' });
 
-  await db
-    .update(assessmentAttempts)
-    .set({ status: 'voided' })
-    .where(eq(assessmentAttempts.id, second!.id));
+  expect(await db.transaction((tx) => voidAssessmentAttempt(tx, second!.id))).toBe('voided');
   expect(await readAssessmentResultCandidate(db, key)).toMatchObject({
     source: { kind: 'attempt', id: first!.id },
-    expiresAt,
+    expiresAt: '2026-12-03T10:00:00.100000Z',
   });
-  await db
-    .update(assessmentAttempts)
-    .set({ status: 'voided' })
-    .where(eq(assessmentAttempts.id, first!.id));
+  expect(await db.transaction((tx) => voidAssessmentAttempt(tx, first!.id))).toBe('voided');
   expect(await readAssessmentResultCandidate(db, key)).toBeNull();
   expect(
     await assessmentResults.getCurrent(db, { asOf: expiresAt, expertIds: [expert.id] }),
   ).toEqual([]);
-  await db.delete(expertStepResults).where(eq(expertStepResults.id, projection!.id));
+  expect(
+    await db
+      .delete(expertStepResults)
+      .where(eq(expertStepResults.id, projection!.id))
+      .returning({ id: expertStepResults.id }),
+  ).toEqual([{ id: projection!.id }]);
   expect(await pass(first!.id, expiresAt)).toEqual({ status: 'not_a_pass' });
 });
 

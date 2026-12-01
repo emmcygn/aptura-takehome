@@ -55,6 +55,7 @@ export const assessmentAttempts = pgTable(
     endReason: text('end_reason', {
       enum: ['handed_in', 'time_limit', 'access_ended', 'ops_ended', 'consent_withdrawn', 'erased'],
     }),
+    /** Null on open attempts and imported terminal rows with no known end. */
     endedAt: timestamptz('ended_at'),
     failureCode: text('failure_code', { enum: ['marking_failed', 'recording_failed'] }),
     /** Machine grade. */
@@ -118,12 +119,12 @@ export const assessmentAttempts = pgTable(
           AND (failure_code IS NULL OR (awaiting = 'ops' AND failure_code IN ('marking_failed', 'recording_failed')))
         WHEN status = 'graded' OR (status = 'expired' AND passed IS NOT NULL AND graded_at IS NOT NULL) THEN
           awaiting IS NULL AND end_reason IS NOT NULL AND end_reason IN ('handed_in', 'time_limit')
-          AND ended_at IS NOT NULL AND failure_code IS NULL
+          AND (status = 'expired' OR ended_at IS NOT NULL) AND failure_code IS NULL
         WHEN status = 'expired' THEN
           awaiting IS NULL AND end_reason IS NOT NULL
           AND end_reason IN ('time_limit', 'access_ended', 'ops_ended', 'consent_withdrawn', 'erased')
-          AND ended_at IS NOT NULL AND failure_code IS NULL
-        ELSE awaiting IS NULL AND ended_at IS NOT NULL AND failure_code IS NULL
+          AND failure_code IS NULL
+        ELSE awaiting IS NULL AND failure_code IS NULL
           AND (end_reason IS NULL OR end_reason IN ('handed_in', 'time_limit', 'access_ended', 'ops_ended', 'consent_withdrawn', 'erased'))
       END`,
     ),

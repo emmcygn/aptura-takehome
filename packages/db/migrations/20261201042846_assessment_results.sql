@@ -84,19 +84,16 @@ ALTER TABLE public.expert_step_results ENABLE TRIGGER expert_step_results_set_up
 --> statement-breakpoint
 ALTER TABLE public.assessment_attempts DISABLE TRIGGER assessment_attempts_set_updated_at;
 --> statement-breakpoint
--- Older attempts have no recorded end reason. Prefer the saved submission or
--- decision time, and otherwise record one migration-time normalization instant.
+-- Submission records the end of the sitting. Neither the scheduled deadline
+-- nor a later grade identifies when an unsubmitted legacy attempt actually ended.
+-- Preserve unknown historical ends, including voids, without starting a new cooldown.
 UPDATE public.assessment_attempts
 SET awaiting = CASE status WHEN 'in_progress' THEN 'expert' WHEN 'submitted' THEN 'system' END,
     end_reason = CASE
       WHEN status IN ('submitted', 'graded') THEN 'handed_in'
       WHEN status = 'expired' THEN 'time_limit'
     END,
-    ended_at = CASE
-      WHEN status = 'in_progress' THEN NULL
-      WHEN status IN ('submitted', 'graded') THEN submitted_at
-      ELSE coalesce(submitted_at, graded_at, date_trunc('milliseconds', statement_timestamp()))
-    END;
+    ended_at = CASE WHEN status <> 'in_progress' THEN submitted_at END;
 --> statement-breakpoint
 ALTER TABLE public.assessment_attempts ENABLE TRIGGER assessment_attempts_set_updated_at;
 --> statement-breakpoint
@@ -237,15 +234,31 @@ BEGIN
         USING ERRCODE = 'restrict_violation', CONSTRAINT = 'assessment_attempts_decision', TABLE = 'assessment_attempts';
     END IF;
 
+    IF OLD.status IN ('expired', 'voided') AND (
+      (NEW.status IN ('expired', 'voided') AND NEW.ended_at IS DISTINCT FROM OLD.ended_at)
+      OR (OLD.ended_at IS NULL AND NEW.status NOT IN ('expired', 'voided'))
+    )
+    THEN
+      RAISE EXCEPTION 'historical attempt end time is immutable'
+        USING ERRCODE = 'restrict_violation', CONSTRAINT = 'assessment_attempts_end_time', TABLE = 'assessment_attempts';
+    END IF;
+
     IF NEW.status = 'voided' AND OLD.status <> 'voided' THEN
-      -- Callers prelock the expert before the attempt. The trigger also fences
-      -- raw voids so a concurrent Start cannot count a half-completed correction.
+      -- Application and raw SQL writers must prelock the expert before the
+      -- attempt. The row trigger already holds the attempt lock and can deadlock
+      -- with erasure if a raw writer violates that order.
       IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
         RAISE EXCEPTION 'voiding an attempt requires READ COMMITTED'
           USING ERRCODE = 'invalid_transaction_state',
                 CONSTRAINT = 'assessment_attempts_read_committed', TABLE = 'assessment_attempts';
       END IF;
-      PERFORM 1 FROM public.users WHERE id = NEW.expert_id FOR NO KEY UPDATE;
+      PERFORM 1 FROM public.users
+      WHERE id = NEW.expert_id AND anonymized_at IS NULL FOR NO KEY UPDATE;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'the expert is unavailable'
+          USING ERRCODE = 'restrict_violation',
+                CONSTRAINT = 'expert_personal_data_erased', TABLE = 'assessment_attempts';
+      END IF;
     END IF;
 
     IF OLD.status = NEW.status AND
@@ -275,7 +288,11 @@ BEGIN
           (NEW.end_reason IS NULL OR (NEW.end_reason = 'handed_in' AND (NEW.passed IS NULL OR NEW.graded_at IS NULL))) THEN
       NEW.end_reason := 'time_limit';
     END IF;
-    NEW.ended_at := coalesce(NEW.ended_at, NEW.submitted_at, NEW.graded_at, date_trunc('milliseconds', clock_timestamp()));
+    -- Only a newly recorded end can use the current clock. Regrading or
+    -- voiding historical expired rows keeps their saved or unknown end.
+    IF TG_OP = 'INSERT' OR OLD.status NOT IN ('expired', 'voided') THEN
+      NEW.ended_at := coalesce(NEW.ended_at, NEW.submitted_at, clock_timestamp());
+    END IF;
   END IF;
   RETURN NEW;
 END
@@ -426,11 +443,11 @@ ALTER TABLE "assessment_attempts" ADD CONSTRAINT "assessment_attempts_progress_c
           AND (failure_code IS NULL OR (awaiting = 'ops' AND failure_code IN ('marking_failed', 'recording_failed')))
         WHEN status = 'graded' OR (status = 'expired' AND passed IS NOT NULL AND graded_at IS NOT NULL) THEN
           awaiting IS NULL AND end_reason IS NOT NULL AND end_reason IN ('handed_in', 'time_limit')
-          AND ended_at IS NOT NULL AND failure_code IS NULL
+          AND (status = 'expired' OR ended_at IS NOT NULL) AND failure_code IS NULL
         WHEN status = 'expired' THEN
           awaiting IS NULL AND end_reason IS NOT NULL
           AND end_reason IN ('time_limit', 'access_ended', 'ops_ended', 'consent_withdrawn', 'erased')
-          AND ended_at IS NOT NULL AND failure_code IS NULL
-        ELSE awaiting IS NULL AND ended_at IS NOT NULL AND failure_code IS NULL
+          AND failure_code IS NULL
+        ELSE awaiting IS NULL AND failure_code IS NULL
           AND (end_reason IS NULL OR end_reason IN ('handed_in', 'time_limit', 'access_ended', 'ops_ended', 'consent_withdrawn', 'erased'))
       END);

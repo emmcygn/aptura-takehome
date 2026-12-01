@@ -1,4 +1,5 @@
 import { sql, type SQL } from 'drizzle-orm';
+import { assessmentTimestampText } from './assessment-attempts.js';
 import type { Db, Tx } from './client.js';
 import type { StepKind, StepResultStatus } from './enums.js';
 import { assessmentResultBaselines, expertStepResults } from './schema/applications.js';
@@ -149,7 +150,10 @@ async function getCurrent(
       sourceKind: sql<ResultSource['kind']>`r.source_kind`,
       sourceId: sql<string>`r.source_id`,
     })
-    .from(sql`(${currentAssessmentResultsSql({ ...scope, expertIds })}) r`);
+    .from(sql`(${currentAssessmentResultsSql({ ...scope, expertIds })}) r`)
+    .orderBy(
+      sql`r.expert_id, r.assessment_id, r.decided_at DESC, (r.kind = 'project_test') DESC, r.result_id DESC`,
+    );
   return rows.map(({ sourceKind, sourceId, ...row }) => ({
     ...row,
     source: { kind: sourceKind, id: sourceId },
@@ -197,7 +201,10 @@ async function getPassState(
 
 export const assessmentResults = { getCurrent, getPassState };
 
-/** Read the decision the reconcile writer should project. Historical decisions may be expired. */
+/**
+ * Read the decision to project, including historical decisions that may be expired.
+ * Bind the exact timestamp strings in SQL as timestamptz when writing or comparing.
+ */
 export async function readAssessmentResultCandidate(db: Db | Tx, key: ResultKey) {
   distinctIds([key.expertId, key.assessmentId]);
   const [row] = await db.select({
@@ -205,8 +212,8 @@ export async function readAssessmentResultCandidate(db: Db | Tx, key: ResultKey)
     sourceId: sql<string>`c.source_id`,
     status: sql<StepResultStatus>`c.status`,
     score: sql`c.score`.mapWith(expertStepResults.score),
-    decidedAt: sql`c.decided_at`.mapWith(expertStepResults.decidedAt),
-    expiresAt: sql`c.expires_at`.mapWith(expertStepResults.expiresAt),
+    decidedAt: assessmentTimestampText<string>(sql`c.decided_at`),
+    expiresAt: assessmentTimestampText<string | null>(sql`c.expires_at`),
     sourceApplicationId: sql<string | null>`c.source_application_id`,
   }).from(sql`(
     (SELECT 'attempt' AS source_kind, a.id AS source_id,

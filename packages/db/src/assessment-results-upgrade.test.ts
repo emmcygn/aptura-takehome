@@ -2,11 +2,25 @@ import { appendFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { sql } from 'drizzle-orm';
 import { expect, inject, it } from 'vitest';
-import { assessmentResults } from './assessment-results.js';
+import {
+  assessmentAttemptCutoffSql,
+  readAssessmentRetryAt,
+  readSavedAssessmentAttempts,
+  voidAssessmentAttempt,
+} from './assessment-attempts.js';
+import { assessmentResults, readAssessmentResultCandidate } from './assessment-results.js';
 import { createDb } from './client.js';
 import { newId } from './ids.js';
 import { MIGRATIONS_FOLDER, runMigrations } from './migrate.js';
-import { makeAssessment, makeUser } from './testing/fixtures.js';
+import {
+  makeApplication,
+  makeAssessment,
+  makeJob,
+  makeJobStep,
+  makeProject,
+  makeUser,
+  rejectionOf,
+} from './testing/fixtures.js';
 import { createScratchDatabase, migrationsUpTo } from './testing/scratch.js';
 
 it('upgrades real pre-results rows and rolls the entire migration back on failure', async () => {
@@ -24,22 +38,70 @@ it('upgrades real pre-results rows and rolls the entire migration back on failur
     await runMigrations(db, { migrationsFolder: previous });
     const ops = await makeUser(db, 'ops');
     const expert = await makeUser(db, 'expert');
-    const { assessment, version } = await makeAssessment(db, ops.id);
+    const { assessment, version } = await makeAssessment(db, ops.id, {
+      publish: false,
+      maxAttempts: null,
+    });
+    await db.execute(sql`UPDATE public.assessment_versions
+      SET retake_cooldown_hours = 24, result_valid_days = 1, published_at = now()
+      WHERE id = ${version.id}`);
+    const project = await makeProject(db, ops.id);
+    const job = await makeJob(db, ops.id, project.id);
+    const application = await makeApplication(db, expert.id, job.id);
+    const jobStep = await makeJobStep(db, job.id, 1, 'project_test', assessment.id);
+    const failedJobStep = await makeJobStep(db, job.id, 2, 'assessment', assessment.id);
+    const stepId = newId();
+    const failedStepId = newId();
+    const unknownExpert = await makeUser(db, 'expert');
     const resultId = newId();
     const openId = newId();
     const expiredId = newId();
+    const datedExpiryId = newId();
+    const submittedId = newId();
+    const gradedId = newId();
+    const voidedId = newId();
+    const undatedVoidId = newId();
+    const unknownId = newId();
+    const timedUnknownId = newId();
     const original = '2026-01-01T12:00:00.123456Z';
+    const expiry = '2026-06-01T12:00:00.123456Z';
+    const later = '2026-01-02T11:00:00.123456Z';
+    await db.execute(sql`
+      INSERT INTO public.application_steps
+        (id, application_id, job_id, job_step_id, status, score, carried_over, status_changed_at, updated_at)
+      VALUES
+        (${stepId}, ${application.id}, ${job.id}, ${jobStep.id}, 'passed', NULL, true, ${original}, ${original}),
+        (${failedStepId}, ${application.id}, ${job.id}, ${failedJobStep.id}, 'failed', 25, false, ${original}, ${original})
+    `);
     await db.execute(sql`
       INSERT INTO public.expert_step_results
         (id, expert_id, assessment_id, kind, status, decided_at, expires_at, created_at, updated_at)
       VALUES (${resultId}, ${expert.id}, ${assessment.id}, 'project_test', 'passed',
-              ${original}, '2026-06-01T12:00:00Z', ${original}, ${original})
+              ${original}, ${expiry}, ${original}, ${original})
     `);
     await db.execute(sql`
       INSERT INTO public.assessment_attempts
-        (id, expert_id, assessment_id, assessment_version_id, attempt_number, status, started_at, graded_at, passed)
-      VALUES (${openId}, ${expert.id}, ${assessment.id}, ${version.id}, 1, 'in_progress', ${original}, NULL, NULL),
-             (${expiredId}, ${expert.id}, ${assessment.id}, ${version.id}, 2, 'expired', ${original}, ${original}, true)
+        (id, expert_id, assessment_id, assessment_version_id, project_id, attempt_number, status,
+         started_at, due_at, submitted_at, graded_at, final_score, passed, updated_at)
+      VALUES
+        (${openId}, ${expert.id}, ${assessment.id}, ${version.id}, ${project.id}, 1,
+          'in_progress', ${original}, ${original}, NULL, NULL, NULL, NULL, ${original}),
+        (${expiredId}, ${expert.id}, ${assessment.id}, ${version.id}, ${project.id}, 2,
+          'expired', ${original}, NULL, NULL, ${original}, NULL, true, ${original}),
+        (${submittedId}, ${expert.id}, ${assessment.id}, ${version.id}, ${project.id}, 3,
+          'submitted', ${original}, NULL, ${original}, NULL, NULL, NULL, ${original}),
+        (${gradedId}, ${expert.id}, ${assessment.id}, ${version.id}, ${project.id}, 4,
+          'graded', ${original}, NULL, ${original}, ${later}, 95, true, ${original}),
+        (${voidedId}, ${expert.id}, ${assessment.id}, ${version.id}, ${project.id}, 5,
+          'voided', ${original}, NULL, ${original}, ${later}, 95, true, ${original}),
+        (${datedExpiryId}, ${expert.id}, ${assessment.id}, ${version.id}, ${project.id}, 6,
+          'expired', ${original}, NULL, ${original}, NULL, NULL, NULL, ${original}),
+        (${unknownId}, ${unknownExpert.id}, ${assessment.id}, ${version.id}, NULL, 1,
+          'expired', ${original}, NULL, NULL, NULL, NULL, NULL, ${original}),
+        (${timedUnknownId}, ${unknownExpert.id}, ${assessment.id}, ${version.id}, NULL, 2,
+          'expired', ${original}, ${original}, NULL, NULL, NULL, NULL, ${original}),
+        (${undatedVoidId}, ${unknownExpert.id}, ${assessment.id}, ${version.id}, NULL, 3,
+          'voided', ${original}, NULL, NULL, NULL, NULL, NULL, ${original})
     `);
     appendFileSync(join(invalid, `${tag}.sql`), '\n--> statement-breakpoint\nSELECT 1 / 0;\n');
     await expect(runMigrations(db, { migrationsFolder: invalid })).rejects.toThrow();
@@ -71,13 +133,159 @@ it('upgrades real pre-results rows and rolls the entire migration back on failur
       }),
     ).toMatchObject([{ resultId, source: { kind: 'baseline', id: resultId }, score: null }]);
     const details = await db.execute(sql`
-      SELECT id, awaiting, end_reason, ended_at IS NOT NULL AS ended
-      FROM public.assessment_attempts ORDER BY attempt_number
+      SELECT id, status, awaiting, end_reason, extract(microseconds FROM ended_at)::int AS end_us,
+        extract(microseconds FROM updated_at)::int AS updated_us
+      FROM public.assessment_attempts WHERE expert_id = ${expert.id} ORDER BY attempt_number
     `);
     expect([...details]).toEqual([
-      { id: openId, awaiting: 'expert', end_reason: null, ended: false },
-      { id: expiredId, awaiting: null, end_reason: 'time_limit', ended: true },
+      {
+        id: openId,
+        status: 'in_progress',
+        awaiting: 'expert',
+        end_reason: null,
+        end_us: null,
+        updated_us: 123456,
+      },
+      {
+        id: expiredId,
+        status: 'expired',
+        awaiting: null,
+        end_reason: 'time_limit',
+        end_us: null,
+        updated_us: 123456,
+      },
+      {
+        id: submittedId,
+        status: 'submitted',
+        awaiting: 'system',
+        end_reason: 'handed_in',
+        end_us: 123456,
+        updated_us: 123456,
+      },
+      {
+        id: gradedId,
+        status: 'graded',
+        awaiting: null,
+        end_reason: 'handed_in',
+        end_us: 123456,
+        updated_us: 123456,
+      },
+      {
+        id: voidedId,
+        status: 'voided',
+        awaiting: null,
+        end_reason: null,
+        end_us: 123456,
+        updated_us: 123456,
+      },
+      {
+        id: datedExpiryId,
+        status: 'expired',
+        awaiting: null,
+        end_reason: 'time_limit',
+        end_us: 123456,
+        updated_us: 123456,
+      },
     ]);
+    const steps = await db.execute(sql`SELECT status, score::int, carried_over,
+      status_changed_at = ${original}::timestamptz AND updated_at = ${original}::timestamptz AS same_dates,
+      result_attempt_id, result_baseline_id FROM public.application_steps
+      WHERE id IN (${stepId}, ${failedStepId}) ORDER BY status DESC`);
+    const preserved = { same_dates: true, result_attempt_id: null, result_baseline_id: null };
+    expect([...steps]).toEqual([
+      { ...preserved, status: 'passed', score: null, carried_over: true },
+      { ...preserved, status: 'failed', score: 25, carried_over: false },
+    ]);
+
+    const key = { expertId: expert.id, assessmentId: assessment.id, kind: 'project_test' as const };
+    const asOf = new Date('2026-01-02T12:00:00.123Z');
+    async function projectCandidate(expected: { kind: 'attempt' | 'baseline'; id: string }) {
+      const candidate = await readAssessmentResultCandidate(db, key);
+      expect(candidate?.source).toEqual(expected);
+      if (candidate === null) throw new Error('No projection candidate');
+      await db.execute(sql`UPDATE public.expert_step_results
+        SET source_attempt_id = ${expected.kind === 'attempt' ? expected.id : null},
+            source_baseline_id = ${expected.kind === 'baseline' ? expected.id : null},
+            status = ${candidate.status}, score = ${candidate.score},
+            decided_at = ${candidate.decidedAt}::timestamptz,
+            expires_at = ${candidate.expiresAt}::timestamptz
+        WHERE id = ${resultId}`);
+      expect(
+        await assessmentResults.getCurrent(db, { expertIds: [expert.id], asOf }),
+      ).toMatchObject([{ resultId, source: expected }]);
+      const [precision] =
+        await db.execute(sql`SELECT extract(microseconds FROM decided_at)::int AS decided,
+        extract(microseconds FROM expires_at)::int AS expires FROM public.expert_step_results WHERE id = ${resultId}`);
+      expect(precision).toEqual({ decided: 123456, expires: 123456 });
+    }
+    await projectCandidate({ kind: 'attempt', id: gradedId });
+    async function voidAttempt(id: string) {
+      expect(await db.transaction((tx) => voidAssessmentAttempt(tx, id))).toBe('voided');
+    }
+    await voidAttempt(gradedId);
+    await projectCandidate({ kind: 'attempt', id: expiredId });
+    await voidAttempt(expiredId);
+    await projectCandidate({ kind: 'baseline', id: resultId });
+
+    const savedOpen = await readSavedAssessmentAttempts(db, expert.id, [openId]);
+    expect(savedOpen).toMatchObject([
+      { status: 'in_progress', startedAt: original, dueAt: original },
+    ]);
+    const predicates = await db.execute(sql`
+      SELECT a.status = 'in_progress' AND clock.as_of >= ${assessmentAttemptCutoffSql(sql`a.due_at`)} AS reached
+      FROM public.assessment_attempts a
+      CROSS JOIN (VALUES
+        ('2026-01-01T12:00:05.123455Z'::timestamptz),
+        ('2026-01-01T12:00:05.123456Z'::timestamptz),
+        ('2026-01-01T12:00:05.123457Z'::timestamptz)
+      ) clock(as_of)
+      WHERE a.id IN (${openId}, ${timedUnknownId})
+      ORDER BY a.status DESC, clock.as_of
+    `);
+    expect([...predicates]).toEqual(
+      [false, true, true, false, false, false].map((reached) => ({ reached })),
+    );
+
+    const retry = () =>
+      db.transaction((tx) => readAssessmentRetryAt(tx, unknownExpert.id, assessment.id));
+    const unknownProgress = () =>
+      readSavedAssessmentAttempts(db, unknownExpert.id, [unknownId, timedUnknownId, undatedVoidId]);
+    expect(await retry()).toBeNull();
+    expect(await unknownProgress()).toMatchObject([
+      { status: 'expired', endedAt: null, dueAt: null },
+      { status: 'expired', endedAt: null, dueAt: original },
+      { status: 'voided', endedAt: null },
+    ]);
+    await db.execute(
+      sql`UPDATE public.assessment_attempts SET responses = '{}' WHERE id = ${unknownId}`,
+    );
+    expect((await unknownProgress())[0]?.endedAt).toBeNull();
+    expect(
+      await rejectionOf(
+        db.execute(sql`UPDATE public.assessment_attempts
+      SET ended_at = now() WHERE id = ${unknownId}`),
+      ),
+    ).toMatchObject({ constraint: 'assessment_attempts_end_time' });
+    expect(
+      await rejectionOf(
+        db.execute(sql`UPDATE public.assessment_attempts
+      SET status = 'in_progress', end_reason = NULL WHERE id = ${unknownId}`),
+      ),
+    ).toMatchObject({ constraint: 'assessment_attempts_end_time' });
+    expect(await db.transaction((tx) => voidAssessmentAttempt(tx, timedUnknownId))).toBe('voided');
+    expect((await unknownProgress())[1]).toMatchObject({ status: 'voided', endedAt: null });
+    expect(await retry()).toBeNull();
+    const newIdAfterUpgrade = newId();
+    await db.execute(sql`INSERT INTO public.assessment_attempts
+      (id, expert_id, assessment_id, assessment_version_id, attempt_number, status, ended_at)
+      VALUES (${newIdAfterUpgrade}, ${unknownExpert.id}, ${assessment.id}, ${version.id}, 4, 'expired', ${later})`);
+    expect(await retry()).toBe('2026-01-03T11:00:00.123456Z');
+    expect(
+      await rejectionOf(
+        db.execute(sql`UPDATE public.assessment_attempts
+      SET ended_at = NULL WHERE id = ${newIdAfterUpgrade}`),
+      ),
+    ).toMatchObject({ constraint: 'assessment_attempts_end_time' });
   } finally {
     await db.$client.end();
     await scratch.drop();

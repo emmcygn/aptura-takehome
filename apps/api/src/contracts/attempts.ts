@@ -70,10 +70,10 @@ export type AttemptProgress = {
     }
   | {
       state: 'no_result';
-      endedAt: Date;
+      endedAt: Date | null;
       endReason: 'time_limit' | 'access_ended' | 'ops_ended' | 'erased';
     }
-  | { state: 'voided'; endedAt: Date }
+  | { state: 'voided'; endedAt: Date | null }
 );
 
 export type StartStatus =
@@ -174,7 +174,7 @@ export interface AttemptOpsActions {
 }
 
 /** Use after acquiring the relevant locks and sampling the database clock. */
-export function hasAttemptReachedCutoff(dueAt: Date | null, asOf: Date): boolean {
+export function hasAttemptReachedCutoff(dueAt: Date | string | null, asOf: Date): boolean {
   const cutoff = getAttemptCutoff(dueAt);
   return cutoff !== null && asOf >= cutoff;
 }
@@ -198,8 +198,8 @@ export function toAttemptProgress(row: SavedAttempt): AttemptProgress {
     assessmentId,
     versionId,
     assessmentKind,
-    startedAt,
-    submittedAt,
+    startedAt: new Date(startedAt),
+    submittedAt: submittedAt === null ? null : new Date(submittedAt),
   };
   const {
     status,
@@ -228,11 +228,18 @@ export function toAttemptProgress(row: SavedAttempt): AttemptProgress {
     decidedAt !== null &&
     (endReason === 'handed_in' || endReason === 'time_limit')
   ) {
-    return { ...identity, state: 'decided', passed, score, decidedAt, resultValidDays, endReason };
+    return {
+      ...identity,
+      state: 'decided',
+      passed,
+      score,
+      decidedAt: new Date(decidedAt),
+      resultValidDays,
+      endReason,
+    };
   }
   if (
     status === 'expired' &&
-    endedAt !== null &&
     (endReason === 'time_limit' ||
       endReason === 'access_ended' ||
       endReason === 'ops_ended' ||
@@ -242,12 +249,12 @@ export function toAttemptProgress(row: SavedAttempt): AttemptProgress {
     return {
       ...identity,
       state: 'no_result',
-      endedAt,
+      endedAt: endedAt === null ? null : new Date(endedAt),
       endReason: endReason === 'consent_withdrawn' ? 'access_ended' : endReason,
     };
   }
-  if (status === 'voided' && endedAt !== null) {
-    return { ...identity, state: 'voided', endedAt };
+  if (status === 'voided') {
+    return { ...identity, state: 'voided', endedAt: endedAt === null ? null : new Date(endedAt) };
   }
   throw new Error('Saved attempt progress is inconsistent');
 }

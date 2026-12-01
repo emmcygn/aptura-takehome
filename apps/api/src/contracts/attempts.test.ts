@@ -8,6 +8,12 @@ describe('attempt cutoff', () => {
     expect(due.toISOString()).toBe('2026-12-01T12:00:00.123Z');
   });
 
+  it('keeps a saved microsecond cutoff open through the preceding millisecond', () => {
+    const due = '2026-12-01T12:00:00.123456Z';
+    expect(hasAttemptReachedCutoff(due, new Date('2026-12-01T12:00:05.123Z'))).toBe(false);
+    expect(hasAttemptReachedCutoff(due, new Date('2026-12-01T12:00:05.124Z'))).toBe(true);
+  });
+
   it('keeps untimed attempts without a cutoff', () => {
     expect(getAttemptCutoff(null)).toBeNull();
   });
@@ -21,7 +27,7 @@ describe('saved progress', () => {
     versionId: 'version',
     assessmentKind: 'quiz' as const,
     attemptNumber: 1,
-    startedAt: at,
+    startedAt: at.toISOString(),
     dueAt: null,
     submittedAt: null,
     decidedAt: null,
@@ -48,8 +54,8 @@ describe('saved progress', () => {
         awaiting: 'ops',
         failureCode: 'marking_failed',
         endReason: 'time_limit',
-        endedAt: at,
-        submittedAt: at,
+        endedAt: at.toISOString(),
+        submittedAt: at.toISOString(),
       }),
     ).toMatchObject({
       state: 'waiting',
@@ -59,15 +65,30 @@ describe('saved progress', () => {
     });
   });
 
+  it('shows an unknown historical end without opening a cutoff or inventing a date', () => {
+    expect(
+      toAttemptProgress({
+        ...fields,
+        status: 'expired',
+        dueAt: at.toISOString(),
+        endReason: 'time_limit',
+      }),
+    ).toMatchObject({ state: 'no_result', endedAt: null });
+    expect(toAttemptProgress({ ...fields, status: 'voided' })).toMatchObject({
+      state: 'voided',
+      endedAt: null,
+    });
+  });
+
   it('distinguishes legacy expired decisions from an end without a result', () => {
     expect(
       toAttemptProgress({
         ...fields,
         status: 'expired',
         passed: true,
-        decidedAt: at,
+        decidedAt: at.toISOString(),
         endReason: 'time_limit',
-        endedAt: at,
+        endedAt: at.toISOString(),
       }),
     ).toMatchObject({ state: 'decided', score: null, decidedAt: at });
     expect(
@@ -75,7 +96,7 @@ describe('saved progress', () => {
         ...fields,
         status: 'expired',
         endReason: 'consent_withdrawn',
-        endedAt: at,
+        endedAt: at.toISOString(),
       }),
     ).toMatchObject({ state: 'no_result', endReason: 'access_ended', endedAt: at });
   });
