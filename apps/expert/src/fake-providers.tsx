@@ -95,7 +95,13 @@ function useFakePage<T extends View>(key: string, read: (signal: AbortSignal) =>
         storageKey.current = slot;
         const marker = localStorage.getItem(slot);
         uncertain = marker !== null;
-        setState({ phase: uncertain ? 'reading-result' : 'loading' });
+        setState((current) =>
+          uncertain
+            ? { phase: 'reading-result' }
+            : current.phase === 'open' || current.phase === 'finished'
+              ? current
+              : { phase: 'loading' },
+        );
         for (let attempt = 0; attempt < attempts; attempt++) {
           const view = await read(operation.signal);
           if (operation.signal.aborted) return;
@@ -126,14 +132,16 @@ function useFakePage<T extends View>(key: string, read: (signal: AbortSignal) =>
   );
 
   useEffect(() => {
-    void check();
+    if (!locked.current) void check();
     const onStorage = (event: StorageEvent) => {
       if (!locked.current && (event.key === null || event.key === storageKey.current)) void check();
     };
     window.addEventListener('storage', onStorage);
     return () => {
       window.removeEventListener('storage', onStorage);
-      active.current?.abort();
+      // Activity also cleans up effects while the session cover is up. Let an
+      // answer finish, with its reply still subject to the session fence.
+      if (!locked.current) active.current?.abort();
     };
   }, [check]);
 
@@ -141,6 +149,7 @@ function useFakePage<T extends View>(key: string, read: (signal: AbortSignal) =>
     if (locked.current || state.phase !== 'open') return;
     locked.current = true;
     setSaving(true);
+    active.current?.abort();
     const operation = new AbortController();
     active.current = operation;
     const slot = storageKey.current;

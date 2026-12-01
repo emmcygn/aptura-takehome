@@ -1,5 +1,6 @@
 import {
   AppShell,
+  Button,
   ButtonLink,
   EmptyState,
   ErrorState,
@@ -97,7 +98,7 @@ function Replace({ to, returnTo }: { to: string; returnTo?: string }) {
   return null;
 }
 
-function loadingOrError(status: ReturnType<Session['getSnapshot']>, retry: () => Promise<void>) {
+function loadingOrError(status: ReturnType<Session['getSnapshot']>, session: Session) {
   if (status.state === 'recovering') {
     const estimate = status.minutes === 1 ? '1 minute' : `${status.minutes} minutes`;
     return (
@@ -109,22 +110,34 @@ function loadingOrError(status: ReturnType<Session['getSnapshot']>, retry: () =>
   }
   if (status.state === 'error') {
     const problem = describeProblem(status.error);
+    const marker = status.signOutMarker;
     return (
-      <ErrorState
-        title="Could not check your session"
-        message={
-          <>
-            <span>{problem.message}</span>
-            {problem.requestId && (
-              <>
-                <br />
-                Request ID: {problem.requestId}
-              </>
-            )}
-          </>
-        }
-        onRetry={retry}
-      />
+      <>
+        <ErrorState
+          title={marker ? 'Sign-out is incomplete' : 'Could not check your session'}
+          message={
+            <>
+              <span>{problem.message}</span>
+              {problem.requestId && (
+                <>
+                  <br />
+                  Request ID: {problem.requestId}
+                </>
+              )}
+            </>
+          }
+          onRetry={marker ? undefined : session.check}
+        />
+        {marker && (
+          <Button
+            className="mt-4"
+            variant="primary"
+            onClick={() => session.finishSignOut(marker).catch(() => undefined)}
+          >
+            Finish signing out
+          </Button>
+        )}
+      </>
     );
   }
   return <PageLoading title="your session" />;
@@ -156,7 +169,7 @@ function AuthPage() {
           <div hidden={status.state !== 'signed-out'} inert={status.state !== 'signed-out'}>
             <AuthForm session={session} />
           </div>
-          {status.state !== 'signed-out' && loadingOrError(status, () => session.check())}
+          {status.state !== 'signed-out' && loadingOrError(status, session)}
         </PageFrame>
       </main>
     </UiProvider>
@@ -232,11 +245,7 @@ function SignedInLayout() {
       {covered && (
         <main className="mx-auto max-w-md px-4 py-10">
           {signOutFailure && <ProblemText problem={signOutFailure.problem} />}
-          {signingOut ? (
-            <p role="status">Signing out…</p>
-          ) : (
-            loadingOrError(status, () => session.check())
-          )}
+          {signingOut ? <p role="status">Signing out…</p> : loadingOrError(status, session)}
         </main>
       )}
       {account && (

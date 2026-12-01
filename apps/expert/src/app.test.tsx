@@ -28,6 +28,16 @@ function submitSignIn() {
   fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
 }
 
+function deferred<T = Reply>() {
+  let resolve: (reply: T) => void = () => {
+    throw new Error('Test response has no resolver');
+  };
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 const home = '/opportunities';
 const homeTitle = 'Opportunities';
 
@@ -1283,3 +1293,232 @@ it('blocks a second tab that still shows an answer when the first tab starts sav
   await second.findByRole('button', { name: 'Check status again' });
   expect(write).toHaveBeenCalledTimes(1);
 });
+
+it.each(['sign-in', 'sign-up'] as const)(
+  'keeps the %s form focused and submits it during a passive check',
+  async (mode) => {
+    const user = userEvent.setup();
+    let signedIn = false;
+    let started = false;
+    const verification = deferred();
+    const secondCheck = deferred();
+    let checks = 0;
+    const fetch = network((path, input) => {
+      if (path !== 'auth.me') {
+        expect(path).toBe(mode === 'sign-in' ? 'auth.signIn' : 'auth.signUp');
+        expect(input).toEqual({
+          email: account.email,
+          password: 'demo password',
+          ...(mode === 'sign-up' ? { fullName: account.fullName } : {}),
+        });
+        signedIn = true;
+        return { data: { user: account } };
+      }
+      checks++;
+      if (checks === 2) {
+        started = true;
+        return verification.promise;
+      }
+      if (checks === 3) return secondCheck.promise;
+      return { data: { user: signedIn ? account : null } };
+    });
+    open('/' + mode);
+    const email = await screen.findByLabelText<HTMLInputElement>(/^Email\*$/);
+    const password = screen.getByLabelText<HTMLInputElement>(/^Password\*$/);
+    if (mode === 'sign-up') {
+      await user.type(screen.getByLabelText(/^Full name\*$/), account.fullName);
+    }
+    await user.type(password, 'demo passord');
+    await user.type(email, account.email.slice(0, -3));
+    const form = email.closest('form');
+    expect(form).not.toBeNull();
+    const mutations: MutationRecord[] = [];
+    const attributes = new MutationObserver((records) => mutations.push(...records));
+    if (form?.parentElement?.parentElement) {
+      attributes.observe(form.parentElement.parentElement, {
+        attributes: true,
+        subtree: true,
+        attributeFilter: ['hidden', 'inert'],
+      });
+    }
+    act(() => window.dispatchEvent(new Event('focus')));
+    await waitFor(() => expect(started).toBe(true));
+    expect(email).toHaveFocus();
+    expect(form?.closest('[hidden], [inert]')).toBeNull();
+    await user.keyboard(account.email.slice(-3));
+    await act(async () => verification.resolve({ data: { user: null } }));
+    expect(email).toHaveFocus();
+    expect(email).toHaveValue(account.email);
+
+    password.focus();
+    password.setSelectionRange(9, 9);
+    act(() => window.dispatchEvent(new PopStateEvent('popstate')));
+    await waitFor(() => expect(checks).toBe(3));
+    expect(password).toHaveFocus();
+    expect(password.selectionStart).toBe(9);
+    expect(password.selectionEnd).toBe(9);
+    expect(form?.closest('[hidden], [inert]')).toBeNull();
+    expect([...mutations, ...attributes.takeRecords()]).toHaveLength(0);
+    attributes.disconnect();
+    await user.keyboard('w');
+    expect(password).toHaveValue('demo password');
+    await user.keyboard('{Enter}');
+    await act(async () => secondCheck.resolve({ data: { user: null } }));
+    expect(await screen.findByRole('heading', { name: homeTitle, level: 1 })).toBeVisible();
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+  },
+);
+
+it('offers to finish an interrupted sign-out and retries until auth.me confirms it', async () => {
+  const key = `aptura:${SITE}:session-change`;
+  const stamp = `${crypto.randomUUID()}:signing-out`;
+  localStorage.setItem(key, stamp);
+  const confirmation = deferred();
+  let writes = 0;
+  let confirming = false;
+  network((path) => {
+    if (path === 'auth.signOut') {
+      writes++;
+      expect(localStorage.getItem(key)).toBe(stamp);
+      return writes === 1
+        ? { status: 503, reason: 'database_unavailable' }
+        : { data: { ok: true } };
+    }
+    if (writes === 2) {
+      confirming = true;
+      return confirmation.promise;
+    }
+    return { data: { user: account } };
+  });
+  open(home);
+  fireEvent.click(await screen.findByRole('button', { name: 'Finish signing out' }));
+  const retry = await screen.findByRole('button', { name: 'Finish signing out' });
+  expect(writes).toBe(1);
+  expect(screen.queryByRole('navigation')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
+  fireEvent.click(retry);
+  await waitFor(() => expect(confirming).toBe(true));
+  expect(localStorage.getItem(key)).toBe(stamp);
+  expect(screen.queryByRole('navigation')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
+  await act(async () => confirmation.resolve({ data: { user: null } }));
+  expect(await screen.findByRole('button', { name: 'Sign in' })).toBeVisible();
+  expect(localStorage.getItem(key)).toMatch(/:settled$/);
+});
+
+it('covers rendered private content synchronously when the other tab’s message arrives', async () => {
+  const events = new EventTarget();
+  vi.stubGlobal(
+    'BroadcastChannel',
+    class {
+      addEventListener = events.addEventListener.bind(events);
+      close() {}
+    },
+  );
+  const next = deferred();
+  let held = false;
+  network(() => (held ? next.promise : { data: { user: account } }));
+  open(home);
+  const navigation = await screen.findByRole('navigation');
+  held = true;
+  localStorage.setItem(`aptura:${SITE}:session-change`, `${crypto.randomUUID()}:settled`);
+  expect(navigation).toBeVisible();
+  act(() => {
+    events.dispatchEvent(new MessageEvent('message', { data: 'changed' }));
+    expect(navigation.closest('[hidden][inert]')).not.toBeNull();
+    expect(navigation).not.toBeVisible();
+  });
+  await act(async () => next.resolve({ data: { user: null } }));
+  expect(await screen.findByRole('button', { name: 'Sign in' })).toBeVisible();
+});
+
+it.each([
+  { saving: false, contended: false, beforePost: false },
+  { saving: true, contended: false, beforePost: false },
+  { saving: true, contended: true, beforePost: false },
+  { saving: true, contended: false, beforePost: true },
+])(
+  'preserves the contract through a same-account check (saving: $saving, contention: $contended, before POST: $beforePost)',
+  async ({ saving, contended, beforePost }) => {
+    const verification = deferred();
+    const answer = deferred();
+    const refresh = deferred();
+    let reads = 0;
+    const details = {
+      status: 'sent',
+      returnUrl: '/onboarding',
+      html: '<p>Terms</p>',
+      signerName: 'Alex Example',
+    };
+    let checking = false;
+    let signed = false;
+    const fetch = network((path) => {
+      if (path === 'auth.me') return checking ? verification.promise : { data: { user: account } };
+      if (path === 'fakeProviders.esign.sign') {
+        return answer.promise.then((reply) => {
+          signed = true;
+          return reply;
+        });
+      }
+      if (++reads === 2 && !saving) return refresh.promise;
+      return { data: { ...details, status: signed ? 'signed' : 'sent' } };
+    });
+    open('/fake/sign/focus');
+    const signature = await screen.findByLabelText<HTMLInputElement>(/^Your name\*$/);
+    fireEvent.change(signature, { target: { value: details.signerName } });
+    signature.focus();
+    signature.setSelectionRange(3, 3);
+    let signal: AbortSignal | null | undefined;
+    if (saving) fireEvent.click(screen.getByRole('button', { name: 'Sign demo contract' }));
+    if (saving && !beforePost) {
+      const posted = () =>
+        fetch.mock.calls.find(([url]) => String(url).endsWith('/fakeProviders.esign.sign'));
+      await waitFor(() => expect(posted()).toBeDefined());
+      signal = posted()?.[1]?.signal;
+      expect(signal?.aborted).toBe(false);
+    }
+    const held = deferred<void>();
+    const acquired = deferred<void>();
+    const lock = contended
+      ? navigator.locks.request(`aptura:${SITE}:session-change`, async () => {
+          acquired.resolve();
+          await held.promise;
+        })
+      : undefined;
+    if (lock) await acquired.promise;
+    try {
+      checking = true;
+      await act(async () => window.dispatchEvent(new Event('focus')));
+      expect(signature).not.toBeVisible();
+      signature.blur();
+      if (saving) {
+        if (beforePost)
+          expect(fetch.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+        else expect(signal?.aborted).toBe(false);
+        await act(async () =>
+          answer.resolve({ data: { status: 'signed', returnUrl: '/onboarding' } }),
+        );
+        expect(screen.queryByRole('navigation')).toBeNull();
+      }
+    } finally {
+      held.resolve();
+      await lock;
+    }
+    await act(async () => verification.resolve({ data: { user: account } }));
+    if (saving) {
+      expect(await screen.findByText('Demo contract signed.')).toBeVisible();
+    } else {
+      await waitFor(() => expect(reads).toBe(2));
+      expect(screen.getByLabelText(/^Your name\*$/)).toBe(signature);
+      expect(signature).toHaveValue(details.signerName);
+      expect(signature).toHaveFocus();
+      expect(signature.selectionStart).toBe(3);
+      await act(async () => refresh.resolve({ data: details }));
+      expect(screen.getByLabelText(/^Your name\*$/)).toBe(signature);
+      expect(signature).toHaveFocus();
+    }
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(
+      saving ? 1 : 0,
+    );
+  },
+);

@@ -54,7 +54,15 @@ it('writes a release with a same-origin tRPC endpoint and zero source maps', asy
       const source = await readFile(resolve(outDir, 'assets', asset), 'utf8');
       expect(source).not.toMatch(/\b(?:keepalive|sendBeacon|serviceWorker)\b/);
     }
-    expect(assets.some((file) => file.endsWith('.css'))).toBe(true);
+    const css = await Promise.all(
+      assets
+        .filter((file) => file.endsWith('.css'))
+        .map((file) => readFile(resolve(outDir, 'assets', file), 'utf8')),
+    );
+    expect(css.join('')).toMatch(/\[data-page-heading\]:focus-visible\{outline:none\}/);
+    expect(css.join('')).toMatch(
+      /(?:^|[{}]):focus-visible\{outline:2px solid var\(--color-focus\)/,
+    );
     expect(assets.filter((file) => file.endsWith('.js')).length).toBeGreaterThan(1);
     expect(assets.some((file) => file.endsWith('.map'))).toBe(false);
   });

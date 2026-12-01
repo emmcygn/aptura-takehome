@@ -54,6 +54,7 @@ export function PageFrame({
       <h1
         ref={heading}
         tabIndex={-1}
+        data-page-heading
         className="font-heading text-title text-balance wrap-anywhere"
       >
         {title}

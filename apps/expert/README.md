@@ -36,8 +36,9 @@ An optional sibling `.badge.tsx` can export a component that takes `BadgeProps`
 from `pages.ts`. Use an effect to call `report(count)` once you have a value,
 and call `report(undefined)` when there is no count to show. For a cached read, pass a key and a callback to
 `usePrivateApi().query(key, (rpc, signal) => rpc.…query(input, { signal }))`.
-Use `usePrivateApi().rpc` for one-off calls. The session guard cancels private
-requests on recheck and clears the cache when the session changes.
+Use `usePrivateApi().rpc` for one-off calls. A routine recheck cancels cached
+queries and waits to accept in-flight RPC replies until the same account is verified.
+A session change cancels private requests and clears the cache.
 
 The `assessments/notifications.slot.tsx` default export supplies notifications
 to the shell. Page owners can render `PageSlot`, passing their route parameters.
@@ -60,24 +61,33 @@ demo database, then `pnpm dev`. Use the seed accounts in
 - At 375px and 1440px, open each menu page and an unknown path. Check the page
   title, main heading focus, skip link, current menu item and user menu. At
   375px, open the mobile menu by keyboard and select a page. The heading should
-  take focus, and the page should fit without horizontal page scrolling.
+  take focus without a heading outline. Tab to a control and check that its
+  focus outline is visible. The page should fit without horizontal scrolling.
 - Use the fixture command below to obtain real development fake-provider refs.
   Open both paths as the owning seeded expert. Approve or fail the identity
   check, then sign or decline the contract. On refresh, the saved outcome
-  should appear with no write controls. Repeat with fresh refs to verify the
-  other outcomes. Sign in as a different expert and open the same paths. Both
-  should show that the link is unavailable. The contract should display as
-  text with no active HTML.
+  should appear with no write controls. Reset the disposable demo database and
+  create fresh links to verify the other outcomes. Sign in as a different
+  expert and open both links. Each should show that the link is unavailable. The contract should display as
+  text with no active HTML. On an open contract, type part of the name, place
+  the caret within the text, and refocus the window with `auth.me` throttled.
+  After the cover lifts, check that the same field has the same text, focus
+  and caret. Repeat with the answer POST held. The request should finish once and show its saved result.
 
 ### Session recovery in both apps
 
 Run these checks in Firefox 114 and current Chromium with DevTools preserving
 the network log. Use two tabs on the same app origin. Repeat for the other app.
 
-1. With network throttling enabled, sign in, reload a protected page, and sign
+1. While signed out, hold `auth.me` and regain focus with a partially typed
+   email and password. Repeat on returning to a visible tab, going Back, and
+   waiting for the minute poll. The form should stay visible and usable, with
+   its focus, text and caret intact. Submit while a check is held, then release
+   it and confirm the submission goes through once. Repeat on Expert sign-up.
+2. With network throttling enabled, sign in, reload a protected page, and sign
    out. Also create an expert account. Repeat without throttling. The ordinary
    operations should finish without the interrupted-session message.
-2. Hold the response to a sign-in POST before its headers reach the browser.
+3. Hold the response to a sign-in POST before its headers reach the browser.
    Keep the writer tab open and check that the second tab keeps private content
    covered while the writer holds its lock. Close the writer before the
    30-second client timeout while the response is held. Verify the POST is
@@ -89,63 +99,205 @@ the network log. Use two tabs on the same app origin. Repeat for the other app.
    to sign-in. Repeat with the response headers delivered and only the body
    held. Closing the writer after the marker settles should allow an immediate
    session check.
-3. While a dispatched marker is waiting, go offline before the automatic
+4. While a dispatched marker is waiting, go offline before the automatic
    `auth.me`. Verify that the page stays covered and offers **Try again**.
    Reconnect and use that button. Verify it sends only `auth.me`.
-4. In the first tab, pause the second Web Lock request for a sign-in before
+5. In the first tab, pause the second Web Lock request for a sign-in before
    it reaches the lock manager. At that point the first lock must be free
    and the storage marker must end with `:start`. Use a DevTools override
    that defers just that request if needed. In the second tab, reload and
    sign in to a different account. Release the first tab's deferred request
    and verify it sends no POST and that both tabs show the verified account.
-5. Close the tab with only a `:start` marker saved. The other tab should check
+6. Close the tab with only a `:start` marker saved. The other tab should check
    immediately. Repeat with a sign-out that has already revoked the session
    but whose reply is still held. The other tab should check and redirect to
-   sign-in without a 150-second wait.
-6. Block access to site storage, then test separately with Web Locks disabled
+   sign-in without a 150-second wait. Now close the tab after it saves
+   `:signing-out` and before it sends the POST. In the other tab, select
+   **Finish signing out**. Hold or fail the response once to check that the
+   cover stays up and a retry is available. Release the next attempt and
+   verify `auth.me` returns null before the sign-in form appears.
+7. Hold an ordinary `auth.me` in one tab and select **Sign out** in another.
+   Release the check within 30 seconds and verify the writer signs out. With
+   the first tab's notifications delayed, its rendered content should be
+   covered as soon as it receives the change message.
+8. Block access to site storage, then test separately with Web Locks disabled
    before app startup. Verify the app keeps private content covered and
    explains how to restore access.
 
 ### Create provider fixtures on the local demo database
 
-Foundation onboarding has no route that starts the providers yet. This command
-uses the API's real adapters with an existing seeded contract for
-`jonas.weber@example.com`. It prints the two demo references for browser use.
+Run the command from the repository root with the API development settings
+and `DATABASE_URL` pointing to the disposable, freshly seeded demo database.
+It creates a live identity check and a separate draft contract, then links and
+sends the contract using the API’s fake providers. Open the two full URLs it
+prints as `jonas.weber@example.com`. Use a freshly reset demo database to get
+new links for a second pass or after a failed setup.
 
 ```sh
 pnpm --filter @aptura/api exec tsx --eval '
-import { contracts, users } from "@aptura/db";
-import { eq } from "drizzle-orm";
+import {
+  contracts,
+  contractTemplates,
+  contractTemplateVersions,
+  expertProfiles,
+  identityVerifications,
+  newId,
+  users,
+  lockExpertsForPersonalData,
+  type Tx,
+} from "@aptura/db";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { ownsLiveFakeState } from "./src/core/fake-providers/store.ts";
 import { loadEnvOrExit } from "./src/core/run-process.ts";
+import { retryableTransaction } from "./src/core/transaction.ts";
 import { createDeps } from "./src/deps.ts";
+
+const email = "jonas.weber@example.com";
+const opsEmail = "olivia.park@aptura.test";
+const terms = "Demo services agreement for the browser smoke check.";
+
+async function lockOwner(tx: Tx, id: string, opsId?: string) {
+  await lockExpertsForPersonalData(tx, [id], [], opsId ? [opsId] : []);
+  const [owner] = await tx
+    .select({ name: users.fullName })
+    .from(users)
+    .where(and(eq(users.id, id), eq(users.email, email), eq(users.status, "active")));
+  if (!owner) throw new Error("The demo expert must be active.");
+  return owner;
+}
+
+async function lockProfile(tx: Tx, id: string) {
+  const [profile] = await tx
+    .select({ id: expertProfiles.userId })
+    .from(expertProfiles)
+    .where(eq(expertProfiles.userId, id))
+    .for("key share");
+  if (!profile) throw new Error("Seed the disposable development database first.");
+}
 
 async function main() {
   const env = loadEnvOrExit();
-  if (env.NODE_ENV !== "development" || env.IDENTITY_PROVIDER !== "fake" || env.ESIGN_PROVIDER !== "fake") {
-    throw new Error("Run only with the development fake providers.");
+  if (
+    env.NODE_ENV !== "development" ||
+    env.IDENTITY_PROVIDER !== "fake" ||
+    env.ESIGN_PROVIDER !== "fake"
+  ) {
+    throw new Error("Run only with the development fake identity and e-sign providers.");
   }
   const { db, ports } = createDeps("api", env);
   try {
-    const [owner] = await db.select({
-      contractId: contracts.id, expertId: users.id, name: users.fullName, email: users.email,
-    }).from(contracts).innerJoin(users, eq(contracts.expertId, users.id))
-      .where(eq(users.email, "jonas.weber@example.com")).limit(1);
-    if (!owner) throw new Error("Reset the disposable development database first.");
+    const [expert] = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.email, email), eq(users.role, "expert"), eq(users.status, "active")));
+    const [ops] = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.email, opsEmail), eq(users.role, "ops"), eq(users.status, "active")));
+    if (!expert || !ops) throw new Error("Seed the disposable development database first.");
+    const expertId = expert.id;
+    const [contractId, templateId, templateVersionId] = [newId(), newId(), newId()];
+    const staged = await retryableTransaction(db, async (tx) => {
+      const owner = await lockOwner(tx, expertId, ops.id);
+      const [author] = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(
+          and(
+            eq(users.id, ops.id),
+            eq(users.email, opsEmail),
+            eq(users.role, "ops"),
+            eq(users.status, "active"),
+          ),
+        );
+      if (!author) throw new Error("The demo template author must be active.");
+      await lockProfile(tx, expertId);
+      const [pending] = await tx
+        .select({ id: identityVerifications.id })
+        .from(identityVerifications)
+        .where(
+          and(
+            eq(identityVerifications.expertId, expertId),
+            eq(identityVerifications.status, "pending"),
+          ),
+        );
+      if (pending) throw new Error("Use a freshly seeded disposable database for new links.");
+      await tx.insert(contractTemplates).values({
+        id: templateId,
+        key: "fake_provider_smoke",
+        name: "Demo services agreement",
+        createdBy: author.id,
+      });
+      await tx.insert(contractTemplateVersions).values({
+        id: templateVersionId,
+        templateId,
+        version: 1,
+        body: terms,
+        publishedAt: sql`clock_timestamp()`,
+        createdBy: author.id,
+      });
+      await tx
+        .insert(contracts)
+        .values({ id: contractId, expertId, templateId, templateVersionId });
+      return owner;
+    });
+
+    // The envelope store finds the owner through a committed contract.
     const returnUrl = new URL("/onboarding", env.EXPERT_APP_URL).href;
-    const identity = await ports.identity.createSession({ expertId: owner.expertId, returnUrl });
+    const identity = await ports.identity.createSession({ expertId, returnUrl });
     const sign = await ports.esign.createEnvelope({
-      contractId: owner.contractId,
-      signer: { name: owner.name, email: owner.email },
-      html: "<p>Demo services agreement for the browser smoke check.</p>",
+      contractId,
+      signer: { name: staged.name, email },
+      html: "<p>" + terms + "</p>",
       returnUrl,
     });
-    process.stdout.write(identity.providerRef + "\n" + sign.providerRef + "\n");
+    await retryableTransaction(db, async (tx) => {
+      const owner = await lockOwner(tx, expertId);
+      if (owner.name !== staged.name) throw new Error("The demo signer changed during setup.");
+      await lockProfile(tx, expertId);
+      const [sent] = await tx
+        .update(contracts)
+        .set({
+          status: "sent",
+          esignProvider: "fake",
+          esignReference: sign.providerRef,
+          sentAt: sql`clock_timestamp()`,
+        })
+        .where(
+          and(
+            eq(contracts.id, contractId),
+            eq(contracts.expertId, expertId),
+            eq(contracts.status, "draft"),
+            isNull(contracts.esignReference),
+          ),
+        )
+        .returning({ id: contracts.id });
+      if (!sent) throw new Error("The draft contract changed during setup.");
+      await tx.insert(identityVerifications).values({
+        expertId,
+        provider: "fake",
+        providerReference: identity.providerRef,
+        expiresAt: sql`clock_timestamp() + make_interval(days => 1)`,
+      });
+    });
+
+    if (
+      !(await ownsLiveFakeState(db, identity.providerRef, expertId, "identity")) ||
+      !(await ownsLiveFakeState(db, sign.providerRef, expertId, "esign"))
+    ) {
+      throw new Error("The demo provider links are unavailable.");
+    }
+    process.stdout.write(identity.url + "\n" + sign.signUrl + "\n");
   } finally {
     await db.$client.end();
   }
 }
-void main();
+
+void main().catch(() => {
+  console.error(
+    "Could not create demo links. Check the development settings and use a freshly seeded disposable database.",
+  );
+  process.exitCode = 1;
+});
 '
 ```
-
-Use the printed references in `/fake/identity/<ref>` and `/fake/sign/<ref>`.

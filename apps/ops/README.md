@@ -36,8 +36,9 @@ An optional sibling `.badge.tsx` can export a component that takes `BadgeProps`
 from `pages.ts`. Use an effect to call `report(count)` once you have a value,
 and call `report(undefined)` when there is no count to show. For a cached read, pass a key and a callback to
 `usePrivateApi().query(key, (rpc, signal) => rpc.…query(input, { signal }))`.
-Use `usePrivateApi().rpc` for one-off calls. The session guard cancels private
-requests on recheck and clears the cache when the session changes.
+Use `usePrivateApi().rpc` for one-off calls. A routine recheck cancels cached
+queries and waits to accept in-flight RPC replies until the same account is verified.
+A session change cancels private requests and clears the cache.
 
 The `assessments/notifications.slot.tsx` default export supplies notifications
 to the shell. Page owners can render `PageSlot`, passing their route parameters.

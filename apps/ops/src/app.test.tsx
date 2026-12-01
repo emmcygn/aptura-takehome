@@ -27,6 +27,16 @@ function submitSignIn() {
   fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
 }
 
+function deferred<T = Reply>() {
+  let resolve: (reply: T) => void = () => {
+    throw new Error('Test response has no resolver');
+  };
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 const home = '/jobs';
 const homeTitle = 'Jobs';
 
@@ -821,3 +831,134 @@ it.each([
     if (recheck) expect(await screen.findByText(message)).toBeVisible();
   },
 );
+
+it('keeps the sign-in form focused and submits it during a passive check', async () => {
+  const user = userEvent.setup();
+  let signedIn = false;
+  let started = false;
+  const verification = deferred();
+  const secondCheck = deferred();
+  let checks = 0;
+  const fetch = network((path, input) => {
+    if (path !== 'auth.me') {
+      expect(path).toBe('auth.signIn');
+      expect(input).toEqual({
+        email: account.email,
+        password: 'demo password',
+      });
+      signedIn = true;
+      return { data: { user: account } };
+    }
+    checks++;
+    if (checks === 2) {
+      started = true;
+      return verification.promise;
+    }
+    if (checks === 3) return secondCheck.promise;
+    return { data: { user: signedIn ? account : null } };
+  });
+  open('/sign-in');
+  const email = await screen.findByLabelText<HTMLInputElement>(/^Email\*$/);
+  const password = screen.getByLabelText<HTMLInputElement>(/^Password\*$/);
+  await user.type(password, 'demo passord');
+  await user.type(email, account.email.slice(0, -3));
+  const form = email.closest('form');
+  expect(form).not.toBeNull();
+  const mutations: MutationRecord[] = [];
+  const attributes = new MutationObserver((records) => mutations.push(...records));
+  if (form?.parentElement?.parentElement) {
+    attributes.observe(form.parentElement.parentElement, {
+      attributes: true,
+      subtree: true,
+      attributeFilter: ['hidden', 'inert'],
+    });
+  }
+  act(() => window.dispatchEvent(new Event('focus')));
+  await waitFor(() => expect(started).toBe(true));
+  expect(email).toHaveFocus();
+  expect(form?.closest('[hidden], [inert]')).toBeNull();
+  await user.keyboard(account.email.slice(-3));
+  await act(async () => verification.resolve({ data: { user: null } }));
+  expect(email).toHaveFocus();
+  expect(email).toHaveValue(account.email);
+
+  password.focus();
+  password.setSelectionRange(9, 9);
+  act(() => window.dispatchEvent(new PopStateEvent('popstate')));
+  await waitFor(() => expect(checks).toBe(3));
+  expect(password).toHaveFocus();
+  expect(password.selectionStart).toBe(9);
+  expect(password.selectionEnd).toBe(9);
+  expect(form?.closest('[hidden], [inert]')).toBeNull();
+  expect([...mutations, ...attributes.takeRecords()]).toHaveLength(0);
+  attributes.disconnect();
+  await user.keyboard('w');
+  expect(password).toHaveValue('demo password');
+  await user.keyboard('{Enter}');
+  await act(async () => secondCheck.resolve({ data: { user: null } }));
+  expect(await screen.findByRole('heading', { name: homeTitle, level: 1 })).toBeVisible();
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+});
+
+it('offers to finish an interrupted sign-out and retries until auth.me confirms it', async () => {
+  const key = `aptura:${SITE}:session-change`;
+  const stamp = `${crypto.randomUUID()}:signing-out`;
+  localStorage.setItem(key, stamp);
+  const confirmation = deferred();
+  let writes = 0;
+  let confirming = false;
+  network((path) => {
+    if (path === 'auth.signOut') {
+      writes++;
+      expect(localStorage.getItem(key)).toBe(stamp);
+      return writes === 1
+        ? { status: 503, reason: 'database_unavailable' }
+        : { data: { ok: true } };
+    }
+    if (writes === 2) {
+      confirming = true;
+      return confirmation.promise;
+    }
+    return { data: { user: account } };
+  });
+  open(home);
+  fireEvent.click(await screen.findByRole('button', { name: 'Finish signing out' }));
+  const retry = await screen.findByRole('button', { name: 'Finish signing out' });
+  expect(writes).toBe(1);
+  expect(screen.queryByRole('navigation')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
+  fireEvent.click(retry);
+  await waitFor(() => expect(confirming).toBe(true));
+  expect(localStorage.getItem(key)).toBe(stamp);
+  expect(screen.queryByRole('navigation')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
+  await act(async () => confirmation.resolve({ data: { user: null } }));
+  expect(await screen.findByRole('button', { name: 'Sign in' })).toBeVisible();
+  expect(localStorage.getItem(key)).toMatch(/:settled$/);
+});
+
+it('covers rendered private content synchronously when the other tab’s message arrives', async () => {
+  const events = new EventTarget();
+  vi.stubGlobal(
+    'BroadcastChannel',
+    class {
+      addEventListener = events.addEventListener.bind(events);
+      close() {}
+    },
+  );
+  const next = deferred();
+  let held = false;
+  network(() => (held ? next.promise : { data: { user: account } }));
+  open(home);
+  const navigation = await screen.findByRole('navigation');
+  held = true;
+  localStorage.setItem(`aptura:${SITE}:session-change`, `${crypto.randomUUID()}:settled`);
+  expect(navigation).toBeVisible();
+  act(() => {
+    events.dispatchEvent(new MessageEvent('message', { data: 'changed' }));
+    expect(navigation.closest('[hidden][inert]')).not.toBeNull();
+    expect(navigation).not.toBeVisible();
+  });
+  await act(async () => next.resolve({ data: { user: null } }));
+  expect(await screen.findByRole('button', { name: 'Sign in' })).toBeVisible();
+});

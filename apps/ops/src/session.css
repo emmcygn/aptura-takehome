@@ -2,3 +2,7 @@
 body[data-private-covered] > :not(#root) {
   display: none !important;
 }
+
+[data-page-heading]:focus-visible {
+  outline: none;
+}

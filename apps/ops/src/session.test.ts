@@ -736,3 +736,121 @@ it('combines either abort source and removes both listeners on completion', () =
   expect(combineSignals(first.signal, second.signal).signal?.reason).toBe('cancelled');
   expect(combineSignals(first.signal).signal).toBe(first.signal);
 });
+
+it('queues sign-out behind another tab’s healthy verification', async () => {
+  let user: typeof account | null = account;
+  const verification = deferred<Response>();
+  let hold = false;
+  const fetch = vi.fn((url: string) => {
+    if (url.endsWith('/auth.signOut')) {
+      user = null;
+      return Promise.resolve(wireReply('auth.signOut', { data: { ok: true } }));
+    }
+    if (hold) {
+      hold = false;
+      return verification.promise;
+    }
+    return Promise.resolve(wireReply('auth.me', { data: { user } }));
+  });
+  vi.stubGlobal('fetch', fetch);
+  const reader = createSession();
+  const writer = createSession();
+  await reader.check();
+  await writer.check();
+  hold = true;
+  const checking = reader.check();
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+  const write = writer.signOut();
+  const result = write.then(
+    () => 'done',
+    () => 'failed',
+  );
+  await expect(
+    Promise.race([result, new Promise((resolve) => setTimeout(resolve, 30, 'queued'))]),
+  ).resolves.toBe('queued');
+  expect(fetch.mock.calls.filter(([url]) => url.endsWith('/auth.signOut'))).toHaveLength(0);
+  verification.resolve(wireReply('auth.me', { data: { user } }));
+  await checking;
+  await expect(result).resolves.toBe('done');
+  expect(writer.getSnapshot().state).toBe('signed-out');
+  expect(fetch.mock.calls.filter(([url]) => url.endsWith('/auth.signOut'))).toHaveLength(1);
+});
+
+it('never retries a sign-out whose marker changed while waiting for the lock', async () => {
+  const stamp = `${crypto.randomUUID()}:signing-out`;
+  localStorage.setItem(channelName, stamp);
+  const fetch = vi.fn<(url: string) => Promise<Response>>(() =>
+    Promise.resolve(wireReply('auth.me', { data: { user: account } })),
+  );
+  vi.stubGlobal('fetch', fetch);
+  const session = createSession();
+  await session.check();
+  const hold = deferred<void>();
+  const locked = deferred<void>();
+  const lock = navigator.locks.request(channelName, async () => {
+    locked.resolve();
+    await hold.promise;
+    localStorage.setItem(channelName, `${crypto.randomUUID()}:settled`);
+  });
+  await locked.promise;
+  try {
+    const completion = expect(session.finishSignOut(stamp)).rejects.toMatchObject({
+      kind: 'superseded',
+    });
+    hold.resolve();
+    await lock;
+    await completion;
+    expect(session.getSnapshot().state).toBe('ready');
+    expect(fetch.mock.calls.every(([url]) => url.endsWith('/auth.me'))).toBe(true);
+  } finally {
+    hold.resolve();
+    await lock;
+  }
+});
+
+it('submits a sign-in requested while a signed-out check is pending', async () => {
+  const pending = deferred<Response>();
+  let checks = 0;
+  let user: typeof account | null = null;
+  const fetch = vi.fn((url: string) => {
+    if (url.endsWith('/auth.signIn')) {
+      user = account;
+      return Promise.resolve(wireReply('auth.signIn', { data: { user } }));
+    }
+    if (++checks === 2) return pending.promise;
+    return Promise.resolve(wireReply('auth.me', { data: { user } }));
+  });
+  vi.stubGlobal('fetch', fetch);
+  const session = createSession();
+  await session.check();
+  const checking = session.check();
+  await vi.waitFor(() => expect(checks).toBe(2));
+  const signingIn = session.signIn({ email: account.email, password: 'demo password' });
+  pending.resolve(wireReply('auth.me', { data: { user: null } }));
+  await Promise.all([checking, signingIn]);
+  expect(fetch.mock.calls.filter(([url]) => url.endsWith('/auth.signIn'))).toHaveLength(1);
+  expect(session.getSnapshot().state).toBe('ready');
+});
+
+it('polls a signed-out visible page without covering it', async () => {
+  vi.useFakeTimers();
+  const pending = deferred<Response>();
+  const signedOut = wireReply('auth.me', { data: { user: null } });
+  const fetch = vi
+    .fn(() => Promise.resolve(signedOut))
+    .mockImplementationOnce(async () => signedOut.clone())
+    .mockImplementationOnce(() => pending.promise);
+  vi.stubGlobal('fetch', fetch);
+  const session = createSession();
+  const disconnect = session.connect();
+  try {
+    await reached(session, 'signed-out');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(session.getSnapshot().state).toBe('signed-out');
+  } finally {
+    pending.resolve(signedOut);
+    disconnect();
+    vi.useRealTimers();
+  }
+});
