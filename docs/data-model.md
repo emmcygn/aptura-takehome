@@ -2201,7 +2201,7 @@ owner and could switch its own guard rails off with DDL.
 | `aptura_owner`    | `pnpm db:migrate` in the deploy pipeline only           | owns every object; member of `rds_superuser` only if also responsible for the one-off `CREATE EXTENSION`                                                                                                    |
 | `aptura_app`      | API and workers                                         | `SELECT, INSERT, UPDATE, DELETE` on tables except as limited below, no DDL; on `events` only `SELECT, INSERT`; on `users` no `UPDATE` of `anonymized_at`. Not a member of `aptura_owner` or `aptura_eraser` |
 | `aptura_eraser`   | only the connection that runs `eraseExpertPersonalData` | as `aptura_app`, plus the extra rights below (such as `DELETE` on `assessment_adjustments`), `UPDATE` on all of `users` and `EXECUTE` on `clear_signed_contract_personal_data`                              |
-| `aptura_readonly` | analysts, support tooling                               | `SELECT`; consider column grants that leave out the **High** columns in the PII map                                                                                                                         |
+| `aptura_readonly` | analysts, support tooling                               | `SELECT` only on the tables listed below, with no default access. Consider column grants that leave out the **High** columns in the PII map                                                                 |
 
 ```sql
 -- Run as aptura_owner after the last migration, before restarting any writer.
@@ -2234,12 +2234,36 @@ GRANT UPDATE (email, password_hash, full_name, status, updated_at) ON users TO a
 GRANT EXECUTE ON FUNCTION public.clear_signed_contract_personal_data(uuid, uuid[]) TO aptura_eraser;
 GRANT USAGE ON SCHEMA drizzle TO aptura_app;
 GRANT SELECT ON drizzle.__drizzle_migrations TO aptura_app;
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO aptura_readonly;
 ALTER DEFAULT PRIVILEGES FOR ROLE aptura_owner IN SCHEMA public
   GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aptura_app, aptura_eraser;
+
+-- aptura_readonly reads only the tables listed here. Remove any wider access first.
+BEGIN;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM aptura_readonly;
 ALTER DEFAULT PRIVILEGES FOR ROLE aptura_owner IN SCHEMA public
-  GRANT SELECT ON TABLES TO aptura_readonly;
+  REVOKE ALL ON TABLES FROM aptura_readonly;
+ALTER DEFAULT PRIVILEGES FOR ROLE aptura_owner
+  REVOKE ALL ON TABLES FROM aptura_readonly;
+GRANT SELECT ON
+  application_steps, applications, assessment_attempt_grants, assessment_attempts,
+  assessment_result_baselines, assessment_versions, assessments, contract_template_versions,
+  contract_templates, contracts, events, expert_cv_attachments, expert_profiles,
+  expert_step_results, fake_operations, fake_pdf_artifacts, fake_provider_states, files,
+  identity_verifications, integrity_signals, job_dedupe_keys, job_steps, jobs, notes,
+  notifications, offers, outbox_messages, processed_jobs, project_assignments,
+  project_match_rules, projects, rate_limits, recovery_leases, sessions, upload_objects, users
+TO aptura_readonly;
+COMMIT;
 ```
+
+**Never use `ON ALL TABLES` or default access to let `aptura_readonly` read tables.** Both
+would open the private Talent tables. New tables stay closed until someone reviews them
+and adds them to this list and to `READABLE` in `talent-readonly.test.ts`. Never make the
+role a member of `aptura_owner`, `aptura_app` or `aptura_eraser`. These statements don't
+remove access from `PUBLIC` or other roles it belongs to. **Before real data is used, run
+the same checks on the real roles, and decide whether this role needs the sensitive
+tables still listed**, such as `users` (`password_hash`), `sessions` (`token_hash`),
+`notes` and `identity_verifications`.
 
 With the proposed role split the append-only guarantee has two independent layers (no privilege, and
 `ENABLE ALWAYS` triggers), and removing either takes owner DDL, which only the deploy
