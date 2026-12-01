@@ -1,3 +1,6 @@
+import { addAbortListener } from 'node:events';
+import { Readable } from 'node:stream';
+import { finished } from 'node:stream/promises';
 import {
   DeleteObjectCommand,
   GetObjectCommand,
@@ -11,8 +14,14 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import type { Env } from '@aptura/config';
 import {
   assertUploadAllowed,
+  BlobNotFoundError,
+  BlobReadAbortedError,
+  BlobReadError,
+  BlobTooLargeError,
   DEFAULT_DOWNLOAD_TTL_SECONDS,
+  getBlobReadLimit,
   UPLOAD_TTL_SECONDS,
+  type BlobReadOptions,
   type BlobStore,
 } from '../blob.js';
 
@@ -110,12 +119,103 @@ export class S3BlobStore implements BlobStore {
     }
   }
 
-  async get(key: string): Promise<Uint8Array> {
-    const out = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }), {
-      abortSignal: AbortSignal.timeout(IO_TIMEOUT_MS),
+  async get(key: string, options?: BlobReadOptions): Promise<Uint8Array> {
+    const maxBytes = getBlobReadLimit(options);
+    const controller = new AbortController();
+    const { signal } = controller;
+    let rejectInterruption!: (error: Error) => void;
+    const interrupted = new Promise<never>((_resolve, reject) => {
+      rejectInterruption = reject;
     });
-    if (out.Body === undefined) throw new Error(`blob has no body: ${key}`);
-    return out.Body.transformToByteArray();
+    let interruption: Error | undefined;
+    let body: Readable | undefined;
+
+    function stop(error: Error): void {
+      if (interruption !== undefined) return;
+      interruption = error;
+      body?.destroy();
+      controller.abort();
+      rejectInterruption(error);
+    }
+
+    const callerSignal = options?.signal;
+    const subscription =
+      callerSignal &&
+      addAbortListener(callerSignal, () => {
+        stop(new BlobReadAbortedError());
+      });
+    const timer = setTimeout(() => stop(new BlobReadError()), IO_TIMEOUT_MS);
+    timer.unref();
+
+    const download = async (): Promise<Uint8Array> => {
+      const out = await this.client
+        .send(new GetObjectCommand({ Bucket: this.bucket, Key: key }), { abortSignal: signal })
+        .catch(async (error: unknown) => {
+          if (!signal.aborted && error instanceof S3ServiceException) {
+            const status = error.$metadata.httpStatusCode;
+            if (
+              error.name === 'NoSuchKey' ||
+              (status === 404 && error.name !== 'NoSuchBucket') ||
+              (status === 403 && (await this.isMissingKey(key, signal)))
+            ) {
+              throw new BlobNotFoundError();
+            }
+          }
+          throw error;
+        });
+      // The Node S3 client supplies an IncomingMessage (a Readable).
+      const stream = out.Body;
+      if (!(stream instanceof Readable)) throw new BlobReadError();
+      body = stream;
+      // A response can arrive after the caller has already received cancellation.
+      if (interruption !== undefined) {
+        stream.destroy();
+        throw interruption;
+      }
+
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      const collect = (chunk: unknown): void => {
+        if (interruption !== undefined) return;
+        if (!(chunk instanceof Uint8Array)) {
+          stop(new BlobReadError());
+        } else if (chunk.byteLength > maxBytes - size) {
+          stop(new BlobTooLargeError());
+        } else if (chunk.byteLength > 0) {
+          chunks.push(chunk);
+          size += chunk.byteLength;
+        }
+      };
+      const completion = finished(stream, { cleanup: true, writable: false });
+      stream.on('data', collect);
+      try {
+        await completion;
+        if (interruption !== undefined) throw interruption;
+        const bytes = new Uint8Array(size);
+        let offset = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        return bytes;
+      } finally {
+        stream.off('data', collect);
+        stream.destroy();
+      }
+    };
+
+    try {
+      const bytes = await Promise.race([download(), interrupted]);
+      if (interruption !== undefined) throw interruption;
+      return bytes;
+    } catch (error) {
+      if (interruption !== undefined) throw interruption;
+      if (error instanceof BlobNotFoundError) throw error;
+      throw new BlobReadError();
+    } finally {
+      clearTimeout(timer);
+      subscription?.[Symbol.dispose]();
+    }
   }
 
   async put(
@@ -144,24 +244,24 @@ export class S3BlobStore implements BlobStore {
       const status =
         error instanceof S3ServiceException ? error.$metadata.httpStatusCode : undefined;
       if (status === 404) return undefined;
-      if (status === 403) {
-        // For a general-purpose bucket, the exact key sorts first among all
-        // keys with this prefix. An absent key or current delete marker is
-        // missing; a denied listing leaves the original 403 ambiguous.
-        const listing = await this.client
-          .send(new ListObjectsV2Command({ Bucket: this.bucket, Prefix: key, MaxKeys: 1 }), {
-            abortSignal,
-          })
-          .catch(() => undefined);
-        if (
-          listing !== undefined &&
-          !listing.IsTruncated &&
-          !listing.Contents?.some(({ Key }) => Key === key)
-        )
-          return undefined;
-      }
+      if (status === 403 && (await this.isMissingKey(key, abortSignal))) return undefined;
       throw error;
     }
+  }
+
+  private async isMissingKey(key: string, abortSignal: AbortSignal): Promise<boolean> {
+    // The exact key sorts first in a general-purpose bucket. If the list is
+    // denied, the original 403 remains ambiguous.
+    const listing = await this.client
+      .send(new ListObjectsV2Command({ Bucket: this.bucket, Prefix: key, MaxKeys: 1 }), {
+        abortSignal,
+      })
+      .catch(() => undefined);
+    return (
+      listing !== undefined &&
+      !listing.IsTruncated &&
+      !listing.Contents?.some(({ Key }) => Key === key)
+    );
   }
 
   async delete(key: string): Promise<void> {
