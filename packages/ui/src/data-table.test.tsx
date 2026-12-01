@@ -225,6 +225,57 @@ describe('DataTable on narrow screens', () => {
     },
   );
 
+  // "menu" is the table's internal name for its own menu, and "row-menu" was its old shared ID.
+  it.each([
+    ['menu', false],
+    ['menu', true],
+    ['row-menu', false],
+    ['row-menu', true],
+  ])(
+    'never moves focus between a custom control and the built-in menu (ID: %s, starts wide: %s)',
+    (id, wide) => {
+      const setWide = stubMatchMedia(wide);
+      const builtIn = () => [
+        { label: 'Pass', onSelect: () => {} },
+        { label: 'Decline', onSelect: () => {} },
+      ];
+      const view = (custom: boolean) =>
+        table({
+          columns: custom
+            ? [
+                ...columns,
+                {
+                  id: 'review',
+                  header: 'Review',
+                  cell: (row) => (
+                    <button type="button" data-focus-id={id}>
+                      Review options for {row.name}
+                    </button>
+                  ),
+                },
+              ]
+            : columns,
+          rowActions: custom ? undefined : builtIn,
+        });
+      const graceRow = () => screen.getByText('Grace Hopper').closest<HTMLElement>('[data-row-id]');
+
+      const { rerender } = render(view(true));
+      screen.getByRole('button', { name: 'Review options for Grace Hopper' }).focus();
+      act(() => {
+        setWide(!wide);
+        rerender(view(false));
+      });
+      expect(graceRow()).toHaveFocus();
+
+      screen.getByRole('button', { name: /Actions for Grace Hopper/ }).focus();
+      act(() => {
+        setWide(wide);
+        rerender(view(true));
+      });
+      expect(graceRow()).toHaveFocus();
+    },
+  );
+
   it.each(['before', 'after'] as const)(
     'falls back to the row when a focus ID is duplicated %s the resize',
     (duplicate) => {

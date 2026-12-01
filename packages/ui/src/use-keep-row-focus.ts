@@ -3,17 +3,28 @@ import { Component, createElement, createRef, type ReactNode } from 'react';
 const groupSelector = '[data-table-focus-group]';
 const rowSelector = '[data-row-id]';
 
+/**
+ * The table marks its own controls with `data-table-control`, and custom controls use
+ * `data-focus-id`. The prefix keeps the two apart, so a custom ID can never match one of ours.
+ */
+function controlKey(control: Element): string | null {
+  const own = control.getAttribute('data-table-control');
+  if (own) return `table:${own}`;
+  const custom = control.getAttribute('data-focus-id');
+  return custom ? `custom:${custom}` : null;
+}
+
 function markedControls(row: HTMLElement): HTMLElement[] {
-  return [...row.querySelectorAll<HTMLElement>('[data-focus-id]')].filter(
+  return [...row.querySelectorAll<HTMLElement>('[data-table-control], [data-focus-id]')].filter(
     (control) => control.closest(rowSelector) === row,
   );
 }
 
-function findControls(row: HTMLElement, id: string): HTMLElement[] {
-  return markedControls(row).filter((control) => control.dataset.focusId === id);
+function findControls(row: HTMLElement, key: string): HTMLElement[] {
+  return markedControls(row).filter((control) => controlKey(control) === key);
 }
 
-type RowFocus = { rowId: string; controlId?: string; finishWatching: () => boolean };
+type RowFocus = { rowId: string; controlKey?: string; finishWatching: () => boolean };
 type RowFocusProps = {
   layout: boolean;
   label: string;
@@ -33,7 +44,7 @@ export class KeepRowFocus extends Component<RowFocusProps, object, RowFocus | nu
     if (!container || !document || !active) return null;
 
     // Resolve the current portaled menu's trigger through its Radix ARIA relationship.
-    // Only a data-focus-id can identify that control across layouts.
+    // Only its explicit ID can identify that control across layouts.
     const menu = active.closest('[role="menu"]');
     const triggerId = menu?.getAttribute('aria-labelledby');
     const trigger = triggerId ? document.getElementById(triggerId) : null;
@@ -43,10 +54,10 @@ export class KeepRowFocus extends Component<RowFocusProps, object, RowFocus | nu
     const rowId = row?.dataset.rowId;
     if (!row || rowId === undefined || row.closest(groupSelector) !== container) return null;
 
-    const id = control.getAttribute('data-focus-id');
-    const controlId =
-      previous.layout !== this.props.layout && id && findControls(row, id).length === 1
-        ? id
+    const key = controlKey(control);
+    const uniqueKey =
+      previous.layout !== this.props.layout && key && findControls(row, key).length === 1
+        ? key
         : undefined;
 
     // A ref or layout effect can move focus and blur again during this commit.
@@ -57,7 +68,7 @@ export class KeepRowFocus extends Component<RowFocusProps, object, RowFocus | nu
     document.addEventListener('focusin', noteFocus, true);
     return {
       rowId,
-      controlId,
+      controlKey: uniqueKey,
       finishWatching: () => {
         document.removeEventListener('focusin', noteFocus, true);
         return focusMoved;
@@ -96,7 +107,7 @@ export class KeepRowFocus extends Component<RowFocusProps, object, RowFocus | nu
     }
     if (!layoutChanged) return;
 
-    const matches = last.controlId ? findControls(row, last.controlId) : [];
+    const matches = last.controlKey ? findControls(row, last.controlKey) : [];
     if (matches.length === 1) matches[0]?.focus();
     if (document.activeElement === document.body) row.focus();
   }
@@ -107,10 +118,8 @@ export class KeepRowFocus extends Component<RowFocusProps, object, RowFocus | nu
 
     for (const row of container.querySelectorAll<HTMLElement>(rowSelector)) {
       if (row.closest(groupSelector) !== container) continue;
-      const ids = markedControls(row)
-        .map((control) => control.dataset.focusId)
-        .filter(Boolean);
-      if (new Set(ids).size !== ids.length) {
+      const keys = markedControls(row).map(controlKey).filter(Boolean);
+      if (new Set(keys).size !== keys.length) {
         this.warnedAboutDuplicates = true;
         console.warn(
           'DataTable found duplicate data-focus-id values. Give each control a unique data-focus-id within its row.',

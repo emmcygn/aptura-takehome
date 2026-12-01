@@ -200,7 +200,7 @@ function RowName<Row>({
   return (
     <BaseLink
       href={getRowHref(row)}
-      data-focus-id="row-name"
+      data-table-control="name"
       className="rounded-sm text-ink underline decoration-brand-grey underline-offset-4 hover:decoration-ink"
     >
       {column.cell(row)}
@@ -300,7 +300,7 @@ function RowActions({ actions, rowLabel }: { actions: readonly MenuItem[]; rowLa
         trigger={
           <Button
             size="sm"
-            data-focus-id="row-menu"
+            data-table-control="menu"
             aria-label={`Actions for ${rowLabel}`}
             className="w-fit"
           >
@@ -320,7 +320,7 @@ function RowActions({ actions, rowLabel }: { actions: readonly MenuItem[]; rowLa
   } as const;
   if (first.href !== undefined && !first.disabled) {
     return (
-      <ButtonLink {...shared} href={first.href} data-focus-id={`row-action:${first.href}`}>
+      <ButtonLink {...shared} href={first.href} data-table-control={`action:${first.href}`}>
         {first.label}
       </ButtonLink>
     );
