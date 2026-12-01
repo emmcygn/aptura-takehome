@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { APPLICATION_STATUSES, type ApplicationStatus } from '@aptura/db';
 import { TRANSITIONS, canTransition, nextStatus } from './application-status.js';
+import { resolveSteps } from './steps.js';
 
 const ALLOWED: [ApplicationStatus, ApplicationStatus][] = [
   ['draft', 'submitted'],
@@ -19,6 +20,7 @@ const ALLOWED: [ApplicationStatus, ApplicationStatus][] = [
   ['offered', 'declined'],
   ['offered', 'withdrawn'],
   ['onboarding', 'ready'],
+  ['onboarding', 'declined'],
   ['onboarding', 'withdrawn'],
   ['ready', 'staffed'],
   ['ready', 'withdrawn'],
@@ -81,6 +83,21 @@ describe('nextStatus', () => {
     ).toBe('in_assessment');
   });
 
+  it('moves submitted to in_assessment when the only step is an unfinished project test', () => {
+    expect(
+      nextStatus({ status: 'submitted' }, [{ kind: 'project_test', state: 'available' }]),
+    ).toBe('in_assessment');
+  });
+
+  it('moves submitted to in_assessment when the assessment is done and the project test is open', () => {
+    expect(
+      nextStatus({ status: 'submitted' }, [
+        { kind: 'assessment', state: 'passed' },
+        { kind: 'project_test', state: 'in_progress' },
+      ]),
+    ).toBe('in_assessment');
+  });
+
   it('keeps submitted when the job has no assessment step (ops decides)', () => {
     expect(nextStatus({ status: 'submitted' }, [{ kind: 'cv', state: 'passed' }])).toBe(
       'submitted',
@@ -120,6 +137,36 @@ describe('nextStatus', () => {
     expect(nextStatus({ status: 'submitted' }, [{ kind: 'assessment', state: 'waived' }])).toBe(
       'submitted',
     );
+  });
+
+  it('keeps submitted when the assessment is waived and the project test is carried over', () => {
+    const projectTest = {
+      id: 'test',
+      position: 1,
+      kind: 'project_test',
+      assessmentId: 'pt1',
+    } as const;
+    const resolved = resolveSteps(
+      [projectTest],
+      [
+        {
+          kind: projectTest.kind,
+          assessmentId: projectTest.assessmentId,
+          passed: true,
+          completedAt: new Date('2026-06-01T00:00:00Z'),
+          expiresAt: null,
+        },
+      ],
+      [],
+      new Date('2026-06-02T00:00:00Z'),
+    );
+
+    expect(
+      nextStatus({ status: 'submitted' }, [
+        { kind: 'assessment', state: 'waived' },
+        ...resolved.map(({ state }) => ({ kind: projectTest.kind, state })),
+      ]),
+    ).toBe('submitted');
   });
 
   it('never auto-advances ops decisions', () => {

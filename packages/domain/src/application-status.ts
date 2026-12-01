@@ -5,8 +5,9 @@ import type { StepState } from './steps.js';
  * Every allowed status change, as data. Read it row by row: "from X you may go to ...".
  *
  * Happy path: draft > submitted > in_assessment > passed > offered > onboarding > ready > staffed.
- * - submitted > passed: allowed when the job has no assessment steps.
- * - declined: ops decision from submitted / in_assessment / passed; the expert's choice from offered.
+ * - submitted > passed: allowed when the job has no unfinished assessment or project test steps.
+ * - declined: ops decision from submitted / in_assessment / passed / onboarding;
+ *   the expert's choice from offered.
  * - withdrawn: the expert, from any non-terminal status.
  * - staffed > ready: the expert was removed from a project.
  * - declined and withdrawn are terminal; staffed is terminal except for the edge above.
@@ -17,7 +18,9 @@ export const TRANSITIONS: Readonly<Record<ApplicationStatus, readonly Applicatio
   in_assessment: ['passed', 'declined', 'withdrawn'],
   passed: ['offered', 'declined', 'withdrawn'],
   offered: ['onboarding', 'declined', 'withdrawn'],
-  onboarding: ['ready', 'withdrawn'],
+  // When declining, the caller must save an expert-visible reason and cancel unfinished
+  // onboarding tasks and unused consent in the same transaction as the status change.
+  onboarding: ['ready', 'declined', 'withdrawn'],
   ready: ['staffed', 'withdrawn'],
   // Not withdrawable on purpose: a staffed expert leaves via project removal (staffed > ready), then may withdraw.
   staffed: ['ready'],
@@ -36,7 +39,7 @@ export type StatusStep = { kind: StepKind; state: StepState };
 /**
  * The status the system moves an application to on its own. Human decisions (pass, decline,
  * offer, staff) are never returned here; those go through `canTransition`.
- * - submitted > in_assessment: the job has an assessment step that is still open.
+ * - submitted > in_assessment: the job has an unfinished assessment or project test step.
  * - onboarding > ready: there are steps and every one is passed or waived.
  * Otherwise the current status comes back unchanged.
  */
@@ -46,7 +49,7 @@ export function nextStatus(
 ): ApplicationStatus {
   if (
     app.status === 'submitted' &&
-    steps.some((s) => s.kind === 'assessment' && !isDone(s.state))
+    steps.some((s) => (s.kind === 'assessment' || s.kind === 'project_test') && !isDone(s.state))
   ) {
     return 'in_assessment';
   }
