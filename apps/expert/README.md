@@ -11,6 +11,7 @@ production build.
 Run `pnpm --filter @aptura/expert run build` and publish the resulting
 `apps/expert/dist` only after it succeeds. CI's root `pnpm build` runs the same
 package script. It audits the written files after all Vite build hooks finish.
+Use `vite build` directly for local work and browser tests with unpublished output only.
 
 ## Adding pages
 
@@ -151,10 +152,20 @@ inspect the JSON sent to the identity and contract answer procedures.
    The marker should clear, there should be zero answer POSTs, and both
    choices should be usable again.
 8. Make the answer marker write fail with `QuotaExceededError` using a
-   DevTools override. Verify the choice and typed name stay visible, the
-   page explains the site storage problem, and zero answer POSTs are sent.
+   DevTools override. Verify the error names the attempted choice, both choices
+   stay available, the typed name stays visible, and zero answer POSTs are sent.
    Trigger a status refresh on the same key and confirm a pending result
    leaves the storage message visible.
+9. Hold the answer lock and, for a contract, the contract-details GET while
+   status returns a saved result. Verify the result appears immediately and
+   survives a reload with the marker still present. Confirm a stalled details GET
+   leaves the result and shows a short details message, including on a reload
+   after the marker has cleared. Let cleanup fail once,
+   then restore access and verify the marker eventually clears. Repeat for all
+   four outcomes. Use a screen reader and press Enter on **Check status again**.
+   Verify the result heading takes focus and is announced once. Repeat while
+   moving focus to another control before the reply and verify focus stays there
+   and the result is still announced once.
 
 ### Session recovery in both apps
 
