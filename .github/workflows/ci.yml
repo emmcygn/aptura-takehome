@@ -39,6 +39,20 @@ jobs:
         run: docker build --platform linux/amd64 -f apps/api/Dockerfile .
       - name: Build worker image
         run: docker build --platform linux/amd64 -f apps/worker/Dockerfile .
+      - name: Install Playwright Chromium and system dependencies
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Browser tests
+        id: browser
+        timeout-minutes: 12
+        run: pnpm test:e2e --retries=1
+      - name: Upload browser failure artifacts
+        if: ${{ always() && steps.browser.outcome == 'failure' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: playwright-failures
+          path: e2e/test-results/
+          if-no-files-found: ignore
+          retention-days: 3
       - name: Show service logs
         if: ${{ failure() && steps.compose.outcome != '' && steps.compose.outcome != 'skipped' }}
         run: docker compose logs --no-color

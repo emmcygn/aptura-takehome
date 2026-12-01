@@ -1,0 +1,11 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "paths": {
+      "@aws-sdk/client-s3": ["../packages/ports/node_modules/@aws-sdk/client-s3"],
+      "@aws-sdk/client-sqs": ["../packages/ports/node_modules/@aws-sdk/client-sqs"]
+    }
+  },
+  "include": ["./*.ts", "./**/*.spec.ts"]
+}
