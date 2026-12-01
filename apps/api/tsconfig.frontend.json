@@ -1,0 +1,9 @@
+{
+  // Checks `@aptura/api` the way the front-ends see it: only what `index.ts`
+  // reaches, with browser types. Part of `pnpm typecheck`.
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "DOM", "DOM.Iterable"]
+  },
+  "files": ["src/index.ts"]
+}

@@ -1,4 +1,7 @@
 import type { UserRole } from '@aptura/db';
+// Adds `cookies` and `setCookie` to Fastify's types. Front-ends load this file
+// for `AppRouter` without `server.ts`, so it has to bring them itself.
+import type {} from '@fastify/cookie';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { findSession, SESSION_SECONDS } from './core/auth/sessions.js';
 import { storableIp } from './core/http/client-ip.js';
