@@ -466,7 +466,9 @@ One sitting of one assessment version by one expert.
 - **The attempt limit is enforced by the database** (`enforce_attempt_rules()`). The
   insert and quota-changing update triggers preserve their published-version check, expert
   row lock, and exclusion of the row being updated. The update trigger runs before the
-  immutability guard. For finite limits the shared function
+  immutability guard. A full-quota update can fail at the quota check; when quota is
+  available, the guard still rejects changes to attempt identity and revival of voids.
+  For finite limits the shared function
   `assessment_attempts_remaining(expert_id, assessment_version_id)` returns
   `max(0, greatest(max_attempts + grant_count, highest_quota_floor) - nonvoided_attempts)`.
   The overload with an excluded row implements the same count and supplies the totals for
@@ -1976,6 +1978,7 @@ snapshot changes, regenerate the new migration and place its marked hand-written
 before the generated source and progress checks. Reapply roles before restarting writers.
 The legacy assessment stub wrote instant step completions through a different path.
 Connect the saved-attempt reconcile job before enabling new live assessment writes.
-The integration must seed explicit result sources, bind the new read seams, and connect
-Start and grants to the shared quota queries. The Stage B project requirements and
+The reset seed records explicit result sources, and the API and worker expose the
+assessment results reader through their seams. Connect Start and grants to the shared
+quota queries when their actions land. The Stage B project requirements and
 consent tables own the requirements join and the exact saved consent foreign key.

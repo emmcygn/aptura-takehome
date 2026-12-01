@@ -44,8 +44,8 @@ ALTER TABLE "assessment_attempts" ADD COLUMN "awaiting" text;--> statement-break
 ALTER TABLE "assessment_attempts" ADD COLUMN "end_reason" text;--> statement-breakpoint
 ALTER TABLE "assessment_attempts" ADD COLUMN "ended_at" timestamp with time zone;--> statement-breakpoint
 ALTER TABLE "assessment_attempts" ADD COLUMN "failure_code" text;--> statement-breakpoint
-ALTER TABLE "assessment_result_baselines" ADD CONSTRAINT "assessment_result_baselines_expert_id_expert_profiles_user_id_fk" FOREIGN KEY ("expert_id") REFERENCES "public"."expert_profiles"("user_id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "assessment_result_baselines" ADD CONSTRAINT "assessment_result_baselines_assessment_id_assessments_id_fk" FOREIGN KEY ("assessment_id") REFERENCES "public"."assessments"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "assessment_result_baselines" ADD CONSTRAINT "assessment_result_baselines_expert_fk" FOREIGN KEY ("expert_id") REFERENCES "public"."expert_profiles"("user_id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "assessment_attempt_grants" ADD CONSTRAINT "assessment_attempt_grants_expert_id_expert_profiles_user_id_fk" FOREIGN KEY ("expert_id") REFERENCES "public"."expert_profiles"("user_id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "assessment_attempt_grants" ADD CONSTRAINT "assessment_attempt_grants_assessment_id_assessments_id_fk" FOREIGN KEY ("assessment_id") REFERENCES "public"."assessments"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "assessment_attempt_grants" ADD CONSTRAINT "assessment_attempt_grants_actor_id_users_id_fk" FOREIGN KEY ("actor_id") REFERENCES "public"."users"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
@@ -54,9 +54,9 @@ CREATE INDEX "assessment_attempt_grants_bucket_idx" ON "assessment_attempt_grant
 CREATE INDEX "assessment_attempt_grants_assessment_idx" ON "assessment_attempt_grants" USING btree ("assessment_id");--> statement-breakpoint
 CREATE INDEX "assessment_attempt_grants_actor_idx" ON "assessment_attempt_grants" USING btree ("actor_id");--> statement-breakpoint
 ALTER TABLE "application_steps" ADD CONSTRAINT "application_steps_result_attempt_id_assessment_attempts_id_fk" FOREIGN KEY ("result_attempt_id") REFERENCES "public"."assessment_attempts"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "application_steps" ADD CONSTRAINT "application_steps_result_baseline_id_assessment_result_baselines_id_fk" FOREIGN KEY ("result_baseline_id") REFERENCES "public"."assessment_result_baselines"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "expert_step_results" ADD CONSTRAINT "expert_step_results_source_attempt_id_assessment_attempts_id_fk" FOREIGN KEY ("source_attempt_id") REFERENCES "public"."assessment_attempts"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "expert_step_results" ADD CONSTRAINT "expert_step_results_source_baseline_id_assessment_result_baselines_id_fk" FOREIGN KEY ("source_baseline_id") REFERENCES "public"."assessment_result_baselines"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "application_steps" ADD CONSTRAINT "application_steps_result_baseline_fk" FOREIGN KEY ("result_baseline_id") REFERENCES "public"."assessment_result_baselines"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "expert_step_results" ADD CONSTRAINT "expert_step_results_source_attempt_fk" FOREIGN KEY ("source_attempt_id") REFERENCES "public"."assessment_attempts"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "expert_step_results" ADD CONSTRAINT "expert_step_results_source_baseline_fk" FOREIGN KEY ("source_baseline_id") REFERENCES "public"."assessment_result_baselines"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "application_steps_result_attempt_idx" ON "application_steps" USING btree ("result_attempt_id") WHERE result_attempt_id IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "application_steps_result_baseline_idx" ON "application_steps" USING btree ("result_baseline_id") WHERE result_baseline_id IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "expert_step_results_attempt_idx" ON "expert_step_results" USING btree ("source_attempt_id") WHERE source_attempt_id IS NOT NULL;--> statement-breakpoint
@@ -317,7 +317,7 @@ FOR EACH STATEMENT EXECUTE FUNCTION public.preserve_assessment_result_baseline()
 --> statement-breakpoint
 CREATE TRIGGER assessment_result_baselines_refuse_after_erasure
 BEFORE INSERT ON public.assessment_result_baselines
-FOR EACH ROW EXECUTE FUNCTION public.refuse_personal_data_after_erasure('assessment_result_baselines_expert_id_expert_profiles_user_id_fk');
+FOR EACH ROW EXECUTE FUNCTION public.refuse_personal_data_after_erasure('assessment_result_baselines_expert_fk');
 --> statement-breakpoint
 CREATE TRIGGER assessment_result_baselines_set_updated_at
 BEFORE UPDATE ON public.assessment_result_baselines

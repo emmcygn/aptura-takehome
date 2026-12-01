@@ -139,14 +139,35 @@ describe('the limit covers updates, not only inserts', () => {
     const { bucket } = await setUp(2);
     for (const number of [1, 2, 3]) await addAttempt(bucket, number, 'voided');
 
-    const rejection = await rejectionOf(
-      observer
-        .update(assessmentAttempts)
-        .set({ status: 'expired' })
-        .where(eq(assessmentAttempts.expertId, bucket.expertId)),
-    );
+    // The history guard blocks the first row before this statement can use
+    // up its quota. Suspend only that guard in a transaction that rolls back,
+    // so the original bulk quota check can reach the third row.
+    expect(
+      await rejectionOf(
+        observer.transaction(async (tx) => {
+          await tx.execute(sql`
+            ALTER TABLE public.assessment_attempts DISABLE TRIGGER assessment_attempts_keep_history
+          `);
+          await tx
+            .update(assessmentAttempts)
+            .set({ status: 'expired', endReason: 'time_limit' })
+            .where(eq(assessmentAttempts.expertId, bucket.expertId));
+          tx.rollback();
+        }),
+      ),
+    ).toEqual(OVER_LIMIT);
 
-    expect(rejection).toEqual(OVER_LIMIT);
+    expect(
+      await rejectionOf(
+        observer
+          .update(assessmentAttempts)
+          .set({ status: 'expired' })
+          .where(eq(assessmentAttempts.expertId, bucket.expertId)),
+      ),
+    ).toEqual({
+      code: SQLSTATE.restrictViolation,
+      constraint: 'assessment_attempts_decision',
+    });
     expect(await countedAttempts(bucket)).toBe(0);
   });
 

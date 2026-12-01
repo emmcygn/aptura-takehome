@@ -108,9 +108,7 @@ export const applicationSteps = pgTable(
         onDelete: 'restrict',
       },
     ),
-    resultBaselineId: uuid('result_baseline_id').references(() => assessmentResultBaselines.id, {
-      onDelete: 'restrict',
-    }),
+    resultBaselineId: uuid('result_baseline_id'),
     score: score('score'),
     startedAt: timestamptz('started_at'),
     /** Set while `in_progress` when the expert is done and ops must review. */
@@ -131,6 +129,11 @@ export const applicationSteps = pgTable(
       name: 'application_steps_job_step_fk',
       columns: [t.jobStepId, t.jobId],
       foreignColumns: [jobSteps.id, jobSteps.jobId],
+    }).onDelete('restrict'),
+    foreignKey({
+      name: 'application_steps_result_baseline_fk',
+      columns: [t.resultBaselineId],
+      foreignColumns: [assessmentResultBaselines.id],
     }).onDelete('restrict'),
     // One row per job step per application. job_id is implied by
     // application_id; it sits in the key so the index also serves the FK.
@@ -186,15 +189,8 @@ export const expertStepResults = pgTable(
     decidedAt: timestamptz('decided_at').notNull().defaultNow(),
     /** Null means the result never expires. */
     expiresAt: timestamptz('expires_at'),
-    sourceAttemptId: uuid('source_attempt_id').references(
-      (): AnyPgColumn => assessmentAttempts.id,
-      {
-        onDelete: 'restrict',
-      },
-    ),
-    sourceBaselineId: uuid('source_baseline_id').references(() => assessmentResultBaselines.id, {
-      onDelete: 'restrict',
-    }),
+    sourceAttemptId: uuid('source_attempt_id'),
+    sourceBaselineId: uuid('source_baseline_id'),
     /** The application in which the result was earned. */
     sourceApplicationId: uuid('source_application_id').references(() => applications.id, {
       onDelete: 'set null',
@@ -203,6 +199,16 @@ export const expertStepResults = pgTable(
     updatedAt: updatedAt(),
   },
   (t) => [
+    foreignKey({
+      name: 'expert_step_results_source_attempt_fk',
+      columns: [t.sourceAttemptId],
+      foreignColumns: [assessmentAttempts.id],
+    }).onDelete('restrict'),
+    foreignKey({
+      name: 'expert_step_results_source_baseline_fk',
+      columns: [t.sourceBaselineId],
+      foreignColumns: [assessmentResultBaselines.id],
+    }).onDelete('restrict'),
     unique('expert_step_results_expert_step_unique')
       .on(t.expertId, t.kind, t.assessmentId)
       .nullsNotDistinct(),
@@ -241,9 +247,7 @@ export const assessmentResultBaselines = pgTable(
   'assessment_result_baselines',
   {
     id: id(),
-    expertId: uuid('expert_id')
-      .notNull()
-      .references(() => expertProfiles.userId, { onDelete: 'restrict' }),
+    expertId: uuid('expert_id').notNull(),
     assessmentId: uuid('assessment_id')
       .notNull()
       .references(() => assessments.id, { onDelete: 'restrict' }),
@@ -257,6 +261,11 @@ export const assessmentResultBaselines = pgTable(
     updatedAt: timestamptz('updated_at').notNull(),
   },
   (t) => [
+    foreignKey({
+      name: 'assessment_result_baselines_expert_fk',
+      columns: [t.expertId],
+      foreignColumns: [expertProfiles.userId],
+    }).onDelete('restrict'),
     unique('assessment_result_baselines_key_unique').on(t.expertId, t.assessmentId, t.kind),
     check('assessment_result_baselines_kind_check', inList('kind', ['assessment', 'project_test'])),
     check('assessment_result_baselines_status_check', inList('status', STEP_RESULT_STATUSES)),

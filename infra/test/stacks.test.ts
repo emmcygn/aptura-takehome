@@ -300,21 +300,17 @@ describe('infrastructure (dev defaults)', () => {
         const list = s3.filter((statement) =>
           asArray(statement['Action']).includes('s3:ListBucket'),
         );
-        expect(list).toEqual(
-          service === 'api'
-            ? [
-                {
-                  Action: 's3:ListBucket',
-                  Effect: 'Allow',
-                  Resource: { 'Fn::ImportValue': expect.stringMatching(/Uploads/) },
-                  Condition: {
-                    StringLike: { 's3:prefix': ['cv/*', 'document/*', 'video/*'] },
-                    NumericEquals: { 's3:max-keys': 1 },
-                  },
-                },
-              ]
-            : [],
-        );
+        expect(list).toEqual([
+          {
+            Action: 's3:ListBucket',
+            Effect: 'Allow',
+            Resource: { 'Fn::ImportValue': expect.stringMatching(/Uploads/) },
+            Condition: {
+              StringLike: { 's3:prefix': ['cv/*', 'document/*', 'video/*'] },
+              NumericEquals: { 's3:max-keys': 1 },
+            },
+          },
+        ]);
         const cleanup = s3.filter((statement) => statement['Action'] === 's3:DeleteObject');
         expect(cleanup).toHaveLength(service === 'worker' ? 1 : 0);
         if (service === 'worker') {

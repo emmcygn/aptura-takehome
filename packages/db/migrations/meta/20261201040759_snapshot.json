@@ -1,5 +1,5 @@
 {
-  "id": "93beaac8-c978-4878-8d9c-410e076fc2cd",
+  "id": "bee56539-d0b5-4a15-a125-0c9887aafd98",
   "prevId": "2552008a-7029-43f2-b466-97b1bb16a9d7",
   "version": "7",
   "dialect": "postgresql",
@@ -1843,19 +1843,6 @@
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
-        "application_steps_result_baseline_id_assessment_result_baselines_id_fk": {
-          "name": "application_steps_result_baseline_id_assessment_result_baselines_id_fk",
-          "tableFrom": "application_steps",
-          "tableTo": "assessment_result_baselines",
-          "columnsFrom": [
-            "result_baseline_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        },
         "application_steps_reviewed_by_users_id_fk": {
           "name": "application_steps_reviewed_by_users_id_fk",
           "tableFrom": "application_steps",
@@ -1895,6 +1882,19 @@
           "columnsTo": [
             "id",
             "job_id"
+          ],
+          "onDelete": "restrict",
+          "onUpdate": "no action"
+        },
+        "application_steps_result_baseline_fk": {
+          "name": "application_steps_result_baseline_fk",
+          "tableFrom": "application_steps",
+          "tableTo": "assessment_result_baselines",
+          "columnsFrom": [
+            "result_baseline_id"
+          ],
+          "columnsTo": [
+            "id"
           ],
           "onDelete": "restrict",
           "onUpdate": "no action"
@@ -2267,19 +2267,6 @@
         }
       },
       "foreignKeys": {
-        "assessment_result_baselines_expert_id_expert_profiles_user_id_fk": {
-          "name": "assessment_result_baselines_expert_id_expert_profiles_user_id_fk",
-          "tableFrom": "assessment_result_baselines",
-          "tableTo": "expert_profiles",
-          "columnsFrom": [
-            "expert_id"
-          ],
-          "columnsTo": [
-            "user_id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        },
         "assessment_result_baselines_assessment_id_assessments_id_fk": {
           "name": "assessment_result_baselines_assessment_id_assessments_id_fk",
           "tableFrom": "assessment_result_baselines",
@@ -2289,6 +2276,19 @@
           ],
           "columnsTo": [
             "id"
+          ],
+          "onDelete": "restrict",
+          "onUpdate": "no action"
+        },
+        "assessment_result_baselines_expert_fk": {
+          "name": "assessment_result_baselines_expert_fk",
+          "tableFrom": "assessment_result_baselines",
+          "tableTo": "expert_profiles",
+          "columnsFrom": [
+            "expert_id"
+          ],
+          "columnsTo": [
+            "user_id"
           ],
           "onDelete": "restrict",
           "onUpdate": "no action"
@@ -2528,32 +2528,6 @@
           "onDelete": "restrict",
           "onUpdate": "no action"
         },
-        "expert_step_results_source_attempt_id_assessment_attempts_id_fk": {
-          "name": "expert_step_results_source_attempt_id_assessment_attempts_id_fk",
-          "tableFrom": "expert_step_results",
-          "tableTo": "assessment_attempts",
-          "columnsFrom": [
-            "source_attempt_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        },
-        "expert_step_results_source_baseline_id_assessment_result_baselines_id_fk": {
-          "name": "expert_step_results_source_baseline_id_assessment_result_baselines_id_fk",
-          "tableFrom": "expert_step_results",
-          "tableTo": "assessment_result_baselines",
-          "columnsFrom": [
-            "source_baseline_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "restrict",
-          "onUpdate": "no action"
-        },
         "expert_step_results_source_application_id_applications_id_fk": {
           "name": "expert_step_results_source_application_id_applications_id_fk",
           "tableFrom": "expert_step_results",
@@ -2565,6 +2539,32 @@
             "id"
           ],
           "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "expert_step_results_source_attempt_fk": {
+          "name": "expert_step_results_source_attempt_fk",
+          "tableFrom": "expert_step_results",
+          "tableTo": "assessment_attempts",
+          "columnsFrom": [
+            "source_attempt_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "restrict",
+          "onUpdate": "no action"
+        },
+        "expert_step_results_source_baseline_fk": {
+          "name": "expert_step_results_source_baseline_fk",
+          "tableFrom": "expert_step_results",
+          "tableTo": "assessment_result_baselines",
+          "columnsFrom": [
+            "source_baseline_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "restrict",
           "onUpdate": "no action"
         }
       },
