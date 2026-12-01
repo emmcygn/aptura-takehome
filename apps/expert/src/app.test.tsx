@@ -10,10 +10,11 @@ import { Dialog, useToast } from '@aptura/ui';
 import { describe, expect, it, vi } from 'vitest';
 import { App, createAppRouter } from './router';
 import { describeProblem } from './problems';
+import { SITE } from './site';
 import type { ApiScope } from './trpc';
 import { safeReturnPath } from './return-path';
 import { collectPages, definePage, strandPages } from './pages';
-import { account, network, requestId, wireReply, type Reply } from './test/network';
+import { account, installLocks, network, requestId, wireReply, type Reply } from './test/network';
 
 function open(path: string) {
   const router = createAppRouter(createMemoryHistory({ initialEntries: [path] }));
@@ -192,7 +193,7 @@ describe('session and navigation', () => {
       user = { ...user, id: 'different', fullName: 'Taylor Example' };
       await act(async () => {
         const key = 'aptura:expert:session-change';
-        localStorage.setItem(key, crypto.randomUUID());
+        localStorage.setItem(key, `${crypto.randomUUID()}:settled`);
         if (timing === 'notification') window.dispatchEvent(new StorageEvent('storage', { key }));
         answer?.({ data: { private: 'old result' } });
         expect(await pending).toBe('discarded');
@@ -237,8 +238,8 @@ describe('sign-in', () => {
     expect(screen.queryByText(/Private diagnostics|Raw server input/)).toBeNull();
   });
 
-  it('reports offline sign-in and focuses invalid email on local validation', async () => {
-    network((path) => {
+  it('waits to reconcile an offline sign-in and focuses invalid email on local validation', async () => {
+    const fetch = network((path) => {
       if (path === 'auth.me') return { data: { user: null } };
       throw new TypeError('offline');
     });
@@ -248,8 +249,10 @@ describe('sign-in', () => {
     await waitFor(() => expect(email).toHaveFocus());
     submitSignIn();
     expect(
-      await screen.findByText('We could not connect. Check your connection and try again.'),
+      await screen.findByText(/we.ll check your session again automatically in about 3 minutes/i),
     ).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
   });
 });
 
@@ -396,7 +399,7 @@ describe('sign-up', () => {
     ['try_again', 409, 'Someone else made a change at the same time. Please try again.'],
     ['invalid_input', 400, 'Check the highlighted fields and try again.'],
     ['internal_error', 500, 'Something went wrong. Please try again.'],
-    ['offline', 0, 'We could not connect. Check your connection and try again.'],
+    ['offline', 0, /we.ll check your session again automatically in about 3 minutes/i],
   ] as const)('shows a safe message for %s', async (reason, status, message) => {
     network((path) => {
       if (path === 'auth.me') return { data: { user: null } };
@@ -728,6 +731,50 @@ it('hides details when the contract link becomes unavailable', async () => {
   expect(await screen.findByText('This link is unavailable or has expired.')).toBeVisible();
   expect(screen.queryByText('Contract details')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Sign demo contract' })).toBeNull();
+});
+
+it.each(['site storage', 'Web Locks'])(
+  'shows recovery instructions when %s is blocked',
+  async (feature) => {
+    if (feature === 'site storage') {
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+        throw new DOMException('Denied', 'SecurityError');
+      });
+    } else {
+      installLocks(false);
+    }
+    const fetch = network(() => ({ data: { user: account } }));
+    open(home);
+    expect(
+      await screen.findByText(/allow site storage and try again in a supported browser/i),
+    ).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeVisible();
+    expect(screen.queryByRole('navigation')).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
+
+it('covers a private page during recovery and offers retry when verification fails', async () => {
+  const key = `aptura:${SITE}:session-change`;
+  const stamp = `${crypto.randomUUID()}:dispatched:${Date.now()}`;
+  localStorage.setItem(key, stamp);
+  const fetch = network(() => {
+    if (fetch.mock.calls.length === 1) throw new TypeError('offline');
+    return { data: { user: account } };
+  });
+  open(home);
+  expect(
+    await screen.findByText(/we.ll check your session again automatically in about 3 minutes/i),
+  ).toBeVisible();
+  expect(screen.queryByRole('navigation')).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+  const expired = stamp.replace(/:\d+$/, `:${Date.now() - 150_000}`);
+  localStorage.setItem(key, expired);
+  fireEvent(window, new StorageEvent('storage', { key, oldValue: stamp, newValue: expired }));
+  expect(await screen.findByText('Could not check your session')).toBeVisible();
+  expect(localStorage.getItem(key)).toBe(expired);
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  expect(await screen.findByRole('heading', { name: homeTitle, level: 1 })).toBeVisible();
 });
 
 it('keeps the sign-out failure visible while it cannot verify the session', async () => {

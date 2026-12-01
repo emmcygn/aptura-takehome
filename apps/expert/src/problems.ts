@@ -4,7 +4,7 @@ import { SITE } from './site';
 export class ConnectionError extends Error {}
 
 export class SessionFenceError extends Error {
-  constructor(readonly kind: 'unavailable' | 'unsettled' | 'lost') {
+  constructor(readonly kind: 'unavailable' | 'unsettled' | 'superseded') {
     super('Session could not be verified');
   }
 }
@@ -120,8 +120,8 @@ export function describeProblem(error: unknown, context: ProblemContext = 'page'
     message =
       cause.kind === 'unavailable'
         ? 'This browser could not coordinate your session. Allow site storage and try again in a supported browser.'
-        : cause.kind === 'lost'
-          ? 'We could not connect. Check your connection and try again.'
+        : cause.kind === 'superseded'
+          ? 'Your session changed in another tab. Please try again.'
           : 'An earlier sign-in or sign-out could still affect your session. We cannot safely show your account.';
   } else if (offline) {
     message = 'We could not connect. Check your connection and try again.';

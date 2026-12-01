@@ -69,6 +69,43 @@ demo database, then `pnpm dev`. Use the seed accounts in
   should show that the link is unavailable. The contract should display as
   text with no active HTML.
 
+### Session recovery in both apps
+
+Run these checks in Firefox 114 and current Chromium with DevTools preserving
+the network log. Use two tabs on the same app origin. Repeat for the other app.
+
+1. With network throttling enabled, sign in, reload a protected page, and sign
+   out. Also create an expert account. Repeat without throttling. The ordinary
+   operations should finish without the interrupted-session message.
+2. Hold the response to a sign-in POST before its headers reach the browser.
+   Keep the writer tab open and check that the second tab keeps private content
+   covered while the writer holds its lock. Close the writer before the
+   30-second client timeout while the response is held. Verify the POST is
+   cancelled and the second tab displays the
+   automatic-check estimate. Reload it or restart the browser partway through
+   the 150 seconds. Verify the wait resumes from the stored dispatch time,
+   no recovery `auth.me` starts early, and no POST is replayed. After the wait,
+   verify the second tab shows the account identified by `auth.me` or redirects
+   to sign-in. Repeat with the response headers delivered and only the body
+   held. Closing the writer after the marker settles should allow an immediate
+   session check.
+3. While a dispatched marker is waiting, go offline before the automatic
+   `auth.me`. Verify that the page stays covered and offers **Try again**.
+   Reconnect and use that button. Verify it sends only `auth.me`.
+4. In the first tab, pause the second Web Lock request for a sign-in before
+   it reaches the lock manager. At that point the first lock must be free
+   and the storage marker must end with `:start`. Use a DevTools override
+   that defers just that request if needed. In the second tab, reload and
+   sign in to a different account. Release the first tab's deferred request
+   and verify it sends no POST and that both tabs show the verified account.
+5. Close the tab with only a `:start` marker saved. The other tab should check
+   immediately. Repeat with a sign-out that has already revoked the session
+   but whose reply is still held. The other tab should check and redirect to
+   sign-in without a 150-second wait.
+6. Block access to site storage, then test separately with Web Locks disabled
+   before app startup. Verify the app keeps private content covered and
+   explains how to restore access.
+
 ### Create provider fixtures on the local demo database
 
 Foundation onboarding has no route that starts the providers yet. This command

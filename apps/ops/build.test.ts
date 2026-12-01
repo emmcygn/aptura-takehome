@@ -49,6 +49,11 @@ it('writes a release with a same-origin tRPC endpoint and zero source maps', asy
     const js = await readFile(resolve(outDir, entry), 'utf8');
     expect(/["'\x60]\/api\/trpc["'\x60]/.test(js)).toBe(true);
     const assets = await readdir(resolve(outDir, 'assets'));
+    // These APIs could let an auth write outlive its document and Web Lock.
+    for (const asset of assets.filter((file) => file.endsWith('.js'))) {
+      const source = await readFile(resolve(outDir, 'assets', asset), 'utf8');
+      expect(source).not.toMatch(/\b(?:keepalive|sendBeacon|serviceWorker)\b/);
+    }
     expect(assets.some((file) => file.endsWith('.css'))).toBe(true);
     expect(assets.filter((file) => file.endsWith('.js')).length).toBeGreaterThan(1);
     expect(assets.some((file) => file.endsWith('.map'))).toBe(false);

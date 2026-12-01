@@ -1,3 +1,4 @@
+import { TRPCClientError } from '@trpc/client';
 import { useSyncExternalStore } from 'react';
 import { ConnectionError, SessionFenceError, describeProblem } from './problems';
 import { SITE } from './site';
@@ -11,6 +12,7 @@ type Account = { user: User };
 type Status =
   | { state: 'checking' | 'changing' | 'suspended' | 'signed-out' }
   | { state: 'ready' }
+  | { state: 'recovering'; minutes: number }
   | { state: 'error'; error: unknown };
 type Snapshot = Status & {
   account?: Account;
@@ -22,19 +24,37 @@ type AuthIntent = { kind: 'sign-in' | 'sign-up'; email: string } | { kind: 'sign
 
 const requestTimeout = 30_000;
 const lockRetryDelay = 200;
+// The API receive limit (15 s) and request deadline (20 s), plus CloudFront's
+// connection attempts (3 × 10 s) and origin read timeout (60 s), total 125 s.
+// They cover different steps and do not prove a maximum duration. Releasing
+// the exclusive lock is the fence: closing the page cancels its normal fetch,
+// and an open writer aborts its fetch before releasing the lock. The wait
+// adds margin for a cancellation while the response was arriving.
+const abandonedDispatchWait = 150_000;
 type Phase = 'start' | 'dispatched' | 'signing-out' | 'settled';
+type Fence = { stamp: string | null; phase: Phase; sentAt?: number; legacyKeys?: string[] };
 
-function readFence() {
-  if (!navigator.locks) return undefined;
+function readFence(): Fence | undefined {
   try {
+    if (!navigator.locks) return undefined;
     const stamp = localStorage.getItem(channelName);
-    // Older builds recorded separate markers with no proof of dispatch or completion.
-    const legacy = Object.keys(localStorage).some((key) => key.startsWith(pendingPrefix));
-    if (legacy) return { stamp, phase: 'legacy' as const };
-    if (stamp === null) return { stamp, phase: 'settled' as const };
-    const entry = /^([a-f0-9-]{36}):(start|dispatched|signing-out|settled)$/.exec(stamp);
-    if (entry) return { stamp, phase: entry[2] as Phase };
-    return /^[a-f0-9-]{36}$/.test(stamp) ? { stamp, phase: 'settled' as const } : undefined;
+    const legacyKeys = Object.keys(localStorage).filter((key) => key.startsWith(pendingPrefix));
+    if (legacyKeys.length) return { stamp, phase: 'dispatched', legacyKeys };
+    if (stamp === null) return { stamp, phase: 'settled' };
+    const entry =
+      /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}:(?:(start|signing-out|settled)|dispatched:(\d+))$/.exec(
+        stamp,
+      );
+    const phase = entry?.[1];
+    if (phase === 'start' || phase === 'signing-out' || phase === 'settled') {
+      return { stamp, phase };
+    }
+    const sentAt = Number(entry?.[2]);
+    return {
+      stamp,
+      phase: 'dispatched',
+      sentAt: Number.isSafeInteger(sentAt) ? sentAt : undefined,
+    };
   } catch {
     return undefined;
   }
@@ -66,6 +86,7 @@ export function createSession() {
   let channel: BroadcastChannel | undefined;
   let checking: AbortController | undefined;
   let retry: number | undefined;
+  let writing: AbortController | undefined;
   let changing = false;
   let suspended = false;
   let intent: AuthIntent | undefined;
@@ -75,11 +96,11 @@ export function createSession() {
   let observed = readFence()?.stamp;
   let snapshot: Snapshot = { state: 'checking', scope: newScope(), revision: 0 };
 
-  function record(id: string, phase: Phase) {
-    const stamp = `${id}:${phase}`;
+  function record(stamp: string, legacyKeys?: string[]) {
     try {
       localStorage.setItem(channelName, stamp);
       if (localStorage.getItem(channelName) !== stamp) throw new Error('Session marker not saved');
+      for (const key of legacyKeys ?? []) localStorage.removeItem(key);
     } catch {
       throw new SessionFenceError('unavailable');
     }
@@ -88,6 +109,7 @@ export function createSession() {
     } catch {
       // Notifications are hints. Every acceptance reads the marker under the lock.
     }
+    return stamp;
   }
 
   function newScope() {
@@ -184,31 +206,46 @@ export function createSession() {
     checking = operation;
     pause({ state: initial?.phase === 'settled' ? 'checking' : 'changing' });
     const timeout = window.setTimeout(() => operation.abort(), requestTimeout);
+    let lockResponded = false;
     try {
-      if (!initial || !navigator.locks) throw new SessionFenceError('unavailable');
+      if (!initial) throw new SessionFenceError('unavailable');
       const result = await navigator.locks.request(
         channelName,
         { ifAvailable: true },
         async (lock) => {
+          lockResponded = true;
           if (!lock) return;
+          operation.signal.throwIfAborted();
           const fence = readFence();
           if (!fence) throw new SessionFenceError('unavailable');
+          if (fence.phase === 'dispatched') {
+            const now = Date.now();
+            const { sentAt } = fence;
+            if (sentAt === undefined || sentAt > now) {
+              record(`${crypto.randomUUID()}:dispatched:${now}`, fence.legacyKeys);
+              return { delay: abandonedDispatchWait };
+            }
+            const delay = abandonedDispatchWait - (now - sentAt);
+            if (delay > 0) return { delay };
+          }
           const account = verified(
             await api.auth.me.query(undefined, { signal: operation.signal }),
           );
+          operation.signal.throwIfAborted();
           const current = readFence();
-          if (!current || current.stamp !== fence.stamp || current.phase !== fence.phase) {
+          if (
+            !current ||
+            current.stamp !== fence.stamp ||
+            current.phase !== fence.phase ||
+            current.sentAt !== fence.sentAt
+          ) {
             throw new SessionFenceError('unavailable');
           }
-          // A detached tab cannot dispatch after losing its lock. Once the request
-          // has been sent, only response headers or proof of revocation settle it.
-          // Sign-out cannot set a cookie, and null proves there is no session to reveal.
-          if (fence.phase === 'start' || (fence.phase === 'signing-out' && !account)) {
-            record(crypto.randomUUID(), 'settled');
-          } else if (fence.phase !== 'settled') {
-            throw new SessionFenceError('unsettled');
-          }
-          return { account, fence: readFence() };
+          // Sign-out cannot set a cookie. A null account confirms revocation.
+          if (fence.phase === 'signing-out' && account) throw new SessionFenceError('unsettled');
+          const stamp =
+            fence.phase === 'settled' ? fence.stamp : record(`${crypto.randomUUID()}:settled`);
+          return { account, stamp };
         },
       );
       if (checking !== operation) return;
@@ -217,20 +254,20 @@ export function createSession() {
         retry = window.setTimeout(() => void check(), lockRetryDelay);
         return;
       }
+      if ('delay' in result && result.delay !== undefined) {
+        pause({ state: 'recovering', minutes: Math.ceil(result.delay / 60_000) });
+        retry = window.setTimeout(() => void check(), result.delay % 60_000 || 60_000);
+        return;
+      }
       const current = readFence();
-      if (
-        !result.fence ||
-        !current ||
-        result.fence.stamp !== current.stamp ||
-        current.phase !== 'settled'
-      ) {
+      if (!current || result.stamp !== current.stamp || current.phase !== 'settled') {
         discard({ state: 'checking' });
         retry = window.setTimeout(() => void check(), 0);
         return;
       }
       const { account } = result;
-      if (observed !== result.fence.stamp) {
-        observed = result.fence.stamp;
+      if (observed !== result.stamp) {
+        observed = result.stamp;
         discard({ state: 'checking' });
       }
       const previous = snapshot.account;
@@ -251,7 +288,14 @@ export function createSession() {
       }
     } catch (error) {
       if (checking === operation) {
-        pause({ state: 'error', error: operation.signal.aborted ? new ConnectionError() : error });
+        pause({
+          state: 'error',
+          error: operation.signal.aborted
+            ? new ConnectionError()
+            : lockResponded
+              ? error
+              : new SessionFenceError('unavailable'),
+        });
       }
     } finally {
       window.clearTimeout(timeout);
@@ -265,10 +309,50 @@ export function createSession() {
       : account?.user.email.toLowerCase() === expected.email.toLowerCase();
   }
 
-  async function change(
+  async function dispatchWrite(
+    id: string,
+    reserved: string,
     expected: AuthIntent,
-    action: (client: Api, signal: AbortSignal) => Promise<boolean>,
+    hadAccount: boolean,
+    action: (client: Api) => Promise<boolean>,
+    operation: AbortController,
   ) {
+    let sent: string;
+    const writer = createApi(undefined, undefined, {
+      signal: operation.signal,
+      beforeFetch() {
+        operation.signal.throwIfAborted();
+        const current = readFence();
+        if (!current) throw new SessionFenceError('unavailable');
+        if (current.stamp !== reserved || current.phase !== 'start') {
+          throw new SessionFenceError('superseded');
+        }
+        sent = record(
+          expected.kind === 'sign-out' ? `${id}:signing-out` : `${id}:dispatched:${Date.now()}`,
+        );
+      },
+      onHeaders(response) {
+        operation.signal.throwIfAborted();
+        const current = readFence();
+        if (!current || current.stamp !== sent || current.legacyKeys?.length) {
+          throw new SessionFenceError('unavailable');
+        }
+        // Final headers settle the cookie change. A gateway can send its own
+        // response while an origin write can still revoke the previous session.
+        const requestId = response.headers.get('x-request-id') ?? '';
+        const fromApi = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(requestId);
+        if ((hadAccount || expected.kind === 'sign-out') && !fromApi) return;
+        record(`${id}:settled`);
+      },
+    });
+    try {
+      if (!(await action(writer))) throw new Error('Invalid authentication response');
+    } finally {
+      operation.abort();
+    }
+  }
+
+  async function change(expected: AuthIntent, action: (client: Api) => Promise<boolean>) {
     if (changing || checking || suspended) return;
     const fence = readFence();
     if (!fence || fence.stamp !== observed || fence.phase !== 'settled') {
@@ -281,51 +365,47 @@ export function createSession() {
     intent = expected;
     discard({ state: 'changing' });
     const operation = new AbortController();
+    writing = operation;
     const timeout = window.setTimeout(() => operation.abort(), requestTimeout);
     let failure: { error: unknown } | undefined;
     try {
-      await navigator.locks.request(channelName, { ifAvailable: true }, async (lock) => {
-        const current = readFence();
-        if (!lock || !current || current.phase !== 'settled' || current.stamp !== fence.stamp) {
-          throw new SessionFenceError('unavailable');
-        }
-        const id = crypto.randomUUID();
-        record(id, 'start');
-        const writer = createApi(undefined, undefined, {
-          beforeFetch() {
-            operation.signal.throwIfAborted();
-            record(id, expected.kind === 'sign-out' ? 'signing-out' : 'dispatched');
-          },
-          onHeaders(response) {
-            // Final headers settle any cookie change. A gateway can send its own
-            // response while an origin write can still revoke the previous session.
-            const requestId = response.headers.get('x-request-id') ?? '';
-            const fromApi = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(requestId);
-            if ((hadAccount || expected.kind === 'sign-out') && !fromApi) return;
-            record(id, 'settled');
-          },
-        });
-        if (!(await action(writer, operation.signal))) {
-          throw new Error('Invalid authentication response');
-        }
-      });
+      const { dispatch } = await navigator.locks.request(
+        channelName,
+        { ifAvailable: true },
+        (lock) => {
+          operation.signal.throwIfAborted();
+          const current = readFence();
+          if (!lock || !current) throw new SessionFenceError('unavailable');
+          if (current.phase !== 'settled' || current.stamp !== fence.stamp) {
+            throw new SessionFenceError('superseded');
+          }
+          const id = crypto.randomUUID();
+          const reserved = record(`${id}:start`);
+          // Queue dispatch before releasing the reservation lock so ordinary checks
+          // cannot take its place. Check the reservation even if this tab was paused.
+          const dispatch = navigator.locks
+            .request(channelName, { signal: operation.signal }, () =>
+              dispatchWrite(id, reserved, expected, hadAccount, action, operation),
+            )
+            .then(
+              () => undefined,
+              (error: unknown) => ({ error }),
+            );
+          return { dispatch };
+        },
+      );
+      failure = await dispatch;
     } catch (error) {
       failure = { error };
     } finally {
       window.clearTimeout(timeout);
+      writing = undefined;
       changing = false;
       await check();
-      if (
-        snapshot.state === 'error' &&
-        snapshot.error instanceof SessionFenceError &&
-        snapshot.error.kind === 'unsettled' &&
-        failure?.error instanceof Error &&
-        failure.error.cause instanceof ConnectionError
-      ) {
-        pause({ state: 'error', error: new SessionFenceError('lost') });
-      }
     }
 
+    const cause = failure?.error instanceof TRPCClientError ? failure.error.cause : failure?.error;
+    if (cause instanceof SessionFenceError && cause.kind === 'superseded') throw cause;
     const settled = snapshot.state === 'ready' || snapshot.state === 'signed-out';
     if (settled && matchesIntent(expected, snapshot.account)) return;
     if (failure) throw failure.error;
@@ -361,6 +441,10 @@ export function createSession() {
         cancelCheck();
         pause({ state: 'suspended' });
       };
+      const onPageHide = () => {
+        writing?.abort();
+        onHide();
+      };
       const onVisibility = () => {
         if (document.visibilityState === 'hidden') onHide();
         else onReturn();
@@ -394,7 +478,7 @@ export function createSession() {
       }
       window.addEventListener('focus', onReturn);
       window.addEventListener('storage', onStorage);
-      window.addEventListener('pagehide', onHide);
+      window.addEventListener('pagehide', onPageHide);
       window.addEventListener('pageshow', onRestore);
       window.addEventListener('popstate', onReturn);
       document.addEventListener('visibilitychange', onVisibility);
@@ -414,32 +498,29 @@ export function createSession() {
         channel = undefined;
         window.removeEventListener('focus', onReturn);
         window.removeEventListener('storage', onStorage);
-        window.removeEventListener('pagehide', onHide);
+        window.removeEventListener('pagehide', onPageHide);
         window.removeEventListener('pageshow', onRestore);
         window.removeEventListener('popstate', onReturn);
         document.removeEventListener('visibilitychange', onVisibility);
-        onHide();
+        onPageHide();
       };
     },
     signIn(input: Parameters<Api['auth']['signIn']['mutate']>[0]) {
       return change(
         { kind: 'sign-in', email: input.email },
-        async (client, signal) =>
-          (await client.auth.signIn.mutate(input, { signal })).user?.role === SITE,
+        async (client) => (await client.auth.signIn.mutate(input)).user?.role === SITE,
       );
     },
     signUp(input: Parameters<Api['auth']['signUp']['mutate']>[0]) {
       return change(
         { kind: 'sign-up', email: input.email },
-        async (client, signal) =>
-          (await client.auth.signUp.mutate(input, { signal })).user?.role === SITE,
+        async (client) => (await client.auth.signUp.mutate(input)).user?.role === SITE,
       );
     },
     signOut() {
       return change(
         { kind: 'sign-out' },
-        async (client, signal) =>
-          (await client.auth.signOut.mutate(undefined, { signal })).ok === true,
+        async (client) => (await client.auth.signOut.mutate()).ok === true,
       );
     },
   };

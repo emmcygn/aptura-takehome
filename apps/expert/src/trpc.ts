@@ -34,7 +34,11 @@ type Authorize = () => {
 export function createApi(
   authorize?: Authorize,
   onProblem?: (failure: HttpFailure) => void,
-  authWrite?: { beforeFetch: () => void; onHeaders: (response: Response) => void },
+  authWrite?: {
+    signal: AbortSignal;
+    beforeFetch: () => void;
+    onHeaders: (response: Response) => void;
+  },
 ) {
   return createTRPCClient<AppRouter>({
     links: [
@@ -42,7 +46,10 @@ export function createApi(
         url: '/api/trpc',
         async fetch(url, init) {
           const request = authorize?.();
-          const { signal, cleanup } = combineSignals(request?.signal, init?.signal);
+          const combined = combineSignals(request?.signal, init?.signal);
+          // The writer owns the actual fetch signal through lock release. tRPC
+          // can detach its abort relay when its mutation promise finishes.
+          const signal = authWrite?.signal ?? combined.signal;
           const assertCurrent = () => {
             init?.signal?.throwIfAborted();
             signal?.throwIfAborted();
@@ -81,7 +88,7 @@ export function createApi(
               }
             })();
           } finally {
-            cleanup();
+            combined.cleanup();
           }
         },
       }),

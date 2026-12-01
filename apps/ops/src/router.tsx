@@ -98,6 +98,15 @@ function Replace({ to, returnTo }: { to: string; returnTo?: string }) {
 }
 
 function loadingOrError(status: ReturnType<Session['getSnapshot']>, retry: () => Promise<void>) {
+  if (status.state === 'recovering') {
+    const estimate = status.minutes === 1 ? '1 minute' : `${status.minutes} minutes`;
+    return (
+      <p role="status">
+        An earlier attempt to sign in may have been interrupted. We’ll check your session again
+        automatically in about {estimate}.
+      </p>
+    );
+  }
   if (status.state === 'error') {
     const problem = describeProblem(status.error);
     return (
