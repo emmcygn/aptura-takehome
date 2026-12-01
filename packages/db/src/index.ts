@@ -20,3 +20,4 @@ export {
 } from './migrate.js';
 export { appendEventRow } from './append-event.js';
 export { lockUserRows } from './expert-lock.js';
+export { getApplicationCv, listApplicationCvs, type ApplicationCv } from './application-cvs.js';

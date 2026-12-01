@@ -206,17 +206,18 @@ Metadata for every object in S3. The bytes never touch Postgres.
 | ------------------- | ----------- | ---------------------------------------------------------------------------------------------------- |
 | `owner_user_id`     | uuid        | FK `users` **RESTRICT**. The data subject; drives erasure. Indexed with `kind`.                      |
 | `kind`              | text        | CK in `cv`, `video`, `document`, `identity_document`, `contract`. Drives access rules and retention. |
-| `storage_key`       | text        | UQ. S3 object key.                                                                                   |
+| `storage_key`       | text        | UQ. Staging key before confirmation, then the server-owned final key.                                |
 | `content_type`      | text        |                                                                                                      |
 | `size_bytes`        | bigint      | CK ≥ 0.                                                                                              |
 | `sha256`            | text        | CK 64 hex chars. Partial index: the same CV uploaded by two accounts is an integrity signal.         |
 | `original_filename` | text        | PII (people put their name in file names).                                                           |
-| `uploaded_at`       | timestamptz | Null until the client confirms the presigned upload.                                                 |
+| `uploaded_at`       | timestamptz | Upload or server import timestamp. Older metadata can have this without a byte check.                |
+| `checked_at`        | timestamptz | CV or supporting-document bytes verified and final key published. Null on older uploads.             |
 | `deleted_at`        | timestamptz | Soft delete.                                                                                         |
 | `purged_at`         | timestamptz | When the S3 object was actually removed. CK `purged_at` requires `deleted_at`.                       |
 
-UQ `(id, owner_user_id)` is the target of the composite FKs from `contracts` and
-`expert_profiles`, the only two tables that link to files. Erasure finds files by owner, so
+UQ `(id, owner_user_id)` is the target of the composite FKs from `contracts`,
+`expert_profiles`, `expert_cv_attachments` and `applications`. Erasure finds files by owner, so
 a linked file must belong to the expert it is linked to. A linked file cannot change owner.
 Several contracts for the same expert can reference one PDF. The validated composite FK
 prevents contracts for different experts from sharing a file row.
@@ -233,6 +234,39 @@ uses expert and file or contract UUIDs. Those are pseudonymous identifiers and s
 in the tombstone. Never include a supplied filename, name, email or other direct
 identifier in a key. Use a validated MIME type in `content_type` and keep display
 names in `original_filename`, which retirement scrubs.
+
+### CV attachments and upload objects
+
+`expert_cv_attachments` records `(expert_id, file_id, first_attached_at)` on the
+first selection of each checked CV. A retry of the current file reuses that
+attachment. A file previously selected and replaced requires a new upload. The
+expert lock serializes pointer changes, submission, erasure and publication. Keep
+the attachment history after erasure. Its rows contain IDs and the first attachment
+timestamp.
+
+`upload_objects` reserves presigned staging keys and unique final candidates,
+with the owning file ID, kind, next cleanup time, write-start timestamp and
+cleanup token. Confirmation reserves a candidate before storage I/O, validates the
+bounded download, and records write-start before the final PUT. It sends the same
+bytes it checked. Publication changes the file's key under lock and removes the
+candidate's cleanup deadline in the same transaction. The DB freezes the checked key
+and its metadata. The old PUT grant addresses staging for its entire lifetime.
+
+Confirmation accepts up to 10 MiB for PDFs, DOCX and UTF-8 CVs. Supporting documents
+use PDF. The validity checks inspect the PDF header, trailer and cross-reference
+structure and do not expand PDF streams. DOCX verification inspects at most 512
+parts and 32 MiB after inflation, checks local/central ZIP metadata, checksums
+and Word package manifests, and rejects DTDs. The main document must be an internal part. This
+limited format check can reject valid variants such as ZIP64 or Word archives with
+data descriptors and PDF revisions with a catalog outside the final classic cross-reference table. It does not validate PDF page trees, compressed PDF object
+content, or XML semantics. Strand 2 owns bounded extraction and its resource and
+page limits. Checks never open links or render or execute document content.
+
+`db:reset` composes the seed's `getDemoCvContents` with the API demo CV
+materializer. Seed rows reserve their staged text files and pin the corresponding
+application link. Those links become available only after the seed bytes pass
+normal checked publication. Existing file metadata never becomes checked from a
+timestamp backfill.
 
 ### `projects`
 
@@ -306,6 +340,7 @@ One expert's candidacy for one job.
 | `status`                                     | text        | CK in `APPLICATION_STATUSES`: `draft`, `submitted`, `in_assessment`, `passed`, `declined`, `offered`, `onboarding`, `ready`, `staffed`, `withdrawn`. |
 | `status_changed_at`                          | timestamptz | When `status` last changed. Set by trigger on a status change unless the writer sets it in the same statement.                                       |
 | `submitted_at`, `decided_at`, `withdrawn_at` | timestamptz | CK: any status other than `draft`/`withdrawn` requires `submitted_at`; `withdrawn` requires `withdrawn_at`; `declined` requires `decided_at`.        |
+| `cv_file_id`                                 | uuid        | Exact submitted CV. Composite FK with the application expert.                                                                                        |
 | `decided_by`                                 | uuid        | FK `users` **RESTRICT**. Partial index.                                                                                                              |
 | `decline_reason`                             | text        |                                                                                                                                                      |
 
@@ -317,6 +352,12 @@ One expert's candidacy for one job.
   `assessment_attempts`, `contracts`, `project_assignments`) is forced to agree with the
   application it cites, so one expert's attempt, contract or assignment cannot be filed under
   another expert's application.
+- The first `submitted_at` captures the expert's checked current CV and freezes the
+  resulting link. Submitters prelock the expert and profile before the application
+  and keep all locks through commit. A migration leaves older submitted applications'
+  unknown CV links null. The single-statement readers return
+  `available`, `no_cv`, `missing` or `erased`. Only `available` carries a file ID.
+  The list uses an application ID cursor and reads at most 100 rows.
 - The transition rules live in `@aptura/domain`; the database only guarantees the value is
   one of the ten.
 - Index `(job_id, status, status_changed_at)`: the ops pipeline board for a job, oldest
@@ -976,11 +1017,14 @@ Apply the same child-prelock principle when a parent delete can cause
 FK actions on earlier groups, or do those operations in separate transactions.
 
 In `confirmUpload`, discover the file owner and the user making the change before
-writing. Lock the actor and any owner dependencies in UUID order. An actor used only
-by an event FK takes `FOR KEY SHARE`. Then lock the existing file `FOR NO KEY UPDATE`,
-recheck the owner and availability, set `uploaded_at`, and write the event. Taking
-the actor lock after the file can deadlock with signing, which takes the expert
-`FOR UPDATE` before sharing the file row.
+writing. Lock the actor and any owner dependencies in UUID order. Take the
+expert owner `FOR UPDATE` and an ops actor authorizing the request `FOR SHARE`.
+Share-lock the file when reserving and arming a checked copy. For publication,
+reacquire the user locks, then lock the file `FOR UPDATE` to change its unique key.
+Take the candidate ledger row after its parent file. Attachment takes the
+expert `FOR UPDATE`, the profile `FOR NO KEY UPDATE` and the CV `FOR SHARE`.
+Submission takes the expert `FOR UPDATE`, prelocks its profile for reference
+and locks the application before sharing the checked CV.
 
 An event-only writer still prelocks any `actor_user_id` user and any user whose profile
 it references `FOR KEY SHARE`, followed by the referenced profile `FOR KEY SHARE`.
@@ -1133,10 +1177,28 @@ SELECT f.id, f.storage_key
 FROM public.files AS f
 WHERE f.deleted_at IS NOT NULL AND f.purged_at IS NULL
   AND NOT EXISTS (
+    SELECT 1 FROM public.upload_objects AS o WHERE o.file_id = f.id AND o.storage_key = f.storage_key
+  )
+  AND NOT EXISTS (
     SELECT 1 FROM public.contracts AS c
     WHERE c.signed_file_id = f.id AND c.signed_at IS NOT NULL AND c.hold_released_at IS NULL
   );
 ```
+
+The general tombstone sweep also excludes keys in `upload_objects` for the
+same file. Erasure omits those keys from `storageKeys` because the upload worker
+already owns them. It requeues published final keys on retirement.
+
+For new staging keys, the upload worker records a conservative latest expiry
+using the full 900 seconds measured after signing. For an older key with no expiry,
+it records a deadline after first observing the committed tombstone. Both waits
+include the enforced upper completion bound for a PUT started before expiry.
+Deployments without a verified completion bound leave staging objects out of
+the deletion sweep. Candidates can still be cleaned. Retries account for
+lost replies and process death with durable cleanup leases. For a candidate whose
+PUT started and was never published, keep its permanent fence and repeat deletion
+daily after a success, since an ambiguous PUT can land after the first deletion.
+For versioned storage, a current-key delete does not erase older versions.
 
 Apply the per-file upload expiry check before using any selected key. Revalidate queued
 keys against these conditions, including keys returned by erasure. After the object
@@ -1700,7 +1762,8 @@ owner and could switch its own guard rails off with DDL.
 REVOKE ALL ON SCHEMA drizzle FROM PUBLIC, aptura_app, aptura_eraser, aptura_readonly;
 GRANT USAGE ON SCHEMA public TO aptura_app, aptura_eraser, aptura_readonly;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO aptura_app, aptura_eraser;
-REVOKE UPDATE, DELETE, TRUNCATE ON events FROM aptura_app, aptura_eraser;
+REVOKE UPDATE, DELETE, TRUNCATE ON events, expert_cv_attachments FROM aptura_app, aptura_eraser;
+REVOKE DELETE, TRUNCATE ON upload_objects FROM aptura_app, aptura_eraser;
 REVOKE TRUNCATE ON files, contracts FROM aptura_app, aptura_eraser;
 -- The app may change accounts but not mark one as erased. It needs UPDATE on at
 -- least one column of users: the guard triggers lock rows there as the caller.
@@ -1894,11 +1957,9 @@ meaning of IDs, enum labels, dates and numeric fields before registering them.
 Switch writers to `pipeline.reconcile_attempt` and use current saved attempts. Deploy
 compatible workers before enabling that producer. This foundation has no deployed legacy
 step backlog. Use the outbox recovery command for saved jobs once the platform is deployed.
-T5b still owns the immutable final CV copy, byte validation, abandoned upload cleanup and
-durable external deletion. An upload link currently lasts 900 seconds. A worker needs a
-bound on completion for a PUT started before expiry before enabling automatic file purge.
-Confirmation checks metadata, size and existence. An unexpired presigned PUT can replace
-or recreate the staging object. Version-aware S3 deletion remains part of the storage work.
+The upload recovery hook runs the durable upload-object queue. Configure a verified
+PUT completion bound before enabling staging deletion. Version-aware S3 deletion
+remains part of the storage work.
 The erasure owner must persist exact approved signed contract IDs when granting release and
 reuse the saved list for any retry. A later approval needs a new decision and list.
 
@@ -1914,6 +1975,12 @@ records link issuance for both experts and ops. The ops actor's `FOR SHARE`
 lock serializes authorization with suspension. The same lock covers upload
 reservation and confirmation. A link issued before later erasure
 is usable while its 60-second signature remains valid and the object is available.
-The generic ops file route uses `document_review` for opening a file as a document.
-The expert's own-file route uses `self_service`. The reader normalizes historical kind-based
-payloads using the recorded actor role.
+The generic file route opens checked supporting documents only, with
+`document_review` for ops and `self_service` for the expert owner. The CV original
+route allows the owner with `self_service` or ops reviewing an attached CV with
+`cv_original`. The ops application CV route uses the immutable application link
+and `application_review`. The signed-contract route requires a linked PDF with
+matching signed hash and an unreleased hold. It records `contract_review` for ops
+and `self_service` for the expert owner. Identity evidence and video need a
+separately authorized scope. Generic video reservations are disabled.
+The reader normalizes historical kind-based payloads using the recorded actor role.

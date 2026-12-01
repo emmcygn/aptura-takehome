@@ -27,6 +27,7 @@ import {
   updatedAt,
 } from './columns.js';
 import { expertProfiles } from './experts.js';
+import { files } from './files.js';
 import { users } from './identity.js';
 import { jobSteps, jobs } from './jobs.js';
 
@@ -48,6 +49,8 @@ export const applications = pgTable(
      */
     statusChangedAt: timestamptz('status_changed_at').notNull().defaultNow(),
     submittedAt: timestamptz('submitted_at'),
+    /** The exact CV selected at first submission. */
+    cvFileId: uuid('cv_file_id'),
     decidedAt: timestamptz('decided_at'),
     decidedBy: uuid('decided_by').references(() => users.id, { onDelete: 'restrict' }),
     declineReason: text('decline_reason'),
@@ -61,6 +64,14 @@ export const applications = pgTable(
     // expert_id are forced to agree with the application they cite.
     unique('applications_id_job_unique').on(t.id, t.jobId),
     unique('applications_id_expert_unique').on(t.id, t.expertId),
+    foreignKey({
+      name: 'applications_cv_file_owner_fk',
+      columns: [t.cvFileId, t.expertId],
+      foreignColumns: [files.id, files.ownerUserId],
+    }).onDelete('restrict'),
+    index('applications_cv_file_idx')
+      .on(t.cvFileId, t.expertId)
+      .where(sql`cv_file_id IS NOT NULL`),
     check('applications_status_check', inList('status', APPLICATION_STATUSES)),
     check(
       'applications_submitted_at_check',

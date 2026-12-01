@@ -155,7 +155,17 @@ describe('database erasure', () => {
       expect(await tablesContaining('castillo')).toEqual({});
       expect(await tablesContaining('Ines')).toEqual({});
       expect(await tablesContaining(expert.phoneNormalized ?? 'no phone seeded')).toEqual({});
-      expect(result.storageKeys.length).toBeGreaterThanOrEqual(2);
+      const retired = await db
+        .select({ kind: files.kind, storageKey: files.storageKey, deletedAt: files.deletedAt })
+        .from(files)
+        .where(eq(files.ownerUserId, expert.id));
+      const demo = retired.find(({ kind }) => kind === 'cv');
+      expect(demo?.deletedAt).toBeInstanceOf(Date);
+      expect(result.storageKeys).not.toContain(demo?.storageKey);
+      expect(result.storageKeys).toEqual(
+        retired.filter(({ kind }) => kind === 'contract').map(({ storageKey }) => storageKey),
+      );
+      expect(result.storageKeys).toHaveLength(1);
       expect(result.identityChecks).toHaveLength(1);
     });
 

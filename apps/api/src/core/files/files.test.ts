@@ -2,6 +2,12 @@ import {
   appendEventRow,
   events,
   files,
+  applications,
+  eraseExpertPersonalData,
+  expertProfiles,
+  getApplicationCv,
+  jobs,
+  uploadObjects,
   newId,
   outboxMessages,
   rateLimits,
@@ -11,6 +17,7 @@ import {
 } from '@aptura/db';
 import { S3BlobStore, UPLOAD_LIMITS, type BlobStore } from '@aptura/ports';
 import { and, eq, like, sql } from 'drizzle-orm';
+import { pino } from 'pino';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createTestApp,
@@ -19,18 +26,21 @@ import {
   type TestApp,
   withTestReplica,
 } from '../../testing/app.js';
-import { latch, lockRace } from '../../testing/lock-race.js';
+import { latch, lockRace, raceErasure, userForUpdate } from '../../testing/lock-race.js';
 import { useTestDatabase } from '../../testing/database.js';
 import { readEvent } from '../events/read-event.js';
-import { createViewUrl } from './service.js';
+import { confirmUpload, createViewUrl } from './service.js';
+import { BoundedTestBlob, PDF, smallPdf } from './file-test-fixtures.js';
+import { boundedUploadReader, connectBoundedUploadReader } from './bounded-reader.js';
+import { cleanUpUploads } from '../upload-cleanup.js';
+import { cvContracts } from '../../modules/experts/cv-service.js';
 
 const database = useTestDatabase();
-const PDF = 'application/pdf';
 
 let target: TestApp;
 
 beforeEach(async () => {
-  target = createTestApp(database.db);
+  target = createTestApp(database.db, { ports: { blob: new BoundedTestBlob() } });
   await database.db.delete(rateLimits);
 });
 
@@ -76,8 +86,9 @@ async function requested(person: Person, input?: Record<string, unknown>): Promi
 }
 
 async function uploaded(person: Person): Promise<string> {
-  const upload = await requested(person);
-  await target.deps.ports.blob.simulateUpload(upload.url, upload.headers, new Uint8Array(4));
+  const bytes = smallPdf();
+  const upload = await requested(person, { purpose: 'document', bytes: bytes.length });
+  await target.deps.ports.blob.simulateUpload(upload.url, upload.headers, bytes);
   expect((await confirm(person, upload.fileId)).status).toBe(200);
   return upload.fileId;
 }
@@ -153,7 +164,7 @@ describe('requestUpload', () => {
     const status = async (person: Person, input: Record<string, unknown>) =>
       (await request(person, input)).status;
 
-    expect(await status(expert, video)).toBe(200);
+    expect(await status(expert, video)).toBe(403);
     expect(await status(expert, { purpose: 'document' })).toBe(200);
     expect(await status(ops, { purpose: 'document' })).toBe(200);
     expect(await status(ops, { purpose: 'cv' })).toBe(403);
@@ -175,8 +186,9 @@ describe('requestUpload', () => {
 describe('confirmUpload', () => {
   it('confirms once when called at the same time and again later', async () => {
     const expert = await signedIn('expert');
-    const upload = await requested(expert);
-    await target.deps.ports.blob.simulateUpload(upload.url, upload.headers, new Uint8Array(4));
+    const bytes = smallPdf();
+    const upload = await requested(expert, { bytes: bytes.length });
+    await target.deps.ports.blob.simulateUpload(upload.url, upload.headers, bytes);
 
     const results = await Promise.all([1, 2, 3].map(() => confirm(expert, upload.fileId)));
     results.push(await confirm(expert, upload.fileId));
@@ -191,7 +203,7 @@ describe('confirmUpload', () => {
     expect(recorded[0]?.expertId).toBe(expert.id);
   });
 
-  it('checks the stored object without downloading it', async () => {
+  it('checks stored bytes without calling the unbounded reader', async () => {
     const expert = await signedIn('expert');
     const get = vi.spyOn(target.deps.ports.blob, 'get');
     await uploaded(expert);
@@ -234,14 +246,16 @@ describe('confirmUpload', () => {
 
   it('does not confirm a file that is deleted while its object is being checked', async () => {
     const expert = await signedIn('expert');
-    const upload = await requested(expert);
+    const bytes = smallPdf();
+    const upload = await requested(expert, { bytes: bytes.length });
     const { blob } = target.deps.ports;
+    await blob.simulateUpload(upload.url, upload.headers, bytes);
     vi.spyOn(blob, 'head').mockImplementation(async () => {
       await database.db
         .update(files)
         .set({ deletedAt: new Date() })
         .where(eq(files.id, upload.fileId));
-      return { sizeBytes: 4, contentType: PDF };
+      return { sizeBytes: bytes.length, contentType: PDF };
     });
 
     expect((await confirm(expert, upload.fileId)).status).toBe(404);
@@ -360,6 +374,26 @@ describe('createViewUrl', () => {
 describe('with MinIO', () => {
   it('uploads, refuses another size, confirms and downloads', async () => {
     const blob = new S3BlobStore(target.deps.env);
+    // This branch's S3 adapter still has only unbounded get. Exercise real
+    // PUT/GET URLs while bounding the test's streamed read independently.
+    connectBoundedUploadReader(blob, async (key, { maxBytes, signal }) => {
+      const response = await fetch(await blob.presignDownload(key), { signal });
+      const reader = response.body?.getReader();
+      if (!response.ok || reader === undefined) throw new Error('Test download failed');
+      const bytes = new Uint8Array(maxBytes);
+      let offset = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) return bytes.slice(0, offset);
+          if (offset + value.length > maxBytes) throw new Error('Test read overflow');
+          bytes.set(value, offset);
+          offset += value.length;
+        }
+      } finally {
+        await reader.cancel();
+      }
+    });
     const real = createTestApp(database.db, { ports: { blob } });
     const expert = await signedIn('expert', real);
     const body = new TextEncoder().encode('my cv');
@@ -376,10 +410,16 @@ describe('with MinIO', () => {
       expect((await put(body)).ok).toBe(true);
       expect((await confirm(expert, upload.fileId)).status).toBe(200);
 
-      const { data } = await view(expert, upload.fileId);
+      const { data } = await expert.browser.mutate<{ url: string }>(
+        'expert',
+        'files.viewCvOriginal',
+        { fileId: upload.fileId },
+      );
+      expect((await put('newcv')).ok).toBe(true);
       expect(await (await fetch(data?.url ?? '')).text()).toBe('my cv');
     } finally {
-      await blob.delete(storageKey);
+      const current = await fileRow(upload.fileId);
+      await Promise.all([blob.delete(storageKey), blob.delete(current.storageKey)]);
     }
   });
 });
@@ -558,10 +598,11 @@ it('limits total views by an ops actor even when the next file has no prior view
     id: nextId,
     ownerUserId: owner.id,
     kind: existing.kind,
-    storageKey: `cv/${owner.id}/${nextId}`,
+    storageKey: `test-final/${nextId}`,
     contentType: PDF,
     sizeBytes: 4,
     uploadedAt: new Date(),
+    checkedAt: new Date(),
   });
   expect((await view(ops, firstId)).status).toBe(200);
   expect((await view(ops, firstId)).status).toBe(200);
@@ -573,4 +614,394 @@ it('limits total views by an ops actor even when the next file has no prior view
   `);
   expect((await view(ops, nextId)).status).toBe(429);
   expect((await view(otherOps, nextId)).status).toBe(200);
+});
+
+it('fails closed without a bounded reader and rejects bytes that contradict the upload', async () => {
+  const blob = new BoundedTestBlob(false);
+  const app = createTestApp(database.db, { ports: { blob } });
+  const person = await signedIn('expert', app);
+  const data = await requested(person);
+  await blob.simulateUpload(data.url, data.headers, new Uint8Array(4));
+  const unbounded = vi.spyOn(blob, 'get');
+
+  expect((await confirm(person, data.fileId)).error?.data.reason).toBe('upload_unavailable');
+  expect(unbounded).not.toHaveBeenCalled();
+  connectBoundedUploadReader(blob, blob.readBounded);
+  expect((await confirm(person, data.fileId)).error?.data.reason).toBe('upload_mismatch');
+  expect((await fileRow(data.fileId)).checkedAt).toBeNull();
+});
+
+it('issues a CV link for the checked copy and scopes generic and specialized views', async () => {
+  const expert = await signedIn('expert');
+  const ops = await signedIn('ops');
+  const blob = target.deps.ports.blob;
+  const upload = await requested(expert, { contentType: 'text/plain', bytes: 8 });
+  const staging = (await fileRow(upload.fileId)).storageKey;
+  await blob.simulateUpload(upload.url, upload.headers, Buffer.from('My CV A.'));
+  const originalPut = blob.put.bind(blob);
+  vi.spyOn(blob, 'put').mockImplementationOnce(async (key, body, type, signal) => {
+    // Replace staging after validation and before the final write.
+    await originalPut(staging, new Uint8Array(8), 'text/plain');
+    await originalPut(key, body, type, signal);
+  });
+  expect((await confirm(expert, upload.fileId)).status).toBe(200);
+  const final = await fileRow(upload.fileId);
+  await blob.put(staging, Buffer.from('My CV B.'), 'text/plain');
+  expect((await confirm(expert, upload.fileId)).status).toBe(200);
+  expect((await fileRow(upload.fileId)).storageKey).toBe(final.storageKey);
+  const read = boundedUploadReader(blob);
+  if (read === undefined) throw new Error('Missing bounded test reader');
+  expect(
+    await read(final.storageKey, { maxBytes: 8, signal: new AbortController().signal }),
+  ).toEqual(new Uint8Array(Buffer.from('My CV A.')));
+
+  for (const user of [expert, ops]) expect((await view(user, upload.fileId)).status).toBe(404);
+  const cv = (user: Person) =>
+    user.browser.mutate<{ url: string }>(user.role, 'files.viewCvOriginal', {
+      fileId: upload.fileId,
+    });
+  expect((await cv(expert)).data?.url).toContain(final.storageKey);
+  expect((await cv(ops)).status).toBe(404);
+  expect(
+    (await expert.browser.mutate('expert', 'experts.attachCv', { fileId: upload.fileId })).data,
+  ).toEqual({ status: 'attached', fileId: upload.fileId, parseId: null });
+  expect((await cv(ops)).data?.url).toContain(final.storageKey);
+  expect(
+    (await fileEvents(upload.fileId))
+      .filter(({ type }) => type === 'file.viewed')
+      .map(({ payload }) => payload),
+  ).toEqual([
+    { fileId: upload.fileId, purpose: 'self_service' },
+    { fileId: upload.fileId, purpose: 'cv_original' },
+  ]);
+});
+
+it('never links a legacy CV, identity evidence, a contract or video through the generic route', async () => {
+  const expert = await signedIn('expert');
+  const ops = await signedIn('ops');
+  const created = new Date();
+  for (const kind of ['cv', 'identity_document', 'contract', 'video'] as const) {
+    const id = newId();
+    await database.db.insert(files).values({
+      id,
+      kind,
+      ownerUserId: expert.id,
+      storageKey: `legacy/${id}`,
+      contentType: PDF,
+      sizeBytes: 4,
+      uploadedAt: created,
+    });
+    for (const user of [expert, ops]) expect((await view(user, id)).status).toBe(404);
+    expect(
+      (await expert.browser.mutate('expert', 'files.viewCvOriginal', { fileId: id })).status,
+    ).toBe(404);
+    expect((await fileEvents(id)).filter(({ type }) => type === 'file.viewed')).toEqual([]);
+  }
+});
+
+function serviceContext(db: Db, user: Person) {
+  return {
+    ...target.deps,
+    db,
+    user,
+    requestId: newId(),
+    site: user.role,
+    wrongSite: false,
+    http: { ip: '127.0.0.1', token: null, userAgent: null, setToken: vi.fn() },
+  };
+}
+
+async function stagedText(person: Person) {
+  const upload = await requested(person, { contentType: 'text/plain', bytes: 4 });
+  const key = (await fileRow(upload.fileId)).storageKey;
+  await target.deps.ports.blob.simulateUpload(upload.url, upload.headers, Buffer.from('a cv'));
+  return { fileId: upload.fileId, key };
+}
+
+it('keeps staging until grant expiry plus the completion bound, then retires abandoned uploads and retries deletion', async () => {
+  const person = await signedIn('expert');
+  const { fileId, key } = await stagedText(person);
+  const db = database.db;
+  const blob = target.deps.ports.blob;
+  const sweep = (stagingPutCompletionMs: number | null) =>
+    cleanUpUploads(db, blob, {
+      limit: 100,
+      stagingPutCompletionMs,
+      signal: new AbortController().signal,
+    });
+  const schedule = (delay: number) =>
+    db
+      .update(uploadObjects)
+      .set({ nextCleanupAt: sql`clock_timestamp() + make_interval(secs => ${delay})` })
+      .where(eq(uploadObjects.storageKey, key));
+
+  await schedule(-10);
+  await sweep(null);
+  await sweep(30_000);
+  expect(await blob.head(key)).toBeDefined();
+  expect((await fileRow(fileId)).deletedAt).toBeNull();
+  await blob.put(key, Buffer.from('late'), 'text/plain');
+  await schedule(-31);
+  const remove = vi
+    .spyOn(blob, 'delete')
+    .mockRejectedValueOnce(new Error('private backend detail'));
+  await expect(sweep(30_000)).rejects.toThrow(/^Upload cleanup did not finish its batch$/);
+  expect((await fileRow(fileId)).deletedAt).toBeInstanceOf(Date);
+  expect(await blob.head(key)).toBeDefined();
+  await schedule(-1);
+  await sweep(30_000);
+  expect(await blob.head(key)).toBeUndefined();
+  expect((await fileRow(fileId)).purgedAt).toBeInstanceOf(Date);
+  remove.mockRestore();
+});
+
+it('retries a fenced final copy after a late PUT following erasure', async () => {
+  const person = await signedIn('expert');
+  const { fileId, key } = await stagedText(person);
+  const db = database.db;
+  const blob = target.deps.ports.blob;
+  const started = latch();
+  const resume = latch();
+  const originalPut = blob.put.bind(blob);
+  let candidate: string | undefined;
+  const put = vi.spyOn(blob, 'put').mockImplementationOnce(async (objectKey, body, mediaType) => {
+    candidate = objectKey;
+    started.resolve();
+    await resume.promise;
+    await originalPut(objectKey, body, mediaType);
+  });
+
+  const confirmPending = confirmUpload(serviceContext(db, person), person, fileId);
+  void confirmPending.catch(() => undefined);
+  try {
+    await Promise.race([started.promise, confirmPending]);
+    if (candidate === undefined) throw new Error('Missing final candidate');
+    const final = candidate;
+    const [copy] = await db.select().from(uploadObjects).where(eq(uploadObjects.storageKey, final));
+    expect(copy).toMatchObject({ fileId, kind: 'candidate', writeStartedAt: expect.any(Date) });
+    await db.transaction((tx) => eraseExpertPersonalData(tx, person.id, { actorUserId: null }));
+    const schedule = () =>
+      db
+        .update(uploadObjects)
+        .set({ nextCleanupAt: sql`clock_timestamp() - interval '1 second'` })
+        .where(eq(uploadObjects.storageKey, final));
+    const sweep = () =>
+      cleanUpUploads(db, blob, {
+        limit: 100,
+        stagingPutCompletionMs: null,
+        signal: new AbortController().signal,
+      });
+
+    await schedule();
+    await sweep();
+    expect(await blob.head(final)).toBeUndefined();
+    resume.resolve();
+    await expect(confirmPending).rejects.toMatchObject({ reason: 'file_not_found' });
+    expect(await blob.head(final)).toBeDefined();
+    await schedule();
+    await sweep();
+    expect(await blob.head(final)).toBeUndefined();
+    expect(await fileRow(fileId)).toMatchObject({ storageKey: key, checkedAt: null });
+  } finally {
+    resume.resolve();
+    put.mockRestore();
+    await confirmPending.catch(() => undefined);
+  }
+});
+
+it.each(['before', 'after'] as const)(
+  'serializes erasure %s confirmation publication',
+  async (when) => {
+    const person = await signedIn('expert');
+    const { fileId } = await stagedText(person);
+    const { erasure, result } = await raceErasure(
+      database,
+      when,
+      person.id,
+      async (db) => {
+        const operation = confirmUpload(serviceContext(db, person), person, fileId);
+        if (when === 'before') {
+          await expect(operation).rejects.toMatchObject({ reason: 'file_not_found' });
+          return 'refused';
+        }
+        await operation;
+        return 'published';
+      },
+      { skipMatches: 2 },
+    );
+    expect(result).toBe(when === 'after' ? 'published' : 'refused');
+    expect(erasure.storageKeys).toEqual([]);
+    const file = await fileRow(fileId);
+    expect(file).toMatchObject({
+      deletedAt: expect.any(Date),
+      checkedAt: when === 'after' ? expect.any(Date) : null,
+    });
+    if (when === 'after') {
+      await cleanUpUploads(database.db, target.deps.ports.blob, {
+        limit: 100,
+        stagingPutCompletionMs: null,
+        signal: new AbortController().signal,
+      });
+      expect(await target.deps.ports.blob.head(file.storageKey)).toBeUndefined();
+      expect((await fileRow(fileId)).purgedAt).toBeInstanceOf(Date);
+    }
+  },
+);
+
+it.each(['before', 'after'] as const)('serializes confirmation %s attachment', async (when) => {
+  const person = await signedIn('expert');
+  const { fileId } = await stagedText(person);
+  const finalize = (db: Db) => confirmUpload(serviceContext(db, person), person, fileId);
+  const attach = (db: Db) => cvContracts.attachCv(db, { expertId: person.id, fileId });
+  if (when === 'before') {
+    const [, result] = await lockRace(database, {
+      first: finalize,
+      second: attach,
+      pauseAfter: userForUpdate,
+      skipMatches: 2,
+      userId: person.id,
+      waitsOn: userForUpdate,
+    });
+    expect(result).toEqual({ status: 'attached', fileId, parseId: null });
+  } else {
+    const [result] = await lockRace(database, {
+      first: attach,
+      second: finalize,
+      pauseAfter: userForUpdate,
+      userId: person.id,
+      waitsOn: userForUpdate,
+    });
+    expect(result).toEqual({ status: 'refused', reason: 'file_not_ready' });
+  }
+  expect((await fileRow(fileId)).checkedAt).toBeInstanceOf(Date);
+});
+
+it.each(['before', 'after'] as const)('serializes confirmation %s submission', async (when) => {
+  const person = await signedIn('expert');
+  const ops = await signedIn('ops');
+  const { fileId } = await stagedText(person);
+  const db = database.db;
+  // Older clients could leave a profile pointing at a pending file.
+  await db
+    .update(expertProfiles)
+    .set({ cvFileId: fileId })
+    .where(eq(expertProfiles.userId, person.id));
+  const jobId = newId();
+  const applicationId = newId();
+  await db
+    .insert(jobs)
+    .values({ id: jobId, title: 'Role', description: 'Listing', createdBy: ops.id });
+  await db.insert(applications).values({ id: applicationId, jobId, expertId: person.id });
+  const submit = (activeDb: Db) =>
+    activeDb.transaction(async (tx) => {
+      await tx.select().from(users).where(eq(users.id, person.id)).for('update');
+      await tx
+        .select()
+        .from(expertProfiles)
+        .where(eq(expertProfiles.userId, person.id))
+        .for('key share');
+      await tx
+        .update(applications)
+        .set({ submittedAt: new Date(), status: 'submitted' })
+        .where(eq(applications.id, applicationId));
+    });
+  const finalize = (activeDb: Db) =>
+    confirmUpload(serviceContext(activeDb, person), person, fileId);
+  if (when === 'before') {
+    await lockRace(database, {
+      first: finalize,
+      second: submit,
+      pauseAfter: userForUpdate,
+      skipMatches: 2,
+      userId: person.id,
+      waitsOn: userForUpdate,
+    });
+  } else {
+    await lockRace(database, {
+      first: submit,
+      second: finalize,
+      pauseAfter: userForUpdate,
+      userId: person.id,
+      waitsOn: userForUpdate,
+    });
+  }
+
+  expect(await getApplicationCv(db, applicationId)).toMatchObject(
+    when === 'before' ? { state: 'available', fileId } : { state: 'no_cv', fileId: null },
+  );
+  const read = (actor: Person) =>
+    actor.browser.mutate<{ url: string }>(actor.role, 'files.viewApplicationCv', { applicationId });
+  expect((await read(person)).status).toBe(403);
+  expect((await read(ops)).status).toBe(when === 'before' ? 200 : 404);
+  expect(
+    (await fileEvents(fileId))
+      .filter(({ type }) => type === 'file.viewed')
+      .map(({ payload }) => payload),
+  ).toEqual(when === 'before' ? [{ fileId, purpose: 'application_review' }] : []);
+});
+
+it('persists the first observation of a committed legacy tombstone before waiting out its grant', async () => {
+  const person = await signedIn('expert');
+  const db = database.db;
+  const blob = target.deps.ports.blob;
+  const fileId = newId();
+  const key = `cv/${person.id}/${fileId}`;
+  await db.insert(files).values({
+    id: fileId,
+    kind: 'cv',
+    ownerUserId: person.id,
+    storageKey: key,
+    sizeBytes: 4,
+    contentType: 'text/plain',
+  });
+  await db
+    .update(files)
+    .set({ deletedAt: new Date(0) })
+    .where(eq(files.id, fileId));
+  await db
+    .insert(uploadObjects)
+    .values({ fileId, storageKey: key, kind: 'legacy_staging', nextCleanupAt: new Date(0) });
+  await blob.put(key, Buffer.from('late'), 'text/plain');
+  const sweep = () =>
+    cleanUpUploads(db, blob, {
+      limit: 100,
+      stagingPutCompletionMs: 30_000,
+      signal: new AbortController().signal,
+    });
+  await sweep();
+  await sweep();
+  expect(await blob.head(key)).toBeDefined();
+  const [waiting] = await db.select().from(uploadObjects).where(eq(uploadObjects.storageKey, key));
+  expect(waiting?.cleanupToken).not.toBeNull();
+  expect(waiting?.nextCleanupAt?.getTime()).toBeGreaterThan(Date.now() + 900_000);
+
+  await db
+    .update(uploadObjects)
+    .set({ nextCleanupAt: new Date(0) })
+    .where(eq(uploadObjects.storageKey, key));
+  await sweep();
+  expect(await blob.head(key)).toBeUndefined();
+});
+
+it('keeps bounded-storage errors and private keys out of the HTTP response and logs', async () => {
+  const blob = new BoundedTestBlob();
+  const output: string[] = [];
+  const app = createTestApp(database.db, {
+    ports: { blob },
+    log: pino({ level: 'info' }, { write: (message) => output.push(message) }),
+  });
+  const expert = await signedIn('expert', app);
+  const upload = await requested(expert, { contentType: 'text/plain', bytes: 4 });
+  const staging = (await fileRow(upload.fileId)).storageKey;
+  await blob.simulateUpload(upload.url, upload.headers, Buffer.from('a cv'));
+  const canary = 'private error from the storage adapter';
+  connectBoundedUploadReader(blob, () => Promise.reject(new Error(`${canary}: ${staging}`)));
+  const result = await confirm(expert, upload.fileId);
+  expect(result.status).toBe(503);
+  expect(result.error?.data.reason).toBe('upload_unavailable');
+  for (const text of [result.raw, output.join('')]) {
+    expect(text).not.toContain(canary);
+    expect(text).not.toContain(staging);
+    expect(text).not.toContain(upload.url);
+  }
 });
