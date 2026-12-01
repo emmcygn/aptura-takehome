@@ -84,7 +84,9 @@ CREATE TABLE "expert_profiles" (
 	CONSTRAINT "expert_profiles_weekly_hours_check" CHECK (weekly_hours_available IS NULL OR weekly_hours_available BETWEEN 0 AND 168),
 	CONSTRAINT "expert_profiles_rate_check" CHECK (hourly_rate_minor IS NULL OR hourly_rate_minor >= 0),
 	CONSTRAINT "expert_profiles_rate_pair_check" CHECK ((hourly_rate_minor IS NULL) = (rate_currency IS NULL)),
-	CONSTRAINT "expert_profiles_rate_currency_check" CHECK ("rate_currency" IS NULL OR "rate_currency" ~ '^[A-Z]{3}$')
+	CONSTRAINT "expert_profiles_rate_currency_check" CHECK ("rate_currency" IS NULL OR "rate_currency" ~ '^[A-Z]{3}$'),
+	CONSTRAINT "expert_profiles_skills_check" CHECK (tags_are_normalized("skills")),
+	CONSTRAINT "expert_profiles_domains_check" CHECK (tags_are_normalized("domains"))
 );
 --> statement-breakpoint
 CREATE TABLE "projects" (
@@ -104,7 +106,9 @@ CREATE TABLE "projects" (
 	CONSTRAINT "projects_status_check" CHECK ("status" IN ('draft', 'active', 'paused', 'completed', 'archived')),
 	CONSTRAINT "projects_name_not_blank_check" CHECK (length(btrim(name)) > 0),
 	CONSTRAINT "projects_headcount_target_check" CHECK (headcount_target IS NULL OR headcount_target > 0),
-	CONSTRAINT "projects_dates_check" CHECK (ends_on IS NULL OR starts_on IS NULL OR ends_on >= starts_on)
+	CONSTRAINT "projects_dates_check" CHECK (ends_on IS NULL OR starts_on IS NULL OR ends_on >= starts_on),
+	CONSTRAINT "projects_required_skills_check" CHECK (tags_are_normalized("required_skills")),
+	CONSTRAINT "projects_required_domains_check" CHECK (tags_are_normalized("required_domains"))
 );
 --> statement-breakpoint
 CREATE TABLE "assessment_versions" (
@@ -154,6 +158,7 @@ CREATE TABLE "job_steps" (
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "job_steps_job_position_unique" UNIQUE("job_id","position"),
+	CONSTRAINT "job_steps_id_job_unique" UNIQUE("id","job_id"),
 	CONSTRAINT "job_steps_job_kind_assessment_unique" UNIQUE NULLS NOT DISTINCT("job_id","kind","assessment_id"),
 	CONSTRAINT "job_steps_kind_check" CHECK ("kind" IN ('cv', 'details', 'assessment', 'identity', 'contract', 'project_test')),
 	CONSTRAINT "job_steps_position_check" CHECK (position >= 1),
@@ -184,14 +189,18 @@ CREATE TABLE "jobs" (
 	CONSTRAINT "jobs_rate_pair_check" CHECK ((rate_min_minor IS NOT NULL OR rate_max_minor IS NOT NULL) = (rate_currency IS NOT NULL)),
 	CONSTRAINT "jobs_rate_currency_check" CHECK ("rate_currency" IS NULL OR "rate_currency" ~ '^[A-Z]{3}$'),
 	CONSTRAINT "jobs_published_at_check" CHECK (status <> 'published' OR published_at IS NOT NULL),
-	CONSTRAINT "jobs_closed_at_check" CHECK (status <> 'closed' OR closed_at IS NOT NULL)
+	CONSTRAINT "jobs_closed_at_check" CHECK (status <> 'closed' OR closed_at IS NOT NULL),
+	CONSTRAINT "jobs_skills_check" CHECK (tags_are_normalized("skills")),
+	CONSTRAINT "jobs_domains_check" CHECK (tags_are_normalized("domains"))
 );
 --> statement-breakpoint
 CREATE TABLE "application_steps" (
 	"id" uuid PRIMARY KEY NOT NULL,
 	"application_id" uuid NOT NULL,
+	"job_id" uuid NOT NULL,
 	"job_step_id" uuid NOT NULL,
 	"status" text DEFAULT 'locked' NOT NULL,
+	"status_changed_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"carried_over" boolean DEFAULT false NOT NULL,
 	"score" numeric(5, 2),
 	"started_at" timestamp with time zone,
@@ -201,9 +210,11 @@ CREATE TABLE "application_steps" (
 	"reviewed_at" timestamp with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
-	CONSTRAINT "application_steps_application_step_unique" UNIQUE("application_id","job_step_id"),
+	CONSTRAINT "application_steps_application_step_unique" UNIQUE("application_id","job_id","job_step_id"),
+	CONSTRAINT "application_steps_id_application_unique" UNIQUE("id","application_id"),
 	CONSTRAINT "application_steps_status_check" CHECK ("status" IN ('locked', 'available', 'in_progress', 'passed', 'failed', 'waived')),
-	CONSTRAINT "application_steps_score_check" CHECK ("score" IS NULL OR ("score" >= 0 AND "score" <= 100))
+	CONSTRAINT "application_steps_score_check" CHECK ("score" IS NULL OR ("score" >= 0 AND "score" <= 100)),
+	CONSTRAINT "application_steps_carried_over_check" CHECK (NOT carried_over OR status = 'passed')
 );
 --> statement-breakpoint
 CREATE TABLE "applications" (
@@ -220,8 +231,12 @@ CREATE TABLE "applications" (
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "applications_expert_job_unique" UNIQUE("expert_id","job_id"),
+	CONSTRAINT "applications_id_job_unique" UNIQUE("id","job_id"),
+	CONSTRAINT "applications_id_expert_unique" UNIQUE("id","expert_id"),
 	CONSTRAINT "applications_status_check" CHECK ("status" IN ('draft', 'submitted', 'in_assessment', 'passed', 'declined', 'offered', 'onboarding', 'ready', 'staffed', 'withdrawn')),
-	CONSTRAINT "applications_submitted_at_check" CHECK (status IN ('draft', 'withdrawn') OR submitted_at IS NOT NULL)
+	CONSTRAINT "applications_submitted_at_check" CHECK (status IN ('draft', 'withdrawn') OR submitted_at IS NOT NULL),
+	CONSTRAINT "applications_withdrawn_at_check" CHECK (status <> 'withdrawn' OR withdrawn_at IS NOT NULL),
+	CONSTRAINT "applications_decided_at_check" CHECK (status <> 'declined' OR decided_at IS NOT NULL)
 );
 --> statement-breakpoint
 CREATE TABLE "expert_step_results" (
@@ -250,6 +265,7 @@ CREATE TABLE "assessment_attempts" (
 	"assessment_id" uuid NOT NULL,
 	"assessment_version_id" uuid NOT NULL,
 	"application_step_id" uuid,
+	"application_id" uuid,
 	"project_id" uuid,
 	"attempt_number" smallint NOT NULL,
 	"status" text DEFAULT 'in_progress' NOT NULL,
@@ -267,11 +283,13 @@ CREATE TABLE "assessment_attempts" (
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "assessment_attempts_number_unique" UNIQUE("expert_id","assessment_id","attempt_number"),
+	CONSTRAINT "assessment_attempts_application_pair_check" CHECK ((application_step_id IS NULL) = (application_id IS NULL)),
 	CONSTRAINT "assessment_attempts_status_check" CHECK ("status" IN ('in_progress', 'submitted', 'graded', 'expired', 'voided')),
 	CONSTRAINT "assessment_attempts_number_check" CHECK (attempt_number >= 1),
 	CONSTRAINT "assessment_attempts_auto_score_check" CHECK ("auto_score" IS NULL OR ("auto_score" >= 0 AND "auto_score" <= 100)),
 	CONSTRAINT "assessment_attempts_final_score_check" CHECK ("final_score" IS NULL OR ("final_score" >= 0 AND "final_score" <= 100)),
-	CONSTRAINT "assessment_attempts_graded_check" CHECK (status <> 'graded' OR (final_score IS NOT NULL AND passed IS NOT NULL AND graded_at IS NOT NULL))
+	CONSTRAINT "assessment_attempts_graded_check" CHECK (status <> 'graded' OR (final_score IS NOT NULL AND passed IS NOT NULL AND graded_at IS NOT NULL)),
+	CONSTRAINT "assessment_attempts_submitted_at_check" CHECK (status NOT IN ('submitted', 'graded') OR submitted_at IS NOT NULL)
 );
 --> statement-breakpoint
 CREATE TABLE "contract_template_versions" (
@@ -283,6 +301,7 @@ CREATE TABLE "contract_template_versions" (
 	"created_by" uuid NOT NULL,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "contract_template_versions_template_version_unique" UNIQUE("template_id","version"),
+	CONSTRAINT "contract_template_versions_id_template_unique" UNIQUE("id","template_id"),
 	CONSTRAINT "contract_template_versions_version_check" CHECK (version >= 1)
 );
 --> statement-breakpoint
@@ -300,6 +319,7 @@ CREATE TABLE "contract_templates" (
 CREATE TABLE "contracts" (
 	"id" uuid PRIMARY KEY NOT NULL,
 	"expert_id" uuid NOT NULL,
+	"template_id" uuid NOT NULL,
 	"template_version_id" uuid NOT NULL,
 	"application_id" uuid,
 	"offer_id" uuid,
@@ -320,7 +340,9 @@ CREATE TABLE "contracts" (
 	CONSTRAINT "contracts_status_check" CHECK ("status" IN ('draft', 'sent', 'signed', 'declined', 'voided')),
 	CONSTRAINT "contracts_signed_at_check" CHECK (status <> 'signed' OR signed_at IS NOT NULL),
 	CONSTRAINT "contracts_esign_pair_check" CHECK ((esign_provider IS NULL) = (esign_reference IS NULL)),
-	CONSTRAINT "contracts_signed_sha256_check" CHECK ("signed_sha256" IS NULL OR "signed_sha256" ~ '^[0-9a-f]{64}$')
+	CONSTRAINT "contracts_signed_sha256_check" CHECK ("signed_sha256" IS NULL OR "signed_sha256" ~ '^[0-9a-f]{64}$'),
+	CONSTRAINT "contracts_voided_at_check" CHECK (status <> 'voided' OR voided_at IS NOT NULL),
+	CONSTRAINT "contracts_merge_data_check" CHECK (jsonb_typeof("merge_data") = 'object')
 );
 --> statement-breakpoint
 CREATE TABLE "identity_verifications" (
@@ -364,6 +386,8 @@ CREATE TABLE "offers" (
 	CONSTRAINT "offers_rate_unit_check" CHECK ("rate_unit" IN ('hour', 'day', 'fixed')),
 	CONSTRAINT "offers_rate_minor_check" CHECK (rate_minor >= 0),
 	CONSTRAINT "offers_currency_check" CHECK ("currency" IS NULL OR "currency" ~ '^[A-Z]{3}$'),
+	CONSTRAINT "offers_sent_at_check" CHECK (status IN ('draft', 'withdrawn') OR sent_at IS NOT NULL),
+	CONSTRAINT "offers_responded_at_check" CHECK (status NOT IN ('accepted', 'declined') OR responded_at IS NOT NULL),
 	CONSTRAINT "offers_hours_per_week_check" CHECK (hours_per_week IS NULL OR hours_per_week BETWEEN 1 AND 168)
 );
 --> statement-breakpoint
@@ -386,7 +410,8 @@ CREATE TABLE "project_assignments" (
 	CONSTRAINT "project_assignments_status_check" CHECK ("status" IN ('active', 'completed', 'removed')),
 	CONSTRAINT "project_assignments_removal_reason_check" CHECK (removal_reason IS NULL OR "removal_reason" IN ('performance', 'availability', 'project_ended', 'expert_request', 'integrity', 'other')),
 	CONSTRAINT "project_assignments_removed_has_reason_check" CHECK ((status = 'removed') = (removal_reason IS NOT NULL)),
-	CONSTRAINT "project_assignments_ended_at_check" CHECK (status = 'active' OR ended_at IS NOT NULL)
+	CONSTRAINT "project_assignments_ended_at_check" CHECK (status = 'active' OR ended_at IS NOT NULL),
+	CONSTRAINT "project_assignments_ended_after_assigned_check" CHECK (ended_at IS NULL OR ended_at >= assigned_at)
 );
 --> statement-breakpoint
 CREATE TABLE "notes" (
@@ -416,7 +441,9 @@ CREATE TABLE "events" (
 	CONSTRAINT "events_actor_role_check" CHECK ("actor_role" IN ('expert', 'ops', 'system')),
 	CONSTRAINT "events_actor_check" CHECK ((actor_role = 'system') = (actor_user_id IS NULL)),
 	CONSTRAINT "events_type_check" CHECK ("type" ~ '^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$'),
-	CONSTRAINT "events_subject_type_check" CHECK ("subject_type" ~ '^[a-z][a-z0-9_]*$')
+	CONSTRAINT "events_subject_type_check" CHECK ("subject_type" ~ '^[a-z][a-z0-9_]*$'),
+	CONSTRAINT "events_payload_object_check" CHECK (jsonb_typeof("payload") = 'object'),
+	CONSTRAINT "events_payload_size_check" CHECK (octet_length(payload::text) <= 8192)
 );
 --> statement-breakpoint
 CREATE TABLE "notifications" (
@@ -475,9 +502,9 @@ ALTER TABLE "job_steps" ADD CONSTRAINT "job_steps_job_id_jobs_id_fk" FOREIGN KEY
 ALTER TABLE "job_steps" ADD CONSTRAINT "job_steps_assessment_id_assessments_id_fk" FOREIGN KEY ("assessment_id") REFERENCES "public"."assessments"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "jobs" ADD CONSTRAINT "jobs_project_id_projects_id_fk" FOREIGN KEY ("project_id") REFERENCES "public"."projects"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "jobs" ADD CONSTRAINT "jobs_created_by_users_id_fk" FOREIGN KEY ("created_by") REFERENCES "public"."users"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "application_steps" ADD CONSTRAINT "application_steps_application_id_applications_id_fk" FOREIGN KEY ("application_id") REFERENCES "public"."applications"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "application_steps" ADD CONSTRAINT "application_steps_job_step_id_job_steps_id_fk" FOREIGN KEY ("job_step_id") REFERENCES "public"."job_steps"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "application_steps" ADD CONSTRAINT "application_steps_reviewed_by_users_id_fk" FOREIGN KEY ("reviewed_by") REFERENCES "public"."users"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "application_steps" ADD CONSTRAINT "application_steps_application_fk" FOREIGN KEY ("application_id","job_id") REFERENCES "public"."applications"("id","job_id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "application_steps" ADD CONSTRAINT "application_steps_job_step_fk" FOREIGN KEY ("job_step_id","job_id") REFERENCES "public"."job_steps"("id","job_id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "applications" ADD CONSTRAINT "applications_expert_id_expert_profiles_user_id_fk" FOREIGN KEY ("expert_id") REFERENCES "public"."expert_profiles"("user_id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "applications" ADD CONSTRAINT "applications_job_id_jobs_id_fk" FOREIGN KEY ("job_id") REFERENCES "public"."jobs"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "applications" ADD CONSTRAINT "applications_decided_by_users_id_fk" FOREIGN KEY ("decided_by") REFERENCES "public"."users"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
@@ -488,25 +515,26 @@ ALTER TABLE "assessment_attempts" ADD CONSTRAINT "assessment_attempts_expert_id_
 ALTER TABLE "assessment_attempts" ADD CONSTRAINT "assessment_attempts_project_id_projects_id_fk" FOREIGN KEY ("project_id") REFERENCES "public"."projects"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "assessment_attempts" ADD CONSTRAINT "assessment_attempts_reviewed_by_users_id_fk" FOREIGN KEY ("reviewed_by") REFERENCES "public"."users"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "assessment_attempts" ADD CONSTRAINT "assessment_attempts_version_fk" FOREIGN KEY ("assessment_version_id","assessment_id") REFERENCES "public"."assessment_versions"("id","assessment_id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "assessment_attempts" ADD CONSTRAINT "assessment_attempts_application_step_fk" FOREIGN KEY ("application_step_id") REFERENCES "public"."application_steps"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "assessment_attempts" ADD CONSTRAINT "assessment_attempts_application_step_fk" FOREIGN KEY ("application_step_id","application_id") REFERENCES "public"."application_steps"("id","application_id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "assessment_attempts" ADD CONSTRAINT "assessment_attempts_application_fk" FOREIGN KEY ("application_id","expert_id") REFERENCES "public"."applications"("id","expert_id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "contract_template_versions" ADD CONSTRAINT "contract_template_versions_created_by_users_id_fk" FOREIGN KEY ("created_by") REFERENCES "public"."users"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "contract_template_versions" ADD CONSTRAINT "contract_template_versions_template_fk" FOREIGN KEY ("template_id") REFERENCES "public"."contract_templates"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "contract_templates" ADD CONSTRAINT "contract_templates_created_by_users_id_fk" FOREIGN KEY ("created_by") REFERENCES "public"."users"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "contracts" ADD CONSTRAINT "contracts_expert_id_expert_profiles_user_id_fk" FOREIGN KEY ("expert_id") REFERENCES "public"."expert_profiles"("user_id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "contracts" ADD CONSTRAINT "contracts_application_id_applications_id_fk" FOREIGN KEY ("application_id") REFERENCES "public"."applications"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "contracts" ADD CONSTRAINT "contracts_offer_id_offers_id_fk" FOREIGN KEY ("offer_id") REFERENCES "public"."offers"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "contracts" ADD CONSTRAINT "contracts_signed_file_id_files_id_fk" FOREIGN KEY ("signed_file_id") REFERENCES "public"."files"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "contracts" ADD CONSTRAINT "contracts_template_version_fk" FOREIGN KEY ("template_version_id") REFERENCES "public"."contract_template_versions"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "contracts" ADD CONSTRAINT "contracts_template_version_fk" FOREIGN KEY ("template_version_id","template_id") REFERENCES "public"."contract_template_versions"("id","template_id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "contracts" ADD CONSTRAINT "contracts_application_fk" FOREIGN KEY ("application_id","expert_id") REFERENCES "public"."applications"("id","expert_id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "identity_verifications" ADD CONSTRAINT "identity_verifications_expert_id_expert_profiles_user_id_fk" FOREIGN KEY ("expert_id") REFERENCES "public"."expert_profiles"("user_id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "offers" ADD CONSTRAINT "offers_application_id_applications_id_fk" FOREIGN KEY ("application_id") REFERENCES "public"."applications"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "offers" ADD CONSTRAINT "offers_project_id_projects_id_fk" FOREIGN KEY ("project_id") REFERENCES "public"."projects"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "offers" ADD CONSTRAINT "offers_created_by_users_id_fk" FOREIGN KEY ("created_by") REFERENCES "public"."users"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "project_assignments" ADD CONSTRAINT "project_assignments_project_id_projects_id_fk" FOREIGN KEY ("project_id") REFERENCES "public"."projects"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "project_assignments" ADD CONSTRAINT "project_assignments_expert_id_expert_profiles_user_id_fk" FOREIGN KEY ("expert_id") REFERENCES "public"."expert_profiles"("user_id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "project_assignments" ADD CONSTRAINT "project_assignments_application_id_applications_id_fk" FOREIGN KEY ("application_id") REFERENCES "public"."applications"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "project_assignments" ADD CONSTRAINT "project_assignments_offer_id_offers_id_fk" FOREIGN KEY ("offer_id") REFERENCES "public"."offers"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "project_assignments" ADD CONSTRAINT "project_assignments_assigned_by_users_id_fk" FOREIGN KEY ("assigned_by") REFERENCES "public"."users"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "project_assignments" ADD CONSTRAINT "project_assignments_removed_by_users_id_fk" FOREIGN KEY ("removed_by") REFERENCES "public"."users"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "project_assignments" ADD CONSTRAINT "project_assignments_application_fk" FOREIGN KEY ("application_id","expert_id") REFERENCES "public"."applications"("id","expert_id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "notes" ADD CONSTRAINT "notes_expert_id_expert_profiles_user_id_fk" FOREIGN KEY ("expert_id") REFERENCES "public"."expert_profiles"("user_id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "notes" ADD CONSTRAINT "notes_author_user_id_users_id_fk" FOREIGN KEY ("author_user_id") REFERENCES "public"."users"("id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "notes" ADD CONSTRAINT "notes_application_id_applications_id_fk" FOREIGN KEY ("application_id") REFERENCES "public"."applications"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
@@ -538,7 +566,8 @@ CREATE INDEX "job_steps_assessment_id_idx" ON "job_steps" USING btree ("assessme
 CREATE INDEX "jobs_project_id_idx" ON "jobs" USING btree ("project_id") WHERE project_id IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "jobs_created_by_idx" ON "jobs" USING btree ("created_by");--> statement-breakpoint
 CREATE INDEX "jobs_listing_idx" ON "jobs" USING btree ("status","published_at" DESC NULLS FIRST);--> statement-breakpoint
-CREATE INDEX "application_steps_job_step_id_idx" ON "application_steps" USING btree ("job_step_id");--> statement-breakpoint
+CREATE INDEX "application_steps_job_step_idx" ON "application_steps" USING btree ("job_step_id","job_id");--> statement-breakpoint
+CREATE INDEX "application_steps_waiting_idx" ON "application_steps" USING btree ("status","status_changed_at") WHERE status IN ('available', 'in_progress');--> statement-breakpoint
 CREATE INDEX "application_steps_reviewed_by_idx" ON "application_steps" USING btree ("reviewed_by") WHERE reviewed_by IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "application_steps_review_queue_idx" ON "application_steps" USING btree ("submitted_at") WHERE status = 'in_progress' AND submitted_at IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "applications_job_pipeline_idx" ON "applications" USING btree ("job_id","status","status_changed_at");--> statement-breakpoint
@@ -549,16 +578,18 @@ CREATE INDEX "expert_step_results_assessment_id_idx" ON "expert_step_results" US
 CREATE INDEX "expert_step_results_source_application_idx" ON "expert_step_results" USING btree ("source_application_id") WHERE source_application_id IS NOT NULL;--> statement-breakpoint
 CREATE UNIQUE INDEX "assessment_attempts_one_open_idx" ON "assessment_attempts" USING btree ("expert_id","assessment_id") WHERE status = 'in_progress';--> statement-breakpoint
 CREATE INDEX "assessment_attempts_version_idx" ON "assessment_attempts" USING btree ("assessment_version_id","assessment_id");--> statement-breakpoint
-CREATE INDEX "assessment_attempts_application_step_idx" ON "assessment_attempts" USING btree ("application_step_id") WHERE application_step_id IS NOT NULL;--> statement-breakpoint
+CREATE INDEX "assessment_attempts_application_step_idx" ON "assessment_attempts" USING btree ("application_step_id","application_id") WHERE application_step_id IS NOT NULL;--> statement-breakpoint
+CREATE INDEX "assessment_attempts_application_idx" ON "assessment_attempts" USING btree ("application_id","expert_id") WHERE application_id IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "assessment_attempts_project_id_idx" ON "assessment_attempts" USING btree ("project_id") WHERE project_id IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "assessment_attempts_reviewed_by_idx" ON "assessment_attempts" USING btree ("reviewed_by") WHERE reviewed_by IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "assessment_attempts_grading_queue_idx" ON "assessment_attempts" USING btree ("submitted_at") WHERE status = 'submitted';--> statement-breakpoint
 CREATE INDEX "contract_template_versions_created_by_idx" ON "contract_template_versions" USING btree ("created_by");--> statement-breakpoint
 CREATE INDEX "contract_templates_created_by_idx" ON "contract_templates" USING btree ("created_by");--> statement-breakpoint
+CREATE UNIQUE INDEX "contracts_one_open_idx" ON "contracts" USING btree ("expert_id","template_id",coalesce(application_id, '00000000-0000-0000-0000-000000000000'::uuid)) WHERE status IN ('draft', 'sent');--> statement-breakpoint
 CREATE UNIQUE INDEX "contracts_esign_reference_idx" ON "contracts" USING btree ("esign_provider","esign_reference") WHERE esign_reference IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "contracts_expert_status_idx" ON "contracts" USING btree ("expert_id","status");--> statement-breakpoint
-CREATE INDEX "contracts_template_version_id_idx" ON "contracts" USING btree ("template_version_id");--> statement-breakpoint
-CREATE INDEX "contracts_application_id_idx" ON "contracts" USING btree ("application_id") WHERE application_id IS NOT NULL;--> statement-breakpoint
+CREATE INDEX "contracts_template_version_idx" ON "contracts" USING btree ("template_version_id","template_id");--> statement-breakpoint
+CREATE INDEX "contracts_application_idx" ON "contracts" USING btree ("application_id","expert_id") WHERE application_id IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "contracts_offer_id_idx" ON "contracts" USING btree ("offer_id") WHERE offer_id IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "contracts_signed_file_id_idx" ON "contracts" USING btree ("signed_file_id") WHERE signed_file_id IS NOT NULL;--> statement-breakpoint
 CREATE UNIQUE INDEX "identity_verifications_one_pending_idx" ON "identity_verifications" USING btree ("expert_id") WHERE status = 'pending';--> statement-breakpoint
@@ -570,7 +601,7 @@ CREATE INDEX "offers_created_by_idx" ON "offers" USING btree ("created_by");--> 
 CREATE UNIQUE INDEX "project_assignments_one_active_idx" ON "project_assignments" USING btree ("project_id","expert_id") WHERE status = 'active';--> statement-breakpoint
 CREATE INDEX "project_assignments_project_status_idx" ON "project_assignments" USING btree ("project_id","status");--> statement-breakpoint
 CREATE INDEX "project_assignments_expert_idx" ON "project_assignments" USING btree ("expert_id","assigned_at" DESC NULLS FIRST);--> statement-breakpoint
-CREATE INDEX "project_assignments_application_id_idx" ON "project_assignments" USING btree ("application_id") WHERE application_id IS NOT NULL;--> statement-breakpoint
+CREATE INDEX "project_assignments_application_idx" ON "project_assignments" USING btree ("application_id","expert_id") WHERE application_id IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "project_assignments_offer_id_idx" ON "project_assignments" USING btree ("offer_id") WHERE offer_id IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "project_assignments_assigned_by_idx" ON "project_assignments" USING btree ("assigned_by");--> statement-breakpoint
 CREATE INDEX "project_assignments_removed_by_idx" ON "project_assignments" USING btree ("removed_by") WHERE removed_by IS NOT NULL;--> statement-breakpoint
@@ -578,12 +609,12 @@ CREATE INDEX "notes_expert_idx" ON "notes" USING btree ("expert_id","created_at"
 CREATE INDEX "notes_author_user_id_idx" ON "notes" USING btree ("author_user_id");--> statement-breakpoint
 CREATE INDEX "notes_application_id_idx" ON "notes" USING btree ("application_id") WHERE application_id IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "notes_project_id_idx" ON "notes" USING btree ("project_id") WHERE project_id IS NOT NULL;--> statement-breakpoint
-CREATE INDEX "events_expert_timeline_idx" ON "events" USING btree ("expert_id","occurred_at" DESC NULLS FIRST) WHERE expert_id IS NOT NULL;--> statement-breakpoint
-CREATE INDEX "events_subject_idx" ON "events" USING btree ("subject_type","subject_id","occurred_at" DESC NULLS FIRST);--> statement-breakpoint
+CREATE INDEX "events_expert_timeline_idx" ON "events" USING btree ("expert_id","occurred_at" DESC NULLS FIRST,"id" DESC NULLS FIRST) WHERE expert_id IS NOT NULL;--> statement-breakpoint
+CREATE INDEX "events_subject_idx" ON "events" USING btree ("subject_id","occurred_at" DESC NULLS FIRST,"id" DESC NULLS FIRST);--> statement-breakpoint
 CREATE INDEX "events_actor_idx" ON "events" USING btree ("actor_user_id","occurred_at" DESC NULLS FIRST) WHERE actor_user_id IS NOT NULL;--> statement-breakpoint
-CREATE INDEX "events_type_idx" ON "events" USING btree ("type","occurred_at" DESC NULLS FIRST);--> statement-breakpoint
+CREATE INDEX "events_occurred_at_brin_idx" ON "events" USING brin ("occurred_at");--> statement-breakpoint
 CREATE INDEX "notifications_inbox_idx" ON "notifications" USING btree ("recipient_user_id","created_at" DESC NULLS FIRST);--> statement-breakpoint
-CREATE INDEX "notifications_unread_idx" ON "notifications" USING btree ("recipient_user_id") WHERE channel = 'in_app' AND read_at IS NULL;--> statement-breakpoint
+CREATE INDEX "notifications_unread_idx" ON "notifications" USING btree ("recipient_user_id","created_at" DESC NULLS FIRST) WHERE channel = 'in_app' AND read_at IS NULL;--> statement-breakpoint
 CREATE INDEX "notifications_outbox_idx" ON "notifications" USING btree ("created_at") WHERE status = 'pending';--> statement-breakpoint
 CREATE UNIQUE INDEX "integrity_signals_pair_idx" ON "integrity_signals" USING btree ("expert_id","kind","related_expert_id") WHERE related_expert_id IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "integrity_signals_expert_idx" ON "integrity_signals" USING btree ("expert_id","detected_at" DESC NULLS FIRST);--> statement-breakpoint

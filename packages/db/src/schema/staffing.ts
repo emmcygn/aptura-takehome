@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { check, index, pgTable, text, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
+import { check, foreignKey, index, pgTable, text, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
 import { ASSIGNMENT_STATUSES, REMOVAL_REASONS } from '../enums.js';
 import { applications } from './applications.js';
 import { createdAt, id, inList, timestamptz, updatedAt } from './columns.js';
@@ -22,10 +22,8 @@ export const projectAssignments = pgTable(
     expertId: uuid('expert_id')
       .notNull()
       .references(() => expertProfiles.userId, { onDelete: 'restrict' }),
-    /** The application that led here, if any. */
-    applicationId: uuid('application_id').references(() => applications.id, {
-      onDelete: 'restrict',
-    }),
+    /** The application that led here, if any; must be this expert's. */
+    applicationId: uuid('application_id'),
     /** The accepted terms, if any. */
     offerId: uuid('offer_id').references(() => offers.id, { onDelete: 'restrict' }),
     status: text('status', { enum: ASSIGNMENT_STATUSES }).notNull().default('active'),
@@ -42,6 +40,11 @@ export const projectAssignments = pgTable(
     updatedAt: updatedAt(),
   },
   (t) => [
+    foreignKey({
+      name: 'project_assignments_application_fk',
+      columns: [t.applicationId, t.expertId],
+      foreignColumns: [applications.id, applications.expertId],
+    }).onDelete('restrict'),
     check('project_assignments_status_check', inList('status', ASSIGNMENT_STATUSES)),
     check(
       'project_assignments_removal_reason_check',
@@ -52,13 +55,17 @@ export const projectAssignments = pgTable(
       sql`(status = 'removed') = (removal_reason IS NOT NULL)`,
     ),
     check('project_assignments_ended_at_check', sql`status = 'active' OR ended_at IS NOT NULL`),
+    check(
+      'project_assignments_ended_after_assigned_check',
+      sql`ended_at IS NULL OR ended_at >= assigned_at`,
+    ),
     uniqueIndex('project_assignments_one_active_idx')
       .on(t.projectId, t.expertId)
       .where(sql`status = 'active'`),
     index('project_assignments_project_status_idx').on(t.projectId, t.status),
     index('project_assignments_expert_idx').on(t.expertId, t.assignedAt.desc().nullsFirst()),
-    index('project_assignments_application_id_idx')
-      .on(t.applicationId)
+    index('project_assignments_application_idx')
+      .on(t.applicationId, t.expertId)
       .where(sql`application_id IS NOT NULL`),
     index('project_assignments_offer_id_idx')
       .on(t.offerId)

@@ -752,8 +752,10 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         const stepRow: typeof applicationSteps.$inferInsert = {
           id: newId(),
           applicationId,
+          jobId: jobIds[expert.job],
           jobStepId: step.id,
           status: 'locked',
+          statusChangedAt: createdAt,
           createdAt,
         };
         const versionId =
@@ -879,6 +881,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         if (stepIsDone) {
           const at = clock.tick();
           stepRow.status = 'passed';
+          stepRow.statusChangedAt = at;
           stepRow.startedAt = new Date(at.getTime() - HOUR_MS);
           stepRow.completedAt = at;
           let stepScore: number | null = null;
@@ -912,6 +915,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
               assessmentId: must(step.assessmentId ?? undefined, 'assessment id'),
               assessmentVersionId: must(versionId ?? undefined, 'version id'),
               applicationStepId: stepRow.id,
+              applicationId,
               attemptNumber: 1,
               status: 'graded',
               startedAt: stepRow.startedAt,
@@ -945,6 +949,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
               expert,
               applicationId,
               offerId,
+              templateId: msaTemplateId,
               templateVersionId: msaVersionId,
               at,
             });
@@ -980,10 +985,13 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         // The first step that is not done is where the application currently sits.
         blocked = true;
         let state: ApplicationStepState = 'available';
+        // It became available when the application last moved.
+        stepRow.statusChangedAt = update.statusChangedAt ?? createdAt;
         if (expert.status === 'in_assessment' && isAssessmentKind(step.kind)) {
           const at = clock.tick();
           state = 'in_progress';
           stepRow.startedAt = at;
+          stepRow.statusChangedAt = at;
           update.statusChangedAt = at;
           const handedIn = expert.awaitingReview === true;
           if (handedIn) stepRow.submittedAt = clock.tick();
@@ -993,6 +1001,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
             assessmentId: must(step.assessmentId ?? undefined, 'assessment id'),
             assessmentVersionId: must(versionId ?? undefined, 'version id'),
             applicationStepId: stepRow.id,
+            applicationId,
             attemptNumber: 1,
             status: handedIn ? 'submitted' : 'in_progress',
             startedAt: at,
@@ -1015,6 +1024,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         if (expert.status === 'declined' && isAssessmentKind(step.kind)) {
           const at = clock.tick();
           state = 'failed';
+          stepRow.statusChangedAt = at;
           stepRow.startedAt = new Date(at.getTime() - HOUR_MS);
           stepRow.completedAt = at;
           stepRow.score = 41;
@@ -1024,6 +1034,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
             assessmentId: must(step.assessmentId ?? undefined, 'assessment id'),
             assessmentVersionId: must(versionId ?? undefined, 'version id'),
             applicationStepId: stepRow.id,
+            applicationId,
             attemptNumber: 1,
             status: 'graded',
             startedAt: stepRow.startedAt,
@@ -1060,6 +1071,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
           const at = clock.tick();
           state = 'in_progress';
           stepRow.startedAt = at;
+          stepRow.statusChangedAt = at;
           await tx.insert(identityVerifications).values({
             expertId,
             status: 'pending',
@@ -1376,11 +1388,12 @@ async function addSignedMsa(
     expert: ExpertSeed;
     applicationId: string;
     offerId: string | null;
+    templateId: string;
     templateVersionId: string;
     at: Date;
   },
 ): Promise<void> {
-  const { expertId, expert, applicationId, offerId, templateVersionId, at } = input;
+  const { expertId, expert, applicationId, offerId, templateId, templateVersionId, at } = input;
   const fileId = newId();
   const contractId = newId();
   await tx.insert(files).values({
@@ -1397,6 +1410,7 @@ async function addSignedMsa(
   await tx.insert(contracts).values({
     id: contractId,
     expertId,
+    templateId,
     templateVersionId,
     applicationId,
     offerId,
@@ -1444,8 +1458,10 @@ async function addCarriedOverApplication(
   await tx.insert(applicationSteps).values(
     steps.map((step) => ({
       applicationId,
+      jobId,
       jobStepId: step.id,
       status: 'passed' as const,
+      statusChangedAt: at,
       carriedOver: true,
       completedAt: at,
       createdAt: at,

@@ -590,7 +590,10 @@ describe('offers', () => {
     if (!first) throw new Error('insert returned no row');
 
     const state = await sqlStateOf(db.insert(offers).values(offer));
-    await db.update(offers).set({ status: 'declined' }).where(eq(offers.id, first.id));
+    await db
+      .update(offers)
+      .set({ status: 'declined', sentAt: new Date(), respondedAt: new Date() })
+      .where(eq(offers.id, first.id));
     const [second] = await db.insert(offers).values(offer).returning();
 
     expect(state).toBe(UNIQUE_VIOLATION);
@@ -723,7 +726,9 @@ describe('schema-wide rules', () => {
     expect(definitionOf('expert_profiles_embedding_hnsw_idx')).toMatch(
       /USING hnsw \(embedding vector_cosine_ops\)/,
     );
-    expect(definitionOf('events_expert_timeline_idx')).toMatch(/\(expert_id, occurred_at DESC\)/);
+    expect(definitionOf('events_expert_timeline_idx')).toMatch(
+      /\(expert_id, occurred_at DESC, id DESC\)/,
+    );
     expect(definitionOf('users_email_normalized_idx')).toMatch(/\(email_normalized\)/);
     expect(definitionOf('expert_profiles_phone_normalized_idx')).toMatch(/\(phone_normalized\)/);
   });

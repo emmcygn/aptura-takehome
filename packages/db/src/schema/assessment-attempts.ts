@@ -13,7 +13,7 @@ import {
   uuid,
 } from 'drizzle-orm/pg-core';
 import { ATTEMPT_STATUSES } from '../enums.js';
-import { applicationSteps } from './applications.js';
+import { applicationSteps, applications } from './applications.js';
 import { assessmentVersions } from './assessments.js';
 import { createdAt, id, inList, score, scoreRange, timestamptz, updatedAt } from './columns.js';
 import { expertProfiles } from './experts.js';
@@ -36,6 +36,12 @@ export const assessmentAttempts = pgTable(
     assessmentVersionId: uuid('assessment_version_id').notNull(),
     /** The application step this attempt is for. Null for project-level tests. */
     applicationStepId: uuid('application_step_id'),
+    /**
+     * The application of that step; set together with `application_step_id`.
+     * Two composite foreign keys use it to force step, application and expert
+     * to agree, so an attempt cannot land on another expert's record.
+     */
+    applicationId: uuid('application_id'),
     /** Set for project-level tests run during staffing. */
     projectId: uuid('project_id').references(() => projects.id, { onDelete: 'restrict' }),
     /** 1, 2, 3… per expert per assessment, across versions. */
@@ -69,9 +75,19 @@ export const assessmentAttempts = pgTable(
     }).onDelete('restrict'),
     foreignKey({
       name: 'assessment_attempts_application_step_fk',
-      columns: [t.applicationStepId],
-      foreignColumns: [applicationSteps.id],
+      columns: [t.applicationStepId, t.applicationId],
+      foreignColumns: [applicationSteps.id, applicationSteps.applicationId],
     }).onDelete('restrict'),
+    foreignKey({
+      name: 'assessment_attempts_application_fk',
+      columns: [t.applicationId, t.expertId],
+      foreignColumns: [applications.id, applications.expertId],
+    }).onDelete('restrict'),
+    // A composite foreign key is not checked while one of its columns is null.
+    check(
+      'assessment_attempts_application_pair_check',
+      sql`(application_step_id IS NULL) = (application_id IS NULL)`,
+    ),
     unique('assessment_attempts_number_unique').on(t.expertId, t.assessmentId, t.attemptNumber),
     uniqueIndex('assessment_attempts_one_open_idx')
       .on(t.expertId, t.assessmentId)
@@ -85,9 +101,16 @@ export const assessmentAttempts = pgTable(
       sql`status <> 'graded' OR (final_score IS NOT NULL AND passed IS NOT NULL AND graded_at IS NOT NULL)`,
     ),
     index('assessment_attempts_version_idx').on(t.assessmentVersionId, t.assessmentId),
+    check(
+      'assessment_attempts_submitted_at_check',
+      sql`status NOT IN ('submitted', 'graded') OR submitted_at IS NOT NULL`,
+    ),
     index('assessment_attempts_application_step_idx')
-      .on(t.applicationStepId)
+      .on(t.applicationStepId, t.applicationId)
       .where(sql`application_step_id IS NOT NULL`),
+    index('assessment_attempts_application_idx')
+      .on(t.applicationId, t.expertId)
+      .where(sql`application_id IS NOT NULL`),
     index('assessment_attempts_project_id_idx')
       .on(t.projectId)
       .where(sql`project_id IS NOT NULL`),

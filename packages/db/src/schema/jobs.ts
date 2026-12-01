@@ -19,6 +19,7 @@ import {
   currencyCode,
   id,
   inList,
+  normalizedTags,
   timestamptz,
   updatedAt,
 } from './columns.js';
@@ -70,6 +71,8 @@ export const jobs = pgTable(
     check('jobs_rate_currency_check', currencyCode('rate_currency')),
     check('jobs_published_at_check', sql`status <> 'published' OR published_at IS NOT NULL`),
     check('jobs_closed_at_check', sql`status <> 'closed' OR closed_at IS NOT NULL`),
+    check('jobs_skills_check', normalizedTags('skills')),
+    check('jobs_domains_check', normalizedTags('domains')),
     index('jobs_project_id_idx')
       .on(t.projectId)
       .where(sql`project_id IS NOT NULL`),
@@ -103,6 +106,8 @@ export const jobSteps = pgTable(
   },
   (t) => [
     unique('job_steps_job_position_unique').on(t.jobId, t.position),
+    // Target of the composite foreign key from application_steps.
+    unique('job_steps_id_job_unique').on(t.id, t.jobId),
     unique('job_steps_job_kind_assessment_unique')
       .on(t.jobId, t.kind, t.assessmentId)
       .nullsNotDistinct(),

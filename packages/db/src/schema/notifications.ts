@@ -44,7 +44,7 @@ export const notifications = pgTable(
     check('notifications_attempts_check', sql`attempts >= 0`),
     index('notifications_inbox_idx').on(t.recipientUserId, t.createdAt.desc().nullsFirst()),
     index('notifications_unread_idx')
-      .on(t.recipientUserId)
+      .on(t.recipientUserId, t.createdAt.desc().nullsFirst())
       .where(sql`channel = 'in_app' AND read_at IS NULL`),
     index('notifications_outbox_idx')
       .on(t.createdAt)

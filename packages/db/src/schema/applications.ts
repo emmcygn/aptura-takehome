@@ -1,5 +1,14 @@
 import { sql } from 'drizzle-orm';
-import { boolean, check, index, pgTable, text, unique, uuid } from 'drizzle-orm/pg-core';
+import {
+  boolean,
+  check,
+  foreignKey,
+  index,
+  pgTable,
+  text,
+  unique,
+  uuid,
+} from 'drizzle-orm/pg-core';
 import {
   APPLICATION_STATUSES,
   APPLICATION_STEP_STATES,
@@ -33,7 +42,10 @@ export const applications = pgTable(
       .notNull()
       .references(() => jobs.id, { onDelete: 'restrict' }),
     status: text('status', { enum: APPLICATION_STATUSES }).notNull().default('draft'),
-    /** Set with every status change; every ops queue sorts by it. */
+    /**
+     * When `status` last changed; every ops queue sorts by it. A trigger sets
+     * it on a status change unless the writer sets it in the same statement.
+     */
     statusChangedAt: timestamptz('status_changed_at').notNull().defaultNow(),
     submittedAt: timestamptz('submitted_at'),
     decidedAt: timestamptz('decided_at'),
@@ -45,11 +57,20 @@ export const applications = pgTable(
   },
   (t) => [
     unique('applications_expert_job_unique').on(t.expertId, t.jobId),
+    // Targets of composite foreign keys: children that repeat job_id or
+    // expert_id are forced to agree with the application they cite.
+    unique('applications_id_job_unique').on(t.id, t.jobId),
+    unique('applications_id_expert_unique').on(t.id, t.expertId),
     check('applications_status_check', inList('status', APPLICATION_STATUSES)),
     check(
       'applications_submitted_at_check',
       sql`status IN ('draft', 'withdrawn') OR submitted_at IS NOT NULL`,
     ),
+    check(
+      'applications_withdrawn_at_check',
+      sql`status <> 'withdrawn' OR withdrawn_at IS NOT NULL`,
+    ),
+    check('applications_decided_at_check', sql`status <> 'declined' OR decided_at IS NOT NULL`),
     index('applications_job_pipeline_idx').on(t.jobId, t.status, t.statusChangedAt),
     index('applications_status_queue_idx').on(t.status, t.statusChangedAt),
     index('applications_decided_by_idx')
@@ -66,13 +87,16 @@ export const applicationSteps = pgTable(
   'application_steps',
   {
     id: id(),
-    applicationId: uuid('application_id')
-      .notNull()
-      .references(() => applications.id, { onDelete: 'cascade' }),
-    jobStepId: uuid('job_step_id')
-      .notNull()
-      .references(() => jobSteps.id, { onDelete: 'restrict' }),
+    applicationId: uuid('application_id').notNull(),
+    /**
+     * Repeated from the application and from the job step, and tied to both by
+     * composite foreign keys: a step can only belong to the application's job.
+     */
+    jobId: uuid('job_id').notNull(),
+    jobStepId: uuid('job_step_id').notNull(),
     status: text('status', { enum: APPLICATION_STEP_STATES }).notNull().default('locked'),
+    /** When `status` last changed (trigger, as on applications). Drives "who is stuck". */
+    statusChangedAt: timestamptz('status_changed_at').notNull().defaultNow(),
     /** True when an earlier result (expert_step_results) satisfied the step. */
     carriedOver: boolean('carried_over').notNull().default(false),
     score: score('score'),
@@ -86,10 +110,29 @@ export const applicationSteps = pgTable(
     updatedAt: updatedAt(),
   },
   (t) => [
-    unique('application_steps_application_step_unique').on(t.applicationId, t.jobStepId),
+    foreignKey({
+      name: 'application_steps_application_fk',
+      columns: [t.applicationId, t.jobId],
+      foreignColumns: [applications.id, applications.jobId],
+    }).onDelete('cascade'),
+    foreignKey({
+      name: 'application_steps_job_step_fk',
+      columns: [t.jobStepId, t.jobId],
+      foreignColumns: [jobSteps.id, jobSteps.jobId],
+    }).onDelete('restrict'),
+    // One row per job step per application. job_id is implied by
+    // application_id; it sits in the key so the index also serves the FK.
+    unique('application_steps_application_step_unique').on(t.applicationId, t.jobId, t.jobStepId),
+    // Target of the composite foreign key from assessment_attempts.
+    unique('application_steps_id_application_unique').on(t.id, t.applicationId),
     check('application_steps_status_check', inList('status', APPLICATION_STEP_STATES)),
     check('application_steps_score_check', scoreRange('score')),
-    index('application_steps_job_step_id_idx').on(t.jobStepId),
+    check('application_steps_carried_over_check', sql`NOT carried_over OR status = 'passed'`),
+    index('application_steps_job_step_idx').on(t.jobStepId, t.jobId),
+    // "Who is stuck": the oldest steps waiting on the expert or on ops.
+    index('application_steps_waiting_idx')
+      .on(t.status, t.statusChangedAt)
+      .where(sql`status IN ('available', 'in_progress')`),
     index('application_steps_reviewed_by_idx')
       .on(t.reviewedBy)
       .where(sql`reviewed_by IS NOT NULL`),

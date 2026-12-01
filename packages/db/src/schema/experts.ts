@@ -13,7 +13,15 @@ import {
   vector,
 } from 'drizzle-orm/pg-core';
 import { POOL_STATUSES } from '../enums.js';
-import { countryCode, createdAt, currencyCode, inList, timestamptz, updatedAt } from './columns.js';
+import {
+  countryCode,
+  createdAt,
+  currencyCode,
+  inList,
+  normalizedTags,
+  timestamptz,
+  updatedAt,
+} from './columns.js';
 import { files } from './files.js';
 import { users } from './identity.js';
 
@@ -93,6 +101,8 @@ export const expertProfiles = pgTable(
       sql`(hourly_rate_minor IS NULL) = (rate_currency IS NULL)`,
     ),
     check('expert_profiles_rate_currency_check', currencyCode('rate_currency')),
+    check('expert_profiles_skills_check', normalizedTags('skills')),
+    check('expert_profiles_domains_check', normalizedTags('domains')),
     index('expert_profiles_skills_gin_idx').using('gin', t.skills),
     index('expert_profiles_domains_gin_idx').using('gin', t.domains),
     index('expert_profiles_embedding_hnsw_idx').using('hnsw', t.embedding.op('vector_cosine_ops')),

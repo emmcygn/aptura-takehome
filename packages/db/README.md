@@ -58,6 +58,17 @@ await db.$client.end();
 - `users.email_normalized` and `expert_profiles.phone_normalized` are computed by the
   database. Do not set them.
 - Write descending indexes as `.desc().nullsFirst()` (see the data model doc for why).
+- Rows that repeat a parent's key must agree with it (composite foreign keys):
+  `application_steps` needs `jobId`, an attempt on a step needs `applicationId` as well as
+  `applicationStepId`, a contract needs `templateId` as well as `templateVersionId`.
+- Tags (`skills`, `domains`, `required_*`) must be lower-case, trimmed and unique, or the
+  insert fails.
+- The database enforces the attempt limit. Catch SQLSTATE `23514` with constraint
+  `assessment_attempts_max_attempts`; do not count attempts yourself.
+- Page `events` by `(occurred_at DESC, id DESC)`; events from one transaction share a
+  timestamp.
+- To erase a person, call `eraseExpertPersonalData(tx, expertId, { actorUserId })`, then
+  delete the S3 objects it returns.
 
 ## Tests
 
@@ -81,3 +92,10 @@ Add a file under `src/schema/`, export it from `src/schema/index.ts`, run
 key; do not alter them. Every foreign key needs an index and an explicit `onDelete`
 (a test fails otherwise). Triggers and functions go in a hand-written migration:
 `pnpm --filter @aptura/db exec drizzle-kit generate --custom --name=<what>`.
+
+- A table with `updated_at` needs its own `set_updated_at` trigger (a test fails otherwise).
+- An index on a table that already has data goes in its own migration file that starts with
+  `-- aptura:no-transaction` and uses `CREATE INDEX CONCURRENTLY IF NOT EXISTS`.
+- After rebasing onto someone else's migration, delete your generated migration and
+  snapshot, restore `migrations/meta/_journal.json` from the base branch and generate again.
+- Never edit a migration that has been applied anywhere; `db:migrate` refuses to continue.

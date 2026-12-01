@@ -1,7 +1,7 @@
 import { sql } from 'drizzle-orm';
 import { check, date, index, integer, pgTable, text, uuid } from 'drizzle-orm/pg-core';
 import { PROJECT_STATUSES } from '../enums.js';
-import { createdAt, id, inList, updatedAt } from './columns.js';
+import { createdAt, id, inList, normalizedTags, updatedAt } from './columns.js';
 import { users } from './identity.js';
 
 /** A client engagement that needs experts. Archived, never deleted. */
@@ -38,6 +38,8 @@ export const projects = pgTable(
       'projects_dates_check',
       sql`ends_on IS NULL OR starts_on IS NULL OR ends_on >= starts_on`,
     ),
+    check('projects_required_skills_check', normalizedTags('required_skills')),
+    check('projects_required_domains_check', normalizedTags('required_domains')),
     index('projects_status_idx').on(t.status),
     index('projects_created_by_idx').on(t.createdBy),
   ],

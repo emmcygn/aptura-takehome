@@ -5,22 +5,22 @@
     {
       "idx": 0,
       "version": "7",
-      "when": 1796068739533,
-      "tag": "20261130195859_extensions_and_functions",
+      "when": 1796070787957,
+      "tag": "20261130203307_extensions_and_functions",
       "breakpoints": true
     },
     {
       "idx": 1,
       "version": "7",
-      "when": 1796069093672,
-      "tag": "20261130200453_core_tables",
+      "when": 1796070790421,
+      "tag": "20261130203310_core_tables",
       "breakpoints": true
     },
     {
       "idx": 2,
       "version": "7",
-      "when": 1796069096127,
-      "tag": "20261130200456_triggers",
+      "when": 1796070793010,
+      "tag": "20261130203313_triggers_and_rules",
       "breakpoints": true
     }
   ]

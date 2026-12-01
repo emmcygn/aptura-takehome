@@ -1,5 +1,15 @@
 export * from './schema/index.js';
 export { createDb, type CreateDbOptions, type Db, type Tx } from './client.js';
 export { newId } from './ids.js';
-export { MIGRATIONS_FOLDER, runMigrations } from './migrate.js';
+export {
+  eraseExpertPersonalData,
+  type EraseExpertOptions,
+  type EraseExpertResult,
+} from './erasure.js';
+export {
+  MIGRATIONS_FOLDER,
+  NO_TRANSACTION_MARKER,
+  runMigrations,
+  type RunMigrationsOptions,
+} from './migrate.js';
 export { wipeDatabase } from './wipe.js';

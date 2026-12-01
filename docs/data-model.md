@@ -17,8 +17,10 @@ Postgres 16 with `vector` (pgvector), `citext` and `pg_trgm`.
 7. [Search and timeline query plans](#search-and-timeline-query-plans)
 8. [How feature teams extend the model](#how-feature-teams-extend-the-model)
 9. [Migrations](#migrations)
-10. [Invariants the database does not enforce](#invariants-the-database-does-not-enforce)
-11. [Seed data](#seed-data)
+10. [Roles and grants](#roles-and-grants)
+11. [Invariants the database does not enforce](#invariants-the-database-does-not-enforce)
+12. [Seed data](#seed-data)
+13. [Review decisions](#review-decisions)
 
 ## Rules that apply to every table
 
@@ -148,7 +150,7 @@ runs on. PK is `user_id` (1:1 with `users`, shared key).
 | `timezone`                            | text              | IANA name.                                                                                                |
 | `linkedin_url`, `headline`, `summary` | text              |                                                                                                           |
 | `years_experience`                    | smallint          | CK 0–80.                                                                                                  |
-| `skills`, `domains`                   | text[]            | Lower-case tags, default `{}`. GIN index each.                                                            |
+| `skills`, `domains`                   | text[]            | Tags, default `{}`. GIN index each. CK `tags_are_normalized`: lower-case, trimmed, not empty, no duplicates. |
 | `hourly_rate_minor`, `rate_currency`  | integer, char(3)  | Expected rate. CK both-or-neither.                                                                        |
 | `weekly_hours_available`              | smallint          | CK 0–168.                                                                                                 |
 | `pool_status`                         | text              | CK in `active`, `paused`, `blocked`. Ops-controlled availability for staffing.                            |
@@ -172,7 +174,10 @@ runs on. PK is `user_id` (1:1 with `users`, shared key).
   queries are containment (`skills @> '{python,sql}'`) and overlap (`&&`), which GIN answers
   directly; a normalised design needs a join and a `GROUP BY ... HAVING count = n` per search.
   The trade-off is no FK to a controlled vocabulary. A taxonomy table can be added later
-  without touching this one (tags are matched by value).
+  without touching this one (tags are matched by value). GIN matching is exact, so the
+  canonical form is a CHECK on every tag column (here, `jobs` and `projects`): a writer
+  that sends `Python` gets an error instead of a row no search will ever find. Callers
+  normalise with `lower(trim(tag))` and de-duplicate before writing.
 - **JSONB `parsed_cv`**: work history, education and publications are nested, vary by
   profession and by parser version, and are displayed, not filtered. The fields we do filter
   on (`skills`, `domains`, `years_experience`, `headline`) are promoted to columns.
@@ -212,7 +217,7 @@ A client engagement that needs experts.
 | ------------------------------------- | ------- | -------------------------------------------------------------------- |
 | `name`, `client_name`, `description`  | text    |                                                                      |
 | `status`                              | text    | CK in `draft`, `active`, `paused`, `completed`, `archived`. Indexed. |
-| `required_skills`, `required_domains` | text[]  | Input to matching. Same tag convention as profiles.                  |
+| `required_skills`, `required_domains` | text[]  | Input to matching. CK `tags_are_normalized`, as on profiles.         |
 | `headcount_target`                    | integer | CK > 0.                                                              |
 | `starts_on`, `ends_on`                | date    | CK `ends_on >= starts_on`.                                           |
 | `created_by`                          | uuid    | FK `users` **RESTRICT**. Indexed.                                    |
@@ -228,7 +233,7 @@ A public listing experts apply to.
 | `project_id`                                        | uuid                      | **Nullable.** FK `projects` **RESTRICT**. Null = evergreen talent-pool listing. Partial index. |
 | `title`, `description`                              | text                      |                                                                                                |
 | `status`                                            | text                      | CK in `draft`, `published`, `closed`.                                                          |
-| `skills`, `domains`                                 | text[]                    | Listing tags.                                                                                  |
+| `skills`, `domains`                                 | text[]                    | Listing tags. CK `tags_are_normalized`.                                                        |
 | `rate_min_minor`, `rate_max_minor`, `rate_currency` | integer, integer, char(3) | Advertised hourly range. CK min ≤ max, currency present iff a rate is.                         |
 | `published_at`, `closed_at`                         | timestamptz               | CK `published` requires `published_at`; `closed` requires `closed_at`.                         |
 | `created_by`                                        | uuid                      | FK `users` **RESTRICT**. Indexed.                                                              |
@@ -249,6 +254,10 @@ The ordered steps a job asks for. Part of the job aggregate.
 
 - UQ `(job_id, kind, assessment_id) NULLS NOT DISTINCT`: a job cannot ask for the CV twice or
   for the same assessment twice.
+- UQ `(id, job_id)`: target of the composite FK from `application_steps`.
+- **What a step asks for is frozen once an application has it** (`job_steps_freeze_once_used`
+  trigger): `kind` and `assessment_id` can no longer change, so a "passed" on quiz A can never
+  turn into a "passed" on quiz B. `position` and `config` stay editable.
 - The step points at the **assessment**, not at a version: publishing a new version of a quiz
   must not require editing every job. The version is pinned when an attempt starts.
 - `CASCADE` from `jobs` deletes steps of a draft job. Once any application exists, the FK
@@ -269,14 +278,19 @@ One expert's candidacy for one job.
 | `expert_id`                                  | uuid        | FK `expert_profiles` **RESTRICT**.                                                                                                                   |
 | `job_id`                                     | uuid        | FK `jobs` **RESTRICT**.                                                                                                                              |
 | `status`                                     | text        | CK in `APPLICATION_STATUSES`: `draft`, `submitted`, `in_assessment`, `passed`, `declined`, `offered`, `onboarding`, `ready`, `staffed`, `withdrawn`. |
-| `status_changed_at`                          | timestamptz | Set with every status change.                                                                                                                        |
-| `submitted_at`, `decided_at`, `withdrawn_at` | timestamptz | CK: any status other than `draft`/`withdrawn` requires `submitted_at`.                                                                               |
+| `status_changed_at`                          | timestamptz | When `status` last changed. Set by trigger on a status change unless the writer sets it in the same statement.                                        |
+| `submitted_at`, `decided_at`, `withdrawn_at` | timestamptz | CK: any status other than `draft`/`withdrawn` requires `submitted_at`; `withdrawn` requires `withdrawn_at`; `declined` requires `decided_at`.        |
 | `decided_by`                                 | uuid        | FK `users` **RESTRICT**. Partial index.                                                                                                              |
 | `decline_reason`                             | text        |                                                                                                                                                      |
 
 - **UQ `(expert_id, job_id)`**: one application per expert per job, enforced by constraint.
   Re-applying to the same job after a decline reopens the same row; the earlier pass through
   the pipeline is in `events`.
+- UQ `(id, job_id)` and UQ `(id, expert_id)`: redundant for uniqueness, they are the targets
+  of composite FKs. A child row that repeats `job_id` or `expert_id` (`application_steps`,
+  `assessment_attempts`, `contracts`, `project_assignments`) is forced to agree with the
+  application it cites, so one expert's attempt, contract or assignment cannot be filed under
+  another expert's application.
 - The transition rules live in `@aptura/domain`; the database only guarantees the value is
   one of the ten.
 - Index `(job_id, status, status_changed_at)`: the ops pipeline board for a job, oldest
@@ -290,16 +304,26 @@ The state of one job step for one application.
 
 | Column                                       | Type              | Notes                                                                                                                                          |
 | -------------------------------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `application_id`                             | uuid              | FK `applications` **CASCADE**.                                                                                                                 |
-| `job_step_id`                                | uuid              | FK `job_steps` **RESTRICT**. Indexed.                                                                                                          |
+| `application_id`, `job_id`                   | uuid              | Composite FK `(application_id, job_id) → applications(id, job_id)` **CASCADE**.                                                                |
+| `job_step_id`                                | uuid              | Composite FK `(job_step_id, job_id) → job_steps(id, job_id)` **RESTRICT**. Indexed.                                                            |
+| `status_changed_at`                          | timestamptz       | When `status` last changed (same trigger as on `applications`).                                                                                |
 | `status`                                     | text              | CK in `APPLICATION_STEP_STATES`: `locked`, `available`, `in_progress`, `passed`, `failed`, `waived` (same values as the domain's `StepState`). |
 | `carried_over`                               | boolean           | True when satisfied by an earlier `expert_step_results` row.                                                                                   |
 | `score`                                      | numeric(5,2)      | CK 0–100.                                                                                                                                      |
 | `started_at`, `submitted_at`, `completed_at` | timestamptz       | `in_progress` with `submitted_at` set = waiting for ops review.                                                                                |
 | `reviewed_by`, `reviewed_at`                 | uuid, timestamptz | FK `users` **RESTRICT**. Partial index.                                                                                                        |
 
-UQ `(application_id, job_step_id)`. Partial index `(submitted_at) WHERE status =
-'in_progress' AND submitted_at IS NOT NULL` is the ops review queue.
+- `job_id` is repeated on purpose. With the two composite FKs it makes "this step belongs to
+  the job this application is for" a constraint instead of a convention.
+- UQ `(application_id, job_id, job_step_id)`: one row per job step per application (`job_id`
+  is implied by `application_id`; it is in the key so the same index serves the FK).
+  UQ `(id, application_id)` is the target of the composite FK from `assessment_attempts`.
+- CK `carried_over` implies `status = 'passed'`.
+- Partial index `(submitted_at) WHERE status = 'in_progress' AND submitted_at IS NOT NULL` is
+  the ops review queue.
+- Partial index `(status, status_changed_at) WHERE status IN ('available', 'in_progress')`
+  answers "who is stuck and why": the oldest steps waiting on the expert (`available`) or
+  being worked (`in_progress`), joined to `job_steps.kind` for the reason.
 
 ### `expert_step_results`
 
@@ -355,8 +379,11 @@ pass mark the expert saw, while jobs must keep pointing at "the SQL quiz".
 | `created_by`            | uuid         | FK `users` **RESTRICT**. Indexed.                |
 
 - **Published versions are immutable** (`forbid_change_after_publish` trigger rejects
-  `UPDATE` once `published_at` is set). A score is only meaningful against the content it
-  was graded on.
+  `UPDATE` and `DELETE` once `published_at` is set). A score is only meaningful against the
+  content it was graded on. Because the FK from `assessments` cascades, deleting an
+  assessment that has a published version is refused too: archive it (`status`).
+- **Only a published version can be attempted** (trigger on `assessment_attempts`). A draft
+  is editable, so an attempt on a draft would be an attempt whose questions can still change.
 - UQ `(id, assessment_id)` exists as the target of the composite FK from attempts.
 - The current version is the highest `version` with `published_at IS NOT NULL`; the unique
   index on `(assessment_id, version)` serves that lookup.
@@ -373,22 +400,32 @@ One sitting of one assessment version by one expert.
 | --------------------------------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------ |
 | `expert_id`                                         | uuid              | FK `expert_profiles` **RESTRICT**.                                                                           |
 | `assessment_id`, `assessment_version_id`            | uuid              | Composite FK `(assessment_version_id, assessment_id) → assessment_versions(id, assessment_id)` **RESTRICT**. |
-| `application_step_id`                               | uuid              | FK `application_steps` **RESTRICT**. Null for project-level tests. Partial index.                            |
+| `application_step_id`, `application_id`             | uuid              | Both or neither (CK). Composite FK `(application_step_id, application_id) → application_steps(id, application_id)` and `(application_id, expert_id) → applications(id, expert_id)`, both **RESTRICT**. Null for project-level tests. Partial indexes. |
 | `project_id`                                        | uuid              | FK `projects` **RESTRICT**. Set for project-level tests. Partial index.                                      |
 | `attempt_number`                                    | smallint          | CK ≥ 1.                                                                                                      |
 | `status`                                            | text              | CK in `in_progress`, `submitted`, `graded`, `expired`, `voided`.                                             |
 | `started_at`, `due_at`, `submitted_at`, `graded_at` | timestamptz       |                                                                                                              |
 | `auto_score`, `final_score`                         | numeric(5,2)      | CK 0–100. Machine grade and the grade after ops review.                                                      |
-| `passed`                                            | boolean           | CK: `graded` requires `final_score`, `passed`, `graded_at`.                                                  |
+| `passed`                                            | boolean           | CK: `graded` requires `final_score`, `passed`, `graded_at`; `submitted`/`graded` require `submitted_at`.     |
 | `responses`                                         | jsonb             | The expert's answers.                                                                                        |
 | `grading`                                           | jsonb             | Per-question grading detail and model feedback.                                                              |
 | `reviewed_by`, `reviewed_at`                        | uuid, timestamptz | FK `users` **RESTRICT**. Partial index.                                                                      |
 
-- **Attempt limits are race-safe.** `assessment_id` is carried on the attempt (kept honest by
-  the composite FK) so that UQ `(expert_id, assessment_id, attempt_number)` can exist. Two
-  concurrent "start attempt" requests both compute `n + 1`; one hits the unique constraint
-  and is rejected. The limit spans versions on purpose: a new version of a quiz does not
-  hand out fresh tries.
+- **The attempt limit is enforced by the database** (`assessment_attempts_enforce_rules`
+  trigger). On insert it locks the expert's `expert_profiles` row (`FOR NO KEY UPDATE`, which
+  does not block other inserts' foreign-key checks; a row lock rather than an advisory lock
+  so that a bulk import cannot exhaust the server's lock table),
+  counts that expert's attempts on the assessment that are not `voided`, and rejects the row
+  with SQLSTATE `23514`, constraint name `assessment_attempts_max_attempts`, when the count
+  has reached the version's `max_attempts`. Twenty concurrent inserts with a limit of 3 let
+  exactly 3 through (tested). The limit spans versions on purpose: a new version of a quiz
+  does not hand out fresh tries. `voided` is how ops gives a try back. The lock serialises
+  writers at READ COMMITTED (the default); do not start attempts in a REPEATABLE READ
+  transaction.
+- `assessment_id` is carried on the attempt (kept honest by the composite FK) so that
+  UQ `(expert_id, assessment_id, attempt_number)` can exist: attempt numbers never repeat.
+- The two application FKs make the chain step → application → expert consistent: an attempt
+  cannot be attached to another expert's step.
 - Partial UQ `(expert_id, assessment_id) WHERE status = 'in_progress'`: at most one open
   attempt.
 - Partial index `(submitted_at) WHERE status = 'submitted'`: the grading queue.
@@ -410,7 +447,7 @@ Terms proposed to an expert after they pass.
 | `hours_per_week`                        | smallint         | CK 1–168.                                                              |
 | `starts_on`                             | date             |                                                                        |
 | `message`                               | text             |                                                                        |
-| `sent_at`, `expires_at`, `responded_at` | timestamptz      |                                                                        |
+| `sent_at`, `expires_at`, `responded_at` | timestamptz      | CK: every status except `draft`/`withdrawn` requires `sent_at`; `accepted`/`declined` require `responded_at`. |
 | `created_by`                            | uuid             | FK `users` **RESTRICT**. Indexed.                                      |
 
 Partial UQ `(application_id) WHERE status IN ('draft', 'sent', 'accepted')`: one live
@@ -426,7 +463,8 @@ point at the exact text that was signed.
 
 `contract_template_versions`: `template_id` (FK **CASCADE**), `version` (CK ≥ 1, UQ with
 `template_id`), `body` (text with merge fields), `published_at`, `created_by` (FK `users`
-**RESTRICT**, indexed). Immutable once published (same trigger as assessment versions).
+**RESTRICT**, indexed). UQ `(id, template_id)` is the target of the composite FK from
+`contracts`. Immutable and undeletable once published (same trigger as assessment versions).
 
 ### `contracts`
 
@@ -435,18 +473,29 @@ One agreement sent to one expert.
 | Column                              | Type        | Notes                                                                        |
 | ----------------------------------- | ----------- | ---------------------------------------------------------------------------- |
 | `expert_id`                         | uuid        | FK `expert_profiles` **RESTRICT**. Indexed with `status`.                    |
-| `template_version_id`               | uuid        | FK `contract_template_versions` **RESTRICT**. Indexed.                       |
-| `application_id`, `offer_id`        | uuid        | FK **RESTRICT**. Context. Partial indexes.                                   |
+| `template_id`, `template_version_id` | uuid       | Composite FK `(template_version_id, template_id) → contract_template_versions(id, template_id)` **RESTRICT**. Indexed. The version must be published (trigger). |
+| `application_id`                    | uuid        | Composite FK `(application_id, expert_id) → applications(id, expert_id)` **RESTRICT**: the application must be this expert's. Partial index. |
+| `offer_id`                          | uuid        | FK `offers` **RESTRICT**. Context. Partial index.                            |
 | `status`                            | text        | CK in `draft`, `sent`, `signed`, `declined`, `voided`.                       |
 | `merge_data`                        | jsonb       | The values merged into the template.                                         |
 | `esign_provider`, `esign_reference` | text        | CK both-or-neither. Partial UQ on the pair: webhook lookups and idempotency. |
-| `sent_at`, `signed_at`, `voided_at` | timestamptz | CK `signed` requires `signed_at`.                                            |
+| `sent_at`, `signed_at`, `voided_at` | timestamptz | CK `signed` requires `signed_at`; `voided` requires `voided_at`.             |
 | `signer_name`, `signer_ip`          | text, inet  | Evidence of signature.                                                       |
 | `signed_file_id`                    | uuid        | FK `files` **RESTRICT**. The signed PDF. Partial index.                      |
 | `signed_sha256`                     | text        | Hash of the signed PDF; proves the stored file is the one signed.            |
 | `void_reason`                       | text        |                                                                              |
 
-**JSONB `merge_data`**: the merge fields depend on the template (an MSA needs name and
+- Partial UQ `(expert_id, template_id, coalesce(application_id, zero-uuid)) WHERE status IN
+  ('draft', 'sent')`: one open contract per expert, template and application. A double
+  click on "send contract" gets a unique violation instead of a second e-sign envelope.
+  Signed and voided contracts are history and do not block the next one.
+- **A signed contract is evidence and is frozen** (`contracts_freeze_signed` trigger): once
+  signed, `expert_id`, `template_id`, `template_version_id`, `signed_at`, `signed_sha256`,
+  `signed_file_id` and the e-sign reference cannot change, the only status left is `voided`,
+  and the row cannot be deleted (`contracts_keep_signed`). `merge_data`, `signer_name` and
+  `signer_ip` stay writable so an erasure request can be honoured.
+
+**JSONB `merge_data`** (CK: a JSON object): the merge fields depend on the template (an MSA needs name and
 address, a statement of work needs rate and dates). Stored so the exact document can be
 re-rendered from `template_version.body + merge_data`. Contains PII.
 
@@ -480,11 +529,12 @@ An expert staffed on a project.
 | ---------------------------- | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | `project_id`                 | uuid              | FK `projects` **RESTRICT**. Indexed with `status`.                                                                                  |
 | `expert_id`                  | uuid              | FK `expert_profiles` **RESTRICT**. Indexed with `assigned_at`.                                                                      |
-| `application_id`, `offer_id` | uuid              | FK **RESTRICT**. How they got here. Partial indexes.                                                                                |
+| `application_id`             | uuid              | Composite FK `(application_id, expert_id) → applications(id, expert_id)` **RESTRICT**: must be this expert's application. Partial index. |
+| `offer_id`                   | uuid              | FK `offers` **RESTRICT**. The accepted terms. Partial index.                                                                        |
 | `status`                     | text              | CK in `active`, `completed`, `removed`.                                                                                             |
 | `role_title`                 | text              |                                                                                                                                     |
 | `assigned_by`, `assigned_at` | uuid, timestamptz | FK `users` **RESTRICT**. Indexed.                                                                                                   |
-| `ended_at`                   | timestamptz       | CK: required unless `active`.                                                                                                       |
+| `ended_at`                   | timestamptz       | CK: required unless `active`; not before `assigned_at`.                                                                             |
 | `removal_reason`             | text              | CK in `performance`, `availability`, `project_ended`, `expert_request`, `integrity`, `other`. CK: present iff `status = 'removed'`. |
 | `removal_note`               | text              |                                                                                                                                     |
 | `removed_by`                 | uuid              | FK `users` **RESTRICT**. Partial index.                                                                                             |
@@ -524,30 +574,53 @@ the expert timeline, notifications and integrity signals.
 | `subject_type`  | text        | CK lower-case identifier, e.g. `application`.                                                                                              |
 | `subject_id`    | uuid        | Polymorphic, so no FK.                                                                                                                     |
 | `expert_id`     | uuid        | FK `expert_profiles` **RESTRICT**. Null when no expert is concerned.                                                                       |
-| `payload`       | jsonb       | Default `{}`.                                                                                                                              |
+| `payload`       | jsonb       | Default `{}`. CK: a JSON object, at most 8 kB as text.                                                                                     |
 | `request_id`    | text        | Correlates with API logs.                                                                                                                  |
 
 - **No updates, no deletes, no truncate**: `events_append_only` (row trigger) and
-  `events_no_truncate` (statement trigger) raise. Corrections are new events.
+  `events_no_truncate` (statement trigger) raise. Corrections are new events. Both triggers
+  are `ENABLE ALWAYS`, so they also fire when `session_replication_role = replica` (which
+  silently switches ordinary triggers off and which `rds_superuser` may set). `TRUNCATE` of
+  another table with `CASCADE` is refused as well when it reaches `events`. What is left is
+  DDL by the table owner (`DISABLE TRIGGER`, `DROP TABLE`), closed by not letting the
+  application connect as the owner; see [Roles and grants](#roles-and-grants).
 - FKs use `RESTRICT`, never `SET NULL` or `CASCADE`: both would have to rewrite or remove
   event rows, which the trigger forbids. A user or expert that appears in the log cannot be
   hard-deleted; they are anonymised in place.
 - **Payload rule: ids and non-personal facts only** (old status, new status, score, ids).
   Because rows are immutable, personal data written here could never be erased. Names and
-  emails are joined in at read time.
+  emails are joined in at read time. The database cannot read meaning, so this stays a
+  code-review rule, but the 8 kB cap means nobody can park a CV, a transcript or an answer
+  text in an event.
+- **Ordering.** `occurred_at` defaults to `now()`, which is the transaction start: every
+  event written in one transaction has the same timestamp. Always order and page by
+  `(occurred_at DESC, id DESC)`; the id is a UUIDv7 and breaks the tie in write order.
 - **JSONB `payload`**: each event type has its own fields, and feature teams add event types
   without a migration. This is the textbook case for JSONB.
 - Indexes:
-  - `(expert_id, occurred_at DESC) WHERE expert_id IS NOT NULL`: the expert timeline.
-  - `(subject_type, subject_id, occurred_at DESC)`: history of one application, contract…
+  - `(expert_id, occurred_at DESC, id DESC) WHERE expert_id IS NOT NULL`: the expert timeline.
+  - `(subject_id, occurred_at DESC, id DESC)`: history of one application, contract…
+    `subject_type` is not in the key: ids are UUIDs, so the id alone finds the rows, and
+    leaving the text out keeps the index a third smaller.
   - `(actor_user_id, occurred_at DESC) WHERE actor_user_id IS NOT NULL`: "what did this
     staff member do", and the FK index.
-  - `(type, occurred_at DESC)`: integrity scans and reporting by event type.
-- **Growth.** Roughly 50–100 events per expert over a lifecycle; at 500k experts that is tens
-  of millions of rows, comfortable for a single B-tree-indexed table. Beyond ~200M rows,
-  convert to monthly range partitions on `occurred_at` (the PK becomes `(id, occurred_at)`).
-  Nothing references `events.id` except `notifications.event_id` and
-  `integrity_signals.source_event_id`, which keeps that door open.
+  - BRIN on `occurred_at`: time-range scans for reports and retention. Rows arrive in time
+    order, so the index is a few dozen kB at any table size.
+  - There is no `(type, occurred_at)` B-tree. No product query needs it, and on an
+    insert-only table every extra B-tree is paid on every write. A team that needs
+    "all events of type X" in a hot path adds a partial index for its own types.
+- **Growth and partitioning.** Roughly 50–100 events per expert over a lifecycle; at 500k
+  experts that is tens of millions of rows, which one table with these indexes handles (see
+  the measured plans below). The table is deliberately **not partitioned** now:
+  - every query the product has is by `expert_id`, `subject_id` or `actor_user_id` without a
+    time bound, so each would have to probe every partition;
+  - partitioning forces the PK to `(id, occurred_at)`, which breaks the plain FKs from
+    `notifications.event_id` and `integrity_signals.source_event_id`.
+
+  The reason to partition later is retention, not speed: dropping a year is instant, deleting
+  it is not (and `DELETE` is blocked). The first rows reach the 7-year limit 7 years after
+  launch. Plan the conversion (new partitioned table by year, dual-write, backfill, swap)
+  when the table passes ~100M rows or a year before the first purge, whichever is first.
 
 ### `notifications`
 
@@ -568,7 +641,8 @@ One message to one user on one channel. Also the outbox for email.
 - UQ `(event_id, recipient_user_id, channel)`: the dispatcher can be redelivered by the queue
   and will not send twice.
 - Index `(recipient_user_id, created_at DESC)`: the inbox. Partial index
-  `(recipient_user_id) WHERE channel = 'in_app' AND read_at IS NULL`: the unread badge.
+  `(recipient_user_id, created_at DESC) WHERE channel = 'in_app' AND read_at IS NULL`: the
+  unread badge and the unread list, newest first, without a sort.
   Partial index `(created_at) WHERE status = 'pending'`: the outbox sweep.
 - `CASCADE` from `users`: a notification is a derived copy, worthless without its recipient.
 - **JSONB `data`**: deep-link target and template variables; differs per notification type.
@@ -605,8 +679,22 @@ A reason to doubt an expert's account, waiting for a human decision.
 | `normalize_email(text)`         | `users.email_normalized`                            | Lower-cases, drops `+tag`, and for `gmail.com`/`googlemail.com` drops dots and unifies the domain. `IMMUTABLE`. | Used by a generated column, so it cannot be skipped.                          |
 | `set_updated_at()`              | every table with `updated_at`                       | `BEFORE UPDATE`: sets `updated_at = now()`.                                                                     | Same behaviour for ORM and raw SQL.                                           |
 | `create_expert_profile()`       | `users`                                             | `AFTER INSERT WHEN role = 'expert'`: inserts the empty profile.                                                 | Guarantees the 1:1 invariant for every writer.                                |
-| `forbid_events_change()`        | `events`                                            | `BEFORE UPDATE OR DELETE` (row) and `BEFORE TRUNCATE` (statement): raises SQLSTATE `23001`.                     | Append-only must hold against any client.                                     |
-| `forbid_change_after_publish()` | `assessment_versions`, `contract_template_versions` | `BEFORE UPDATE`: raises SQLSTATE `23001` when `OLD.published_at` is set.                                        | Graded attempts and signed contracts must keep pointing at unchanged content. |
+| `tags_are_normalized(text[])`   | CHECKs on every `skills`/`domains` column           | True when every tag is lower-case, trimmed, not empty and unique. `IMMUTABLE`.                                  | GIN matching is exact; a mixed-case tag is a silent search miss.              |
+| `forbid_events_change()`        | `events`                                            | `BEFORE UPDATE OR DELETE` (row) and `BEFORE TRUNCATE` (statement), both `ENABLE ALWAYS`: raises SQLSTATE `23001`. | Append-only must hold against any client, in any replication mode.          |
+| `forbid_change_after_publish()` | `assessment_versions`, `contract_template_versions` | `BEFORE UPDATE OR DELETE`: raises SQLSTATE `23001` when `OLD.published_at` is set.                              | Graded attempts and signed contracts must keep pointing at unchanged content. |
+| `enforce_attempt_rules()`       | `assessment_attempts`                               | `BEFORE INSERT OR UPDATE OF assessment_version_id`: the version must be published; on insert, the attempt limit (row lock on the expert profile + count). Raises `23514` with constraint name `assessment_attempts_published_version` or `assessment_attempts_max_attempts`. | The limit must hold under concurrency and for every writer. |
+| `require_published_template_version()` | `contracts`                                  | `BEFORE INSERT OR UPDATE OF template_version_id`: raises `23514` (`contracts_published_template_version`) for a draft version. | A contract must be rendered from text that can no longer change. |
+| `freeze_signed_contract()`, `forbid_signed_contract_delete()` | `contracts`           | `BEFORE UPDATE` / `BEFORE DELETE` on a signed contract: raises `23001` if evidence columns change, the status leaves `signed`/`voided`, or the row is deleted. | A signed contract is legal evidence. |
+| `freeze_used_job_step()`        | `job_steps`                                         | `BEFORE UPDATE` when `kind` or `assessment_id` changes: raises `23001` if any `application_steps` row uses the step. | Passed steps must keep meaning what they meant.                           |
+| `touch_status_changed_at()`     | `applications`, `application_steps`                 | `BEFORE UPDATE` when `status` changes and the writer left `status_changed_at` alone: sets it to `now()`.        | Every queue sorts by it; one forgetful writer would misorder all of them.     |
+
+A table added later with an `updated_at` column must create its own trigger (the baseline
+loop only covers tables that existed when it ran); a test fails until it does:
+
+```sql
+CREATE TRIGGER <table>_set_updated_at BEFORE UPDATE ON <table>
+FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+```
 
 Changing `normalize_email` later means dropping and re-adding the generated column (a
 rewrite of `users`); plan it as an off-peak migration.
@@ -619,18 +707,40 @@ file, an event) blocks the delete with a foreign-key error. This is the document
 tested in `constraints.test.ts`.
 
 **Erasure request (GDPR Art. 17 and similar).** History rows are kept; personal data is
-removed:
+removed. The procedure is code, not prose: `eraseExpertPersonalData(tx, expertId, options)`
+in `packages/db/src/erasure.ts`, exported from `@aptura/db`. Its test seeds the database,
+erases an expert and then searches **every column of every table** for the expert's name,
+email and phone; it must find nothing. In one transaction the function:
 
-1. `users`: `email` → `erased+<id>@erased.invalid`, `full_name` → `Erased user`,
+1. `users`: `email` → `erased-<id>@erased.invalid`, `full_name` → `Erased user`,
    `password_hash` → an unusable value, `status` → `deactivated`, `anonymized_at` → now.
-2. `expert_profiles`: null every personal column, `parsed_cv`, `embedding`; empty the arrays.
-3. `files`: set `deleted_at`, delete the S3 objects, set `purged_at`, null
-   `original_filename`.
-4. `notes` on the expert: blank `body`, set `deleted_at`.
-5. `contracts`: null `merge_data`, `signer_name`, `signer_ip` unless a legal hold applies
-   (signed contracts usually must be kept; see retention).
-6. `sessions`, `notifications`: delete.
-7. `events`: untouched. They hold ids only (payload rule), which no longer resolve to a person.
+   (No `+` in the address: `normalize_email` drops a `+tag`, which would give every erased
+   user the same `email_normalized` and flag them all as duplicates of each other.)
+2. `expert_profiles`: nulls every personal column, `parsed_cv` and `embedding`, empties the
+   tag arrays, sets `pool_status = 'blocked'` so the row never shows up for staffing.
+3. `files` owned by the expert: sets `deleted_at`, nulls `original_filename` and `sha256`.
+   It returns the storage keys; the caller deletes the S3 objects and sets `purged_at`.
+4. `notes` on the expert: blanks `body`, sets `deleted_at`.
+5. `contracts`: sets `merge_data` to `{}`, nulls `signer_name`, `signer_ip`, `void_reason`.
+   **Signed contracts and their PDF are kept by default** (`keepSignedContracts: true`): a
+   signed agreement is normally retained under a legal obligation, which is an exemption
+   from erasure. Run the function again with `keepSignedContracts: false` when the
+   retention period ends.
+6. `assessment_attempts`: `responses` → `{}`, `grading` → null. Scores stay.
+7. `identity_verifications`: nulls document type, country, failure reason and the result
+   summary. It returns `(provider, provider_reference)` so the caller can ask the vendor to
+   delete its copy; the reference itself stays (it is the unique key and the audit link).
+8. `integrity_signals` that name the expert on either side: `evidence` → `{}`,
+   `resolution_note` → null.
+9. Free text about the person: `applications.decline_reason`, `offers.message`,
+   `project_assignments.removal_note` and `role_title` → null.
+10. `sessions`, `notifications`: deleted.
+11. `events`: untouched (ids only, which no longer resolve to a person), plus one new
+    `user.erased` event so the erasure itself is on the record.
+
+A feature team whose tables hold personal data erases it in the same transaction, right
+after calling the function. Recordings and other large objects are `files` rows, so step 3
+already covers them.
 
 **Retention defaults** (to be confirmed with legal before launch; enforced by scheduled jobs
 the platform team owns, not by the schema):
@@ -644,16 +754,20 @@ the platform team owns, not by the schema):
 | `identity_verifications`                    | 6 years after the last engagement               | delete                                  |
 | Signed contracts and their files            | 7 years after the contract ends                 | purge                                   |
 | `assessment_attempts.responses`, recordings | 24 months                                       | null the JSON, purge files, keep scores |
-| `events`                                    | 7 years                                         | drop old partitions                     |
+| `events`                                    | 7 years                                         | convert to yearly partitions before the first purge, then drop the oldest (see `events`) |
 | Soft-deleted `files`                        | S3 object purged within 30 days of `deleted_at` | row stays as a tombstone                |
 
 ## PII map
 
-| Sensitivity                             | Where                                                                                                                                                                                                                                                                                                                                                                      |
-| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **High** (identity, legal, credentials) | `users.password_hash`, `sessions.token_hash`, `files` of kind `identity_document` / `contract` / `cv` / `video` (the objects in S3), `contracts.merge_data`, `contracts.signer_*`, `identity_verifications.*`                                                                                                                                                              |
-| **Medium** (contact, professional)      | `users.email`, `users.email_normalized`, `users.full_name`, `expert_profiles.legal_name`, `phone`, `phone_normalized`, `linkedin_url`, `parsed_cv`, `summary`, `embedding` (derived from the CV), `files.original_filename`, `sessions.ip`, `sessions.user_agent`, `notes.body`, `assessment_attempts.responses`, `integrity_signals.evidence`, `notifications.title/body` |
-| **None by rule**                        | `events.payload` (ids only)                                                                                                                                                                                                                                                                                                                                                |
+| Sensitivity | Where |
+|---|---|
+| **High** (identity, legal, credentials) | `users.password_hash`, `sessions.token_hash`, the S3 objects behind `files` of kind `identity_document` / `contract` / `cv` / `video`, `contracts.merge_data`, `contracts.signer_name`, `contracts.signer_ip`, `contracts.esign_reference`, `identity_verifications.*` (including `provider_reference`, the key to the vendor's copy of the document) |
+| **Medium** (contact, professional, opinions about a person) | `users.email`, `users.email_normalized`, `users.full_name`, `expert_profiles.legal_name`, `phone`, `phone_normalized`, `country_code`, `timezone`, `linkedin_url`, `headline`, `summary`, `parsed_cv`, `hourly_rate_minor`, `embedding` (derived from the CV), `files.original_filename`, `files.sha256` (fingerprint of a personal document), `sessions.ip`, `sessions.user_agent`, `notes.body`, `assessment_attempts.responses`, `assessment_attempts.grading`, `applications.decline_reason`, `offers.message`, `project_assignments.removal_note`, `integrity_signals.evidence`, `integrity_signals.resolution_note`, `notifications.title/body/data` |
+| **Pseudonymous** (an id that points at a person until erasure) | every `expert_id`, `*_user_id`, `*_by` column, `files.storage_key` (contains the expert id), `events.subject_id` |
+| **None by rule** | `events.payload` (ids and non-personal facts only; capped at 8 kB) |
+
+Every column in the first two rows is cleared by `eraseExpertPersonalData`, and the test
+described above fails if one is missed for seeded data.
 
 Controls outside the schema: RDS encryption at rest and TLS in transit, private S3 buckets
 with short-lived presigned URLs, ops access to high-sensitivity files recorded as events
@@ -662,50 +776,76 @@ S3, and the columns we would encrypt (`email`, `phone`) are the ones we must ind
 
 ## Search and timeline query plans
 
-Measured on a synthetic copy of the schema: 200,000 experts, 2,000,000 events (10 per
-expert), 200,000 quiz results, 20,000 embeddings; `ANALYZE`d, warm cache, local Docker
-Postgres 16. `events` was 893 MB with its indexes; the `expert_profiles` heap was 72 MB
-(vectors and parsed CVs sit in TOAST, which is the point of the storage note above).
+Measured on a scratch database built from the shipped migrations: 200,000 experts (every one
+with a 1024-dimension embedding), 2,000,000 events, 293,000 applications, 1,465,000
+application steps, 529,000 step results, 215,000 attempts, 36,000 assignments, 600,000
+notifications. Ids are time-ordered like UUIDv7, tags and events per expert are skewed.
+`VACUUM ANALYZE`d, warm cache, local Docker Postgres 16.16 with default settings, pgvector
+0.8.7. The whole database was 4.9 GB.
 
-| Query | Predicate | Plan observed | Time |
-|---|---|---|---|
-| Pool by skills and domain | `skills @> '{python,sql}' AND domains && '{finance}'` | `BitmapAnd` of `expert_profiles_skills_gin_idx` and `expert_profiles_domains_gin_idx`, then PK lookup of `users` | 21.5 ms |
-| Name search | `full_name ILIKE '%nakamura 12%'` | Bitmap scan on `users_full_name_trgm_idx` | 1.5 ms |
-| Semantic match | `ORDER BY embedding <=> $1 LIMIT 20` | Index scan on `expert_profiles_embedding_hnsw_idx` | 22.6 ms |
-| Past scores | `assessment_id = $1 AND status = 'passed' AND score >= 95 ORDER BY score DESC LIMIT 50` | Index scan on `expert_step_results_assessment_score_idx`, no sort | 0.2 ms |
-| Expert timeline | `expert_id = $1 ORDER BY occurred_at DESC LIMIT 50` | Index scan on `events_expert_timeline_idx`, no sort | 0.1 ms |
-| Duplicate email | `email_normalized = $1` | Index scan on `users_email_normalized_idx` | 0.4 ms |
-| Duplicate phone | `phone_normalized = $1` | Index scan on `expert_profiles_phone_normalized_idx` | <0.1 ms |
-| Sign-in | `email = $1` (any letter case) | Index scan on `users_email_unique` | 0.4 ms |
+| Query the product needs | Plan observed | Time |
+|---|---|---|
+| Expert record timeline, `ORDER BY occurred_at DESC, id DESC LIMIT 50` (busiest expert) | Index Scan on `events_expert_timeline_idx`, no sort | 4.1 ms first page, 0.14 ms next page by keyset |
+| Applicants of the largest job, one status, oldest first | Index Scan on `applications_job_pipeline_idx`, no sort | 0.07 ms |
+| Who is stuck: oldest `available` steps with the step kind | Index Scan on `application_steps_waiting_idx`, nested loop to `job_steps` | 0.30 ms |
+| Ops review queue | Index Scan on `application_steps_review_queue_idx` | 0.07 ms |
+| Pool search: 2 skills + 2 domains + passed assessment with score ≥ 80 + worked on a project | `BitmapAnd` of both GIN indexes, hash semi join to `project_assignments_project_status_idx`, index probe of `expert_step_results_expert_step_unique` | 4.6 ms |
+| Pool search: skills + domains only, with names | `BitmapAnd` of both GIN indexes, PK lookups on `users` | 2.1 ms |
+| Past score alone, `score >= 90 ORDER BY score DESC LIMIT 50` | Index Scan on `expert_step_results_assessment_score_idx`, no sort | 0.07 ms |
+| Past project alone (4,859 experts) | Bitmap scan on `project_assignments_project_status_idx` | 0.33 ms |
+| Name search, selective term (`ILIKE '%eiko1 nakamura2%'`) | Bitmap scan on `users_full_name_trgm_idx` | 4.1 ms |
+| Name search, common term with `LIMIT 50` | Seq Scan that stops after 50 matches (the planner is right: matches are everywhere) | 0.6 ms |
+| Vector top-20 where `pool_status = 'active'` (94% of rows) | Index Scan on `expert_profiles_embedding_hnsw_idx`, filter | 3.7 ms |
+| Vector top-20 where `pool_status = 'paused'` (5% of rows), `hnsw.iterative_scan = relaxed_order` | same index, 432 rows filtered out, 20 returned | 29 ms |
+| Duplicate account by `email_normalized` / `phone_normalized` | Index Scan on `users_email_normalized_idx` / `expert_profiles_phone_normalized_idx` | 0.02 ms each |
+| Carry-over: an expert's passed, unexpired results | Index Scan on `expert_step_results_expert_step_unique` | 0.01 ms |
+| Attempt count for the limit | Index Scan on `assessment_attempts_number_unique` | 0.02 ms |
+| Unread notifications, newest 20 / unread count | Index Scan / Index Only Scan on `notifications_unread_idx`, no sort, no heap fetch for the count | 0.02 ms / 0.01 ms |
+| History of one subject | Index Only Scan on `events_subject_idx` | 0.8 ms |
 
-"Past projects" (`project_assignments` by `project_id` or `expert_id`) was not load-tested;
-both are plain B-tree lookups on `project_assignments_project_status_idx` and
-`project_assignments_expert_idx`.
+Sizes at that volume, because they drive instance sizing:
 
-The timeline plan, as an example of what to expect:
+| Object | Size |
+|---|---|
+| `expert_profiles_embedding_hnsw_idx` | **1,563 MB** (7.8 kB per expert) |
+| `expert_profiles` with TOAST (vectors, parsed CVs) and indexes | 2,955 MB |
+| `events` heap / with indexes | 391 MB / 809 MB (about 400 bytes per event all in) |
+| `events_occurred_at_brin_idx` | 32 kB |
+| `application_steps` heap / its three unique indexes | 216 MB / 209 MB |
 
-```
-Limit (actual rows=10 loops=1)
-  ->  Index Scan using events_expert_timeline_idx on events (actual rows=10 loops=1)
-        Index Cond: (expert_id = '063699bf-...'::uuid)
-Execution Time: 0.122 ms
-```
+Notes for whoever builds search and runs the database:
 
-Notes for whoever builds search:
-
-- Combine filters in one statement; Postgres ANDs the GIN bitmaps (first row above).
+- **The HNSW index is the largest object in the database and must fit in memory.** It grows
+  linearly: about 4 GB at 500,000 experts. Size the RDS instance so `shared_buffers` plus
+  the OS cache hold it, or search latency falls off a cliff when it does not. If that gets
+  expensive, index half-precision vectors instead
+  (`USING hnsw ((embedding::halfvec(1024)) halfvec_cosine_ops)`), which halves the index for
+  a negligible loss of recall; queries must then cast the same way. Not done now because it
+  changes the query every caller writes.
+- Building that index took 4 min 56 s on one core for 200,000 rows. A rebuild (after a model
+  change) is a `CREATE INDEX CONCURRENTLY` migration with `maintenance_work_mem` raised for
+  the session; plan it off-peak.
+- HNSW parameters are the defaults (`m = 16`, `ef_construction = 64`), right for a few
+  hundred thousand rows. `hnsw.ef_search` defaults to 40, so a plain scan returns at most 40
+  rows; raise it per query for a larger `k`. Cosine distance, because embedding providers
+  return normalised vectors.
+- With a filter **and** vector ordering, HNSW applies the filter after the index scan and can
+  return fewer than `k` rows. Set `hnsw.iterative_scan = relaxed_order` for filtered
+  semantic queries (pgvector 0.8+; the baseline migration checks the version).
+- Combine filters in one statement; Postgres ANDs the GIN bitmaps (rows 5 and 6 above).
 - **Descending indexes are declared `DESC NULLS FIRST`**, which is what a plain
   `ORDER BY col DESC` asks for. Drizzle's `.desc()` alone emits `DESC NULLS LAST`; an index
   built that way cannot serve `ORDER BY col DESC` and the planner falls back to a sort.
-  Always write `.desc().nullsFirst()` in schema files. A test checks the timeline index.
-- With a filter **and** vector ordering, HNSW applies the filter after the index scan and can
-  return fewer than `k` rows. pgvector 0.8 has `hnsw.iterative_scan = relaxed_order`; set
-  it for filtered semantic queries. The Docker image ships 0.8.x.
-- HNSW parameters are the defaults (`m = 16`, `ef_construction = 64`): right for a few
-  hundred thousand rows. Cosine distance, because embedding providers return normalised
-  vectors.
-- Page the timeline by keyset (`occurred_at < $last`), not `OFFSET`.
+  Always write `.desc().nullsFirst()` in schema files. A test rejects any index that does not.
+- Page the timeline by keyset on both columns:
+  `WHERE (occurred_at, id) < ($last_occurred_at, $last_id) ORDER BY occurred_at DESC, id DESC`.
+  Never `OFFSET`, and never on `occurred_at` alone (ties are normal; rows would be skipped).
 - The trigram index needs at least three characters in the search term to be selective.
+- Local Docker only: Postgres' default 64 MB `/dev/shm` is too small for parallel
+  maintenance at this volume (`VACUUM (ANALYZE)` failed with "could not resize shared memory
+  segment ... No space left on device"). Use `VACUUM (PARALLEL 0)` and
+  `SET max_parallel_maintenance_workers = 0` for load tests until the compose file sets
+  `shm_size`. RDS is not affected.
 
 ## How feature teams extend the model
 
@@ -719,42 +859,116 @@ Notes for whoever builds search:
   proctoring events, skill taxonomy, project embeddings and rank caches, login rate limits,
   queue dedupe store.
 - Every FK you add needs an index and an explicit `ON DELETE`.
+- **Tests that check your tables for you** (they read the catalog, so they cover every table
+  in `public`, not only the core ones): every FK has an index and an explicit delete rule;
+  every table with `updated_at` has the `set_updated_at` trigger; no descending index is
+  declared `NULLS LAST`; no identifier is long enough to be truncated; and the newest
+  snapshot in `migrations/meta` matches the schema files (so `drizzle-kit generate` would
+  write nothing).
+- **Three teams generating migrations in parallel will conflict** in
+  `migrations/meta/_journal.json`, and each team's snapshot lacks the other teams' tables.
+  After you rebase onto a branch that has someone else's migration: delete your generated
+  migration and snapshot, restore `_journal.json` from the base branch, and run
+  `pnpm db:generate` again. The "in step with the schema" test tells you when you have not.
+  The migration runner applies a migration by its own timestamp, so one that is merged late
+  with an earlier timestamp still runs.
+- **Personal data in your tables** must be erased in the same transaction as
+  `eraseExpertPersonalData` (see [Deletion, erasure and retention](#deletion-erasure-and-retention)).
+- **Constraint errors to map to API errors**: `23505` on `applications_expert_job_unique`
+  (already applied), `assessment_attempts_one_open_idx` (attempt already open),
+  `contracts_one_open_idx` (contract already out), `project_assignments_one_active_idx`
+  (already staffed); `23514` with constraint `assessment_attempts_max_attempts` (no attempts
+  left); `23001` for anything frozen (events, published versions, signed contracts, used
+  job steps).
 
 ## Migrations
 
-- Generated by `drizzle-kit generate` from the schema files, timestamp-prefixed, applied by
-  `pnpm db:migrate` (Drizzle's migrator; one transaction per run, tracked in
-  `drizzle.__drizzle_migrations`).
-- Three files make up the baseline: extensions and functions, tables, triggers. They only
-  create objects on empty tables, so nothing in them holds a lock that matters.
+- Generated by `drizzle-kit generate` from the schema files, timestamp-prefixed. Three files
+  make up the baseline: extensions and functions (hand-written), tables (generated),
+  triggers and rules (hand-written). They only create objects on empty tables, so nothing
+  in them holds a lock that matters.
+- Applied by `pnpm db:migrate`, which calls `runMigrations` in `packages/db/src/migrate.ts`.
+  It reads the same folder and keeps the same bookkeeping table
+  (`drizzle.__drizzle_migrations`) as Drizzle's own migrator, and replaces it because that
+  one is not safe on a live database shared by several teams:
+
+  | | Drizzle's migrator | `runMigrations` |
+  |---|---|---|
+  | Transactions | one for the whole run | one per file |
+  | `CREATE INDEX CONCURRENTLY` | impossible (always in a transaction) | put `-- aptura:no-transaction` in the file |
+  | `lock_timeout` | whatever the file sets | `5s` for every file, set by the runner |
+  | Two deploys at once | both run the DDL | serialised by an advisory lock |
+  | A migration merged late with an older timestamp | silently skipped | applied |
+  | An applied file edited afterwards | not noticed | error |
+
 - `CREATE EXTENSION vector` needs a superuser (it is not a trusted extension). Locally the
-  Docker init script and the `aptura` superuser cover it; on RDS run it once as
-  `rds_superuser`. The migration uses `IF NOT EXISTS`, so it is a no-op afterwards.
+  Docker init script and the `aptura` superuser cover it; on RDS run the three
+  `CREATE EXTENSION` statements once per database as a member of `rds_superuser` before the
+  first deploy. The migration uses `IF NOT EXISTS`, so the migration role needs no special
+  rights afterwards. The baseline fails with a clear message if pgvector is older than
+  0.8.0 (needed for `hnsw.iterative_scan`); confirm with `pg_available_extension_versions` that the chosen RDS minor version ships it.
 - **Rules for later migrations on live tables:**
-  - New index: `CREATE INDEX CONCURRENTLY` in its own migration file, outside a transaction.
-    drizzle-kit does not emit `CONCURRENTLY`; edit the generated SQL by hand and apply that
-    file with `psql`, then record it. A plain `CREATE INDEX` blocks writes for the build.
-  - New constraint: add `NOT VALID`, then `VALIDATE CONSTRAINT` in a second statement.
-  - New `NOT NULL` column: add nullable, backfill in batches, then add the constraint via a
-    validated `CHECK`.
-  - Set `lock_timeout` (5 s) in every migration so a blocked DDL fails instead of queueing
-    behind a long transaction and stalling all traffic.
+  - New index on a table with data: its own file, marked `-- aptura:no-transaction`,
+    containing `CREATE INDEX CONCURRENTLY IF NOT EXISTS ...`. drizzle-kit does not emit
+    `CONCURRENTLY`; edit the generated SQL by hand. A plain `CREATE INDEX` blocks writes for
+    the whole build. If a concurrent build fails it leaves an `INVALID` index: drop it and
+    run the migration again.
+  - New constraint: `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT` in a second
+    statement. drizzle-kit emits a plain `ADD CONSTRAINT`; edit it.
+  - New value in a value list (a `text` + `CHECK` column): `DROP CONSTRAINT`, then
+    `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE`, in one file. No table rewrite; the
+    exclusive lock is held for milliseconds. Removing a value is the same, after a backfill.
+  - New `NOT NULL` column: add nullable, backfill in batches, add a `CHECK (col IS NOT NULL)
+    NOT VALID`, validate, then `SET NOT NULL` (Postgres uses the check to skip the scan).
+  - Never edit an applied migration; the runner refuses to continue.
+
+## Roles and grants
+
+The schema does not create roles (they are cluster-wide and belong to the infrastructure
+code), but its guarantees assume this split. Until it exists, the application is the table
+owner and could switch its own guard rails off with DDL.
+
+| Role | Used by | Rights |
+|---|---|---|
+| `aptura_owner` | `pnpm db:migrate` in the deploy pipeline only | owns every object; member of `rds_superuser` only for the one-off `CREATE EXTENSION` |
+| `aptura_app` | API and workers | `SELECT, INSERT, UPDATE, DELETE` on tables, no DDL, and on `events` only `SELECT, INSERT` |
+| `aptura_readonly` | analysts, support tooling | `SELECT`; consider column grants that leave out the **High** columns in the PII map |
+
+```sql
+-- run once as aptura_owner, after the first migration
+GRANT USAGE ON SCHEMA public TO aptura_app, aptura_readonly;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO aptura_app;
+REVOKE UPDATE, DELETE, TRUNCATE ON events FROM aptura_app;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO aptura_readonly;
+ALTER DEFAULT PRIVILEGES FOR ROLE aptura_owner IN SCHEMA public
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aptura_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE aptura_owner IN SCHEMA public
+  GRANT SELECT ON TABLES TO aptura_readonly;
+```
+
+With that in place the append-only guarantee has two independent layers (no privilege, and
+`ENABLE ALWAYS` triggers), and removing either takes owner DDL, which only the deploy
+pipeline can run and which shows up in the migration history.
 
 ## Invariants the database does not enforce
 
 Stated so nobody assumes otherwise. Each is cheap to check in the app and expensive or
 rigid to express in SQL.
 
-| Invariant                                                             | Where it is enforced                                                                                                                                           |
-| --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Application status transitions                                        | `@aptura/domain` `canTransition`                                                                                                                               |
-| An `application_steps.job_step_id` belongs to the application's job   | the step engine creates steps only from the job's own `job_steps`                                                                                              |
-| Steps unlock in order                                                 | `@aptura/domain` `resolveSteps`                                                                                                                                |
-| `max_attempts` is not exceeded                                        | the assessment runner counts attempts in the same transaction as the insert; the unique `(expert_id, assessment_id, attempt_number)` makes the count race-safe |
-| An attempt's `application_step_id` is a step whose assessment matches | assessment runner                                                                                                                                              |
-| Tags in `skills`/`domains` are lower-case and trimmed                 | profile writer                                                                                                                                                 |
-| `events.payload` holds no personal data                               | code review; `recordEvent` callers                                                                                                                             |
-| `staffed` application ⇔ an `active` assignment exists                 | staffing service, in one transaction                                                                                                                           |
+| Invariant | Where it is enforced |
+|---|---|
+| Application status transitions | `@aptura/domain` `canTransition` |
+| Steps unlock in order | `@aptura/domain` `resolveSteps` |
+| An attempt's assessment is the one its application step asks for | assessment runner (step, application and expert are tied by FKs; the assessment is not) |
+| Retake cooldown (`retake_cooldown_hours`) | assessment runner |
+| `events.payload` holds no personal data | code review; `recordEvent` callers (size is capped by a CHECK) |
+| `staffed` application ⇔ an `active` assignment exists | staffing service, in one transaction |
+| `headcount_target` is not exceeded | staffing service; it is a target, not a cap |
+| An offer's `project_id` is the project of the application's job | offer service |
+| An integrity signal for a pair is stored once, not once per direction | detector: insert with the newer account as `expert_id` |
+
+Enforced by the database since the review, and no longer on this list: the attempt limit, a
+step belonging to its application's job, tags being lower-case and trimmed.
 
 ## Seed data
 
@@ -776,3 +990,55 @@ be run any number of times. Neither runs when `NODE_ENV=production`. The seed cr
 Logins are listed in `packages/db/README.md`. Every seed account uses the password in
 `SEED_PASSWORD`. Seeded `files` rows have no objects behind them in S3, and seeded
 profiles have no embedding (the embedding provider belongs to the matching team).
+
+## Review decisions
+
+An independent review of the first version of this model (2026-12-01) confirmed the defects
+below by running them against Postgres, and fixed them in the baseline migrations (nothing
+was deployed, so the three baseline files were rewritten instead of stacking corrections).
+Each fix has a test in `packages/db/src/hardening.test.ts`, `erasure.test.ts` or
+`migrate.test.ts`.
+
+**Changed**
+
+| What was wrong | What it is now |
+|---|---|
+| `events` could be deleted from with `SET session_replication_role = replica` | Both triggers are `ENABLE ALWAYS`; roles and grants documented |
+| Events of one transaction share `occurred_at`; paging on it alone skips rows | Timeline and subject indexes end in `id DESC`; keyset on `(occurred_at, id)` |
+| A published assessment or template version could be deleted and re-created with other content | `DELETE` of a published version is refused |
+| An attempt or contract could point at a draft version, which is still editable | Triggers require a published version |
+| A signed contract could be repointed, re-dated, re-hashed or deleted | Evidence columns frozen once signed; delete refused |
+| A job step could be switched to another assessment after experts had passed it | `kind` and `assessment_id` frozen once an application uses the step |
+| `max_attempts` was only a convention; any writer could exceed it | Enforced by trigger under a row lock; 20 racing inserts with a limit of 3 let 3 through |
+| Nothing stopped two open contracts for the same expert, template and application | Partial unique index |
+| An application step could belong to another job; an attempt, contract or assignment could cite another expert's application | Composite foreign keys |
+| `Python` and `python` were different tags, so search silently missed rows | `tags_are_normalized` CHECK on all six tag columns |
+| `status_changed_at` depended on every writer remembering it; steps had no such clock, so "stuck since when" had no answer | Trigger on both tables; `application_steps.status_changed_at` and a partial index for the stuck query |
+| Erasure was prose, and wrong in three places: `erased+<id>@` made every erased user a duplicate of every other, `merge_data = NULL` violates `NOT NULL`, and attempt answers, integrity evidence and free-text reasons were not covered | `eraseExpertPersonalData`, tested by searching every column of every table |
+| Migrations ran in one transaction, so `CREATE INDEX CONCURRENTLY` had no supported path; two deploys could run DDL at once; a migration merged late with an older timestamp was silently skipped | `runMigrations` (see [Migrations](#migrations)) |
+| Tables added later with `updated_at` silently got no trigger; nothing detected schema files and migrations drifting apart | Catalog tests that cover every table in `public` |
+| `(type, occurred_at)` B-tree on `events` served no product query | Dropped; BRIN on `occurred_at` (32 kB at 2M rows) for time-range scans |
+| Smaller gaps | CHECKs: `withdrawn`/`declined` applications, `sent`/answered offers, `voided` contracts and submitted attempts need their timestamp; `carried_over` implies passed; an assignment cannot end before it starts; event payload is an object of at most 8 kB; pgvector must be 0.8.0 or newer |
+
+**Deliberately left as it was**
+
+- `events` is not partitioned. Reasons and the trigger to revisit are in the `events` section.
+- `text` + `CHECK` for value lists, not Postgres enums. Adding a value is a metadata-only
+  change with a short lock; the procedure is in [Migrations](#migrations).
+- `skills` / `domains` as `text[]` with GIN. Measured at 2 to 5 ms for combined filters.
+- Every JSONB column. Each holds data whose shape varies by kind or vendor and that SQL never
+  filters on.
+- Money as `integer` minor units. An hourly or daily rate cannot overflow it; a `fixed` fee
+  above 21 million units of a 2-decimal currency would. Widen `offers.rate_minor` to `bigint`
+  if fixed fees of that size appear.
+- HNSW on full-precision vectors with default parameters (see the sizing note above).
+- No roles are created by the migrations; the split is specified in
+  [Roles and grants](#roles-and-grants) for the infrastructure code to implement.
+- Naming is not fully uniform (`created_by` / `author_user_id` / `actor_user_id`;
+  `offers.currency` next to `rate_currency` elsewhere; `application_steps.status` typed by
+  `APPLICATION_STEP_STATES`). Renaming would touch every consumer for no change in behaviour.
+- `notes.application_id` and `notes.project_id` are not tied to the note's expert; a wrong
+  context link on an internal note misleads nobody about whose record it is.
+- Soft-deleted `notes` and `files` are not hidden by a view or a partial index; readers
+  filter `deleted_at IS NULL`. Ops needs to see deleted notes in the audit view.
+- No `COMMENT ON COLUMN` sensitivity labels in the catalog; the PII map above is the register.

@@ -1,7 +1,7 @@
 import { sql } from 'drizzle-orm';
 import { check, index, jsonb, pgTable, text, uuid } from 'drizzle-orm/pg-core';
 import { EVENT_ACTOR_ROLES } from '../enums.js';
-import { dottedTypeName, id, identifierName, inList, timestamptz } from './columns.js';
+import { dottedTypeName, id, identifierName, inList, jsonObject, timestamptz } from './columns.js';
 import { expertProfiles } from './experts.js';
 import { users } from './identity.js';
 
@@ -40,14 +40,26 @@ export const events = pgTable(
     check('events_actor_check', sql`(actor_role = 'system') = (actor_user_id IS NULL)`),
     check('events_type_check', dottedTypeName('type')),
     check('events_subject_type_check', identifierName('subject_type')),
+    // Ids and small facts only. The size cap stops a CV or an answer text
+    // being parked in a row that can never be erased.
+    check('events_payload_object_check', jsonObject('payload')),
+    check('events_payload_size_check', sql`octet_length(payload::text) <= 8192`),
+    // `id` breaks ties: events written in one transaction share `occurred_at`
+    // (now() is the transaction start), and keyset paging needs a total order.
     index('events_expert_timeline_idx')
-      .on(t.expertId, t.occurredAt.desc().nullsFirst())
+      .on(t.expertId, t.occurredAt.desc().nullsFirst(), t.id.desc().nullsFirst())
       .where(sql`expert_id IS NOT NULL`),
-    index('events_subject_idx').on(t.subjectType, t.subjectId, t.occurredAt.desc().nullsFirst()),
+    index('events_subject_idx').on(
+      t.subjectId,
+      t.occurredAt.desc().nullsFirst(),
+      t.id.desc().nullsFirst(),
+    ),
     index('events_actor_idx')
       .on(t.actorUserId, t.occurredAt.desc().nullsFirst())
       .where(sql`actor_user_id IS NOT NULL`),
-    index('events_type_idx').on(t.type, t.occurredAt.desc().nullsFirst()),
+    // Time-range scans (reports, retention). Rows arrive in time order, so a
+    // block-range index stays a few hundred kB however large the table gets.
+    index('events_occurred_at_brin_idx').using('brin', t.occurredAt),
   ],
 );
 

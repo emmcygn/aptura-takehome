@@ -29,6 +29,7 @@ import {
   id,
   identifierName,
   inList,
+  jsonObject,
   sha256Hex,
   timestamptz,
   updatedAt,
@@ -69,6 +70,11 @@ export const offers = pgTable(
     check('offers_rate_unit_check', inList('rate_unit', RATE_UNITS)),
     check('offers_rate_minor_check', sql`rate_minor >= 0`),
     check('offers_currency_check', currencyCode('currency')),
+    check('offers_sent_at_check', sql`status IN ('draft', 'withdrawn') OR sent_at IS NOT NULL`),
+    check(
+      'offers_responded_at_check',
+      sql`status NOT IN ('accepted', 'declined') OR responded_at IS NOT NULL`,
+    ),
     check(
       'offers_hours_per_week_check',
       sql`hours_per_week IS NULL OR hours_per_week BETWEEN 1 AND 168`,
@@ -134,6 +140,8 @@ export const contractTemplateVersions = pgTable(
       foreignColumns: [contractTemplates.id],
     }).onDelete('cascade'),
     unique('contract_template_versions_template_version_unique').on(t.templateId, t.version),
+    // Target of the composite foreign key from contracts.
+    unique('contract_template_versions_id_template_unique').on(t.id, t.templateId),
     check('contract_template_versions_version_check', sql`version >= 1`),
     index('contract_template_versions_created_by_idx').on(t.createdBy),
   ],
@@ -150,10 +158,14 @@ export const contracts = pgTable(
     expertId: uuid('expert_id')
       .notNull()
       .references(() => expertProfiles.userId, { onDelete: 'restrict' }),
+    /**
+     * Repeated from the version (and kept equal to it by the composite foreign
+     * key) so "one open contract per expert per template" can be a unique index.
+     */
+    templateId: uuid('template_id').notNull(),
     templateVersionId: uuid('template_version_id').notNull(),
-    applicationId: uuid('application_id').references(() => applications.id, {
-      onDelete: 'restrict',
-    }),
+    /** The application this contract is part of; must be this expert's. */
+    applicationId: uuid('application_id'),
     offerId: uuid('offer_id').references(() => offers.id, { onDelete: 'restrict' }),
     status: text('status', { enum: CONTRACT_STATUSES }).notNull().default('draft'),
     /** Values merged into the template; fields depend on the template. PII. */
@@ -177,20 +189,36 @@ export const contracts = pgTable(
   (t) => [
     foreignKey({
       name: 'contracts_template_version_fk',
-      columns: [t.templateVersionId],
-      foreignColumns: [contractTemplateVersions.id],
+      columns: [t.templateVersionId, t.templateId],
+      foreignColumns: [contractTemplateVersions.id, contractTemplateVersions.templateId],
+    }).onDelete('restrict'),
+    foreignKey({
+      name: 'contracts_application_fk',
+      columns: [t.applicationId, t.expertId],
+      foreignColumns: [applications.id, applications.expertId],
     }).onDelete('restrict'),
     check('contracts_status_check', inList('status', CONTRACT_STATUSES)),
     check('contracts_signed_at_check', sql`status <> 'signed' OR signed_at IS NOT NULL`),
     check('contracts_esign_pair_check', sql`(esign_provider IS NULL) = (esign_reference IS NULL)`),
     check('contracts_signed_sha256_check', sha256Hex('signed_sha256')),
+    check('contracts_voided_at_check', sql`status <> 'voided' OR voided_at IS NOT NULL`),
+    check('contracts_merge_data_check', jsonObject('merge_data')),
+    // Double-clicking "send contract" must not create two envelopes. Signed and
+    // voided contracts are history and do not block the next one.
+    uniqueIndex('contracts_one_open_idx')
+      .on(
+        t.expertId,
+        t.templateId,
+        sql`coalesce(application_id, '00000000-0000-0000-0000-000000000000'::uuid)`,
+      )
+      .where(sql`status IN ('draft', 'sent')`),
     uniqueIndex('contracts_esign_reference_idx')
       .on(t.esignProvider, t.esignReference)
       .where(sql`esign_reference IS NOT NULL`),
     index('contracts_expert_status_idx').on(t.expertId, t.status),
-    index('contracts_template_version_id_idx').on(t.templateVersionId),
-    index('contracts_application_id_idx')
-      .on(t.applicationId)
+    index('contracts_template_version_idx').on(t.templateVersionId, t.templateId),
+    index('contracts_application_idx')
+      .on(t.applicationId, t.expertId)
       .where(sql`application_id IS NOT NULL`),
     index('contracts_offer_id_idx')
       .on(t.offerId)

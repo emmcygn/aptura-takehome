@@ -60,6 +60,20 @@ export function sha256Hex(column: string): SQL {
   return sql.raw(`"${column}" IS NULL OR "${column}" ~ '^[0-9a-f]{64}$'`);
 }
 
+/**
+ * `column` holds tags in canonical form: lower-case, trimmed, not empty, no
+ * duplicates (the `tags_are_normalized` function). GIN matching is exact, so a
+ * stray `Python` would silently never match a search for `python`.
+ */
+export function normalizedTags(column: string): SQL {
+  return sql.raw(`tags_are_normalized("${column}")`);
+}
+
+/** `column` is a JSON object, not an array or a scalar. */
+export function jsonObject(column: string): SQL {
+  return sql.raw(`jsonb_typeof("${column}") = 'object'`);
+}
+
 /** Step kinds that run an assessment; such a step must name one, others must not. */
 export function assessmentIffAssessmentKind(): SQL {
   return sql.raw(`("kind" IN ('assessment', 'project_test')) = ("assessment_id" IS NOT NULL)`);
