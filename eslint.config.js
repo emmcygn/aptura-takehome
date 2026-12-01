@@ -13,7 +13,6 @@ export default tseslint.config(
       '**/.turbo/**',
       '.claude/**',
       '.superpowers/**',
-      '.superpowers/**',
     ],
   },
   js.configs.recommended,
@@ -51,6 +50,12 @@ export default tseslint.config(
           message: 'Use loadEnv() from @aptura/config.',
         })),
       ],
+    },
+  },
+  {
+    files: ['packages/ui/**', 'apps/expert/**', 'apps/ops/**'],
+    languageOptions: {
+      globals: { ...globals.browser },
     },
   },
 );

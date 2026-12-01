@@ -5,6 +5,7 @@ import { InvalidPayloadError } from '../registry/fields.js';
 import { retryableTransaction } from '../transaction.js';
 
 const DELIVERY = '@delivery';
+const OBSOLETE = '@obsolete';
 
 /** Bind a wire ID across handler names before applying any effects. */
 export function checkDelivery(
@@ -33,7 +34,22 @@ export function checkDelivery(
       .where(and(eq(processedJobs.jobId, jobId), eq(processedJobs.effect, DELIVERY)));
     if (prior?.fingerprint !== fingerprint)
       throw new InvalidPayloadError('conflicting job identity');
-    return true;
+    const [obsolete] = await tx
+      .select({ id: processedJobs.jobId })
+      .from(processedJobs)
+      .where(and(eq(processedJobs.jobId, jobId), eq(processedJobs.effect, OBSOLETE)));
+    return obsolete === undefined;
+  });
+}
+
+/** Persist terminal erasure for direct deliveries as well as outbox deliveries. */
+export function finishObsoleteDelivery(db: Db, id: string): Promise<void> {
+  return retryableTransaction(db, async (tx) => {
+    await tx.insert(processedJobs).values({ jobId: id, effect: OBSOLETE }).onConflictDoNothing();
+    await tx
+      .update(outboxMessages)
+      .set({ completedAt: sql`now()` })
+      .where(and(eq(outboxMessages.id, id), isNull(outboxMessages.completedAt)));
   });
 }
 

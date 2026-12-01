@@ -102,6 +102,9 @@ describe('buildContainer', () => {
     }));
     const env = testEnv({
       NODE_ENV: 'production',
+      LLM_PROVIDER: 'fake',
+      EMBEDDING_PROVIDER: 'fake',
+      TRANSCRIPTION_PROVIDER: 'fake',
       IDENTITY_PROVIDER: 'production-test',
       ESIGN_PROVIDER: 'production-test',
     });
@@ -126,6 +129,9 @@ it.each(['IDENTITY_PROVIDER', 'ESIGN_PROVIDER'] as const)(
   (setting) => {
     const env = testEnv({
       NODE_ENV: 'production',
+      LLM_PROVIDER: 'fake',
+      EMBEDDING_PROVIDER: 'fake',
+      TRANSCRIPTION_PROVIDER: 'fake',
       IDENTITY_PROVIDER: 'unregistered',
       ESIGN_PROVIDER: 'unregistered',
       [setting]: 'fake',

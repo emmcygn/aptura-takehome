@@ -95,10 +95,11 @@ export async function cleanUpFakePdfs(
     lease_until: string;
   }>(sql`
     WITH due AS MATERIALIZED (
-      SELECT storage_key FROM fake_pdf_artifacts
-      WHERE next_cleanup_at <= now()
-      ORDER BY next_cleanup_at, storage_key
-      LIMIT 8 FOR UPDATE SKIP LOCKED
+      SELECT artifact.storage_key FROM fake_pdf_artifacts AS artifact
+      WHERE artifact.next_cleanup_at <= now()
+        AND NOT EXISTS (SELECT 1 FROM files WHERE files.storage_key = artifact.storage_key)
+      ORDER BY artifact.next_cleanup_at, artifact.storage_key
+      LIMIT 8 FOR UPDATE OF artifact SKIP LOCKED
     )
     UPDATE fake_pdf_artifacts AS artifact
     SET envelope_ref = NULL, can_promote = false,

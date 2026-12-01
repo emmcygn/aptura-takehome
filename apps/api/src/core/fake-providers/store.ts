@@ -2,6 +2,8 @@ import {
   contracts,
   fakeProviderStates,
   fakePdfArtifacts,
+  ExpertErasedError,
+  lockExpertForPersonalData,
   identityVerifications,
   users,
   type Db,
@@ -37,7 +39,7 @@ export class PgFakeStateStore implements FakeStateStore {
   async set(ref: string, value: unknown): Promise<void> {
     await retryableTransaction(this.db, async (tx) => {
       const expertId = await findOwner(tx, ref, value);
-      if (expertId === undefined || !(await lockActiveExpert(tx, expertId))) {
+      if (expertId === undefined || !(await lockActiveExpert(tx, expertId, true))) {
         throw new Error(
           'fake provider state needs an owner: commit the contract before creating its envelope',
         );
@@ -50,7 +52,7 @@ export class PgFakeStateStore implements FakeStateStore {
           .select({ id: contracts.id })
           .from(contracts)
           .where(and(eq(contracts.id, envelope.data.contractId), eq(contracts.expertId, expertId)))
-          .for('update');
+          .for('key share');
         if (contract === undefined) throw new Error('fake envelope needs an existing contract');
       }
       await tx.insert(fakeProviderStates).values({ ref, expertId, value });
@@ -66,6 +68,8 @@ export class PgFakeStateStore implements FakeStateStore {
         !(await linkedParent(tx, ref, row, true))
       )
         return false;
+      const current = await readState(tx, ref, true);
+      if (current?.expertId !== row.expertId) return false;
       const envelope = envelopeState.safeParse(next);
       const key = envelope.success ? envelope.data.signedPdfKey : undefined;
       if (key !== undefined) {
@@ -89,6 +93,7 @@ export class PgFakeStateStore implements FakeStateStore {
         .where(
           and(
             eq(fakeProviderStates.ref, ref),
+            eq(fakeProviderStates.expertId, row.expertId),
             sql`${fakeProviderStates.value} = ${JSON.stringify(expected)}::jsonb`,
           ),
         )
@@ -111,7 +116,9 @@ export class PgFakeStateStore implements FakeStateStore {
         !(await linkedParent(tx, ref, row, true))
       )
         return false;
-      const envelope = envelopeState.safeParse((await readState(tx, ref))?.value);
+      const current = await readState(tx, ref, true);
+      if (current?.expertId !== row.expertId) return false;
+      const envelope = envelopeState.safeParse(current.value);
       if (!envelope.success || envelope.data.status !== 'sent') return false;
       const active = await tx
         .select({ key: fakePdfArtifacts.storageKey })
@@ -162,21 +169,24 @@ export class PgFakeStateStore implements FakeStateStore {
   }
 }
 
-async function readState(db: Db | Tx, ref: string) {
-  const [row] = await db
+async function readState(db: Db | Tx, ref: string, forWrite = false) {
+  const query = db
     .select({ value: fakeProviderStates.value, expertId: fakeProviderStates.expertId })
     .from(fakeProviderStates)
     .where(eq(fakeProviderStates.ref, ref));
+  const [row] = await (forWrite ? query.for('no key update') : query);
   return row;
 }
 
-async function lockActiveExpert(tx: Tx, expertId: string): Promise<boolean> {
-  const [row] = await tx
-    .select({ status: users.status, role: users.role })
-    .from(users)
-    .where(eq(users.id, expertId))
-    .for('update');
-  return row?.role === 'expert' && row.status === 'active';
+async function lockActiveExpert(tx: Tx, expertId: string, creating = false): Promise<boolean> {
+  try {
+    await lockExpertForPersonalData(tx, expertId);
+  } catch (error) {
+    if (!creating && error instanceof ExpertErasedError) return false;
+    throw error;
+  }
+  const [row] = await tx.select({ status: users.status }).from(users).where(eq(users.id, expertId));
+  return row?.status === 'active';
 }
 
 async function findOwner(tx: Tx, ref: string, value: unknown): Promise<string | undefined> {
@@ -219,7 +229,7 @@ async function linkedParent(
           eq(identityVerifications.providerReference, ref),
         ),
       );
-    const [parent] = await (answer ? query.for('update') : query);
+    const [parent] = await (answer ? query.for('no key update') : query);
     if (parent?.status === 'pending') return parent.live;
     return !answer && parent !== undefined && parent.status === identity.data.result.status;
   }
@@ -237,7 +247,7 @@ async function linkedParent(
           eq(contracts.esignReference, ref),
         ),
       );
-    const [parent] = await (answer ? query.for('update') : query);
+    const [parent] = await (answer ? query.for('no key update') : query);
     return (
       parent?.status === 'sent' ||
       (!answer && parent !== undefined && parent.status === envelope.data.status)

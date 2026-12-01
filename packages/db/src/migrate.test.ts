@@ -1,27 +1,30 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readFileSync, readdirSync } from 'node:fs';
 import { sql } from 'drizzle-orm';
 import { generateDrizzleJson, generateMigration } from 'drizzle-kit/api';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDb, type Db } from './client.js';
+import { eraseCoreExpertPersonalData } from './erasure.js';
+import { newId } from './ids.js';
 import { MIGRATIONS_FOLDER, NO_TRANSACTION_MARKER, runMigrations } from './migrate.js';
 import * as schema from './schema/index.js';
+import { CA6DF7F_ROW_COUNTS, populateCa6df7f } from './testing/ca6df7f-fixture.js';
+import { makeUser } from './testing/fixtures.js';
 import { createTestDatabase, loadTestEnv, type TestDatabase } from './testing/index.js';
-
-let database: TestDatabase;
-let db: Db;
-
-beforeAll(async () => {
-  database = await createTestDatabase(loadTestEnv().DATABASE_URL);
-  db = createDb(database.url, { max: 3 });
-});
-
-afterAll(async () => {
-  await db.$client.end();
-  await database.drop();
-});
+import {
+  assertContentsPreserved,
+  readTableContents,
+  tableRowCounts,
+} from './testing/migration-contents.js';
+import { createScratchDatabase, migrationsUpTo } from './testing/scratch.js';
 
 interface FakeMigration {
   when: number;
@@ -65,6 +68,19 @@ const concurrentIndex: FakeMigration = {
 };
 
 describe('runMigrations', () => {
+  let database: TestDatabase;
+  let db: Db;
+
+  beforeAll(async () => {
+    database = await createTestDatabase(loadTestEnv().DATABASE_URL);
+    db = createDb(database.url, { max: 3 });
+  });
+
+  afterAll(async () => {
+    await db?.$client.end();
+    await database?.drop();
+  });
+
   it('is a no-op on a database that is already up to date', async () => {
     expect(await runMigrations(db)).toEqual([]);
   });
@@ -140,6 +156,179 @@ describe('runMigrations', () => {
     );
 
     expect(runs.map((run) => run.length).sort()).toEqual([0, 0, 1]);
+  });
+});
+
+describe('upgrading listing and offer pay', () => {
+  const payMigration = '20261201024636_pay_units';
+
+  // Compare application table DDL independently of data and migration bookkeeping.
+  async function tableSchema(db: Db) {
+    return db.execute(sql`
+      WITH tables AS (
+        SELECT c.oid AS id
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relkind = 'r'
+      )
+      SELECT 'column' AS kind, c.table_name::text AS table_name, c.column_name::text AS name,
+             jsonb_build_array(c.ordinal_position, c.udt_name, c.is_nullable,
+                               c.character_maximum_length, c.column_default, c.generation_expression) AS definition
+      FROM information_schema.columns c
+      WHERE c.table_schema = 'public'
+      UNION ALL
+      SELECT 'constraint', conrelid::regclass::text, conname::text,
+             jsonb_build_array(pg_get_constraintdef(oid), convalidated)
+      FROM pg_constraint WHERE conrelid IN (SELECT id FROM tables)
+      UNION ALL
+      SELECT 'index', indrelid::regclass::text, indexrelid::regclass::text,
+             jsonb_build_array(pg_get_indexdef(indexrelid), indisvalid)
+      FROM pg_index WHERE indrelid IN (SELECT id FROM tables)
+      UNION ALL
+      SELECT 'trigger', tgrelid::regclass::text, tgname::text,
+             jsonb_build_array(pg_get_triggerdef(oid), tgenabled)
+      FROM pg_trigger WHERE tgrelid IN (SELECT id FROM tables) AND NOT tgisinternal
+      ORDER BY 1, 2, 3
+    `);
+  }
+
+  it.each([
+    { name: 'preserves existing rows and matches the fresh pay schema', corruptEvent: false },
+    { name: 'detects an invented unit in a historical offer.sent event', corruptEvent: true },
+  ])('$name', async ({ corruptEvent }) => {
+    const scratch = await createScratchDatabase(loadTestEnv().DATABASE_URL);
+    const upgraded = createDb(scratch.url, { max: 1 });
+    const freshScratch = await createScratchDatabase(loadTestEnv().DATABASE_URL);
+    const fresh = createDb(freshScratch.url, { max: 1 });
+    try {
+      const applied = await runMigrations(upgraded, {
+        migrationsFolder: migrationsUpTo(payMigration, { inclusive: false }),
+      });
+      expect(applied).toHaveLength(9);
+      await populateCa6df7f(upgraded);
+      const ops = await makeUser(upgraded, 'ops');
+      const expert = await makeUser(upgraded, 'expert');
+      const bounds = [
+        [5000, 8000, 'USD'],
+        [4000, null, 'GBP'],
+        [null, 9000, 'EUR'],
+        [null, null, null],
+      ] as const;
+      const oldUnits = ['hour', 'day', 'fixed'] as const;
+      for (const [index, [min, max, currency]] of bounds.entries()) {
+        const jobId = newId();
+        await upgraded.execute(sql`
+          INSERT INTO public.jobs
+            (id, title, description, created_by, rate_min_minor, rate_max_minor, rate_currency, updated_at)
+          VALUES (${jobId}, 'Existing listing', 'Existing listing', ${ops.id},
+                  ${min}, ${max}, ${currency}, '2026-01-01 12:00:00.123456+00')
+        `);
+        const unit = oldUnits[index];
+        if (unit === undefined) continue;
+        const applicationId = newId();
+        await upgraded.execute(sql`
+          INSERT INTO public.applications (id, expert_id, job_id)
+          VALUES (${applicationId}, ${expert.id}, ${jobId})
+        `);
+        await upgraded.execute(sql`
+          INSERT INTO public.offers
+            (id, application_id, rate_minor, currency, rate_unit, created_by, updated_at)
+          VALUES (${newId()}, ${applicationId}, ${1000 + index}, ${currency}, ${unit},
+                  ${ops.id}, '2026-01-02 12:00:00.654321+00')
+        `);
+      }
+
+      // Keep the historical signature held and add a separate, already released contract.
+      const releasedSigner = await makeUser(upgraded, 'expert');
+      const releasedContractId = newId();
+      await upgraded.execute(sql`
+        INSERT INTO public.contracts (id, expert_id, template_id, template_version_id, status, signed_at)
+        SELECT ${releasedContractId}, ${releasedSigner.id}, template_id, template_version_id,
+               'signed', signed_at
+        FROM public.contracts
+      `);
+      await upgraded.transaction((tx) =>
+        eraseCoreExpertPersonalData(tx, releasedSigner.id, {
+          actorUserId: null,
+          keepSignedContracts: false,
+          approvedSignedContractIds: [releasedContractId],
+        }),
+      );
+
+      const expected = await readTableContents(upgraded);
+      expect(tableRowCounts(expected)).toMatchObject({
+        ...CA6DF7F_ROW_COUNTS,
+        users: 6,
+        expert_profiles: 4,
+        applications: 4,
+        contracts: 2,
+        events: 2,
+        jobs: 5,
+        offers: 4,
+      });
+      const releaseTimes = [...(expected.get('contracts')?.rows.values() ?? [])].map(
+        (row) => row.hold_released_at,
+      );
+      expect(releaseTimes).toEqual(expect.arrayContaining([null, expect.any(String)]));
+      const jobs = expected.get('jobs');
+      if (!jobs) throw new Error('Missing historical jobs');
+      expect(jobs.columns).not.toContain('rate_unit');
+      jobs.columns.push('rate_unit');
+      for (const job of jobs.rows.values()) {
+        job.rate_unit = job.rate_min_minor !== null || job.rate_max_minor !== null ? 'hour' : null;
+      }
+
+      const folder = migrationsUpTo(payMigration);
+      if (corruptEvent) {
+        // Column rewrites can change append-only events without firing row triggers.
+        appendFileSync(
+          join(folder, `${payMigration}.sql`),
+          `
+--> statement-breakpoint
+ALTER TABLE public.events ALTER COLUMN payload TYPE jsonb
+USING CASE WHEN type = 'offer.sent' THEN payload || '{"rateUnit":"task"}'::jsonb ELSE payload END;
+`,
+        );
+      }
+      expect(await runMigrations(upgraded, { migrationsFolder: folder })).toHaveLength(1);
+
+      const after = await readTableContents(upgraded);
+      if (corruptEvent) {
+        const event = [...(expected.get('events')?.rows ?? [])].find(
+          ([, row]) => row.type === 'offer.sent',
+        );
+        const key = event?.[0];
+        if (!key) throw new Error('Missing historical offer event');
+        expect(() => assertContentsPreserved(expected, after)).toThrow(
+          new Error(`events row ${key} field payload changed`),
+        );
+        return;
+      }
+      assertContentsPreserved(expected, after);
+      await runMigrations(fresh, { migrationsFolder: migrationsUpTo(payMigration) });
+      const freshSchema = await tableSchema(fresh);
+      expect(await tableSchema(upgraded)).toEqual(freshSchema);
+      expect(freshSchema).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ kind: 'column', table_name: 'jobs', name: 'rate_unit' }),
+          ...['jobs_rate_unit_check', 'jobs_rate_unit_pair_check', 'offers_rate_unit_check'].map(
+            (name) =>
+              expect.objectContaining({
+                kind: 'constraint',
+                name,
+                definition: [expect.any(String), true],
+              }),
+          ),
+          expect.objectContaining({
+            kind: 'trigger',
+            name: 'jobs_set_updated_at',
+            definition: [expect.any(String), 'O'],
+          }),
+        ]),
+      );
+    } finally {
+      await Promise.all([fresh.$client.end(), upgraded.$client.end()]);
+      await Promise.all([scratch.drop(), freshScratch.drop()]);
+    }
   });
 });
 

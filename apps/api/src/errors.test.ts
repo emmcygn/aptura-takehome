@@ -186,9 +186,13 @@ describe('database errors become API errors', () => {
   it('leaves an unexpected check violation as an internal error', async () => {
     await expect(
       callProcedure((ctx) =>
-        ctx.db
-          .insert(jobs)
-          .values({ title: 'x', description: 'x', createdBy: ops.id, rateMinMinor: 5 }),
+        ctx.db.insert(jobs).values({
+          title: 'x',
+          description: 'x',
+          createdBy: ops.id,
+          rateMinMinor: 5,
+          rateUnit: 'hour',
+        }),
       ),
     ).rejects.toMatchObject({ code: 'INTERNAL_SERVER_ERROR' });
   });
@@ -200,11 +204,9 @@ describe('database errors become API errors', () => {
     `);
     const existing = new Set(rows.map((row) => row.name));
     // Raised by triggers with this constraint name; there is no such object.
-    const raisedByTriggers = [
-      'assessment_attempts_max_attempts',
-      'assessment_attempts_published_version',
-      'contracts_published_template_version',
-    ];
+    const raisedByTriggers = Object.keys(coreConstraintErrors).filter(
+      (name) => !existing.has(name),
+    );
     for (const name of raisedByTriggers) {
       const [found] = await db.execute<{ total: number }>(
         sql`SELECT count(*)::int AS total FROM pg_proc WHERE prosrc LIKE ${`%${name}%`}`,

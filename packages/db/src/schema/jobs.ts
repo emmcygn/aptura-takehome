@@ -11,7 +11,7 @@ import {
   unique,
   uuid,
 } from 'drizzle-orm/pg-core';
-import { JOB_STATUSES, STEP_KINDS } from '../enums.js';
+import { JOB_RATE_UNITS, JOB_STATUSES, STEP_KINDS } from '../enums.js';
 import { assessments } from './assessments.js';
 import {
   assessmentIffAssessmentKind,
@@ -43,10 +43,11 @@ export const jobs = pgTable(
       .array()
       .notNull()
       .default(sql`'{}'::text[]`),
-    /** Advertised hourly range, minor units. */
+    /** Advertised range in minor units of `rate_currency` per `rate_unit`. */
     rateMinMinor: integer('rate_min_minor'),
     rateMaxMinor: integer('rate_max_minor'),
     rateCurrency: char('rate_currency', { length: 3 }),
+    rateUnit: text('rate_unit', { enum: JOB_RATE_UNITS }),
     publishedAt: timestamptz('published_at'),
     closedAt: timestamptz('closed_at'),
     createdBy: uuid('created_by')
@@ -69,6 +70,11 @@ export const jobs = pgTable(
       sql`(rate_min_minor IS NOT NULL OR rate_max_minor IS NOT NULL) = (rate_currency IS NOT NULL)`,
     ),
     check('jobs_rate_currency_check', currencyCode('rate_currency')),
+    check('jobs_rate_unit_check', inList('rate_unit', JOB_RATE_UNITS)),
+    check(
+      'jobs_rate_unit_pair_check',
+      sql`(rate_min_minor IS NOT NULL OR rate_max_minor IS NOT NULL) = (rate_unit IS NOT NULL)`,
+    ),
     check('jobs_published_at_check', sql`status <> 'published' OR published_at IS NOT NULL`),
     check('jobs_closed_at_check', sql`status <> 'closed' OR closed_at IS NOT NULL`),
     check('jobs_skills_check', normalizedTags('skills')),

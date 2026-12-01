@@ -1,6 +1,15 @@
-import { files, newId, users, type File, type Tx, type UserRole } from '@aptura/db';
+import {
+  expertProfiles,
+  files,
+  lockExpertsForPersonalData,
+  newId,
+  users,
+  type File,
+  type Tx,
+  type UserRole,
+} from '@aptura/db';
 import { assertUploadAllowed } from '@aptura/ports';
-import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNotNull, isNull, sql } from 'drizzle-orm';
 import type { Context } from '../../context.js';
 import { rethrowDatabaseError } from '../../errors.js';
 import type { FileViewPurpose } from '../core-events.js';
@@ -79,7 +88,7 @@ export async function requestUpload(
   checkRequestDeadline(ctx.deadline);
 
   await retryableTransaction(ctx.db, async (tx) => {
-    await lockFileUsers(tx, [user.id], user);
+    await lockFileUsers(tx, user, user);
     await tx.insert(files).values({
       id: fileId,
       ownerUserId: user.id,
@@ -138,30 +147,26 @@ export async function confirmUpload(ctx: Context, user: User, fileId: string): P
 
 /** Changes nothing if another request confirmed the file first. */
 async function markUploaded(tx: Tx, user: User, file: File): Promise<void> {
-  await lockFileUsers(tx, [user.id], user);
+  await lockFileUsers(tx, user, user);
+  const available = and(
+    eq(files.id, file.id),
+    eq(files.ownerUserId, user.id),
+    eq(files.storageKey, file.storageKey),
+    eq(files.contentType, file.contentType),
+    eq(files.sizeBytes, file.sizeBytes),
+    isNull(files.deletedAt),
+  );
   const [updated] = await tx
     .update(files)
     .set({ uploadedAt: sql`now()` })
-    .where(
-      and(
-        eq(files.id, file.id),
-        eq(files.ownerUserId, user.id),
-        eq(files.storageKey, file.storageKey),
-        eq(files.contentType, file.contentType),
-        eq(files.sizeBytes, file.sizeBytes),
-        isNull(files.uploadedAt),
-        isNull(files.deletedAt),
-      ),
-    )
+    .where(and(available, isNull(files.uploadedAt)))
     .returning({ id: files.id });
   if (updated === undefined) {
     const [current] = await tx
-      .select({ deletedAt: files.deletedAt, uploadedAt: files.uploadedAt })
+      .select({ id: files.id })
       .from(files)
-      .where(eq(files.id, file.id));
-    // The file may have been deleted or changed while storage was checked.
-    if (current === undefined || current.deletedAt !== null || current.uploadedAt === null)
-      throw fileNotFound();
+      .where(and(available, isNotNull(files.uploadedAt)));
+    if (current === undefined) throw fileNotFound();
     return;
   }
   await recordEvent(tx, {
@@ -190,6 +195,7 @@ export async function createViewUrl(
       storageKey: files.storageKey,
       uploadedAt: files.uploadedAt,
       ownerId: files.ownerUserId,
+      ownerRole: users.role,
     })
     .from(files)
     .innerJoin(users, eq(users.id, files.ownerUserId))
@@ -215,19 +221,17 @@ export async function createViewUrl(
   // Sign first, keeping the link local. Order authorization and the audit
   // against logical deletion before releasing the link to the caller.
   await retryableTransaction(ctx.db, async (tx) => {
-    const lockedUsers = await lockFileUsers(tx, [user.id, file.ownerId], user);
-    const owner = lockedUsers.find(({ id }) => id === file.ownerId);
+    await lockFileUsers(tx, user, { id: file.ownerId, role: file.ownerRole });
     const [current] = await tx
       .select()
       .from(files)
       .where(and(eq(files.id, fileId), isNull(files.deletedAt)))
-      .for('update');
+      .for('share');
     if (
       current === undefined ||
       current.uploadedAt === null ||
       current.ownerUserId !== file.ownerId ||
-      current.storageKey !== file.storageKey ||
-      owner === undefined
+      current.storageKey !== file.storageKey
     ) {
       throw fileNotFound();
     }
@@ -236,7 +240,7 @@ export async function createViewUrl(
       type: 'file.viewed',
       subjectType: 'file',
       subjectId: fileId,
-      expertId: owner.role === 'expert' ? owner.id : undefined,
+      expertId: file.ownerRole === 'expert' ? file.ownerId : undefined,
       payload: { fileId, purpose },
     });
     checkRequestDeadline(ctx.deadline);
@@ -244,16 +248,23 @@ export async function createViewUrl(
   return { url, expiresInSeconds: VIEW_TTL_SECONDS };
 }
 
-async function lockFileUsers(tx: Tx, ids: string[], actor: User) {
-  const locked = await tx
-    .select({ id: users.id, role: users.role, status: users.status })
+async function lockFileUsers(tx: Tx, actor: User, owner: User): Promise<void> {
+  const participants = [actor, owner];
+  const expertIds = [
+    ...new Set(participants.filter(({ role }) => role === 'expert').map(({ id }) => id)),
+  ];
+  const staffIds = participants.filter(({ role }) => role === 'ops').map(({ id }) => id);
+  await lockExpertsForPersonalData(tx, expertIds, staffIds);
+  const [current] = await tx
+    .select({ role: users.role, status: users.status })
     .from(users)
-    .where(inArray(users.id, ids))
-    .orderBy(asc(users.id))
-    .for('update');
-  const current = locked.find(({ id }) => id === actor.id);
-  if (current?.status !== 'active' || current.role !== actor.role) {
-    throw fileNotFound();
+    .where(eq(users.id, actor.id));
+  if (current?.status !== 'active' || current.role !== actor.role) throw fileNotFound();
+  if (owner.role === 'expert') {
+    await tx
+      .select({ id: expertProfiles.userId })
+      .from(expertProfiles)
+      .where(eq(expertProfiles.userId, owner.id))
+      .for('key share');
   }
-  return locked;
 }

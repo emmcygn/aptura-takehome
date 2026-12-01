@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { relative, resolve } from 'node:path';
 import ts from 'typescript';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -202,4 +202,100 @@ it('restricts event and outbox writes to their approved entry points', () => {
     );
   });
   expect(offenders).toEqual([]);
+});
+
+it('keeps direct personal-data writes in the reviewed writer functions', () => {
+  const personTables = new Set([
+    'users',
+    'sessions',
+    'expertProfiles',
+    'files',
+    'fakeProviderStates',
+    'fakePdfArtifacts',
+    'applications',
+    'applicationSteps',
+    'assessmentAttempts',
+    'expertStepResults',
+    'identityVerifications',
+    'contracts',
+    'notes',
+    'notifications',
+    'offers',
+    'integritySignals',
+    'projectAssignments',
+  ]);
+  const found = new Set<string>();
+  const roots = [src, resolve(src, '../../worker/src')];
+  const filenames = roots.flatMap((root) =>
+    readdirSync(root, { recursive: true, encoding: 'utf8' })
+      .filter(
+        (file) =>
+          file.endsWith('.ts') && !file.endsWith('.test.ts') && !file.startsWith('testing/'),
+      )
+      .map((file) => resolve(root, file)),
+  );
+  const program = ts.createProgram(filenames, {
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    module: ts.ModuleKind.ESNext,
+    skipLibCheck: true,
+  });
+  const checker = program.getTypeChecker();
+  for (const filename of filenames) {
+    const source = program.getSourceFile(filename);
+    if (source === undefined) throw new Error('source file missing');
+    function visit(node: ts.Node): void {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        ormWrites.has(node.expression.name.text)
+      ) {
+        const table = node.arguments[0];
+        if (table && ts.isIdentifier(table)) {
+          const imported = checker.getSymbolAtLocation(table);
+          const symbol =
+            imported &&
+            (imported.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(imported) : imported);
+          if (symbol && personTables.has(symbol.name)) {
+            let name = '(unnamed)';
+            for (
+              let current: ts.Node | undefined = node.parent;
+              current;
+              current = current.parent
+            ) {
+              if (
+                (ts.isFunctionDeclaration(current) || ts.isMethodDeclaration(current)) &&
+                current.name &&
+                ts.isIdentifier(current.name)
+              ) {
+                name = current.name.text;
+                break;
+              }
+            }
+            found.add(`${relative(src, filename)}:${name}:${symbol.name}`);
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+  }
+  expect([...found].sort()).toEqual([
+    'core/auth/service.ts:insertExpert:users',
+    'core/auth/sessions.ts:claimStaleSession:sessions',
+    'core/auth/sessions.ts:createSession:sessions',
+    'core/auth/sessions.ts:renewSession:sessions',
+    'core/auth/sessions.ts:revokeSession:sessions',
+    'core/cleanup.ts:cleanUpFakePdfs:fakePdfArtifacts',
+    'core/fake-providers/store.ts:abandonArtifact:fakePdfArtifacts',
+    'core/fake-providers/store.ts:releaseArtifact:fakePdfArtifacts',
+    'core/fake-providers/store.ts:replace:fakePdfArtifacts',
+    'core/fake-providers/store.ts:replace:fakeProviderStates',
+    'core/fake-providers/store.ts:reserveArtifact:fakePdfArtifacts',
+    'core/fake-providers/store.ts:set:fakeProviderStates',
+    'core/files/service.ts:markUploaded:files',
+    'core/files/service.ts:requestUpload:files',
+    'core/steps.ts:completeStubStep:applicationSteps',
+    'modules/notifications/write-notifications.ts:writeNotifications:notifications',
+    'modules/profiles/write-parsed-profile.ts:writeParsedProfile:expertProfiles',
+  ]);
 });

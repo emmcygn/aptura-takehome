@@ -51,6 +51,16 @@ CREATE TABLE "rate_limits" (
 	CONSTRAINT "rate_limits_hits_check" CHECK (cardinality(hits) BETWEEN 1 AND 1000)
 );
 --> statement-breakpoint
+CREATE TABLE "fake_pdf_artifacts" (
+	"storage_key" text PRIMARY KEY NOT NULL,
+	"envelope_ref" text,
+	"upload_until" timestamp with time zone NOT NULL,
+	"next_cleanup_at" timestamp with time zone NOT NULL,
+	"can_promote" boolean NOT NULL,
+	"retry_delete" boolean NOT NULL,
+	CONSTRAINT "fake_pdf_artifacts_storage_key_check" CHECK (storage_key LIKE 'document/contracts/%')
+);
+--> statement-breakpoint
 CREATE TABLE "fake_provider_states" (
 	"ref" text PRIMARY KEY NOT NULL,
 	"expert_id" uuid NOT NULL,
@@ -64,23 +74,21 @@ CREATE INDEX "job_dedupe_keys_expires_at_idx" ON "job_dedupe_keys" USING btree (
 CREATE INDEX "outbox_messages_due_idx" ON "outbox_messages" USING btree ("next_attempt_at","id") WHERE sent_at IS NULL AND completed_at IS NULL AND quarantined_at IS NULL;--> statement-breakpoint
 CREATE INDEX "outbox_messages_completed_at_idx" ON "outbox_messages" USING btree ("completed_at") WHERE completed_at IS NOT NULL;--> statement-breakpoint
 CREATE INDEX "outbox_messages_unsent_age_idx" ON "outbox_messages" USING btree ("available_at") WHERE sent_at IS NULL AND completed_at IS NULL AND quarantined_at IS NULL;--> statement-breakpoint
+CREATE INDEX "outbox_messages_quarantined_idx" ON "outbox_messages" USING btree ("quarantined_at") WHERE quarantined_at IS NOT NULL AND completed_at IS NULL;--> statement-breakpoint
+CREATE INDEX "outbox_messages_sent_unresolved_idx" ON "outbox_messages" USING btree ("sent_at") WHERE sent_at IS NOT NULL AND completed_at IS NULL AND quarantined_at IS NULL;--> statement-breakpoint
 CREATE INDEX "outbox_messages_unresolved_idx" ON "outbox_messages" USING btree ("id") WHERE completed_at IS NULL;--> statement-breakpoint
 CREATE INDEX "processed_jobs_processed_at_idx" ON "processed_jobs" USING btree ("processed_at");--> statement-breakpoint
 CREATE INDEX "rate_limits_expires_at_idx" ON "rate_limits" USING btree ("expires_at");--> statement-breakpoint
+CREATE INDEX "fake_pdf_artifacts_envelope_idx" ON "fake_pdf_artifacts" USING btree ("envelope_ref","upload_until") WHERE envelope_ref IS NOT NULL;--> statement-breakpoint
+CREATE INDEX "fake_pdf_artifacts_cleanup_idx" ON "fake_pdf_artifacts" USING btree ("next_cleanup_at","storage_key");--> statement-breakpoint
 CREATE INDEX "fake_provider_states_expert_id_idx" ON "fake_provider_states" USING btree ("expert_id");--> statement-breakpoint
 CREATE INDEX "fake_provider_states_created_at_idx" ON "fake_provider_states" USING btree ("created_at");
 --> statement-breakpoint
-CREATE TABLE "fake_pdf_artifacts" (
-	"storage_key" text PRIMARY KEY NOT NULL,
-	"envelope_ref" text,
-	"upload_until" timestamp with time zone NOT NULL,
-	"next_cleanup_at" timestamp with time zone NOT NULL,
-	"can_promote" boolean NOT NULL,
-	"retry_delete" boolean NOT NULL,
-	CONSTRAINT "fake_pdf_artifacts_storage_key_check" CHECK (storage_key LIKE 'document/contracts/%')
+-- API writers take the expert lock before touching provider state. This also
+-- fences direct SQL writes and uses the same erased-user error as core tables.
+CREATE TRIGGER fake_provider_states_refuse_after_erasure
+BEFORE INSERT OR UPDATE OF expert_id, value ON public.fake_provider_states
+FOR EACH ROW
+EXECUTE FUNCTION public.refuse_personal_data_after_erasure(
+  'fake_provider_states_expert_id_expert_profiles_user_id_fk'
 );
---> statement-breakpoint
-CREATE INDEX "fake_pdf_artifacts_envelope_idx" ON "fake_pdf_artifacts" USING btree ("envelope_ref","upload_until") WHERE envelope_ref IS NOT NULL;--> statement-breakpoint
-CREATE INDEX "fake_pdf_artifacts_cleanup_idx" ON "fake_pdf_artifacts" USING btree ("next_cleanup_at","storage_key");--> statement-breakpoint
-CREATE INDEX "outbox_messages_quarantined_idx" ON "outbox_messages" USING btree ("quarantined_at") WHERE quarantined_at IS NOT NULL AND completed_at IS NULL;--> statement-breakpoint
-CREATE INDEX "outbox_messages_sent_unresolved_idx" ON "outbox_messages" USING btree ("sent_at") WHERE sent_at IS NOT NULL AND completed_at IS NULL AND quarantined_at IS NULL;

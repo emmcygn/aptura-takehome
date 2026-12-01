@@ -16,6 +16,14 @@ const appUrl = z.url().refine((value) => {
   );
 }, 'must be an HTTP or HTTPS URL without credentials');
 
+const providerSettings = [
+  'LLM_PROVIDER',
+  'EMBEDDING_PROVIDER',
+  'IDENTITY_PROVIDER',
+  'ESIGN_PROVIDER',
+  'TRANSCRIPTION_PROVIDER',
+] as const;
+
 const envSchema = z
   .object({
     NODE_ENV: z.enum(['development', 'test', 'production']),
@@ -42,12 +50,12 @@ const envSchema = z
     SESSION_SECRET: z.string().min(32, 'must be at least 32 characters'),
     SEED_PASSWORD: z.string().min(1),
 
-    LLM_PROVIDER: z.string().min(1).default('fake'),
+    LLM_PROVIDER: z.string().min(1),
     ANTHROPIC_API_KEY: optionalString,
-    EMBEDDING_PROVIDER: z.string().min(1).default('fake'),
-    IDENTITY_PROVIDER: z.string().min(1).default('fake'),
-    ESIGN_PROVIDER: z.string().min(1).default('fake'),
-    TRANSCRIPTION_PROVIDER: z.string().min(1).default('fake'),
+    EMBEDDING_PROVIDER: z.string().min(1),
+    IDENTITY_PROVIDER: z.string().min(1),
+    ESIGN_PROVIDER: z.string().min(1),
+    TRANSCRIPTION_PROVIDER: z.string().min(1),
   })
   .superRefine((env, ctx) => {
     if (env.LLM_PROVIDER === 'anthropic' && env.ANTHROPIC_API_KEY === undefined) {
@@ -68,7 +76,11 @@ export type Env = z.infer<typeof envSchema>;
  * `resolveEnvSource`). Error messages name variables, never their values.
  */
 export function loadEnv(source: EnvSource = resolveEnvSource(process.env)): Env {
-  const result = envSchema.safeParse(source);
+  const configured = { ...source };
+  if (configured.NODE_ENV !== 'production') {
+    for (const setting of providerSettings) configured[setting] ??= 'fake';
+  }
+  const result = envSchema.safeParse(configured);
   if (!result.success) {
     const details = result.error.issues
       .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)

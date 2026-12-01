@@ -10,7 +10,7 @@ import {
   newId,
   type UserRole,
 } from '@aptura/db';
-import { FakeIdentity } from '@aptura/ports';
+import { FakeESign, FakeIdentity } from '@aptura/ports';
 import { and, eq, sql } from 'drizzle-orm';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestApp, insertAccount, TestBrowser, type TestApp } from '../../testing/app.js';
@@ -399,7 +399,7 @@ it('preserves an aged PDF reservation through cleanup so erasure can collect it 
     const erased = await database.db.transaction((tx) =>
       eraseExpertPersonalData(tx, owner.id, { actorUserId: null }),
     );
-    collected = erased.storageKeys;
+    collected = erased.fakePdfKeys;
     await Promise.all(collected.map((key) => target.deps.ports.blob.delete(key)));
   });
   const result = await owner.browser.mutate('expert', 'fakeProviders.esign.sign', {
@@ -449,7 +449,7 @@ it('deletes a PDF that lands after successful erasure deletion and retries faile
     const erased = await database.db.transaction((tx) =>
       eraseExpertPersonalData(tx, owner.id, { actorUserId: null }),
     );
-    expect(erased.storageKeys).toContain(key);
+    expect(erased.fakePdfKeys).toContain(key);
     await blob.delete(key);
     expect(await blob.head(key)).toBeUndefined();
     resume();
@@ -521,3 +521,80 @@ it('reclaims a crashed signer’s expired reservations without forgetting its ke
     `),
   ).toHaveLength(16);
 });
+
+it.each(['before', 'after'] as const)(
+  'orders erasure %s creation of fake identity and signing state',
+  async (when) => {
+    const { db } = database;
+    const owner = await insertUser(db, 'expert');
+    const contractId = await makeContract(owner.id);
+    const erase = () =>
+      db.transaction((tx) => eraseExpertPersonalData(tx, owner.id, { actorUserId: null }));
+    const identity = () =>
+      target.deps.ports.identity.createSession({ expertId: owner.id, returnUrl: RETURN_URL });
+    const envelope = () =>
+      target.deps.ports.esign.createEnvelope({
+        contractId,
+        html: '<p>Terms</p>',
+        signer: SIGNER,
+        returnUrl: RETURN_URL,
+      });
+    if (when === 'before') {
+      await erase();
+      await expect(identity()).rejects.toMatchObject({ name: 'ExpertErasedError' });
+      await expect(envelope()).rejects.toMatchObject({ name: 'ExpertErasedError' });
+    } else {
+      await identity();
+      await envelope();
+      expect(
+        await db.select().from(fakeProviderStates).where(eq(fakeProviderStates.expertId, owner.id)),
+      ).toHaveLength(2);
+      await erase();
+    }
+    expect(
+      await db.select().from(fakeProviderStates).where(eq(fakeProviderStates.expertId, owner.id)),
+    ).toEqual([]);
+    await expect(
+      db.insert(fakeProviderStates).values({
+        ref: 'fake-idv-raw-after-erasure',
+        expertId: owner.id,
+        value: { kind: 'identity', expertId: owner.id, result: { status: 'pending' } },
+      }),
+    ).rejects.toMatchObject({
+      cause: { code: '23001', constraint_name: 'expert_personal_data_erased' },
+    });
+  },
+);
+
+it.each(['before', 'after'] as const)(
+  'orders erasure %s the first fake identity answer and PDF signature',
+  async (when) => {
+    const { db } = database;
+    const owner = await insertUser(db, 'expert');
+    const identityRef = await startIdentity(owner.id);
+    const signRef = await startContract(owner.id);
+    const { identity, esign } = target.deps.ports;
+    if (!(identity instanceof FakeIdentity) || !(esign instanceof FakeESign)) {
+      throw new Error('Missing test adapters');
+    }
+    const erase = () =>
+      db.transaction((tx) => eraseExpertPersonalData(tx, owner.id, { actorUserId: null }));
+    const answer = () => identity.resolve(identityRef, { status: 'approved' });
+    const sign = () => esign.resolve(signRef, 'signed');
+    if (when === 'before') {
+      await erase();
+      await expect(answer()).rejects.toMatchObject({ name: 'FakeStateUnavailable' });
+      await expect(sign()).rejects.toMatchObject({ name: 'FakeStateUnavailable' });
+    } else {
+      await expect(answer()).resolves.toMatchObject({ result: { status: 'approved' } });
+      const envelope = await sign();
+      expect(envelope.status).toBe('signed');
+      expect(envelope.signedPdfKey).toBeTypeOf('string');
+      const result = await erase();
+      expect(result.fakePdfKeys).toContain(envelope.signedPdfKey);
+    }
+    expect(
+      await db.select().from(fakeProviderStates).where(eq(fakeProviderStates.expertId, owner.id)),
+    ).toEqual([]);
+  },
+);

@@ -17,6 +17,9 @@ it('allows registered production test adapters through API and worker startup va
   registerAdapter('esign', 'process-test-esign', () => esign);
   const env = loadEnv({
     NODE_ENV: 'production',
+    LLM_PROVIDER: 'fake',
+    EMBEDDING_PROVIDER: 'fake',
+    TRANSCRIPTION_PROVIDER: 'fake',
     IDENTITY_PROVIDER: 'process-test-identity',
     ESIGN_PROVIDER: 'process-test-esign',
     DATABASE_URL: 'postgres://unit:test@localhost/unit',

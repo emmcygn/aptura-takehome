@@ -146,27 +146,27 @@ A late response from an earlier session therefore cannot clear or replace a newe
 The expert as a professional: details entered once, the parsed CV, and everything search
 runs on. PK is `user_id` (1:1 with `users`, shared key).
 
-| Column                                | Type              | Notes                                                                                                     |
-| ------------------------------------- | ----------------- | --------------------------------------------------------------------------------------------------------- |
-| `user_id`                             | uuid              | PK.                                                                                                       |
-| `role`                                | text              | Always `'expert'` (default + CK). With `user_id` forms the composite FK to `users(id, role)` **CASCADE**. |
-| `legal_name`                          | text              | For contracts and identity checks; may differ from `users.full_name`.                                     |
-| `phone`                               | text              | As entered.                                                                                               |
-| `phone_normalized`                    | text              | **Generated**: digits of `phone` only. Partial index.                                                     |
-| `country_code`                        | char(2)           | ISO 3166-1 alpha-2, CK upper-case.                                                                        |
-| `timezone`                            | text              | IANA name.                                                                                                |
-| `linkedin_url`, `headline`, `summary` | text              |                                                                                                           |
-| `years_experience`                    | smallint          | CK 0–80.                                                                                                  |
-| `skills`, `domains`                   | text[]            | Tags, default `{}`. GIN index each. CK `tags_are_normalized`: lower-case, trimmed, not empty, no duplicates. |
-| `hourly_rate_minor`, `rate_currency`  | integer, char(3)  | Expected rate. CK both-or-neither.                                                                        |
-| `weekly_hours_available`              | smallint          | CK 0–168.                                                                                                 |
-| `pool_status`                         | text              | CK in `active`, `paused`, `blocked`. Ops-controlled availability for staffing.                            |
-| `details_completed_at`                | timestamptz       | When the "details" step was first completed.                                                              |
-| `cv_file_id`                          | uuid              | FK `files` **SET NULL**. Current CV. Partial index.                                                       |
-| `parsed_cv`                           | jsonb             | Structured output of the CV parser.                                                                       |
-| `parsed_cv_at`                        | timestamptz       |                                                                                                           |
-| `embedding`                           | vector(1024)      | HNSW index, cosine distance.                                                                              |
-| `embedding_model`, `embedded_at`      | text, timestamptz | Which model produced the vector, so a model change can re-embed selectively.                              |
+| Column                                | Type              | Notes                                                                                                                                                                            |
+| ------------------------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `user_id`                             | uuid              | PK.                                                                                                                                                                              |
+| `role`                                | text              | Always `'expert'` (default + CK). With `user_id` forms the composite FK to `users(id, role)` **CASCADE**.                                                                        |
+| `legal_name`                          | text              | For contracts and identity checks; may differ from `users.full_name`.                                                                                                            |
+| `phone`                               | text              | As entered.                                                                                                                                                                      |
+| `phone_normalized`                    | text              | **Generated**: digits of `phone` only. Partial index.                                                                                                                            |
+| `country_code`                        | char(2)           | ISO 3166-1 alpha-2, CK upper-case.                                                                                                                                               |
+| `timezone`                            | text              | IANA name.                                                                                                                                                                       |
+| `linkedin_url`, `headline`, `summary` | text              |                                                                                                                                                                                  |
+| `years_experience`                    | smallint          | CK 0–80.                                                                                                                                                                         |
+| `skills`, `domains`                   | text[]            | Tags, default `{}`. GIN index each. CK `tags_are_normalized`: lower-case, trimmed, not empty, no duplicates.                                                                     |
+| `hourly_rate_minor`, `rate_currency`  | integer, char(3)  | Expected hourly rate. CK both-or-neither.                                                                                                                                        |
+| `weekly_hours_available`              | smallint          | CK 0–168.                                                                                                                                                                        |
+| `pool_status`                         | text              | CK in `active`, `paused`, `blocked`. Ops-controlled availability for staffing.                                                                                                   |
+| `details_completed_at`                | timestamptz       | When the "details" step was first completed.                                                                                                                                     |
+| `cv_file_id`                          | uuid              | Current CV. Composite FK `(cv_file_id, user_id) → files(id, owner_user_id)`: the expert must own the file. Deleting the file runs **SET NULL (cv_file_id)** only. Partial index. |
+| `parsed_cv`                           | jsonb             | Structured output of the CV parser.                                                                                                                                              |
+| `parsed_cv_at`                        | timestamptz       |                                                                                                                                                                                  |
+| `embedding`                           | vector(1024)      | HNSW index, cosine distance.                                                                                                                                                     |
+| `embedding_model`, `embedded_at`      | text, timestamptz | Which model produced the vector, so a model change can re-embed selectively.                                                                                                     |
 
 - **Composite FK `(user_id, role) → users(id, role)`** makes it impossible for an ops user to
   have an expert profile. Because every `expert_id` in the model points here, it is also
@@ -212,9 +212,24 @@ Metadata for every object in S3. The bytes never touch Postgres.
 | `deleted_at`        | timestamptz | Soft delete.                                                                                         |
 | `purged_at`         | timestamptz | When the S3 object was actually removed. CK `purged_at` requires `deleted_at`.                       |
 
-Soft delete is justified here: the row is referenced by contracts and events, the S3
-delete is asynchronous, and "this document existed, was deleted on this date, by this
-process" is itself an audit fact. The tombstone holds no document content.
+UQ `(id, owner_user_id)` is the target of the composite FKs from `contracts` and
+`expert_profiles`, the only two tables that link to files. Erasure finds files by owner, so
+a linked file must belong to the expert it is linked to. A linked file cannot change owner.
+Several contracts for the same expert can reference one PDF. The validated composite FK
+prevents contracts for different experts from sharing a file row.
+
+Retirement sets `deleted_at` once and clears `original_filename` and `sha256`.
+Every other value is frozen, including the ID, owner, key, kind, MIME type, size and
+upload status. Follow the [object deletion procedure](#object-deletion) for purge and
+acknowledgement. A retired row permanently reserves its storage key. A job delivered after the purge
+can skip the already acknowledged tombstone. Create file rows with both
+markers null. Never reuse a retired key or write directly to its object location.
+
+Use server-generated keys made from opaque IDs and fixed path components. The seed
+uses expert and file or contract UUIDs. Those are pseudonymous identifiers and stay
+in the tombstone. Never include a supplied filename, name, email or other direct
+identifier in a key. Use a validated MIME type in `content_type` and keep display
+names in `original_filename`, which retirement scrubs.
 
 ### `projects`
 
@@ -235,15 +250,16 @@ Projects are archived, never deleted: assignments and offers point at them.
 
 A public listing experts apply to.
 
-| Column                                              | Type                      | Notes                                                                                          |
-| --------------------------------------------------- | ------------------------- | ---------------------------------------------------------------------------------------------- |
-| `project_id`                                        | uuid                      | **Nullable.** FK `projects` **RESTRICT**. Null = evergreen talent-pool listing. Partial index. |
-| `title`, `description`                              | text                      |                                                                                                |
-| `status`                                            | text                      | CK in `draft`, `published`, `closed`.                                                          |
-| `skills`, `domains`                                 | text[]                    | Listing tags. CK `tags_are_normalized`.                                                        |
-| `rate_min_minor`, `rate_max_minor`, `rate_currency` | integer, integer, char(3) | Advertised hourly range. CK min ≤ max, currency present iff a rate is.                         |
-| `published_at`, `closed_at`                         | timestamptz               | CK `published` requires `published_at`; `closed` requires `closed_at`.                         |
-| `created_by`                                        | uuid                      | FK `users` **RESTRICT**. Indexed.                                                              |
+| Column                                              | Type                      | Notes                                                                                                                                          |
+| --------------------------------------------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `project_id`                                        | uuid                      | **Nullable.** FK `projects` **RESTRICT**. Null = evergreen talent-pool listing. Partial index.                                                 |
+| `title`, `description`                              | text                      |                                                                                                                                                |
+| `status`                                            | text                      | CK in `draft`, `published`, `closed`.                                                                                                          |
+| `skills`, `domains`                                 | text[]                    | Listing tags. CK `tags_are_normalized`.                                                                                                        |
+| `rate_min_minor`, `rate_max_minor`, `rate_currency` | integer, integer, char(3) | Advertised pay in minor units. Either bound may be omitted. CK nonnegative, min ≤ max, and uppercase currency present iff either bound is set. |
+| `rate_unit`                                         | text                      | **Nullable.** CK in `JOB_RATE_UNITS` (`hour`, `task`, `case`), present iff either bound is set. The same unit applies to both bounds.          |
+| `published_at`, `closed_at`                         | timestamptz               | CK `published` requires `published_at`; `closed` requires `closed_at`.                                                                         |
+| `created_by`                                        | uuid                      | FK `users` **RESTRICT**. Indexed.                                                                                                              |
 
 Index `(status, published_at DESC)` serves the expert-facing job list.
 
@@ -285,14 +301,14 @@ One expert's candidacy for one job.
 | `expert_id`                                  | uuid        | FK `expert_profiles` **RESTRICT**.                                                                                                                   |
 | `job_id`                                     | uuid        | FK `jobs` **RESTRICT**.                                                                                                                              |
 | `status`                                     | text        | CK in `APPLICATION_STATUSES`: `draft`, `submitted`, `in_assessment`, `passed`, `declined`, `offered`, `onboarding`, `ready`, `staffed`, `withdrawn`. |
-| `status_changed_at`                          | timestamptz | When `status` last changed. Set by trigger on a status change unless the writer sets it in the same statement.                                        |
+| `status_changed_at`                          | timestamptz | When `status` last changed. Set by trigger on a status change unless the writer sets it in the same statement.                                       |
 | `submitted_at`, `decided_at`, `withdrawn_at` | timestamptz | CK: any status other than `draft`/`withdrawn` requires `submitted_at`; `withdrawn` requires `withdrawn_at`; `declined` requires `decided_at`.        |
 | `decided_by`                                 | uuid        | FK `users` **RESTRICT**. Partial index.                                                                                                              |
 | `decline_reason`                             | text        |                                                                                                                                                      |
 
 - **UQ `(expert_id, job_id)`**: one application per expert per job, enforced by constraint.
-  Re-applying to the same job after a decline reuses the same application row. The earlier pass through
-  the pipeline is in `events`.
+  `declined` and `withdrawn` are final under the domain transition rules. A returning expert
+  can apply to a different job and carry over eligible steps.
 - UQ `(id, job_id)` and UQ `(id, expert_id)`: redundant for uniqueness, they are the targets
   of composite FKs. A child row that repeats `job_id` or `expert_id` (`application_steps`,
   `assessment_attempts`, `contracts`, `project_assignments`) is forced to agree with the
@@ -325,6 +341,10 @@ The state of one job step for one application.
 - UQ `(application_id, job_id, job_step_id)`: one row per job step per application (`job_id`
   is implied by `application_id`; it is in the key so the same index serves the FK).
   UQ `(id, application_id)` is the target of the composite FK from `assessment_attempts`.
+- **A step never moves.** `application_id`, `job_id` and `job_step_id` cannot change after
+  insert (`23001`, constraint `application_steps_identity_frozen`): otherwise a passed step
+  and its attempts could end up under a requirement the expert never met. The delete cascade
+  from `applications` still works.
 - CK `carried_over` implies `status = 'passed'`.
 - Partial index `(submitted_at) WHERE status = 'in_progress' AND submitted_at IS NOT NULL` is
   the ops review queue.
@@ -403,32 +423,39 @@ pass mark the expert saw, while jobs must keep pointing at "the SQL quiz".
 
 One sitting of one assessment version by one expert.
 
-| Column                                              | Type              | Notes                                                                                                        |
-| --------------------------------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------ |
-| `expert_id`                                         | uuid              | FK `expert_profiles` **RESTRICT**.                                                                           |
-| `assessment_id`, `assessment_version_id`            | uuid              | Composite FK `(assessment_version_id, assessment_id) → assessment_versions(id, assessment_id)` **RESTRICT**. |
+| Column                                              | Type              | Notes                                                                                                                                                                                                                                                 |
+| --------------------------------------------------- | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `expert_id`                                         | uuid              | FK `expert_profiles` **RESTRICT**.                                                                                                                                                                                                                    |
+| `assessment_id`, `assessment_version_id`            | uuid              | Composite FK `(assessment_version_id, assessment_id) → assessment_versions(id, assessment_id)` **RESTRICT**.                                                                                                                                          |
 | `application_step_id`, `application_id`             | uuid              | Both or neither (CK). Composite FK `(application_step_id, application_id) → application_steps(id, application_id)` and `(application_id, expert_id) → applications(id, expert_id)`, both **RESTRICT**. Null for project-level tests. Partial indexes. |
-| `project_id`                                        | uuid              | FK `projects` **RESTRICT**. Set for project-level tests. Partial index.                                      |
-| `attempt_number`                                    | smallint          | CK ≥ 1.                                                                                                      |
-| `status`                                            | text              | CK in `in_progress`, `submitted`, `graded`, `expired`, `voided`.                                             |
-| `started_at`, `due_at`, `submitted_at`, `graded_at` | timestamptz       |                                                                                                              |
-| `auto_score`, `final_score`                         | numeric(5,2)      | CK 0–100. Machine grade and the grade after ops review.                                                      |
-| `passed`                                            | boolean           | CK: `graded` requires `final_score`, `passed`, `graded_at`; `submitted`/`graded` require `submitted_at`.     |
-| `responses`                                         | jsonb             | The expert's answers.                                                                                        |
-| `grading`                                           | jsonb             | Per-question grading detail and model feedback.                                                              |
-| `reviewed_by`, `reviewed_at`                        | uuid, timestamptz | FK `users` **RESTRICT**. Partial index.                                                                      |
+| `project_id`                                        | uuid              | FK `projects` **RESTRICT**. Set for project-level tests. Partial index.                                                                                                                                                                               |
+| `attempt_number`                                    | smallint          | CK ≥ 1.                                                                                                                                                                                                                                               |
+| `status`                                            | text              | CK in `in_progress`, `submitted`, `graded`, `expired`, `voided`.                                                                                                                                                                                      |
+| `started_at`, `due_at`, `submitted_at`, `graded_at` | timestamptz       |                                                                                                                                                                                                                                                       |
+| `auto_score`, `final_score`                         | numeric(5,2)      | CK 0–100. Machine grade and the grade after ops review.                                                                                                                                                                                               |
+| `passed`                                            | boolean           | CK: `graded` requires `final_score`, `passed`, `graded_at`; `submitted`/`graded` require `submitted_at`.                                                                                                                                              |
+| `responses`                                         | jsonb             | The expert's answers.                                                                                                                                                                                                                                 |
+| `grading`                                           | jsonb             | Per-question grading detail and model feedback.                                                                                                                                                                                                       |
+| `reviewed_by`, `reviewed_at`                        | uuid, timestamptz | FK `users` **RESTRICT**. Partial index.                                                                                                                                                                                                               |
 
-- **The attempt limit is enforced by the database** (`assessment_attempts_enforce_rules`
-  trigger). On insert it locks the expert's `expert_profiles` row (`FOR NO KEY UPDATE`, which
-  does not block other inserts' foreign-key checks; a row lock rather than an advisory lock
-  so that a bulk import cannot exhaust the server's lock table),
-  counts that expert's attempts on the assessment that are not `voided`, and rejects the row
-  with SQLSTATE `23514`, constraint name `assessment_attempts_max_attempts`, when the count
-  has reached the version's `max_attempts`. Twenty concurrent inserts with a limit of 3 let
-  exactly 3 through (tested). The limit spans versions on purpose: a new version of a quiz
-  does not hand out fresh tries. `voided` is how ops gives a try back. The lock serialises
-  writers at READ COMMITTED (the default); do not start attempts in a REPEATABLE READ
-  transaction.
+- **The attempt limit is enforced by the database** (`enforce_attempt_rules()`). It runs on
+  every write that makes an attempt count: an insert that is not `voided`, an update that
+  un-voids, and an update that moves a counted attempt to another expert, assessment or
+  version. It takes the [shared per-expert lock](#lock-order), counts that expert's other
+  attempts on the assessment that are not `voided` (never the row being changed), and
+  rejects the write with SQLSTATE `23514`, constraint `assessment_attempts_max_attempts`,
+  when the count has reached the version's `max_attempts`. The lock is a row lock, not an
+  advisory lock, so a bulk import cannot exhaust the server's lock table. The limit spans
+  versions on purpose: a new version of a quiz does not hand out fresh tries. `voided` is
+  how ops gives a try back.
+- **These writes need READ COMMITTED** (the default). At REPEATABLE READ or SERIALIZABLE the
+  count would use a snapshot older than the lock, so a write the limit applies to fails with
+  SQLSTATE `25000`, constraint `assessment_attempts_read_committed`. Retrying at the same
+  level never works. A version with no limit is not affected. SERIALIZABLE is refused too,
+  because Postgres only detects the conflict when every transaction involved is
+  SERIALIZABLE, and the database cannot require that of the others.
+- An attempt for an expert who is still being created in another transaction fails at once
+  with `23503`: there is no row to lock yet, so two such attempts could pass the limit.
 - `assessment_id` is carried on the attempt (kept honest by the composite FK) so that
   UQ `(expert_id, assessment_id, attempt_number)` can exist: attempt numbers never repeat.
 - The two application FKs make the chain step → application → expert consistent: an attempt
@@ -444,21 +471,25 @@ One sitting of one assessment version by one expert.
 
 Terms proposed to an expert after they pass.
 
-| Column                                  | Type             | Notes                                                                  |
-| --------------------------------------- | ---------------- | ---------------------------------------------------------------------- |
-| `application_id`                        | uuid             | FK `applications` **RESTRICT**. Indexed.                               |
-| `project_id`                            | uuid             | FK `projects` **RESTRICT**. Partial index.                             |
-| `status`                                | text             | CK in `draft`, `sent`, `accepted`, `declined`, `expired`, `withdrawn`. |
-| `rate_minor`, `currency`                | integer, char(3) | Both required. CK ≥ 0, upper-case code.                                |
-| `rate_unit`                             | text             | CK in `hour`, `day`, `fixed`.                                          |
-| `hours_per_week`                        | smallint         | CK 1–168.                                                              |
-| `starts_on`                             | date             |                                                                        |
-| `message`                               | text             |                                                                        |
+| Column                                  | Type             | Notes                                                                                                         |
+| --------------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------- |
+| `application_id`                        | uuid             | FK `applications` **RESTRICT**. Indexed.                                                                      |
+| `project_id`                            | uuid             | FK `projects` **RESTRICT**. Partial index.                                                                    |
+| `status`                                | text             | CK in `draft`, `sent`, `accepted`, `declined`, `expired`, `withdrawn`.                                        |
+| `rate_minor`, `currency`                | integer, char(3) | Both required. CK ≥ 0, upper-case code.                                                                       |
+| `rate_unit`                             | text             | Required. CK in `RATE_UNITS` (`hour`, `day`, `task`, `case`, `fixed`).                                        |
+| `hours_per_week`                        | smallint         | CK 1–168.                                                                                                     |
+| `starts_on`                             | date             |                                                                                                               |
+| `message`                               | text             |                                                                                                               |
 | `sent_at`, `expires_at`, `responded_at` | timestamptz      | CK: every status except `draft`/`withdrawn` requires `sent_at`; `accepted`/`declined` require `responded_at`. |
-| `created_by`                            | uuid             | FK `users` **RESTRICT**. Indexed.                                      |
+| `created_by`                            | uuid             | FK `users` **RESTRICT**. Indexed.                                                                             |
 
 Partial UQ `(application_id) WHERE status IN ('draft', 'sent', 'accepted')`: one live
 offer per application; superseded offers stay as history.
+
+Keep amount, currency and unit together when recording offer terms or including pay in an
+event payload. Historical events may omit the unit. Hours per week is an optional time
+estimate. A per-task or per-case rate carries no guarantee of work volume.
 
 ### `contract_templates` and `contract_template_versions`
 
@@ -477,30 +508,38 @@ point at the exact text that was signed.
 
 One agreement sent to one expert.
 
-| Column                              | Type        | Notes                                                                        |
-| ----------------------------------- | ----------- | ---------------------------------------------------------------------------- |
-| `expert_id`                         | uuid        | FK `expert_profiles` **RESTRICT**. Indexed with `status`.                    |
-| `template_id`, `template_version_id` | uuid       | Composite FK `(template_version_id, template_id) → contract_template_versions(id, template_id)` **RESTRICT**. Indexed. The version must be published (trigger). |
-| `application_id`                    | uuid        | Composite FK `(application_id, expert_id) → applications(id, expert_id)` **RESTRICT**: the application must be this expert's. Partial index. |
-| `offer_id`                          | uuid        | FK `offers` **RESTRICT**. Context. Partial index.                            |
-| `status`                            | text        | CK in `draft`, `sent`, `signed`, `declined`, `voided`.                       |
-| `merge_data`                        | jsonb       | The values merged into the template.                                         |
-| `esign_provider`, `esign_reference` | text        | CK both-or-neither. Partial UQ on the pair: webhook lookups and idempotency. |
-| `sent_at`, `signed_at`, `voided_at` | timestamptz | CK `signed` requires `signed_at`; `voided` requires `voided_at`.             |
-| `signer_name`, `signer_ip`          | text, inet  | Evidence of signature.                                                       |
-| `signed_file_id`                    | uuid        | FK `files` **RESTRICT**. The signed PDF. Partial index.                      |
-| `signed_sha256`                     | text        | Hash of the signed PDF; proves the stored file is the one signed.            |
-| `void_reason`                       | text        |                                                                              |
+| Column                               | Type        | Notes                                                                                                                                                           |
+| ------------------------------------ | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `expert_id`                          | uuid        | FK `expert_profiles` **RESTRICT**. Indexed with `status`.                                                                                                       |
+| `template_id`, `template_version_id` | uuid        | Composite FK `(template_version_id, template_id) → contract_template_versions(id, template_id)` **RESTRICT**. Indexed. The version must be published (trigger). |
+| `application_id`                     | uuid        | Composite FK `(application_id, expert_id) → applications(id, expert_id)` **RESTRICT**: the application must be this expert's. Partial index.                    |
+| `offer_id`                           | uuid        | FK `offers` **RESTRICT**. Context. Partial index.                                                                                                               |
+| `status`                             | text        | CK in `draft`, `sent`, `signed`, `declined`, `voided`.                                                                                                          |
+| `merge_data`                         | jsonb       | The values merged into the template.                                                                                                                            |
+| `esign_provider`, `esign_reference`  | text        | CK both-or-neither. Partial UQ on the pair: webhook lookups and idempotency.                                                                                    |
+| `sent_at`, `signed_at`, `voided_at`  | timestamptz | CK `signed` requires `signed_at`; `voided` requires `voided_at`.                                                                                                |
+| `hold_released_at`                   | timestamptz | Null until the approved erasure process permanently saves the exact contract’s release.                                                                         |
+| `signer_name`, `signer_ip`           | text, inet  | Evidence of signature.                                                                                                                                          |
+| `signed_file_id`                     | uuid        | The signed PDF. Composite FK `(signed_file_id, expert_id) → files(id, owner_user_id)` **RESTRICT**: this expert must own the file. Partial index.               |
+| `signed_sha256`                      | text        | Hash of the signed PDF; proves the stored file is the one signed.                                                                                               |
+| `void_reason`                        | text        |                                                                                                                                                                 |
 
 - Partial UQ `(expert_id, template_id, coalesce(application_id, zero-uuid)) WHERE status IN
-  ('draft', 'sent')`: one open contract per expert, template and application. A double
+('draft', 'sent')`: one open contract per expert, template and application. A double
   click on "send contract" gets a unique violation instead of a second e-sign envelope.
   Signed and voided contracts are history and do not block the next one.
 - **A signed contract is evidence and is frozen** (`contracts_freeze_signed` trigger): once
   signed, `expert_id`, `template_id`, `template_version_id`, `signed_at`, `signed_sha256`,
-  `signed_file_id` and the e-sign reference cannot change, the only status left is `voided`,
-  and the row cannot be deleted (`contracts_keep_signed`). `merge_data`, `signer_name` and
-  `signer_ip` stay writable so an erasure request can be honoured.
+  `signed_file_id` and the e-sign reference cannot change, and the row cannot be deleted
+  (`contracts_keep_signed`). The only status change left is `signed` → `voided`, once:
+  `voided_at` and `void_reason` are written in that same update, and a voided contract can
+  never become signed again. Breaking any of this raises `23001`, constraint
+  `contracts_signed_frozen`.
+- A contract with `signed_at` set protects its PDF while `hold_released_at` is null,
+  including after voiding or erasure. The approved release clears `merge_data`,
+  `signer_name`, `signer_ip` and `void_reason` in the same update that records the release.
+  Every signed contract referencing a shared PDF must have a saved release before retirement.
+  The PDF link and signature hash remain as audit references.
 
 **JSONB `merge_data`** (CK: a JSON object): the merge fields depend on the template (an MSA needs name and
 address, a statement of work needs rate and dates). Stored so the exact document can be
@@ -532,19 +571,19 @@ One identity check with a vendor.
 
 An expert staffed on a project.
 
-| Column                       | Type              | Notes                                                                                                                               |
-| ---------------------------- | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `project_id`                 | uuid              | FK `projects` **RESTRICT**. Indexed with `status`.                                                                                  |
-| `expert_id`                  | uuid              | FK `expert_profiles` **RESTRICT**. Indexed with `assigned_at`.                                                                      |
+| Column                       | Type              | Notes                                                                                                                                    |
+| ---------------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `project_id`                 | uuid              | FK `projects` **RESTRICT**. Indexed with `status`.                                                                                       |
+| `expert_id`                  | uuid              | FK `expert_profiles` **RESTRICT**. Indexed with `assigned_at`.                                                                           |
 | `application_id`             | uuid              | Composite FK `(application_id, expert_id) → applications(id, expert_id)` **RESTRICT**: must be this expert's application. Partial index. |
-| `offer_id`                   | uuid              | FK `offers` **RESTRICT**. The accepted terms. Partial index.                                                                        |
-| `status`                     | text              | CK in `active`, `completed`, `removed`.                                                                                             |
-| `role_title`                 | text              |                                                                                                                                     |
-| `assigned_by`, `assigned_at` | uuid, timestamptz | FK `users` **RESTRICT**. Indexed.                                                                                                   |
-| `ended_at`                   | timestamptz       | CK: required unless `active`; not before `assigned_at`.                                                                             |
-| `removal_reason`             | text              | CK in `performance`, `availability`, `project_ended`, `expert_request`, `integrity`, `other`. CK: present iff `status = 'removed'`. |
-| `removal_note`               | text              |                                                                                                                                     |
-| `removed_by`                 | uuid              | FK `users` **RESTRICT**. Partial index.                                                                                             |
+| `offer_id`                   | uuid              | FK `offers` **RESTRICT**. The accepted terms. Partial index.                                                                             |
+| `status`                     | text              | CK in `active`, `completed`, `removed`.                                                                                                  |
+| `role_title`                 | text              |                                                                                                                                          |
+| `assigned_by`, `assigned_at` | uuid, timestamptz | FK `users` **RESTRICT**. Indexed.                                                                                                        |
+| `ended_at`                   | timestamptz       | CK: required unless `active`; not before `assigned_at`.                                                                                  |
+| `removal_reason`             | text              | CK in `performance`, `availability`, `project_ended`, `expert_request`, `integrity`, `other`. CK: present iff `status = 'removed'`.      |
+| `removal_note`               | text              |                                                                                                                                          |
+| `removed_by`                 | uuid              | FK `users` **RESTRICT**. Partial index.                                                                                                  |
 
 Partial UQ `(project_id, expert_id) WHERE status = 'active'`: an expert is on a project at
 most once at a time, and can return later as a new row, which keeps the history of each stint.
@@ -559,7 +598,7 @@ Free-text notes ops staff keep on an expert.
 | `expert_id`                    | uuid        | FK `expert_profiles` **RESTRICT**. Index `(expert_id, created_at DESC)`. |
 | `author_user_id`               | uuid        | FK `users` **RESTRICT**. Indexed.                                        |
 | `application_id`, `project_id` | uuid        | FK **SET NULL**. Optional context. Partial indexes.                      |
-| `body` | text | CK not blank while the note is live (erasure blanks it). |
+| `body`                         | text        | CK not blank while the note is live (erasure blanks it).                 |
 | `deleted_at`                   | timestamptz | Soft delete.                                                             |
 
 Soft delete is justified: a note is a statement by staff about a person. If one is removed
@@ -595,11 +634,17 @@ the expert timeline, notifications and integrity signals.
 - FKs use `RESTRICT`, never `SET NULL` or `CASCADE`: both would have to rewrite or remove
   event rows, which the trigger forbids. A user or expert that appears in the log cannot be
   hard-deleted; they are anonymised in place.
-- **Payload rule: ids and non-personal facts only** (old status, new status, score, ids).
-  Because rows are immutable, personal data written here could never be erased. Names and
-  emails are joined in at read time. The database cannot read meaning, so this stays a
-  code-review rule, but the 8 kB cap means nobody can park a CV, a transcript or an answer
-  text in an event.
+- **Payload rule: ids, enums, numbers, booleans and dates only.** No free text and no
+  contact details. Names and emails are joined in at read time. Rows are immutable, so
+  personal data written here could never be erased.
+- **The database does not enforce the payload rule.** It checks that a payload is a JSON
+  object of at most 8 kB, nothing more: `{"email": "expert@example.com"}` is accepted,
+  erasure leaves it, and the append-only triggers block redacting it (tested in
+  `erasure.test.ts`). The rule is enforced by the API's `recordEvent`, which accepts only
+  registered event types, each with a strict payload schema. **Write events only through
+  `recordEvent`.** Raw inserts, the seed and migrations bypass it and need review. There is
+  deliberately no allowlist in the database: feature teams add event types without a
+  migration. The same goes for `request_id`: it must be a generated id, never user input.
 - **Ordering.** `occurred_at` defaults to `now()`, which is the transaction start: every
   event written in one transaction has the same timestamp. Always order and page by
   `(occurred_at DESC, id DESC)`; the id is a UUIDv7 and breaks the tie in write order.
@@ -686,22 +731,22 @@ The transactional outbox for background jobs. `enqueueInTx` (`apps/api/src/core/
 writes a row in the same transaction as the change that caused the job. The relay in the
 worker sends it to the queue. It has no FKs: job payloads are ids, and the rows are transport.
 
-| Column | Type | Notes |
-|---|---|---|
-| `id` | uuid | PK. Also the job id that handlers de-duplicate on; it stays the same however often the row is sent. |
-| `job_name` | text | `<entity>.<verb>`, same format CK as `events.type`. |
-| `payload` | jsonb | CK: a JSON object, at most 8 kB as text. Same rule as `events.payload`: ids and non-personal facts only. |
-| `request_id` | text | The API request or job that queued it. |
-| `next_attempt_at` | timestamptz | When the row may next be claimed. A claim moves it 30 seconds ahead; that is the lease. |
-| `lease_token` | uuid | New for each claim. Only its holder can mark the row sent or failed. |
-| `attempts` | integer | CK ≥ 0. Counted when claimed, so crashes count too. |
-| `last_error` | text | Error class and code only. Never a message: those can quote data. |
-| `sent_at` | timestamptz | When the relay recorded that SQS accepted the send. |
-| `completed_at` | timestamptz | When the handler finished or decided the work was obsolete. |
-| `quarantined_at` | timestamptz | When the relay rejected an invalid or retired payload. |
-| `available_at` | timestamptz | Original scheduled time for this send cycle, also used for the unsent-age alarm. |
-| `created_at` | timestamptz | When the mutation first queued the job. |
-| `mutation_key_hash`, `fingerprint` | text | Optional unique SHA-256 mutation key and digest of the job name, canonical payload and requested delay. |
+| Column                             | Type        | Notes                                                                                                    |
+| ---------------------------------- | ----------- | -------------------------------------------------------------------------------------------------------- |
+| `id`                               | uuid        | PK. Also the job id that handlers de-duplicate on; it stays the same however often the row is sent.      |
+| `job_name`                         | text        | `<entity>.<verb>`, same format CK as `events.type`.                                                      |
+| `payload`                          | jsonb       | CK: a JSON object, at most 8 kB as text. Same rule as `events.payload`: ids and non-personal facts only. |
+| `request_id`                       | text        | The API request or job that queued it.                                                                   |
+| `next_attempt_at`                  | timestamptz | When the row may next be claimed. A claim moves it 30 seconds ahead; that is the lease.                  |
+| `lease_token`                      | uuid        | New for each claim. Only its holder can mark the row sent or failed.                                     |
+| `attempts`                         | integer     | CK ≥ 0. Counted when claimed, so crashes count too.                                                      |
+| `last_error`                       | text        | Error class and code only. Never a message: those can quote data.                                        |
+| `sent_at`                          | timestamptz | When the relay recorded that SQS accepted the send.                                                      |
+| `completed_at`                     | timestamptz | When the handler finished or decided the work was obsolete.                                              |
+| `quarantined_at`                   | timestamptz | When the relay rejected an invalid or retired payload.                                                   |
+| `available_at`                     | timestamptz | Original scheduled time for this send cycle, also used for the unsent-age alarm.                         |
+| `created_at`                       | timestamptz | When the mutation first queued the job.                                                                  |
+| `mutation_key_hash`, `fingerprint` | text        | Optional unique SHA-256 mutation key and digest of the job name, canonical payload and requested delay.  |
 
 - An exact enqueue retry returns the existing ID. Reusing a key for a different job, payload
   or delay throws while its key is retained. Use a distinct mutation UUID for each change,
@@ -777,33 +822,33 @@ Which job effects have been applied. `applyOnce` inserts the row in the same tra
 the effect, so both are saved or neither is. A duplicate that runs at the same time waits
 for the first one, and applies the effect itself if that one rolls back.
 
-| Column | Type | Notes |
-|---|---|---|
-| `job_id`, `effect` | text | PK. `job_id` is text because a job sent without the outbox uses the queue's message id. `effect` is `<job>/<effect>`; one job can have several. |
-| `processed_at` | timestamptz | Indexed for cleanup. |
-| `fingerprint` | text | Canonical job name and payload digest on the reserved `@delivery` identity row. A different delivery under the same ID is rejected before its handler runs. |
+| Column             | Type        | Notes                                                                                                                                                       |
+| ------------------ | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `job_id`, `effect` | text        | PK. `job_id` is text because a job sent without the outbox uses the queue's message id. `effect` is `<job>/<effect>`; one job can have several.             |
+| `processed_at`     | timestamptz | Indexed for cleanup.                                                                                                                                        |
+| `fingerprint`      | text        | Canonical job name and payload digest on the reserved `@delivery` identity row. A different delivery under the same ID is rejected before its handler runs. |
 
 ### `job_dedupe_keys`
 
 The queue adapter's short-lived `DedupeStore`. An unexpired claim only suppresses an
 exact repeat. The relay uses the transactional outbox for mutation keys.
 
-| Column | Type | Notes |
-|---|---|---|
-| `key_hash` | text | PK. SHA-256 of the key, CK 64 hex characters. Callers choose the key, so the key itself is not stored. |
-| `expires_at` | timestamptz | An expired key can be claimed again. Indexed for cleanup. |
-| `created_at` | timestamptz | When the key was first stored. |
-| `token`, `fingerprint` | uuid, text | Per-claim token fences release. The digest covers the job name, payload, delay and explicit ID. |
+| Column                 | Type        | Notes                                                                                                  |
+| ---------------------- | ----------- | ------------------------------------------------------------------------------------------------------ |
+| `key_hash`             | text        | PK. SHA-256 of the key, CK 64 hex characters. Callers choose the key, so the key itself is not stored. |
+| `expires_at`           | timestamptz | An expired key can be claimed again. Indexed for cleanup.                                              |
+| `created_at`           | timestamptz | When the key was first stored.                                                                         |
+| `token`, `fingerprint` | uuid, text  | Per-claim token fences release. The digest covers the job name, payload, delay and explicit ID.        |
 
 ### `rate_limits`
 
 Sliding-window limits (sign-in, sign-up, upload requests) that hold across API processes.
 
-| Column | Type | Notes |
-|---|---|---|
-| `key_hash` | text | PK. HMAC-SHA256, keyed with `SESSION_SECRET`, of the limit's name and subject. CK 64 hex characters. |
-| `hits` | timestamptz[] | The allowed attempts inside the window. CK 1 to 1000 entries. |
-| `expires_at` | timestamptz | When the newest hit leaves the window. Indexed for the cleanup. |
+| Column       | Type          | Notes                                                                                                |
+| ------------ | ------------- | ---------------------------------------------------------------------------------------------------- |
+| `key_hash`   | text          | PK. HMAC-SHA256, keyed with `SESSION_SECRET`, of the limit's name and subject. CK 64 hex characters. |
+| `hits`       | timestamptz[] | The allowed attempts inside the window. CK 1 to 1000 entries.                                        |
+| `expires_at` | timestamptz   | When the newest hit leaves the window. Indexed for the cleanup.                                      |
 
 - Checking and counting are one `INSERT ... ON CONFLICT DO UPDATE ... WHERE`. Postgres locks
   the row, so requests that arrive together cannot get past the limit.
@@ -817,11 +862,11 @@ Sliding-window limits (sign-in, sign-up, upload requests) that hold across API p
 What the fake identity and e-sign providers remember, so that the API and the worker agree.
 It stands in for the vendor's own database and is empty when real providers are configured.
 
-| Column | Type | Notes |
-|---|---|---|
-| `ref` | text | PK. The provider reference. |
-| `expert_id` | uuid | FK `expert_profiles` **CASCADE**. Indexed. The only person who may open the fake page. |
-| `value` | jsonb | CK: a JSON object. Each fake adapter has its own shape and validates it on read. **Holds personal data** (signer, contract text). |
+| Column      | Type  | Notes                                                                                                                             |
+| ----------- | ----- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `ref`       | text  | PK. The provider reference.                                                                                                       |
+| `expert_id` | uuid  | FK `expert_profiles` **CASCADE**. Indexed. The only person who may open the fake page.                                            |
+| `value`     | jsonb | CK: a JSON object. Each fake adapter has its own shape and validates it on read. **Holds personal data** (signer, contract text). |
 
 - `expert_id` is required, because both access and erasure depend on it. For e-sign it is the
   contract's expert, so the `contracts` row must be committed before the envelope is created.
@@ -839,8 +884,7 @@ per envelope can hold places until the reservation expires. Promotion locks the 
 reservation and removes it in the transaction that saves the first answer. Erasure detaches
 remaining reservations and records unfiled signed keys in the same transaction.
 
-The worker claims due keys in batches of eight, fences promotion and deletes without a
-database transaction open. A crashed claim is due again after five minutes. The first
+The worker claims due unfiled keys in batches of eight, fences promotion and deletes after the claim commits. A key with a file row follows the file tombstone procedure. A crashed claim is due again after five minutes. The first
 scheduled cleanup runs after the reservation window and a 30-second grace period. A
 successful PUT response settles the only request. For a timed-out or ambiguous PUT, the
 SDK can cancel the client and local socket, but S3 or a compatible endpoint can still
@@ -850,19 +894,106 @@ Version-aware purging, including repeated delete markers, remains T5b work.
 
 ## Database functions and triggers
 
-| Object                          | On                                                  | What it does                                                                                                    | Why in the database                                                           |
-| ------------------------------- | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| `normalize_email(text)`         | `users.email_normalized`                            | Lower-cases, drops `+tag`, and for `gmail.com`/`googlemail.com` drops dots and unifies the domain. `IMMUTABLE`. | Used by a generated column, so it cannot be skipped.                          |
-| `set_updated_at()`              | every table with `updated_at`                       | `BEFORE UPDATE`: sets `updated_at = now()`.                                                                     | Same behaviour for ORM and raw SQL.                                           |
-| `create_expert_profile()`       | `users`                                             | `AFTER INSERT WHEN role = 'expert'`: inserts the empty profile.                                                 | Guarantees the 1:1 invariant for every writer.                                |
-| `tags_are_normalized(text[])`   | CHECKs on every `skills`/`domains` column           | True when every tag is lower-case, trimmed, not empty and unique. `IMMUTABLE`.                                  | GIN matching is exact; a mixed-case tag is a silent search miss.              |
-| `forbid_events_change()`        | `events`                                            | `BEFORE UPDATE OR DELETE` (row) and `BEFORE TRUNCATE` (statement), both `ENABLE ALWAYS`: raises SQLSTATE `23001`. | Append-only must hold against any client, in any replication mode.          |
-| `forbid_change_after_publish()` | `assessment_versions`, `contract_template_versions` | `BEFORE UPDATE OR DELETE`: raises SQLSTATE `23001` when `OLD.published_at` is set.                              | Graded attempts and signed contracts must keep pointing at unchanged content. |
-| `enforce_attempt_rules()`       | `assessment_attempts`                               | `BEFORE INSERT OR UPDATE OF assessment_version_id`: the version must be published; on insert, the attempt limit (row lock on the expert profile + count). Raises `23514` with constraint name `assessment_attempts_published_version` or `assessment_attempts_max_attempts`. | The limit must hold under concurrency and for every writer. |
-| `require_published_template_version()` | `contracts`                                  | `BEFORE INSERT OR UPDATE OF template_version_id`: raises `23514` (`contracts_published_template_version`) for a draft version. | A contract must be rendered from text that can no longer change. |
-| `freeze_signed_contract()`, `forbid_signed_contract_delete()` | `contracts`           | `BEFORE UPDATE` / `BEFORE DELETE` on a signed contract: raises `23001` if evidence columns change, the status leaves `signed`/`voided`, or the row is deleted. | A signed contract is legal evidence. |
-| `freeze_used_job_step()`        | `job_steps`                                         | `BEFORE UPDATE` when `kind` or `assessment_id` changes: raises `23001` if any `application_steps` row uses the step. | Passed steps must keep meaning what they meant.                           |
-| `touch_status_changed_at()`     | `applications`, `application_steps`                 | `BEFORE UPDATE` when `status` changes and the writer left `status_changed_at` alone: sets it to `now()`.        | Every queue sorts by it; one forgetful writer would misorder all of them.     |
+| Object                                                        | On                                                                                        | What it does                                                                                                                                                                                                                                                                                                                                                              | Why in the database                                                                         |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `normalize_email(text)`                                       | `users.email_normalized`                                                                  | Lower-cases, drops `+tag`, and for `gmail.com`/`googlemail.com` drops dots and unifies the domain. `IMMUTABLE`.                                                                                                                                                                                                                                                           | Used by a generated column, so it cannot be skipped.                                        |
+| `set_updated_at()`                                            | every table with `updated_at`                                                             | `BEFORE UPDATE`: sets `updated_at = now()`.                                                                                                                                                                                                                                                                                                                               | Same behaviour for ORM and raw SQL.                                                         |
+| `create_expert_profile()`                                     | `users`                                                                                   | `AFTER INSERT WHEN role = 'expert'`: inserts the empty profile.                                                                                                                                                                                                                                                                                                           | Guarantees the 1:1 invariant for every writer.                                              |
+| `tags_are_normalized(text[])`                                 | CHECKs on every `skills`/`domains` column                                                 | True when every tag is lower-case, trimmed, not empty and unique. `IMMUTABLE`.                                                                                                                                                                                                                                                                                            | GIN matching is exact; a mixed-case tag is a silent search miss.                            |
+| `forbid_events_change()`                                      | `events`                                                                                  | `BEFORE UPDATE OR DELETE` (row) and `BEFORE TRUNCATE` (statement), both `ENABLE ALWAYS`: raises SQLSTATE `23001`.                                                                                                                                                                                                                                                         | Append-only must hold against any client, in any replication mode.                          |
+| `forbid_change_after_publish()`                               | `assessment_versions`, `contract_template_versions`                                       | `BEFORE UPDATE OR DELETE`: raises SQLSTATE `23001` when `OLD.published_at` is set.                                                                                                                                                                                                                                                                                        | Graded attempts and signed contracts must keep pointing at unchanged content.               |
+| `enforce_attempt_rules()`                                     | `assessment_attempts`                                                                     | Every insert, and every update that un-voids an attempt or changes its expert, assessment or version. The version must exist and be published (`23514`, `assessment_attempts_published_version`); then the limit, under the shared per-expert lock (`23514`, `assessment_attempts_max_attempts`), at READ COMMITTED only (`25000`, `assessment_attempts_read_committed`). | The limit must hold under concurrency and for every writer.                                 |
+| `require_published_template_version()`                        | `contracts`                                                                               | `BEFORE INSERT OR UPDATE OF template_version_id`: raises `23514` (`contracts_published_template_version`) for a version that is a draft or does not exist. Leaving a missing version to the FK would let a draft be committed between the two checks; the same holds for attempts.                                                                                        | A contract must be rendered from text that can no longer change.                            |
+| `freeze_signed_contract()`, `forbid_signed_contract_delete()` | `contracts`                                                                               | `ENABLE ALWAYS` protects signed evidence and prevents deletion of signed rows, truncation, and ordinary writes to `hold_released_at`.                                                                                                                                                                                                                                     | Signed evidence and release records survive normal DML.                                     |
+| `clear_signed_contract_personal_data(uuid, uuid[])`           | called by `eraseExpertPersonalData`                                                       | `SECURITY DEFINER`, no `EXECUTE` for `PUBLIC`. Through the private `drizzle.contract_hold_release` command view, clears personal data and records the release of the given erased expert’s exact approved signed contracts. Returns newly released IDs. Raises `55000` (`contracts_signed_erasure_only`) if the expert is still active.                                   | The supported path for the eraser role.                                                     |
+| `require_available_contract_pdf()`                            | `contracts`                                                                               | `ENABLE ALWAYS` locks a newly attached or newly signed PDF `FOR SHARE`. Rejects a missing file (`23503`, `contracts_signed_file_fk`) or a deletion tombstone (`23001`, `contracts_signed_file_available`).                                                                                                                                                                | Linking and retirement serialize on the file, including when the signing guard is disabled. |
+| `guard_held_contract_pdf()`                                   | `files`                                                                                   | `ENABLE ALWAYS` checks for unreleased signed contracts after acquiring the file lock for retirement, first purge acknowledgement, hard deletion of a live file or a live file identity change.                                                                                                                                                                            | Every writer gets `23001` (`files_signed_pdf_held`) for a held PDF.                         |
+| `require_available_cv()`                                      | `expert_profiles`                                                                         | New or changed non-null CV links lock the file `FOR SHARE`. Rejects a missing file (`23503`, `expert_profiles_cv_file_fk`) or a retired file (`23001`, `expert_profiles_cv_file_available`).                                                                                                                                                                              | Clearing the link, including FK `SET NULL`, still works.                                    |
+| `preserve_file_tombstone()`                                   | `files`                                                                                   | `ENABLE ALWAYS` row and truncate triggers protect retired rows, prevent pre-retired inserts and allow one purge acknowledgement.                                                                                                                                                                                                                                          | A late deletion job can never target a replacement object via a reused database key.        |
+| `freeze_application_step_identity()`                          | `application_steps`                                                                       | `BEFORE UPDATE` when the application, job or job step changes: `23001`, `application_steps_identity_frozen`.                                                                                                                                                                                                                                                              | A result belongs to the requirement it was earned for.                                      |
+| `guard_user_erasure()`                                        | `users`                                                                                   | When `anonymized_at` is first set: READ COMMITTED only (`25000`, `users_erasure_read_committed`) and takes the row `FOR UPDATE`. Afterwards `anonymized_at` cannot change, and `email`, `full_name` and `password_hash` can only become the erased placeholders (`23001`, `expert_personal_data_erased`).                                                                 | Every guard below relies on this row.                                                       |
+| `refuse_personal_data_after_erasure()`                        | 12 tables, listed under [No personal data after erasure](#no-personal-data-after-erasure) | Refuses a write that would give an erased person new personal data: `23001`, `expert_personal_data_erased`.                                                                                                                                                                                                                                                               | A late worker must not undo an erasure.                                                     |
+| `freeze_used_job_step()`                                      | `job_steps`                                                                               | `BEFORE UPDATE` when `kind` or `assessment_id` changes: raises `23001` if any `application_steps` row uses the step.                                                                                                                                                                                                                                                      | Passed steps must keep meaning what they meant.                                             |
+| `touch_status_changed_at()`                                   | `applications`, `application_steps`                                                       | `BEFORE UPDATE` when `status` changes and the writer left `status_changed_at` alone: sets it to `clock_timestamp()`. `now()` is the start of the transaction, so an older transaction that commits last would move the clock back.                                                                                                                                        | Every queue sorts by it; one forgetful writer would misorder all of them.                   |
+
+Every function has a fixed `search_path` of `pg_catalog, pg_temp` and names tables with
+their schema, so a caller's `search_path` or temporary tables cannot redirect it. A test
+checks every function in `public`; add
+`SET search_path = pg_catalog, pg_temp` to yours.
+
+### Lock order
+
+1. Discover every existing user that a write will lock through an update, guard,
+   or FK, including staff, actors, recipients, previous and new owners, and experts
+   reached through a profile, application or integrity signal. Prelock those users
+   in ascending UUID order at the strongest mode needed for the entire transaction.
+   Recheck links used for discovery under their parent row locks and restart if they changed.
+2. Prelock existing parent rows before writing children. Use the modes below and
+   lock multiple rows in the same table in ascending primary-key order. Take existing
+   rows in this order when a transaction needs several groups.
+
+   `users` → `projects` → `jobs` → `assessments` → `assessment_versions` →
+   `contract_templates` → `contract_template_versions` → `job_steps` →
+   `expert_profiles` → `applications` → `application_steps` → `offers` →
+   `contracts` → `files` → `notes` → `assessment_attempts` → `expert_step_results` →
+   `identity_verifications` → `events` → `integrity_signals` → `project_assignments` →
+   `sessions` → `fake_provider_states` → `fake_pdf_artifacts` → `notifications`. Erasure already locks any shared integrity
+   signal rows by ID and inserts its new event after the other writes.
+
+3. Insert new parents before their children, for example a new event before its
+   notification. When a new parent needs another existing row, prelock that existing
+   row up front. Ordinary read-only transactions need no row locks.
+
+| Existing row                                                                                                                                        | Lock to take up front                                                                                                                     |
+| --------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| User being erased, expert passed to a personal-data helper, user being deleted or having an FK-target key changed (including the unique email key)  | `FOR UPDATE`                                                                                                                              |
+| User in a counting limited-attempt write, or user receiving only a non-key account update                                                           | `FOR NO KEY UPDATE`                                                                                                                       |
+| User referenced only by an FK or by a personal-data guard                                                                                           | `FOR KEY SHARE`                                                                                                                           |
+| FK-only parent such as a project, job, template or version, profile, application, application step, offer, or event                                 | `FOR KEY SHARE`. Use it for both direct and composite FK parents. The offer guard uses it to recheck application ownership.               |
+| Available PDF or CV selected for new evidence                                                                                                       | `FOR SHARE` on the file after the profile and any existing contract row. This conflicts with retirement and is stronger than the FK lock. |
+| Existing non-user row to update without changing an FK-target key, including a file's upload confirmation, soft retirement or purge acknowledgement | `FOR NO KEY UPDATE`                                                                                                                       |
+| Row to delete or change an FK-target key on, and file being locked by erasure before its reference scan                                             | `FOR UPDATE`. A file's ID, owner and unique key are key columns for locking.                                                              |
+
+Before hard-deleting an active file, include each referencing profile's user
+`FOR KEY SHARE` in the user lock set because `SET NULL` can fire the personal-data
+guard. Prelock the referencing profiles `FOR NO KEY UPDATE` for `SET NULL`, or `FOR UPDATE` if the transaction also changes
+their key or deletes them. Prelock referencing contracts `FOR KEY SHARE` for the
+restrict check. Then take the file's `FOR UPDATE` lock. Retired files cannot be
+hard-deleted. Use READ COMMITTED for retirement, purge acknowledgement, hard deletion
+of a live file and changes to its ID, owner or storage key. The file UPDATE or DELETE
+locks the row before the guard checks holds in a fresh snapshot. Signing or linking uses
+`FOR SHARE` on the file, so signing first makes retirement see the hold and retirement
+first makes signing see the tombstone. File guards read contract rows without locking them.
+Apply the same child-prelock principle when a parent delete can cause
+FK actions on earlier groups, or do those operations in separate transactions.
+
+In `confirmUpload`, discover the file owner and the user making the change before
+writing. Lock the actor and any owner dependencies in UUID order. An actor used only
+by an event FK takes `FOR KEY SHARE`. Then lock the existing file `FOR NO KEY UPDATE`,
+recheck the owner and availability, set `uploaded_at`, and write the event. Taking
+the actor lock after the file can deadlock with signing, which takes the expert
+`FOR UPDATE` before sharing the file row.
+
+An event-only writer still prelocks any `actor_user_id` user and any user whose profile
+it references `FOR KEY SHARE`, followed by the referenced profile `FOR KEY SHARE`.
+A notification writer also prelocks its recipient user and any existing referenced
+event `FOR KEY SHARE`. A polymorphic subject ID alone has no FK.
+
+Call `lockExpertsForPersonalData(tx, expertIds, referenceOnlyUserIds)` once before
+taking other row locks. It takes `FOR UPDATE` for the experts being written and
+`FOR KEY SHARE` for reference-only users in one ID order. Use
+`lockExpertForPersonalData(tx, expertId)` when exactly one user is needed. Explicitly
+lock all users in order when the transaction needs a different combination. Erase
+one expert per READ COMMITTED transaction. Erasure locks that expert and the event
+actor before touching other rows.
+
+Apply the same order to bulk writes. An UPDATE locks its target before row triggers
+run. An event FK can hold `KEY SHARE` while another writer holds `NO KEY UPDATE` on
+the user. A subsequent limited-attempt write and email change can then deadlock.
+Take the required lock strengths up front and keep transactions short.
+
+Retry the whole transaction on `40P01` or `40001`. Hand off external deletion work
+only after commit.
 
 A table added later with an `updated_at` column must create its own trigger (the baseline
 loop only covers tables that existed when it ran); a test fails until it does:
@@ -886,62 +1017,148 @@ tested in `constraints.test.ts`.
 removed. The procedure is code, not prose: `eraseExpertPersonalData(tx, expertId, options)`
 in `packages/db/src/erasure.ts`, exported from `@aptura/db`. Its test seeds the database,
 erases an expert and then searches **every column of every table** for the expert's name,
-email and phone; it must find nothing. In one transaction the function:
+email and phone. It finds nothing in the seeded data. That includes `events` only because
+the seed keeps to the payload rule; a second test shows that the database does not clean
+event payloads.
+
+It takes a transaction (`Tx`). A plain `Db` is a type error, and also throws at run time,
+because a failure half-way would leave a partial erasure with no list of files to delete.
+A `Tx` whose callback has already returned cannot be detected. The transaction must be READ
+COMMITTED: with an older snapshot, erasure would miss rows committed while it waited for the
+lock, so it throws. The function performs these steps in one transaction.
 
 1. `users`: `email` → `erased-<id>@erased.invalid`, `full_name` → `Erased user`,
-   `password_hash` → an unusable value, `status` → `deactivated`, `anonymized_at` → now.
-   (No `+` in the address: `normalize_email` drops a `+tag`, which would give every erased
+   `password_hash` → an unusable value, `status` → `deactivated`, `anonymized_at` → now (a
+   second run keeps the first date). (No `+` in the address: `normalize_email` drops a `+tag`, which would give every erased
    user the same `email_normalized` and flag them all as duplicates of each other.)
 2. `expert_profiles`: nulls every personal column, `parsed_cv` and `embedding`, empties the
    tag arrays, sets `pool_status = 'blocked'` so the row never shows up for staffing.
-3. `files` owned by the expert: sets `deleted_at`, nulls `original_filename` and `sha256`.
-   It returns the storage keys; the caller deletes the S3 objects and sets `purged_at`.
-4. `notes` on the expert: blanks `body`, sets `deleted_at`.
-5. `contracts`: sets `merge_data` to `{}`, nulls `signer_name`, `signer_ip`, `void_reason`.
-   **Signed contracts and their PDF are kept by default** (`keepSignedContracts: true`): a
-   signed agreement is normally retained under a legal obligation, which is an exemption
-   from erasure. Run the function again with `keepSignedContracts: false` when the
-   retention period ends.
-6. `assessment_attempts`: `responses` → `{}`, `grading` → null. Scores stay.
-7. `identity_verifications`: nulls document type, country, failure reason and the result
-   summary. It returns `(provider, provider_reference)` so the caller can ask the vendor to
-   delete its copy; the reference itself stays (it is the unique key and the audit link).
-8. `integrity_signals` that name the expert on either side: `evidence` → `{}`,
-   `resolution_note` → null.
-9. Free text about the person: `applications.decline_reason`, `offers.message`,
-   `project_assignments.removal_note` and `role_title` → null.
-10. `sessions`, `notifications`, `fake_provider_states`: deleted. The erasure transaction
-    returns pending and signed PDF keys with no `files` row and retains key-only cleanup
-    records for the worker. PDFs with a row follow step 3 and the legal hold in step 5.
-11. `events`: untouched (ids only, which no longer resolve to a person), plus one new
-    `user.erased` event so the erasure itself is on the record.
+3. `applications` and `offers` clear `decline_reason` and `message`.
+4. `contracts` locks existing rows and clears unsigned `merge_data`, `signer_name`,
+   `signer_ip` and `void_reason`. Contracts with a signing timestamp, including voided
+   contracts, remain held until a release is saved. To approve new releases, supply `keepSignedContracts: false`
+   with `approvedSignedContractIds` captured when those specific signed contracts were
+   approved. Store that list with the request and reuse it across reruns and transaction
+   retries. An empty list releases nothing. Hold existing expert-wide requests for
+   review unless the original approval record identifies the exact signed contracts.
+   Earlier committed releases carry forward automatically. A repeat keeps the original
+   release timestamp.
+5. `files` locks the expert’s file rows and then checks for held contracts and CV links in a
+   fresh snapshot. A contract protects its PDF when `signed_at` is set and
+   `hold_released_at` is null. A later contract with an unreleased hold protects the
+   PDF even when the caller repeats a prior approval. The result contains committed
+   tombstone candidates once this transaction succeeds, including earlier pending keys
+   that still qualify. Follow the [object deletion procedure](#object-deletion).
+6. `notes` blanks `body` and sets `deleted_at`.
+7. `assessment_attempts` clears `responses` and `grading`. Scores stay.
+8. `identity_verifications` clears document type, country, failure reason and result
+   summary. It returns vendor references for the deletion request.
+9. `integrity_signals` clears evidence and resolution notes when either expert matches.
+10. `project_assignments` clears `removal_note` and `role_title`.
+11. `sessions` deletes the expert's sessions.
+12. `events` appends one `user.erased` event. Prior payloads remain immutable.
+13. `notifications` deletes the expert's notifications.
 
-`outbox_messages`, `processed_jobs`, `job_dedupe_keys` and `rate_limits` need no step: they
-hold ids, keyed or plain hashes and error codes, and each has a retention limit below. A job
-that is still waiting when its expert is erased must finish without writing personal data;
-`writeParsedProfile` shows how.
+A feature team whose tables hold personal data erases it in the same transaction after
+calling the function. Plan any additional user locks as part of the initial ordered set.
+Recordings and other large objects are covered by the file retirement step. Fake provider
+state is deleted in the same transaction, and unfiled PDFs retain key-only cleanup records.
+Erasure returns these separately as `fakePdfKeys`. The fake PDF worker processes the ledger
+after commit. Use `storageKeys` only with the file tombstone eligibility checks below.
 
-A feature team whose tables hold personal data erases it in the same transaction, right
-after calling the function. Recordings and other large objects are `files` rows, so step 3
-already covers them.
+### No personal data after erasure
+
+Without protection, a worker that read an expert's answers before the erasure could write
+them back as grading after it. There are two layers.
+
+**Code that writes personal data** takes the [ordered user locks](#lock-order) first.
+The personal-data helpers throw `ExpertErasedError` if the expert has been erased. Workers should treat that error as "done, drop the job"; retrying
+never helps.
+
+**The database** refuses these writes even when the caller forgets the lock: `23001`,
+constraint `expert_personal_data_erased`. In both layers an erasure that started first makes
+the writer wait and then fail, and an erasure that starts later waits for the writer and
+then clears what it wrote. At REPEATABLE READ and above, a writer whose snapshot is older
+than the erasure fails with `40001`. Clearing these values, and changing any other column,
+still works. Tables covered:
+
+| Table                               | Refused for an erased person                                                                                                                                          |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `users`                             | an insert with `anonymized_at` set (`23001`, `users_anonymized_at_on_insert`); un-erasing; any `email`, `full_name` or `password_hash` except the erased placeholders |
+| `fake_provider_states`              | any insert or change of owner or provider value                                                                                                                       |
+| `sessions`                          | any insert; changes to user, IP or user agent                                                                                                                         |
+| `expert_profiles`                   | any value in a column erasure clears, including tags, the CV link, `parsed_cv` and the embedding                                                                      |
+| `files` (owner)                     | any insert; a new owner, key, file name or hash                                                                                                                       |
+| `contracts`                         | signing or attaching evidence (timestamp, file, hash, e-sign metadata); new merge data, signer or void reason; reassignment. Reasonless voiding retains the hold.     |
+| `notes`                             | a `body` that is not empty                                                                                                                                            |
+| `assessment_attempts`               | `responses` or `grading` that are not empty. Status and scores are allowed                                                                                            |
+| `identity_verifications`            | any insert (it brings a new vendor reference); a new vendor reference or result detail. A status alone is allowed                                                     |
+| `integrity_signals` (either expert) | `evidence` or `resolution_note` that are not empty                                                                                                                    |
+| `applications`                      | a `decline_reason`; a new expert. Declining without a reason is allowed                                                                                               |
+| `offers` (through the application)  | a `message`                                                                                                                                                           |
+| `project_assignments`               | a `role_title` or `removal_note`                                                                                                                                      |
+| `notifications` (recipient)         | any insert, so **leave erased recipients out of a fan-out**: one of them fails the whole statement; changes to recipient, content or `last_error`                     |
+
+Not covered: `events` (see its payload rule); free text about an expert that has no link to
+them, such as a notification to ops that names them; feature-team tables, which need their
+own lock call or trigger; and S3. Erasure keeps existing `contracts.esign_reference` as
+an audit link. The personal-data guards are ordinary triggers. The file tombstone,
+held-PDF and signed-contract evidence protections use `ENABLE ALWAYS`.
+
+### Object deletion
+
+Use the same eligibility check for immediate jobs, retries and post-expiry sweeps. After
+the retirement transaction commits, select the specific file row for the job, or select
+pending tombstones for the sweep. Wait until every upload grant for that file has expired.
+Use the recorded latest expiry. If there isn't one but expiry is bounded by design, wait
+out the full maximum lifetime from when a worker first reads the **committed** tombstone.
+Never count from `deleted_at`. It can be the start time of the retiring transaction, and
+another transaction can issue a grant before retirement locks the file. Save the time the
+tombstone was first seen if the wait must survive a restart. Otherwise, start the full
+wait again. Issuers must check availability under a lock that
+conflicts with retirement and must never issue new grants for tombstones. Account for
+uploads started before expiry that can still complete before deleting the object. If an
+expiry or completion bound is unknown, keep the file out of the sweep until it is known.
+
+```sql
+SELECT f.id, f.storage_key
+FROM public.files AS f
+WHERE f.deleted_at IS NOT NULL AND f.purged_at IS NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM public.contracts AS c
+    WHERE c.signed_file_id = f.id AND c.signed_at IS NOT NULL AND c.hold_released_at IS NULL
+  );
+```
+
+Apply the per-file upload expiry check before using any selected key. Revalidate queued
+keys against these conditions, including keys returned by erasure. After the object
+delete succeeds, acknowledge it by ID and key. Keep the tombstone. Repeated object
+deletion is idempotent.
+
+```sql
+UPDATE public.files
+SET purged_at = clock_timestamp()
+WHERE id = $1::uuid AND storage_key = $2::text
+  AND deleted_at IS NOT NULL AND purged_at IS NULL;
+```
 
 **Retention defaults** (to be confirmed with legal before launch; enforced by scheduled jobs
-the platform team owns, not by the schema):
+the platform team owns). File actions use the object deletion procedure above:
 
-| Data                                        | Keep                                            | Then                                    |
-| ------------------------------------------- | ----------------------------------------------- | --------------------------------------- |
-| `sessions`                                  | 30 days after `expires_at`                      | delete                                  |
-| `notifications`                             | 180 days                                        | delete                                  |
-| CV files, profile                           | life of the account + 24 months inactive        | erase as above                          |
-| Identity documents (if stored)              | 30 days after the decision                      | purge the file, keep the outcome row    |
-| `identity_verifications`                    | 6 years after the last engagement               | delete                                  |
-| Signed contracts and their files            | 7 years after the contract ends                 | purge                                   |
-| `assessment_attempts.responses`, recordings | 24 months                                       | null the JSON, purge files, keep scores |
-| `events`                                    | 7 years                                         | convert to yearly partitions before the first purge, then drop the oldest (see `events`) |
-| Soft-deleted `files`                        | S3 object purged within 30 days of `deleted_at` | row stays as a tombstone                |
-| `outbox_messages`                           | Completed and last sent more than 30 days ago | Delete completed rows. Keep unresolved and quarantined jobs for recovery. |
-| `processed_jobs`                            | 30 days and until the job's outbox row is removed | Delete expired receipts after supported replay is over. |
-| `job_dedupe_keys`, `rate_limits`            | until `expires_at`                              | delete                                  |
+| Data                                        | Keep                                                                | Then                                                                                         |
+| ------------------------------------------- | ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `sessions`                                  | 30 days after `expires_at`                                          | delete                                                                                       |
+| `notifications`                             | 180 days                                                            | delete                                                                                       |
+| CV files, profile                           | life of the account + 24 months inactive                            | erase as above                                                                               |
+| Identity documents (if stored)              | 30 days after the decision                                          | queue object deletion, keep the outcome row                                                  |
+| `identity_verifications`                    | 6 years after the last engagement                                   | delete                                                                                       |
+| Signed contracts and their files            | 7 years after the contract ends                                     | approve and save each exact hold release before queuing the PDF                              |
+| `assessment_attempts.responses`, recordings | 24 months                                                           | null the JSON, queue object deletion, keep scores                                            |
+| `events`                                    | 7 years                                                             | convert to yearly partitions before the first purge, then drop the oldest (see `events`)     |
+| Soft-deleted `files`                        | S3 object purged within 30 days of `deleted_at`                     | row stays as a tombstone                                                                     |
+| `outbox_messages`                           | Completed and last sent more than 30 days ago                       | Delete completed rows. Keep unresolved and quarantined jobs for recovery.                    |
+| `processed_jobs`                            | 30 days and until the job's outbox row is removed                   | Delete expired receipts after supported replay is over.                                      |
+| `job_dedupe_keys`, `rate_limits`            | until `expires_at`                                                  | delete                                                                                       |
 | `fake_provider_states`                      | 90 days for unreferenced state without a reserved or signed PDF key | Delete eligible rows. Erasure handles retained provider state and collects unfiled PDF keys. |
 
 The last four rows and `sessions` are enforced today: the worker runs
@@ -952,15 +1169,17 @@ receipts can outlive it.
 
 ## PII map
 
-| Sensitivity | Where |
-|---|---|
-| **High** (identity, legal, credentials) | `users.password_hash`, `sessions.token_hash`, the S3 objects behind `files` of kind `identity_document` / `contract` / `cv` / `video`, `contracts.merge_data`, `contracts.signer_name`, `contracts.signer_ip`, `contracts.esign_reference`, `identity_verifications.*` (including `provider_reference`, the key to the vendor's copy of the document) |
-| **Medium** (contact, professional, opinions about a person) | `users.email`, `users.email_normalized`, `users.full_name`, `expert_profiles.legal_name`, `phone`, `phone_normalized`, `country_code`, `timezone`, `linkedin_url`, `headline`, `summary`, `parsed_cv`, `hourly_rate_minor`, `embedding` (derived from the CV), `files.original_filename`, `files.sha256` (fingerprint of a personal document), `sessions.ip`, `sessions.user_agent`, `notes.body`, `assessment_attempts.responses`, `assessment_attempts.grading`, `applications.decline_reason`, `offers.message`, `project_assignments.removal_note`, `integrity_signals.evidence`, `integrity_signals.resolution_note`, `notifications.title/body/data`, `fake_provider_states.value` |
-| **Pseudonymous** (an id that points at a person until erasure) | every `expert_id`, `*_user_id`, `*_by` column, `files.storage_key` (contains the expert id), `events.subject_id`, ids inside `events.payload` and `outbox_messages.payload`, `rate_limits.key_hash` (keyed hash of an email and network; gone after the window) |
-| **None by rule** | any other content of `events.payload` and `outbox_messages.payload` (both capped at 8 kB). `recordEvent` and `enqueueInTx` only accept registered payloads made of ids, enums, numbers, booleans and dates. |
+| Sensitivity                                                    | Where                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **High** (identity, legal, credentials)                        | `users.password_hash`, `sessions.token_hash`, the S3 objects behind `files` of kind `identity_document` / `contract` / `cv` / `video`, `contracts.merge_data`, `contracts.signer_name`, `contracts.signer_ip`, `contracts.esign_reference`, `identity_verifications.*` (including `provider_reference`, the key to the vendor's copy of the document)                                                                                                                                                                                                                                                                                                                                    |
+| **Medium** (contact, professional, opinions about a person)    | `users.email`, `users.email_normalized`, `users.full_name`, `expert_profiles.legal_name`, `phone`, `phone_normalized`, `country_code`, `timezone`, `linkedin_url`, `headline`, `summary`, `parsed_cv`, `hourly_rate_minor`, `embedding` (derived from the CV), `files.original_filename`, `files.sha256` (fingerprint of a personal document), `sessions.ip`, `sessions.user_agent`, `notes.body`, `assessment_attempts.responses`, `assessment_attempts.grading`, `applications.decline_reason`, `offers.message`, `project_assignments.removal_note`, `integrity_signals.evidence`, `integrity_signals.resolution_note`, `notifications.title/body/data`, `fake_provider_states.value` |
+| **Pseudonymous** (an id that points at a person until erasure) | every `expert_id`, `*_user_id`, `*_by` column, `files.storage_key` (contains the expert id), `events.subject_id`, ids inside `events.payload` and `outbox_messages.payload`, `rate_limits.key_hash` (keyed hash of an email and network; gone after the window)                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| **Non-personal by payload contract**                           | any other content of `events.payload` and `outbox_messages.payload` (both capped at 8 kB). `recordEvent` and `enqueueInTx` only accept registered payloads made of ids, enums, numbers, booleans and dates.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 
-Every column in the first two rows is cleared by `eraseExpertPersonalData`, and the test
-described above fails if one is missed for seeded data.
+`eraseExpertPersonalData` clears the columns in the first two rows, except
+`contracts.esign_reference` and `identity_verifications.provider` and `provider_reference`,
+which stay as audit links, and signed contracts under a legal hold. The test described above
+fails if a seeded name, email or phone is left; it cannot find data the seed does not have.
 
 Controls outside the schema: RDS encryption at rest and TLS in transit, private S3 buckets
 with short-lived presigned URLs, ops access to high-sensitivity files recorded as events
@@ -976,35 +1195,59 @@ notifications. Ids are time-ordered like UUIDv7, tags and events per expert are 
 `VACUUM ANALYZE`d, warm cache, local Docker Postgres 16.16 with default settings, pgvector
 0.8.7. The whole database was 4.9 GB.
 
-| Query the product needs | Plan observed | Time |
-|---|---|---|
-| Expert record timeline, `ORDER BY occurred_at DESC, id DESC LIMIT 50` (busiest expert) | Index Scan on `events_expert_timeline_idx`, no sort | 4.1 ms first page, 0.14 ms next page by keyset |
-| Applicants of the largest job, one status, oldest first | Index Scan on `applications_job_pipeline_idx`, no sort | 0.07 ms |
-| Who is stuck: oldest `available` steps with the step kind | Index Scan on `application_steps_waiting_idx`, nested loop to `job_steps` | 0.30 ms |
-| Ops review queue | Index Scan on `application_steps_review_queue_idx` | 0.07 ms |
-| Pool search: 2 skills + 2 domains + passed assessment with score ≥ 80 + worked on a project | `BitmapAnd` of both GIN indexes, hash semi join to `project_assignments_project_status_idx`, index probe of `expert_step_results_expert_step_unique` | 4.6 ms |
-| Pool search: skills + domains only, with names | `BitmapAnd` of both GIN indexes, PK lookups on `users` | 2.1 ms |
-| Past score alone, `score >= 90 ORDER BY score DESC LIMIT 50` | Index Scan on `expert_step_results_assessment_score_idx`, no sort | 0.07 ms |
-| Past project alone (4,859 experts) | Bitmap scan on `project_assignments_project_status_idx` | 0.33 ms |
-| Name search, selective term (`ILIKE '%eiko1 nakamura2%'`) | Bitmap scan on `users_full_name_trgm_idx` | 4.1 ms |
-| Name search, common term with `LIMIT 50` | Seq Scan that stops after 50 matches (the planner is right: matches are everywhere) | 0.6 ms |
-| Vector top-20 where `pool_status = 'active'` (94% of rows) | Index Scan on `expert_profiles_embedding_hnsw_idx`, filter | 3.7 ms |
-| Vector top-20 where `pool_status = 'paused'` (5% of rows), `hnsw.iterative_scan = relaxed_order` | same index, 432 rows filtered out, 20 returned | 29 ms |
-| Duplicate account by `email_normalized` / `phone_normalized` | Index Scan on `users_email_normalized_idx` / `expert_profiles_phone_normalized_idx` | 0.02 ms each |
-| Carry-over: an expert's passed, unexpired results | Index Scan on `expert_step_results_expert_step_unique` | 0.01 ms |
-| Attempt count for the limit | Index Scan on `assessment_attempts_number_unique` | 0.02 ms |
-| Unread notifications, newest 20 / unread count | Index Scan / Index Only Scan on `notifications_unread_idx`, no sort, no heap fetch for the count | 0.02 ms / 0.01 ms |
-| History of one subject | Index Only Scan on `events_subject_idx` | 0.8 ms |
+| Query the product needs                                                                          | Plan observed                                                                                                                                        | Time                                           |
+| ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| Expert record timeline, `ORDER BY occurred_at DESC, id DESC LIMIT 50` (busiest expert)           | Index Scan on `events_expert_timeline_idx`, no sort                                                                                                  | 4.1 ms first page, 0.14 ms next page by keyset |
+| Applicants of the largest job, one status, oldest first                                          | Index Scan on `applications_job_pipeline_idx`, no sort                                                                                               | 0.07 ms                                        |
+| Who is stuck: oldest `available` steps with the step kind                                        | Index Scan on `application_steps_waiting_idx`, nested loop to `job_steps`                                                                            | 0.30 ms                                        |
+| Ops review queue                                                                                 | Index Scan on `application_steps_review_queue_idx`                                                                                                   | 0.07 ms                                        |
+| Pool search: 2 skills + 2 domains + passed assessment with score ≥ 80 + worked on a project      | `BitmapAnd` of both GIN indexes, hash semi join to `project_assignments_project_status_idx`, index probe of `expert_step_results_expert_step_unique` | 4.6 ms                                         |
+| Pool search: skills + domains only, with names                                                   | `BitmapAnd` of both GIN indexes, PK lookups on `users`                                                                                               | 2.1 ms                                         |
+| Past score alone, `score >= 90 ORDER BY score DESC LIMIT 50`                                     | Index Scan on `expert_step_results_assessment_score_idx`, no sort                                                                                    | 0.07 ms                                        |
+| Past project alone (4,859 experts)                                                               | Bitmap scan on `project_assignments_project_status_idx`                                                                                              | 0.33 ms                                        |
+| Name search, selective term (`ILIKE '%eiko1 nakamura2%'`)                                        | Bitmap scan on `users_full_name_trgm_idx`                                                                                                            | 4.1 ms                                         |
+| Name search, common term with `LIMIT 50`                                                         | Seq Scan that stops after 50 matches (the planner is right: matches are everywhere)                                                                  | 0.6 ms                                         |
+| Vector top-20 where `pool_status = 'active'` (94% of rows)                                       | Index Scan on `expert_profiles_embedding_hnsw_idx`, filter                                                                                           | 3.7 ms                                         |
+| Vector top-20 where `pool_status = 'paused'` (5% of rows), `hnsw.iterative_scan = relaxed_order` | same index, 432 rows filtered out, 20 returned                                                                                                       | 29 ms                                          |
+| Duplicate account by `email_normalized` / `phone_normalized`                                     | Index Scan on `users_email_normalized_idx` / `expert_profiles_phone_normalized_idx`                                                                  | 0.02 ms each                                   |
+| Carry-over: an expert's passed, unexpired results                                                | Index Scan on `expert_step_results_expert_step_unique`                                                                                               | 0.01 ms                                        |
+| Attempt count for the limit                                                                      | Index Scan on `assessment_attempts_number_unique`                                                                                                    | 0.02 ms                                        |
+| Unread notifications, newest 20 / unread count                                                   | Index Scan / Index Only Scan on `notifications_unread_idx`, no sort, no heap fetch for the count                                                     | 0.02 ms / 0.01 ms                              |
+| History of one subject                                                                           | Index Only Scan on `events_subject_idx`                                                                                                              | 0.8 ms                                         |
 
-Sizes at that volume, because they drive instance sizing:
+**Cost of the guard triggers on bulk writes.** This is a separate, smaller run: 100,000
+experts, 200,000 attempts, 200,000 files and 100,000 contracts, at `ca6df7f` and at the
+current schema. Each statement writes 100,000 rows on one connection, sorted by expert for
+inserts, with no concurrent writers. Times are the median of 5 alternating runs, each rolled
+back, so they leave out the commit.
 
-| Object | Size |
-|---|---|
-| `expert_profiles_embedding_hnsw_idx` | **1,563 MB** (7.8 kB per expert) |
-| `expert_profiles` with TOAST (vectors, parsed CVs) and indexes | 2,955 MB |
-| `events` heap / with indexes | 391 MB / 809 MB (about 400 bytes per event all in) |
-| `events_occurred_at_brin_idx` | 32 kB |
-| `application_steps` heap / its three unique indexes | 216 MB / 209 MB |
+| Statement                                               | `ca6df7f` | Now      | Extra per row         |
+| ------------------------------------------------------- | --------- | -------- | --------------------- |
+| Insert attempts, limited, no answers (limit check only) | 2,273 ms  | 2,328 ms | 0.5 µs (within noise) |
+| Insert attempts, limited, with answers                  | 2,185 ms  | 3,290 ms | 11.0 µs               |
+| Insert attempts, no limit, with answers                 | 1,288 ms  | 2,239 ms | 9.5 µs                |
+| Update attempts, score only (no guard runs)             | 1,073 ms  | 1,031 ms | none measured         |
+| Update attempts, `grading`                              | 874 ms    | 1,817 ms | 9.4 µs                |
+| Update profiles, `headline`                             | 1,222 ms  | 2,143 ms | 9.2 µs                |
+| Insert files                                            | 615 ms    | 1,531 ms | 9.2 µs                |
+| Insert notes                                            | 799 ms    | 1,620 ms | 8.2 µs                |
+| Insert notifications                                    | 624 ms    | 1,228 ms | 6.0 µs                |
+
+So a guarded bulk write can take about twice as long, or 2.5 times for `files`. Writing
+one row costs about 10 µs more. Inserting experts took 10,277 ms before and 9,000 ms now;
+no change explains that, so do not count it as a speed-up. At this volume the limit count,
+the shared lock, both file foreign keys (checked from either side), lookups by file id
+alone, and erasure's files-by-owner query all use an index (at most 6 buffers each).
+
+Sizes at that volume (the larger run above), because they drive instance sizing:
+
+| Object                                                         | Size                                               |
+| -------------------------------------------------------------- | -------------------------------------------------- |
+| `expert_profiles_embedding_hnsw_idx`                           | **1,563 MB** (7.8 kB per expert)                   |
+| `expert_profiles` with TOAST (vectors, parsed CVs) and indexes | 2,955 MB                                           |
+| `events` heap / with indexes                                   | 391 MB / 809 MB (about 400 bytes per event all in) |
+| `events_occurred_at_brin_idx`                                  | 32 kB                                              |
+| `application_steps` heap / its three unique indexes            | 216 MB / 209 MB                                    |
 
 Notes for whoever builds search and runs the database:
 
@@ -1065,33 +1308,87 @@ Notes for whoever builds search and runs the database:
   The migration runner applies a migration by its own timestamp, so one that is merged late
   with an earlier timestamp still runs.
 - **Personal data in your tables** must be erased in the same transaction as
-  `eraseExpertPersonalData` (see [Deletion, erasure and retention](#deletion-erasure-and-retention)).
-- **Constraint errors to map to API errors**: `23505` on `applications_expert_job_unique`
-  (already applied), `assessment_attempts_one_open_idx` (attempt already open),
-  `contracts_one_open_idx` (contract already out), `project_assignments_one_active_idx`
-  (already staffed); `23514` with constraint `assessment_attempts_max_attempts` (no attempts
-  left); `23001` for anything frozen (events, published versions, signed contracts, used
-  job steps).
+  `eraseExpertPersonalData` (see [Deletion, erasure and retention](#deletion-erasure-and-retention)),
+  and every writer must follow the [user lock order](#lock-order).
+- **A file you link to an expert** needs a composite FK to `files(id, owner_user_id)`, so
+  erasure finds it.
+- **Write events only through the API's `recordEvent`.** The database does not check
+  payloads for personal data.
+
+| Error                                                                                                                                           | Handling                                                                                                                                                                                                                                                                                                                 |
+| ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `23505` on `applications_expert_job_unique`, `assessment_attempts_one_open_idx`, `contracts_one_open_idx`, `project_assignments_one_active_idx` | Report the corresponding duplicate or outstanding record.                                                                                                                                                                                                                                                                |
+| `23514`, `assessment_attempts_max_attempts`                                                                                                     | The cap is full. Hold the expert lock and void the old attempt in one statement before restoring its replacement in a second statement in the same transaction.                                                                                                                                                          |
+| `23514`, `assessment_attempts_published_version` or `contracts_published_template_version`                                                      | The version is missing or a draft.                                                                                                                                                                                                                                                                                       |
+| `23503`, `contracts_signed_file_fk` or `expert_profiles_cv_file_fk`                                                                             | A link may name a missing file or one with a different owner. Changing the owner or ID of a referenced file can also fail. Contract links can also block hard deletion with this error. CV links clear only `cv_file_id` on deletion.                                                                                    |
+| `23503` for a user or application dependency                                                                                                    | For a parent being created in another transaction, retry only after confirming it committed. Limited, non-voided attempts and independently guarded writes can fail early when the parent is invisible. Unlimited assessments skip the cap lock and cap isolation check. Their personal-data guards and FKs still apply. |
+| `23001`, `expert_personal_data_erased`                                                                                                          | Terminal for this write. Drop the job or result.                                                                                                                                                                                                                                                                         |
+| `23001`, `users_anonymized_at_on_insert`                                                                                                        | Create accounts with a null erasure marker.                                                                                                                                                                                                                                                                              |
+| `23001`, `contracts_signed_file_available` or `expert_profiles_cv_file_available`                                                               | Use a file that is still available for signing or CV attachment.                                                                                                                                                                                                                                                         |
+| `23001`, `files_deleted_on_insert`, `files_deleted_immutable`, `files_purge_order` or `files_no_truncate`                                       | Insert with null deletion markers. Retire by updating the existing row, and acknowledge the purge once in a later update. Keep every tombstone.                                                                                                                                                                          |
+| `23001`, `files_signed_pdf_held`                                                                                                                | Keep the PDF. Every signed contract referencing it needs a saved release.                                                                                                                                                                                                                                                |
+| `23001`, `contracts_hold_release_immutable` or `contracts_no_truncate`                                                                          | Use the approved release workflow and retain signed records.                                                                                                                                                                                                                                                             |
+| `23505`, `files_storage_key_unique`                                                                                                             | Allocate a fresh opaque key for a new file. Keep the old row and key reserved.                                                                                                                                                                                                                                           |
+| Other `23001`                                                                                                                                   | Respect the frozen-record protections, including `contracts_signed_frozen`, `contracts_signed_erasure_only` and `application_steps_identity_frozen`.                                                                                                                                                                     |
+| `25000`, `assessment_attempts_read_committed`, `users_erasure_read_committed` or `files_hold_read_committed`                                    | Correct the caller to use READ COMMITTED.                                                                                                                                                                                                                                                                                |
+| `55000`, `contracts_signed_erasure_only`                                                                                                        | The expert must be erased before the clear function can run. Use the erasure workflow to release a hold.                                                                                                                                                                                                                 |
+| `40P01` or `40001`                                                                                                                              | Retry from the start of the transaction. Hand off external side effects after commit.                                                                                                                                                                                                                                    |
 
 ## Migrations
 
 - Generated by `drizzle-kit generate` from the schema files, timestamp-prefixed. Three files
   make up the baseline: extensions and functions (hand-written), tables (generated),
   triggers and rules (hand-written). They only create objects on empty tables, so nothing
-  in them holds a lock that matters.
+  in them holds a lock that matters. The baseline is fixed now: every change is a new
+  migration.
+- `20261201010800_integrity_rules` and the four `file_owner` files after it upgrade a
+  database at `ca6df7f`. `integrity_rules` changes no rows. Its last step checks the rows
+  that are already there: draft versions, attempt limits, and personal data
+  left on erased experts. If any breaks a rule, it fails with constraint
+  `integrity_rules_existing_rows`, lists row ids (never personal data) and rolls the file
+  back. It blocks writes to the tables it adds triggers to while it checks, so run it
+  off-peak on a large database. The attempt-limit check only reports attempts that no
+  version's limit could have allowed. Fix the rows by hand, then run it again. If it lists
+  erased experts, run `eraseExpertPersonalData` again **from the version that is still
+  deployed**, because the new version needs a function this migration creates.
+- `20261201022857_contract_pdf_holds` follows the five integrity and file-ownership
+  migrations. Existing releases have no durable proof, so the new column starts null on
+  every contract. Reapply a verified historical approval through the erasure workflow
+  with its exact contract IDs if it needs to be recorded.
+- **Databases built from the first baseline (`6ca6500`)** cannot be migrated forward. The
+  runner recognises them by their journal timestamps and stops before it changes anything.
+  `pnpm db:reset` deletes the data and rebuilds the database.
 - Applied by `pnpm db:migrate`, which calls `runMigrations` in `packages/db/src/migrate.ts`.
   It reads the same folder and keeps the same bookkeeping table
   (`drizzle.__drizzle_migrations`) as Drizzle's own migrator, and replaces it because that
   one is not safe on a live database shared by several teams:
 
-  | | Drizzle's migrator | `runMigrations` |
-  |---|---|---|
-  | Transactions | one for the whole run | one per file |
-  | `CREATE INDEX CONCURRENTLY` | impossible (always in a transaction) | put `-- aptura:no-transaction` in the file |
-  | `lock_timeout` | whatever the file sets | `5s` for every file, set by the runner |
-  | Two deploys at once | both run the DDL | serialised by an advisory lock |
-  | A migration merged late with an older timestamp | silently skipped | applied |
-  | An applied file edited afterwards | not noticed | error |
+  |                                                    | Drizzle's migrator                   | `runMigrations`                                                          |
+  | -------------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------ |
+  | Transactions                                       | one for the whole run                | one per file                                                             |
+  | `CREATE INDEX CONCURRENTLY`                        | impossible (always in a transaction) | put `-- aptura:no-transaction` in the file                               |
+  | `lock_timeout`                                     | whatever the file sets               | `5s` by default, with a local `2s` override for the file ownership check |
+  | `search_path`                                      | whatever the session has             | set for every file, put back afterwards even on failure                  |
+  | Two deploys at once                                | both run the DDL                     | serialised by an advisory lock, which the second one polls for           |
+  | An invalid index left by a failed concurrent build | recorded as applied on retry         | never recorded; the error says how to recover                            |
+  | A migration merged late with an older timestamp    | silently skipped                     | applied                                                                  |
+  | An applied file edited afterwards                  | not noticed                          | error                                                                    |
+
+  The second deploy polls (`pg_try_advisory_lock`) because waiting inside one statement
+  keeps a snapshot open. `CREATE INDEX CONCURRENTLY` waits for old snapshots, so a deploy
+  that was only queueing deadlocked with the one ahead of it (reproduced in
+  `migrate-safety.test.ts`).
+
+- **`search_path` during a migration** is `public`, then the schemas that hold `vector`,
+  `citext` and `pg_trgm` (looked up in the catalog, so they can be installed anywhere), then
+  `pg_temp`. A migration that uses another extension must add it to `setMigrationSettings`
+  in `migrate.ts`. Keep `public`, and any extension schema, writable only by trusted owners.
+  For a separate extension schema, the extension installer grants `USAGE` to the
+  migration owner and each app or reader role that uses it. For example, run
+  `GRANT USAGE ON SCHEMA extensions TO aptura_owner, aptura_app, aptura_eraser, aptura_readonly`.
+  Set `search_path = public, extensions` for the application roles and reconnect.
+  Without schema access and resolution, migrations can fail to find extension types,
+  and applications can miss vector operators or use case-sensitive text comparisons.
 
 - `CREATE EXTENSION vector` needs a superuser (it is not a trusted extension). Locally the
   Docker init script and the `aptura` superuser cover it; on RDS run the three
@@ -1103,15 +1400,24 @@ Notes for whoever builds search and runs the database:
   - New index on a table with data: its own file, marked `-- aptura:no-transaction`,
     containing `CREATE INDEX CONCURRENTLY IF NOT EXISTS ...`. drizzle-kit does not emit
     `CONCURRENTLY`; edit the generated SQL by hand. A plain `CREATE INDEX` blocks writes for
-    the whole build. If a concurrent build fails it leaves an `INVALID` index: drop it and
-    run the migration again.
-  - New constraint: `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT` in a second
-    statement. drizzle-kit emits a plain `ADD CONSTRAINT`; edit it.
+    the whole build. If a concurrent build fails it leaves an `INVALID` index, and
+    `IF NOT EXISTS` would skip it on the next run. So the runner does not record a
+    no-transaction file while **any** index outside the system schemas is invalid. Its error
+    lists each one with the `DROP INDEX CONCURRENTLY` to run, and it drops nothing itself.
+    Fix the cause (duplicates, or a transaction that held a lock longer than 5 seconds),
+    drop the index, and migrate again. If a build is still running in another session, let
+    it finish instead.
+  - New constraint: `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT` in a separate
+    file (one file is one transaction, so in the same file the first lock would be held
+    during the check). drizzle-kit emits a plain `ADD CONSTRAINT`; edit it. The
+    `file_owner` files illustrate this DDL sequence. Their upgrade requires the
+    full maintenance window below.
   - New value in a value list (a `text` + `CHECK` column): `DROP CONSTRAINT`, then
-    `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE`, in one file. No table rewrite; the
-    exclusive lock is held for milliseconds. Removing a value is the same, after a backfill.
+    `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE`, in one file. There is no table rewrite.
+    An exclusive lock is held through validation and commit, so its duration includes the
+    validation scan. Follow the same steps after a backfill to remove a value.
   - New `NOT NULL` column: add nullable, backfill in batches, add a `CHECK (col IS NOT NULL)
-    NOT VALID`, validate, then `SET NOT NULL` (Postgres uses the check to skip the scan).
+NOT VALID`, validate, then `SET NOT NULL` (Postgres uses the check to skip the scan).
   - Never edit an applied migration; the runner refuses to continue.
 
 ### Running migrations on AWS
@@ -1122,7 +1428,7 @@ rollout together per environment. Until the separate database roles task lands, 
 worker and migration task share the master-derived credentials and retain owner authority.
 
 1. Before the first deployment only: run the three `CREATE EXTENSION` statements (above).
-2. Push both images with the new tag.
+2. Push both images with the new tag. Set `SMTP_URL` to an implicit TLS or STARTTLS endpoint and `EMAIL_FROM` to a valid sender mailbox before rollout.
 3. Copy the current `api` task definition into a separate family (`aptura-<stage>-migrate`),
    change only the image to the new tag, and register it. A one-off task cannot override its
    image, and reusing the `api` family would create a revision that CDK does not know about.
@@ -1130,7 +1436,7 @@ worker and migration task share the master-derived credentials and retain owner 
    the command `["node", "migrate.js"]`. Wait for it to stop.
 5. **Continue only if the container's exit code is 0.** If it is not, stop here: the old version is
    still running. Files that were already applied stay applied; the one that failed is rolled
-   back, unless it is marked `aptura:no-transaction`. The logs show the SQLSTATE.
+   back, unless it is marked `aptura:no-transaction`. The task reports a fixed failure diagnostic.
 6. Deploy the services stack with the new `imageTag`.
 
 For the first release, register the one-off migration task from the synthesized API task
@@ -1139,8 +1445,7 @@ must verify the database schema before listening. Each of its three startup prob
 wait up to ten seconds, giving a silent database exchange time to retire before the next
 attempt. The running service answers `/readyz` within two seconds. ALB and ECS use
 `/healthz` for liveness. A nonessential sampler checks DB-only `/readyz` and emits a separate CloudWatch signal. API
-servers stay up during a shared database outage. Requests that require the database return
-503. Queue status is reported separately. The circuit breaker rolls back a failed rollout.
+servers stay up during a shared database outage. Requests that require the database return 503. Queue status is reported separately. The circuit breaker rolls back a failed rollout.
 Design migrations to remain compatible with the previous code, since rollback only replaces
 the tasks. The migration advisory lock serializes DDL, while the deployment pipeline must
 serialize rollouts.
@@ -1170,28 +1475,233 @@ Still to do in `infra`: a dedicated migration task definition that connects as `
 (see [Roles and grants](#roles-and-grants)). Until then the task uses the same database user as
 the app.
 
+### Releasing the upgrade from `ca6df7f`
+
+If a database already recorded an earlier revision of the integrity, ownership index or
+ownership key migration, the runner refuses the changed file by hash. Recover to the
+pre-upgrade point or use a reviewed forward migration from the versions actually applied.
+Rebuild disposable databases that applied the superseded pay migration. For a persistent
+database that applied it, use checked recovery or a reviewed forward migration before
+starting this release.
+
+**Full maintenance window required.** Before the first new migration, stop apps, workers,
+erasure runners, hold releases, file deletion jobs, reports, maintenance jobs and other
+readers and writers. Block new traffic and drain all transactions, including waiting
+sessions and sessions idle in a transaction. Stop old migration runners, including
+sessions queued on the advisory lock. Their snapshots can stall concurrent index builds.
+Keep traffic paused through all migrations, role setup, deletion reconciliation and the
+app update. If any step fails, keep the pause in place through recovery and deployment.
+
+1. Take a checked recovery point that predates `20261201010800_integrity_rules`.
+   Preserve unprocessed external work and held objects. With the baseline still in
+   place, audit cross-owner links and retired metadata as the database owner.
+
+   ```sql
+   SELECT c.id AS contract_id, c.expert_id, f.id AS file_id, f.owner_user_id, f.deleted_at
+   FROM public.contracts AS c
+   JOIN public.files AS f ON f.id = c.signed_file_id
+   WHERE f.owner_user_id <> c.expert_id;
+
+   SELECT p.user_id, f.id AS file_id, f.owner_user_id
+   FROM public.expert_profiles AS p
+   JOIN public.files AS f ON f.id = p.cv_file_id
+   WHERE f.owner_user_id <> p.user_id;
+
+   SELECT id FROM public.files
+   WHERE deleted_at IS NOT NULL AND (original_filename IS NOT NULL OR sha256 IS NOT NULL);
+   ```
+
+   Review legacy storage keys in restricted tooling for embedded names or other direct
+   identifiers. An already queued key is the address of an outstanding delete. Keep it
+   reserved and out of logs or operator output. If a key contains personal data, stop
+   for authorized privacy reconciliation of the object, queues and backups before
+   proceeding. In-place renaming would lose the reservation. For approved legacy
+   tombstones, scrub only the filename and hash before installing the guard. In
+   `psql`, set `retired_id` to the audited UUID for each approved row and run the
+   following in a transaction, checking the result before commit.
+
+   ```sql
+   UPDATE public.files SET original_filename = NULL, sha256 = NULL
+   WHERE id = :'retired_id'::uuid AND deleted_at IS NOT NULL
+   RETURNING id;
+   ```
+
+2. Reconcile bad CV links by clearing `cv_file_id` for the reviewed profile or
+   attaching a verified, available CV that it owns. For a frozen contract, verify
+   from the original envelope, object and hash that the exact PDF belongs to the
+   signing expert. Inspect every contract and profile referencing that file.
+   Proceed only when those references agree once any approved CV corrections are
+   made. Keep the object, key, hash and contract unchanged. Run this owner-only
+   repair **before** `integrity_rules`, including for a signer already erased.
+   In `psql`, set `pdf_id`, `old_owner_id`, `signer_id` and `contract_id`
+   to the verified UUIDs. Start a transaction, run the following update, confirm
+   that it returns exactly the approved file, and rerun the audit before commit.
+   Roll back if any check fails.
+
+   ```sql
+   UPDATE public.files AS f
+   SET owner_user_id = :'signer_id'::uuid
+   WHERE f.id = :'pdf_id'::uuid
+     AND f.owner_user_id = :'old_owner_id'::uuid
+     AND f.kind = 'contract'
+     AND f.deleted_at IS NULL
+     AND EXISTS (
+       SELECT 1 FROM public.contracts AS c
+       WHERE c.id = :'contract_id'::uuid AND c.signed_file_id = f.id
+         AND c.expert_id = :'signer_id'::uuid AND c.signed_at IS NOT NULL
+     )
+     AND NOT EXISTS (
+       SELECT 1 FROM public.contracts AS c
+       WHERE c.signed_file_id = f.id AND c.expert_id <> :'signer_id'::uuid
+     )
+     AND NOT EXISTS (
+       SELECT 1 FROM public.expert_profiles AS p
+       WHERE p.cv_file_id = f.id AND p.user_id <> :'signer_id'::uuid
+     )
+   RETURNING f.id, f.owner_user_id;
+   ```
+
+   If the verified evidence or remaining references disagree, stop and restore a
+   checked backup. If `integrity_rules` is already recorded and a file owner must
+   change from or to an erased user, the file guard rejects that update. Keep the
+   window in effect, restore the checked pre-integrity backup, verify its baseline
+   journal and undamaged objects, then perform the approved repair and replay the
+   upgrade. Keep frozen evidence protection enabled throughout. If there is no
+   checked backup, stop and escalate recovery.
+
+3. Run `pnpm db:migrate` with the new runner as `aptura_owner`. The integrity migration commits first.
+   The indexes build concurrently next. The ownership migration takes
+   `SHARE ROW EXCLUSIVE` on `expert_profiles`, then `contracts`, and
+   `ACCESS EXCLUSIVE` on `files`. The locked audit, unique index promotion and
+   two `NOT VALID` FKs commit with its journal entry. The original FKs stay in
+   place through validation. The validation scans allow writes at the database lock level.
+   Dropping the original keys takes exclusive locks. The runner applies `contract_pdf_holds` and then
+   [the pay-unit migration](#pay-unit-migration).
+4. On `55P03` or `40P01`, find and remove the competing transaction and retry.
+   The ownership migration waits up to two seconds per lock. Earlier locks stay
+   held through later waits, the scan, DDL and commit. A competing transaction can
+   lock a file and then wait on a child table already locked by the migration.
+   An ownership error (`23514`, `file_owner_keys_existing_rows`) rolls back that
+   file and its journal entry. Re-audit and follow the repair or backup recovery above.
+   For an interrupted concurrent index build, confirm it has stopped and follow
+   the invalid-index recovery instructions before retrying. For a pay migration failure,
+   complete the rollback checks below before retrying. Keep the full pause in place.
+5. Verify all seven upgrade journal entries, including pay, and both validated FKs.
+   Apply the grants below after the last migration and before any writer restarts.
+   Keep legacy deletion jobs and consumers paused while auditing previously marked files.
+
+   ```sql
+   SELECT f.id AS file_id, f.deleted_at, f.purged_at, c.id AS contract_id
+   FROM public.files AS f
+   JOIN public.contracts AS c ON c.signed_file_id = f.id
+   WHERE f.deleted_at IS NOT NULL AND c.signed_at IS NOT NULL AND c.hold_released_at IS NULL
+   ORDER BY f.id, c.id;
+   ```
+
+   If the query returns rows, quarantine those file IDs and their queued jobs, including
+   retries and jobs with no purge acknowledgement. Verify object existence and integrity
+   against the signed evidence using authorized storage access. Preserve any object that
+   remains. Treat an absent or unverifiable object as a legal and data integrity incident.
+   Check authorized versions or backups with the incident owner before considering any
+   recovery. Keep tombstone markers and evidence intact. Resume cleanup only with the
+   deployed eligibility check and any unresolved files quarantined. Resolve misqueued
+   evidence with legal before recording any release.
+
+6. Deploy the unit-aware ops and expert apps, API and workers together with their
+   intended roles and exact hold approval IDs. Once migration, grants, reconciliation
+   and app deployment are complete, resume readers, writers and consumers. Restart
+   signing, erasure and hold release jobs with the updated app. Resume file cleanup
+   using the [object deletion procedure](#object-deletion), including the wait for
+   upload expiry and in-flight uploads.
+   If deployment cannot proceed, recover the checked pre-upgrade database with the
+   matching app version and preserve external work for replay.
+
+### Pay-unit migration
+
+`20261201024636_pay_units.sql` uses the runner's transaction, five-second lock acquisition
+timeout and fixed migration search path. It schema-qualifies both tables. The nullable
+column addition takes `ACCESS EXCLUSIVE` on `jobs`. Under that lock the table owner briefly
+disables only `jobs_set_updated_at`, the trigger that maintains the modification timestamp,
+and re-enables it before adding the checks. This needs no superuser privilege. No other
+session can write to the table in that interval, and rollback restores the original trigger
+state. The update assigns `hour` only where either bound was already set.
+
+The pay-unit change uses one migration file. The new listing checks are added as
+`NOT VALID` and validated in the same transaction, an exception to the separate-file rule
+for new checks.
+Replacing the offer check takes `ACCESS EXCLUSIVE` on `offers` after locking `jobs`.
+Both locks block reads and writes on their tables until commit. The listing backfill
+changes only `jobs.rate_unit` and takes no user row locks. Application transactions follow
+the [ordered user and row locks](#lock-order). Adding the column needs no table rewrite.
+The backfill scans `jobs`, creates new row versions for paid listings and produces WAL.
+Validation scans both tables. On large tables, size the maintenance window for those scans,
+the backfill and any replica lag.
+
+The reader drain in the release window prevents reports from taking locks in the reverse
+order. A report can deadlock if it reads `offers` first and then needs `jobs` while the
+migration holds its exclusive lock on `jobs` and waits for `offers`.
+
+The runner sets `lock_timeout` to five seconds for each individual lock wait in a migration
+statement. The backfill, scans and time holding locks are outside that limit. The runner
+rolls back the entire pay file if a lock wait times out or a deadlock aborts it, and exits
+with the error. Run it again manually after recovery. The runner's advisory lock for
+serializing migration runs is acquired separately by polling.
+
+Keep the maintenance pause in place after a failure. Use `pg_stat_activity` and `pg_locks`
+to identify remaining sessions holding or waiting for locks on the two tables.
+`pg_blocking_pids` identifies blockers while a wait is live. Coordinate with the session
+owners to finish or roll back their transactions and confirm the locks are released.
+If an abandoned session must be terminated, have an authorized operator verify the
+session and its work before terminating it, which rolls back its open transaction.
+
+After rollback, check that `drizzle.__drizzle_migrations` has no entry for the pay file's
+journal timestamp (`1796093196022`). Use `information_schema.columns` to confirm that
+`public.jobs.rate_unit` is absent. Confirm that the `jobs_set_updated_at` trigger on
+`public.jobs` is enabled (`pg_trigger.tgenabled = 'O'`) and that `pg_get_constraintdef`
+for `offers_rate_unit_check` on `public.offers` still lists only `hour`, `day` and `fixed`.
+The pay file saves its journal entry in the same transaction as the schema and backfill,
+so these changes roll back together. Earlier committed files stay applied. Once the checks
+and drain are complete, rerun `pnpm db:migrate`. If a lost connection left the outcome
+uncertain, verify the journal and schema first. The runner skips an already committed file
+after checking its hash.
+
+Keep the old application and workers stopped even when their SQL would succeed. For
+example, an old writer could edit the amount of a per-case listing as if it were an
+hourly rate. PostgreSQL would accept the new amount and keep the listing per case.
+An old writer can also fail when inserting paid terms without a unit, and an old reader
+can mislabel a new unit. Once migration succeeds, follow the cutover above before resuming
+consumers and other database work.
+
 ## Roles and grants
 
 The schema does not create roles (they are cluster-wide and belong to the infrastructure
 code), but its guarantees assume this split. Until it exists, the application is the table
 owner and could switch its own guard rails off with DDL.
 
-| Role | Used by | Rights |
-|---|---|---|
-| `aptura_owner` | `pnpm db:migrate` in the deploy pipeline only | owns every object; member of `rds_superuser` only for the one-off `CREATE EXTENSION` |
-| `aptura_app` | API and workers | `SELECT, INSERT, UPDATE, DELETE` on tables, no DDL, and on `events` only `SELECT, INSERT` |
-| `aptura_readonly` | analysts, support tooling | `SELECT`; consider column grants that leave out the **High** columns in the PII map |
+| Role              | Used by                                                 | Rights                                                                                                                                                                              |
+| ----------------- | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `aptura_owner`    | `pnpm db:migrate` in the deploy pipeline only           | owns every object; member of `rds_superuser` only if also responsible for the one-off `CREATE EXTENSION`                                                                            |
+| `aptura_app`      | API and workers                                         | `SELECT, INSERT, UPDATE, DELETE` on tables, no DDL; on `events` only `SELECT, INSERT`; on `users` no `UPDATE` of `anonymized_at`. Not a member of `aptura_owner` or `aptura_eraser` |
+| `aptura_eraser`   | only the connection that runs `eraseExpertPersonalData` | as `aptura_app`, plus `UPDATE` on all of `users` and `EXECUTE` on `clear_signed_contract_personal_data`                                                                             |
+| `aptura_readonly` | analysts, support tooling                               | `SELECT`; consider column grants that leave out the **High** columns in the PII map                                                                                                 |
 
 ```sql
--- run once as aptura_owner, after the first migration
-GRANT USAGE ON SCHEMA public TO aptura_app, aptura_readonly;
+-- Run as aptura_owner after the last migration, before restarting any writer.
+REVOKE ALL ON SCHEMA drizzle FROM PUBLIC, aptura_app, aptura_eraser, aptura_readonly;
+GRANT USAGE ON SCHEMA public TO aptura_app, aptura_eraser, aptura_readonly;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO aptura_app, aptura_eraser;
+REVOKE UPDATE, DELETE, TRUNCATE ON events FROM aptura_app, aptura_eraser;
+REVOKE TRUNCATE ON files, contracts FROM aptura_app, aptura_eraser;
+-- The app may change accounts but not mark one as erased. It needs UPDATE on at
+-- least one column of users: the guard triggers lock rows there as the caller.
+REVOKE UPDATE ON users FROM aptura_app;
+GRANT UPDATE (email, password_hash, full_name, status, updated_at) ON users TO aptura_app;
+GRANT EXECUTE ON FUNCTION public.clear_signed_contract_personal_data(uuid, uuid[]) TO aptura_eraser;
 GRANT USAGE ON SCHEMA drizzle TO aptura_app;
 GRANT SELECT ON drizzle.__drizzle_migrations TO aptura_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO aptura_app;
-REVOKE UPDATE, DELETE, TRUNCATE ON events FROM aptura_app;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO aptura_readonly;
 ALTER DEFAULT PRIVILEGES FOR ROLE aptura_owner IN SCHEMA public
-  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aptura_app;
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aptura_app, aptura_eraser;
 ALTER DEFAULT PRIVILEGES FOR ROLE aptura_owner IN SCHEMA public
   GRANT SELECT ON TABLES TO aptura_readonly;
 ```
@@ -1200,22 +1710,51 @@ With the proposed role split the append-only guarantee has two independent layer
 `ENABLE ALWAYS` triggers), and removing either takes owner DDL, which only the deploy
 pipeline can run and which shows up in the migration history.
 
+The same migration role owns the tables, the private `drizzle.contract_hold_release`
+view, and `clear_signed_contract_personal_data(uuid, uuid[])`. Keep the `drizzle` schema
+private to the migration role. The public-table grants above include SELECT on
+`contracts.hold_released_at` and the UPDATE privileges needed for row locks on
+`contracts`, `files` and `users`. The contract trigger enforces the narrower write rule
+for the release column, including when a Drizzle insert supplies DEFAULT.
+
+### What the guards can and cannot enforce
+
+The eraser role calls the approved function with exact IDs. Its private command trigger
+checks that the signer is erased and that each signed row belongs to that signer. It saves
+a release only as it clears the personal columns. Direct app, eraser and owner writes
+cannot forge, overwrite or undo the saved release. Setting `aptura.erasing_expert` has
+no effect on this process.
+
+The owner can execute the approved function or its private command directly, grant
+it to another role, change the trigger or function with DDL, drop objects, or restore an
+older database. Treat use of the owner connection as privileged. A caller with the eraser
+connection can supply approvals, so the system that authorizes those IDs must protect
+that connection. The deletion service needs separate storage access controls. PostgreSQL
+cannot stop a caller with object-delete rights from ignoring the queue and deleting a key
+directly. `plain-owner.test.ts` exercises the role setup after migration on stock PostgreSQL.
+
+The same test installs the extensions with a separate administrator, then runs every
+migration and the seed as a database owner without superuser rights. That shows stock
+Postgres 16 needs no superuser for them. It does not cover `rds_superuser`, or the
+extensions and versions RDS offers.
+
 ## Invariants the database does not enforce
 
 Stated so nobody assumes otherwise. Each is cheap to check in the app and expensive or
 rigid to express in SQL.
 
-| Invariant | Where it is enforced |
-|---|---|
-| Application status transitions | `@aptura/domain` `canTransition` |
-| Steps unlock in order | `@aptura/domain` `resolveSteps` |
-| An attempt's assessment is the one its application step asks for | assessment runner (step, application and expert are tied by FKs; the assessment is not) |
-| Retake cooldown (`retake_cooldown_hours`) | assessment runner |
-| `events.payload` holds no personal data | Owner-reviewed static vocabularies and field meanings, registered writer checks and a size CHECK. UUID syntax alone says nothing about provenance. Existing seed shapes require explicit reader handling. |
-| `staffed` application ⇔ an `active` assignment exists | staffing service, in one transaction |
-| `headcount_target` is not exceeded | staffing service; it is a target, not a cap |
-| An offer's `project_id` is the project of the application's job | offer service |
-| An integrity signal for a pair is stored once, not once per direction | detector: insert with the newer account as `expert_id` |
+| Invariant                                                                                         | Where it is enforced                                                                                                                                                                                                                              |
+| ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Application status transitions                                                                    | `@aptura/domain` `canTransition`                                                                                                                                                                                                                  |
+| Steps unlock in order                                                                             | `@aptura/domain` `resolveSteps`                                                                                                                                                                                                                   |
+| An attempt's assessment is the one its application step asks for                                  | assessment runner (step, application and expert are tied by FKs; the assessment is not)                                                                                                                                                           |
+| Retake cooldown (`retake_cooldown_hours`)                                                         | assessment runner                                                                                                                                                                                                                                 |
+| `events.payload` and `events.request_id` hold no personal data                                    | the API's `recordEvent`: registered types, strict payloads. The database only checks that a payload is an object of at most 8 kB. Owner-reviewed vocabularies and provenance checks apply. Legacy seed payloads require explicit reader handling. |
+| Text that names an expert without a link to them (for example in a notification to ops) is erased | nobody; do not write it. Join names in at read time                                                                                                                                                                                               |
+| `staffed` application ⇔ an `active` assignment exists                                             | staffing service, in one transaction                                                                                                                                                                                                              |
+| `headcount_target` is not exceeded                                                                | staffing service; it is a target, not a cap                                                                                                                                                                                                       |
+| An offer's `project_id` is the project of the application's job                                   | offer service                                                                                                                                                                                                                                     |
+| An integrity signal for a pair is stored once, not once per direction                             | detector: insert with the newer account as `expert_id`                                                                                                                                                                                            |
 
 Enforced by the database since the review, and no longer on this list: the attempt limit, a
 step belonging to its application's job, tags being lower-case and trimmed.
@@ -1223,11 +1762,20 @@ step belonging to its application's job, tags being lower-case and trimmed.
 ## Seed data
 
 `pnpm db:seed` fills an empty database; `pnpm db:reset` wipes, migrates and seeds, and can
-be run any number of times. Neither runs when `NODE_ENV=production`. The seed creates:
+be run any number of times. Neither runs when `NODE_ENV=production`. Local reset uses owner DDL to drop and
+recreate the tables on a disposable database. The wipe helper is internal to the CLI
+and tests. There is no row-level reset flag or role exception for tombstones.
+Ordinary owner writes still hit the tombstone triggers, including in replica mode.
+Owner DDL can disable or remove those triggers, drop tables, or alter the unique
+key constraint. Run production application and erasure connections without ownership
+or DDL rights. The seed creates:
 
 - 2 ops users and 12 experts, with at least one expert at each of the ten application
   statuses;
-- 3 projects, 5 jobs (1 evergreen, 1 draft, 1 with a `project_test` step);
+- 3 projects, 5 jobs (1 evergreen, 1 draft, 1 with a `project_test` step), including
+  published hourly, per-task and per-case listings. The financial listing pays in JPY
+  and the others use USD. Seed offers use the listing's minimum, currency and unit.
+  The offer-sent event and the linked signed contract carry those same terms;
 - 3 assessments, one of each kind, each with a published version 1;
 - the MSA contract template with a published version 1;
 - the rows that make the pipeline stages real: CV files, attempts, step results, offers,
@@ -1251,24 +1799,48 @@ Each fix has a test in `packages/db/src/hardening.test.ts`, `erasure.test.ts` or
 
 **Changed**
 
-| What was wrong | What it is now |
-|---|---|
-| `events` could be deleted from with `SET session_replication_role = replica` | Both triggers are `ENABLE ALWAYS`; roles and grants documented |
-| Events of one transaction share `occurred_at`; paging on it alone skips rows | Timeline and subject indexes end in `id DESC`; keyset on `(occurred_at, id)` |
-| A published assessment or template version could be deleted and re-created with other content | `DELETE` of a published version is refused |
-| An attempt or contract could point at a draft version, which is still editable | Triggers require a published version |
-| A signed contract could be repointed, re-dated, re-hashed or deleted | Evidence columns frozen once signed; delete refused |
-| A job step could be switched to another assessment after experts had passed it | `kind` and `assessment_id` frozen once an application uses the step |
-| `max_attempts` was only a convention; any writer could exceed it | Enforced by trigger under a row lock; 20 racing inserts with a limit of 3 let 3 through |
-| Nothing stopped two open contracts for the same expert, template and application | Partial unique index |
-| An application step could belong to another job; an attempt, contract or assignment could cite another expert's application | Composite foreign keys |
-| `Python` and `python` were different tags, so search silently missed rows | `tags_are_normalized` CHECK on all six tag columns |
-| `status_changed_at` depended on every writer remembering it; steps had no such clock, so "stuck since when" had no answer | Trigger on both tables; `application_steps.status_changed_at` and a partial index for the stuck query |
-| Erasure was prose, and wrong in three places: `erased+<id>@` made every erased user a duplicate of every other, `merge_data = NULL` violates `NOT NULL`, and attempt answers, integrity evidence and free-text reasons were not covered | `eraseExpertPersonalData`, tested by searching every column of every table |
-| Migrations ran in one transaction, so `CREATE INDEX CONCURRENTLY` had no supported path; two deploys could run DDL at once; a migration merged late with an older timestamp was silently skipped | `runMigrations` (see [Migrations](#migrations)) |
-| Tables added later with `updated_at` silently got no trigger; nothing detected schema files and migrations drifting apart | Catalog tests that cover every table in `public` |
-| `(type, occurred_at)` B-tree on `events` served no product query | Dropped; BRIN on `occurred_at` (32 kB at 2M rows) for time-range scans |
-| Smaller gaps | CHECKs: `withdrawn`/`declined` applications, `sent`/answered offers, `voided` contracts and submitted attempts need their timestamp; `carried_over` implies passed; an assignment cannot end before it starts; event payload is an object of at most 8 kB; pgvector must be 0.8.0 or newer |
+| What was wrong                                                                                                                                                                                                                          | What it is now                                                                                                                                                                                                                                                                             |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `events` could be deleted from with `SET session_replication_role = replica`                                                                                                                                                            | Both triggers are `ENABLE ALWAYS`; roles and grants documented                                                                                                                                                                                                                             |
+| Events of one transaction share `occurred_at`; paging on it alone skips rows                                                                                                                                                            | Timeline and subject indexes end in `id DESC`; keyset on `(occurred_at, id)`                                                                                                                                                                                                               |
+| A published assessment or template version could be deleted and re-created with other content                                                                                                                                           | `DELETE` of a published version is refused                                                                                                                                                                                                                                                 |
+| An attempt or contract could point at a draft version, which is still editable                                                                                                                                                          | Triggers require a published version                                                                                                                                                                                                                                                       |
+| A signed contract could be repointed, re-dated, re-hashed or deleted                                                                                                                                                                    | Evidence columns frozen once signed; delete refused                                                                                                                                                                                                                                        |
+| A job step could be switched to another assessment after experts had passed it                                                                                                                                                          | `kind` and `assessment_id` frozen once an application uses the step                                                                                                                                                                                                                        |
+| `max_attempts` was only a convention; any writer could exceed it                                                                                                                                                                        | Enforced by trigger under a row lock; 20 racing inserts with a limit of 3 let 3 through                                                                                                                                                                                                    |
+| Nothing stopped two open contracts for the same expert, template and application                                                                                                                                                        | Partial unique index                                                                                                                                                                                                                                                                       |
+| An application step could belong to another job; an attempt, contract or assignment could cite another expert's application                                                                                                             | Composite foreign keys                                                                                                                                                                                                                                                                     |
+| `Python` and `python` were different tags, so search silently missed rows                                                                                                                                                               | `tags_are_normalized` CHECK on all six tag columns                                                                                                                                                                                                                                         |
+| `status_changed_at` depended on every writer remembering it; steps had no such clock, so "stuck since when" had no answer                                                                                                               | Trigger on both tables; `application_steps.status_changed_at` and a partial index for the stuck query                                                                                                                                                                                      |
+| Erasure was prose, and wrong in three places: `erased+<id>@` made every erased user a duplicate of every other, `merge_data = NULL` violates `NOT NULL`, and attempt answers, integrity evidence and free-text reasons were not covered | `eraseExpertPersonalData`, tested by searching every column of every table                                                                                                                                                                                                                 |
+| Migrations ran in one transaction, so `CREATE INDEX CONCURRENTLY` had no supported path; two deploys could run DDL at once; a migration merged late with an older timestamp was silently skipped                                        | `runMigrations` (see [Migrations](#migrations))                                                                                                                                                                                                                                            |
+| Tables added later with `updated_at` silently got no trigger; nothing detected schema files and migrations drifting apart                                                                                                               | Catalog tests that cover every table in `public`                                                                                                                                                                                                                                           |
+| `(type, occurred_at)` B-tree on `events` served no product query                                                                                                                                                                        | Dropped; BRIN on `occurred_at` (32 kB at 2M rows) for time-range scans                                                                                                                                                                                                                     |
+| Smaller gaps                                                                                                                                                                                                                            | CHECKs: `withdrawn`/`declined` applications, `sent`/answered offers, `voided` contracts and submitted attempts need their timestamp; `carried_over` implies passed; an assignment cannot end before it starts; event payload is an object of at most 8 kB; pgvector must be 0.8.0 or newer |
+
+**Changed after the second review**
+
+A second review, from the code only, found 11 more problems and 3 minor ones. The schema,
+erasure and runner problems were reproduced against Postgres before they were fixed; the
+events finding was a wrong claim in the docs, and two minor ones were gaps in the tests. The
+schema fixes are in new migrations because `ca6df7f` was already in use. Tests: `attempt-limit.test.ts`, `frozen-records.test.ts`,
+`erasure-races.test.ts`, `migrate-safety.test.ts`, `plain-owner.test.ts`.
+
+| What was wrong                                                                                                                                                                                                                     | What it is now                                                                                                                             |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Updating an attempt (un-voiding or moving it) skipped the attempt limit                                                                                                                                                            | Checked on every write that adds to an expert's count                                                                                      |
+| At REPEATABLE READ, two attempts could both pass a limit of one (two SERIALIZABLE transactions could not: the second failed with `40001`); so could two attempts for an expert who was not committed yet (found while fixing this) | Refused outside READ COMMITTED, and while the expert cannot be locked                                                                      |
+| An attempt followed by its event could deadlock with erasure                                                                                                                                                                       | One lock, the `users` row, with a documented [order](#lock-order)                                                                          |
+| A draft version committed between the trigger and the FK check was accepted                                                                                                                                                        | A missing version is refused as well as a draft                                                                                            |
+| A passed application step could move to another requirement                                                                                                                                                                        | Its identity is frozen                                                                                                                     |
+| A voided contract could be reinstated, and anyone could rewrite its signer or merge data                                                                                                                                           | Voiding is one-way; only erasure can clear that data, and nobody can replace it. See [its limits](#what-the-guards-can-and-cannot-enforce) |
+| The docs suggested the database kept personal data out of events                                                                                                                                                                   | Corrected: that is `recordEvent`'s job, and a test shows the database does not do it                                                       |
+| Late grading, identity results and profile edits brought data back after erasure, and erasure accepted a plain `Db`                                                                                                                | `lockExpertForPersonalData`, guard triggers on 13 tables, and `Tx` only                                                                    |
+| A signed PDF or CV owned by another user was missed by erasure                                                                                                                                                                     | Composite FKs to the file's owner                                                                                                          |
+| A retry could record an invalid index as applied. A second deploy that was only queueing could cause one (found while fixing this)                                                                                                 | Never recorded, recovery steps in the error, and the second deploy polls for its lock                                                      |
+| A `6ca6500` database failed with a confusing error                                                                                                                                                                                 | Detected before anything changes                                                                                                           |
+| Migrations depended on the session's `search_path`                                                                                                                                                                                 | Set for each file and put back; fixed on every function                                                                                    |
+| `status_changed_at` could move backwards                                                                                                                                                                                           | `clock_timestamp()`                                                                                                                        |
 
 **Deliberately left as it was**
 
@@ -1293,6 +1865,14 @@ Each fix has a test in `packages/db/src/hardening.test.ts`, `erasure.test.ts` or
   filter `deleted_at IS NULL`. Ops needs to see deleted notes in the audit view.
 - No `COMMENT ON COLUMN` sensitivity labels in the catalog; the PII map above is the register.
 
+### API platform migration
+
+`20261201031941_platform_tables` runs after `20261201024636_pay_units`. Reapply roles
+and grants after it, before restarting writers. The API checks every shipped migration
+timestamp before listening. Reset any disposable database that ran the superseded API
+migration. Persistent databases require checked recovery or a reviewed forward migration.
+Use the staged upgrade instructions above for databases that predate the ownership or pay
+changes.
 
 ## Task 5b delivery handoff
 
@@ -1305,9 +1885,18 @@ Switch writers to `pipeline.reconcile_attempt` and use current saved attempts. D
 compatible workers before enabling that producer. This foundation has no deployed legacy
 step backlog. Use the outbox recovery command for saved jobs once the platform is deployed.
 T5b still owns the immutable final CV copy, byte validation, abandoned upload cleanup and
-durable external deletion. Confirmation currently checks metadata, size and existence.
-An unexpired presigned PUT can replace or recreate the staging object. Version-aware S3
-deletion remains part of the agreed storage work. For each file view, the API authorizes
+durable external deletion. An upload link currently lasts 900 seconds. A worker needs a
+bound on completion for a PUT started before expiry before enabling automatic file purge.
+Confirmation checks metadata, size and existence. An unexpired presigned PUT can replace
+or recreate the staging object. Version-aware S3 deletion remains part of the storage work.
+The erasure owner must persist exact approved signed contract IDs when granting release and
+reuse the saved list for any retry. A later approval needs a new decision and list.
+
+The notification module has an ordered writer for live recipients. T5b still owns
+recipient selection, connecting the dispatch job, and SMTP outcome handling. Treat an
+`unknown` SMTP result as ambiguous and reconcile delivery before a resend.
+
+For each file view, the API authorizes
 and charges the per-person and per-file limits, signs outside the transaction, then locks
 and rechecks the file and commits `file.viewed`
 with `{ fileId, purpose }` and its notification job before returning the URL. This

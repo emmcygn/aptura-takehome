@@ -26,8 +26,57 @@
     {
       "idx": 3,
       "version": "7",
-      "when": 1796086845425,
-      "tag": "20261201010045_platform_tables",
+      "when": 1796087280877,
+      "tag": "20261201010800_integrity_rules",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796087296031,
+      "tag": "20261201010816_file_owner_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796087298394,
+      "tag": "20261201010818_file_owner_keys",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796087299863,
+      "tag": "20261201010819_validate_file_owner_keys",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1796087301391,
+      "tag": "20261201010821_drop_replaced_file_keys",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1796092137804,
+      "tag": "20261201022857_contract_pdf_holds",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1796093196022,
+      "tag": "20261201024636_pay_units",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1796095181408,
+      "tag": "20261201031941_platform_tables",
       "breakpoints": true
     }
   ]

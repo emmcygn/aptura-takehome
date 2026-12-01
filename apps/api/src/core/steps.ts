@@ -1,4 +1,11 @@
-import { applicationSteps, applications, jobSteps, users } from '@aptura/db';
+import {
+  applicationSteps,
+  applications,
+  expertProfiles,
+  jobSteps,
+  lockExpertForPersonalData,
+  users,
+} from '@aptura/db';
 import type { StepKind, Tx } from '@aptura/db';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { AppError } from './errors/app-error.js';
@@ -9,11 +16,18 @@ export async function completeStubStep(
   tx: Tx,
   step: { applicationStepId: string; expertId: string; kind: StepKind },
 ): Promise<void> {
+  await lockExpertForPersonalData(tx, step.expertId);
   const [owner] = await tx
     .select({ id: users.id })
     .from(users)
-    .where(and(eq(users.id, step.expertId), eq(users.role, 'expert'), eq(users.status, 'active')))
-    .for('update');
+    .where(and(eq(users.id, step.expertId), eq(users.status, 'active')));
+  if (owner !== undefined) {
+    await tx
+      .select({ id: expertProfiles.userId })
+      .from(expertProfiles)
+      .where(eq(expertProfiles.userId, owner.id))
+      .for('key share');
+  }
   const [application] =
     owner === undefined
       ? []

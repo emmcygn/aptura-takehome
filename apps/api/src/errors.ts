@@ -1,3 +1,4 @@
+import { ExpertErasedError } from '@aptura/db';
 import { UploadRejectedError } from '@aptura/ports';
 import { TRPCError, type TRPCDefaultErrorShape } from '@trpc/server';
 import { ZodError } from 'zod';
@@ -65,7 +66,7 @@ const bySqlState: Readonly<Record<string, ConstraintError>> = {
   },
 };
 
-const CONSTRAINT_STATES = new Set(['23505', '23514']);
+const CONSTRAINT_STATES = new Set(['23001', '23503', '23505', '23514', '25000', '55000']);
 
 const uploadReasons = {
   bad_key: 'upload_not_allowed',
@@ -119,8 +120,7 @@ export function toAppError(error: unknown): AppError | undefined {
       cause: error,
     });
   }
-  // The task-2-fix class is not exported on this branch yet.
-  if (error instanceof Error && error.constructor.name === 'ExpertErasedError') {
+  if (error instanceof ExpertErasedError) {
     return new AppError({ ...expertErased, cause: error });
   }
   const database = findDatabaseError(error);

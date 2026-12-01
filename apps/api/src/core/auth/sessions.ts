@@ -1,5 +1,15 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { newId, sessions, users, type Db, type Tx, type UserRole } from '@aptura/db';
+import {
+  expertProfiles,
+  lockExpertForPersonalData,
+  lockUserRows,
+  newId,
+  sessions,
+  users,
+  type Db,
+  type Tx,
+  type UserRole,
+} from '@aptura/db';
 import { and, asc, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
 import { rethrowDatabaseError } from '../../errors.js';
 import { checkRequestDeadline } from '../http/deadline.js';
@@ -59,19 +69,28 @@ export async function findSession(db: Db, token: string): Promise<ActiveSession 
 /** Locks every existing user before touching any of their session rows. */
 export async function lockSessionUsers(tx: Tx, ids: string[]) {
   if (ids.length === 0) return [];
+  const locked = await lockUserRows(tx, ids, []);
+  const experts = [...locked.values()].filter(({ role }) => role === 'expert').map(({ id }) => id);
+  if (experts.length > 0) {
+    await tx
+      .select({ id: expertProfiles.userId })
+      .from(expertProfiles)
+      .where(inArray(expertProfiles.userId, experts))
+      .orderBy(asc(expertProfiles.userId))
+      .for('key share');
+  }
   return tx
     .select({
       id: users.id,
       role: users.role,
       status: users.status,
+      anonymizedAt: users.anonymizedAt,
       passwordHash: users.passwordHash,
       email: users.email,
       fullName: users.fullName,
     })
     .from(users)
-    .where(inArray(users.id, ids))
-    .orderBy(asc(users.id))
-    .for('update');
+    .where(inArray(users.id, ids));
 }
 
 /** Discover the owner even when the token has already been rotated or expired. */
@@ -94,7 +113,9 @@ export async function renewSession(
 ): Promise<boolean> {
   return retryableTransaction(db, async (tx) => {
     const [user] = await lockSessionUsers(tx, [session.user.id]);
-    if (user?.status !== 'active' || user.role !== session.user.role) return false;
+    if (user?.status !== 'active' || user.role !== session.user.role || user.anonymizedAt !== null)
+      return false;
+    if (user.role === 'expert') await lockExpertForPersonalData(tx, user.id);
     const renewed = await tx
       .update(sessions)
       .set({ lastSeenAt: sql`statement_timestamp()`, expiresAt: expiry })

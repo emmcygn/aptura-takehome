@@ -1,4 +1,11 @@
-import { newId, users, type Db, type Tx, type UserRole } from '@aptura/db';
+import {
+  lockExpertForPersonalData,
+  newId,
+  users,
+  type Db,
+  type Tx,
+  type UserRole,
+} from '@aptura/db';
 import { eq } from 'drizzle-orm';
 import type { Context } from '../../context.js';
 import { rethrowDatabaseError } from '../../errors.js';
@@ -79,10 +86,11 @@ export async function signUp(
       tx,
       predecessor === undefined ? [] : [predecessor.userId],
     );
-    if (predecessor !== undefined && owner?.role === ctx.site) {
+    if (predecessor !== undefined && owner?.role === ctx.site && owner.anonymizedAt === null) {
       await replacePredecessor(tx, predecessor.id, owner);
     }
     const created = await insertExpert(tx, { ...input, passwordHash });
+    await lockExpertForPersonalData(tx, created.id);
     await recordEvent(tx, {
       actor: created,
       type: 'user.registered',
@@ -179,6 +187,7 @@ export async function signIn(
     const current = locked.find((row) => row.id === found.id);
     if (
       current?.status !== 'active' ||
+      current.anonymizedAt !== null ||
       current.role !== site ||
       current.passwordHash !== found.passwordHash ||
       current.email !== found.email
@@ -186,7 +195,7 @@ export async function signIn(
       throw invalidCredentials();
     }
     const owner = locked.find((row) => row.id === predecessor?.userId);
-    if (predecessor !== undefined && owner?.role === site) {
+    if (predecessor !== undefined && owner?.role === site && owner.anonymizedAt === null) {
       await replacePredecessor(tx, predecessor.id, owner);
     }
     const user: AccountUser = {
@@ -233,6 +242,7 @@ async function startSession(
   ctx: Context,
   user: { id: string; role: UserRole },
 ): Promise<string> {
+  if (user.role === 'expert') await lockExpertForPersonalData(tx, user.id);
   const session = await createSession(tx, {
     userId: user.id,
     ip: storableIp(ctx.http.ip),
@@ -259,7 +269,7 @@ export async function signOut(ctx: Context): Promise<void> {
     const predecessor = await findPredecessor(tx, token);
     if (predecessor === undefined) return;
     const [owner] = await lockSessionUsers(tx, [predecessor.userId]);
-    if (owner === undefined || owner.role !== ctx.site) return;
+    if (owner === undefined || owner.role !== ctx.site || owner.anonymizedAt !== null) return;
     await endSession(tx, predecessor.id, owner, true);
     checkRequestDeadline(ctx.deadline);
   }).catch(rethrowDatabaseError);
@@ -271,6 +281,7 @@ async function endSession(
   user: { id: string; role: UserRole },
   explicitSignOut = false,
 ): Promise<boolean> {
+  if (user.role === 'expert') await lockExpertForPersonalData(tx, user.id);
   const revoked = await revokeSession(tx, id, explicitSignOut);
   if (revoked === null) return false;
   await recordEvent(tx, {

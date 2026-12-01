@@ -10,8 +10,11 @@ import { users } from './identity.js';
  * rejected by triggers. Feeds the expert timeline, notifications and
  * integrity signals.
  *
- * Payload rule: ids and non-personal facts only. Rows can never be erased, so
- * personal data must not be written here.
+ * Payload rule: ids, enums, numbers, booleans and dates only. No free text and
+ * no contact details. Rows can never be erased, and the database cannot tell
+ * personal data from anything else: it would store an email address here and
+ * keep it for good. The API's `recordEvent` enforces the rule by accepting only
+ * registered event types with strict payloads, so write events through it.
  */
 export const events = pgTable(
   'events',
@@ -40,8 +43,8 @@ export const events = pgTable(
     check('events_actor_check', sql`(actor_role = 'system') = (actor_user_id IS NULL)`),
     check('events_type_check', dottedTypeName('type')),
     check('events_subject_type_check', identifierName('subject_type')),
-    // Ids and small facts only. The size cap stops a CV or an answer text
-    // being parked in a row that can never be erased.
+    // Shape and size only, not content. The cap limits how much can be parked
+    // in a row that can never be erased; it does not keep personal data out.
     check('events_payload_object_check', jsonObject('payload')),
     check('events_payload_size_check', sql`octet_length(payload::text) <= 8192`),
     // `id` breaks ties: events written in one transaction share `occurred_at`

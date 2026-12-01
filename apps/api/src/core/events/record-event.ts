@@ -1,7 +1,16 @@
 import { eq } from 'drizzle-orm';
 import { z } from 'zod';
 import type { EventDefinition } from '../registry/define-events.js';
-import { appendEventRow, expertProfiles, newId, users, type Tx, type UserRole } from '@aptura/db';
+import {
+  appendEventRow,
+  ExpertErasedError,
+  expertProfiles,
+  lockUserRows,
+  newId,
+  users,
+  type Tx,
+  type UserRole,
+} from '@aptura/db';
 import { enqueueInTx } from '../jobs/outbox.js';
 import { InvalidPayloadError, parsePayload } from '../registry/fields.js';
 import { currentRequestId } from '../request-context.js';
@@ -52,7 +61,9 @@ export async function recordModuleEvent<
  * and the job are all saved or none are. Returns the event id.
  *
  * The type must be registered (in a module's `events.ts`) and the payload must
- * match. Both are checked before anything is written.
+ * match. Both are checked before anything is written. A mutation caller must
+ * prelock these users and the timeline profile along with its other parents
+ * before touching rows that come later in the lock order.
  */
 export async function recordEvent<Type extends EventType>(
   tx: Tx,
@@ -71,6 +82,11 @@ export async function recordEvent<Type extends EventType>(
     );
   }
   const payload = parsePayload(parsed.type, definition.schema, parsed.payload);
+  const userIds = [parsed.actor?.id, parsed.expertId].filter((id) => id !== undefined);
+  const locked = await lockUserRows(tx, [], userIds);
+  for (const row of locked.values()) {
+    if (row.anonymizedAt !== null) throw new ExpertErasedError(row.id);
+  }
   const [actor] =
     parsed.actor === null
       ? []
@@ -85,7 +101,8 @@ export async function recordEvent<Type extends EventType>(
     const [expert] = await tx
       .select({ id: expertProfiles.userId })
       .from(expertProfiles)
-      .where(eq(expertProfiles.userId, parsed.expertId));
+      .where(eq(expertProfiles.userId, parsed.expertId))
+      .for('key share');
     if (expert === undefined) throw new InvalidPayloadError('invalid event expert');
   }
   if (

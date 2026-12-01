@@ -1,7 +1,13 @@
 import { hash } from '@node-rs/argon2';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import type { Db, Tx } from './client.js';
-import type { ApplicationStatus, ApplicationStepState, AssessmentKind, StepKind } from './enums.js';
+import type {
+  ApplicationStatus,
+  ApplicationStepState,
+  AssessmentKind,
+  JobRateUnit,
+  StepKind,
+} from './enums.js';
 import { newId } from './ids.js';
 import {
   applicationSteps,
@@ -11,7 +17,6 @@ import {
   assessments,
   contractTemplateVersions,
   contractTemplates,
-  contracts,
   events,
   expertProfiles,
   expertStepResults,
@@ -27,6 +32,7 @@ import {
   projects,
   users,
 } from './schema/index.js';
+import { seedContractPay, type SeedOffer } from './seed-contract-pay.js';
 
 export interface SeedOptions {
   /** Password every seed account signs in with (`SEED_PASSWORD`). */
@@ -498,8 +504,9 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         '{{legal_name}} of {{country}} (the "Expert").',
         '',
         '1. The Expert provides services on projects accepted through the Aptura platform.',
-        '2. Fees are set per project in the accepted offer.',
-        '3. The Expert keeps all client material confidential.',
+        '2. The Expert keeps all client material confidential.',
+        '',
+        '{{pay_terms}}',
         '',
         'Signed: {{signer_name}}',
       ].join('\n'),
@@ -567,7 +574,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         status: 'draft' | 'published' | 'closed';
         skills: string[];
         domains: string[];
-        rate: [number, number];
+        rate: { minMinor: number; maxMinor: number; currency: string; unit: JobRateUnit };
         steps: { kind: StepKind; assessmentId?: string }[];
       }
     > = {
@@ -578,7 +585,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         status: 'published',
         skills: ['clinical trials', 'protocol review'],
         domains: ['healthcare', 'oncology'],
-        rate: [8000, 16000],
+        rate: { minMinor: 35000, maxMinor: 65000, currency: 'USD', unit: 'case' },
         steps: [
           { kind: 'cv' },
           { kind: 'details' },
@@ -595,7 +602,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         status: 'published',
         skills: ['financial modelling', 'valuation'],
         domains: ['finance'],
-        rate: [9000, 17000],
+        rate: { minMinor: 32000, maxMinor: 58000, currency: 'JPY', unit: 'task' },
         steps: [
           { kind: 'cv' },
           { kind: 'details' },
@@ -611,7 +618,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         status: 'draft',
         skills: ['contract review'],
         domains: ['legal'],
-        rate: [7000, 14000],
+        rate: { minMinor: 7000, maxMinor: 14000, currency: 'USD', unit: 'hour' },
         steps: [
           { kind: 'cv' },
           { kind: 'details' },
@@ -625,7 +632,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         status: 'published',
         skills: [],
         domains: [],
-        rate: [6000, 20000],
+        rate: { minMinor: 6000, maxMinor: 20000, currency: 'USD', unit: 'hour' },
         steps: [
           { kind: 'cv' },
           { kind: 'details' },
@@ -641,7 +648,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         status: 'published',
         skills: ['clinical trials', 'protocol review', 'oncology'],
         domains: ['healthcare', 'oncology'],
-        rate: [14000, 22000],
+        rate: { minMinor: 14000, maxMinor: 22000, currency: 'USD', unit: 'hour' },
         steps: [
           { kind: 'cv' },
           { kind: 'details' },
@@ -670,9 +677,10 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         status: item.status,
         skills: item.skills,
         domains: item.domains,
-        rateMinMinor: item.rate[0],
-        rateMaxMinor: item.rate[1],
-        rateCurrency: 'USD',
+        rateMinMinor: item.rate.minMinor,
+        rateMaxMinor: item.rate.maxMinor,
+        rateCurrency: item.rate.currency,
+        rateUnit: item.rate.unit,
         publishedAt: item.status === 'published' ? daysAgo(62) : null,
         createdBy: olivia,
         createdAt: daysAgo(63),
@@ -745,7 +753,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       let blocked = false;
       let submittedRecorded = false;
       let passedRecorded = false;
-      let offerId: string | null = null;
+      let seededOffer: SeedOffer | null = null;
       const assessmentScore = 74 + ((index * 7) % 22);
 
       for (const step of stepsByJob[expert.job]) {
@@ -807,22 +815,26 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
           if (reached(REACHED_OFFERED)) {
             const accepted = reached(REACHED_ONBOARDING);
             const sentAt = clock.tick();
-            offerId = newId();
-            const projectKey = jobSeeds[expert.job].project;
+            const respondedAt = accepted ? clock.tick() : null;
+            const { project: projectKey, rate } = jobSeeds[expert.job];
+            seededOffer = {
+              id: newId(),
+              rateMinor: rate.minMinor,
+              currency: rate.currency,
+              rateUnit: rate.unit,
+            };
+            const { id: offerId, ...pay } = seededOffer;
             await tx.insert(offers).values({
-              id: offerId,
+              ...seededOffer,
               applicationId,
               projectId: projectKey === null ? null : projectIds[projectKey],
               status: accepted ? 'accepted' : 'sent',
-              rateMinor: expert.hourlyRateMinor,
-              currency: 'USD',
-              rateUnit: 'hour',
               hoursPerWeek: 20,
               startsOn: isoDate(new Date(sentAt.getTime() + 14 * DAY_MS)),
               message: 'We would like to bring you onto the project at the rate below.',
               sentAt,
               expiresAt: new Date(sentAt.getTime() + 7 * DAY_MS),
-              respondedAt: accepted ? new Date(sentAt.getTime() + 8 * HOUR_MS) : null,
+              respondedAt,
               createdBy: byOps.actorUserId,
               createdAt: sentAt,
             });
@@ -833,7 +845,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
               type: 'offer.sent',
               subjectType: 'offer',
               subjectId: offerId,
-              payload: { applicationId, rateMinor: expert.hourlyRateMinor, currency: 'USD' },
+              payload: { applicationId, ...pay },
             });
             await tx.insert(notifications).values([
               {
@@ -863,12 +875,11 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
                 createdAt: sentAt,
               },
             ]);
-            if (accepted) {
-              const at = clock.tick();
-              update.statusChangedAt = at;
+            if (respondedAt) {
+              update.statusChangedAt = respondedAt;
               await recordEvent(tx, {
                 ...actor,
-                occurredAt: at,
+                occurredAt: respondedAt,
                 type: 'offer.accepted',
                 subjectType: 'offer',
                 subjectId: offerId,
@@ -948,7 +959,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
               expertId,
               expert,
               applicationId,
-              offerId,
+              offer: seededOffer,
               templateId: msaTemplateId,
               templateVersionId: msaVersionId,
               at,
@@ -1154,7 +1165,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
           projectId: projectIds[projectKey],
           expertId,
           applicationId,
-          offerId,
+          offerId: must(seededOffer ?? undefined, 'offer for staffing').id,
           status: 'active',
           roleTitle: jobSeeds[expert.job].title,
           assignedBy: byOps.actorUserId,
@@ -1387,13 +1398,14 @@ async function addSignedMsa(
     expertId: string;
     expert: ExpertSeed;
     applicationId: string;
-    offerId: string | null;
+    offer: SeedOffer | null;
     templateId: string;
     templateVersionId: string;
     at: Date;
   },
 ): Promise<void> {
-  const { expertId, expert, applicationId, offerId, templateId, templateVersionId, at } = input;
+  const { expertId, expert, applicationId, offer, templateId, templateVersionId, at } = input;
+  const pay = seedContractPay(offer);
   const fileId = newId();
   const contractId = newId();
   await tx.insert(files).values({
@@ -1407,28 +1419,26 @@ async function addSignedMsa(
     uploadedAt: at,
     createdAt: at,
   });
-  await tx.insert(contracts).values({
-    id: contractId,
-    expertId,
-    templateId,
-    templateVersionId,
-    applicationId,
-    offerId,
-    status: 'signed',
-    mergeData: {
-      legal_name: expert.fullName,
-      country: expert.countryCode,
-      effective_date: isoDate(at),
-      signer_name: expert.fullName,
-    },
-    esignProvider: 'fake',
-    esignReference: `seed-${contractId}`,
-    sentAt: new Date(at.getTime() - 2 * HOUR_MS),
-    signedAt: at,
-    signerName: expert.fullName,
-    signedFileId: fileId,
-    createdAt: new Date(at.getTime() - 2 * HOUR_MS),
+  const sentAt = new Date(at.getTime() - 2 * HOUR_MS).toISOString();
+  const mergeData = JSON.stringify({
+    legal_name: expert.fullName,
+    country: expert.countryCode,
+    effective_date: isoDate(at),
+    signer_name: expert.fullName,
+    ...pay.mergeData,
   });
+  // Let the hold migration own the release timestamp for newly signed contracts.
+  await tx.execute(sql`
+    INSERT INTO public.contracts (
+      id, expert_id, template_id, template_version_id, application_id, offer_id, status,
+      merge_data, esign_provider, esign_reference, sent_at, signed_at, signer_name, signed_file_id,
+      created_at
+    ) VALUES (
+      ${contractId}, ${expertId}, ${templateId}, ${templateVersionId}, ${applicationId}, ${pay.offerId},
+      'signed', ${mergeData}::jsonb, 'fake', ${`seed-${contractId}`}, ${sentAt}::timestamptz,
+      ${at.toISOString()}::timestamptz, ${expert.fullName}, ${fileId}, ${sentAt}::timestamptz
+    )
+  `);
 }
 
 /**

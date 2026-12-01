@@ -22,7 +22,8 @@
     "test:e2e": "pnpm -r --if-present run test:e2e",
     "build": "pnpm -r --if-present run build",
     "infra:synth": "pnpm --filter @aptura/infra run synth",
-    "format": "prettier --write ."
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

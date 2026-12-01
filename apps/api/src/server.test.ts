@@ -1,3 +1,4 @@
+import migrations from '../../../packages/db/migrations/meta/_journal.json' with { type: 'json' };
 import { createConnection } from 'node:net';
 import { Writable } from 'node:stream';
 import { createTRPCClient, httpBatchLink, TRPCClientError } from '@trpc/client';
@@ -47,6 +48,27 @@ describe('health checks', () => {
 
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ ok: true, checks: { database: true } });
+  });
+
+  it('requires every shipped migration even when all tables still exist', async () => {
+    const { db } = database;
+    const { app } = createTestApp(db);
+    for (const { when } of migrations.entries) {
+      const [row] = await db.execute<{ id: number; hash: string }>(sql`
+        DELETE FROM drizzle.__drizzle_migrations WHERE created_at = ${when}::bigint
+        RETURNING id, hash
+      `);
+      if (!row) throw new Error('Missing migration fixture');
+      try {
+        expect((await app.inject('/readyz')).statusCode).toBe(503);
+      } finally {
+        await db.execute(sql`
+          INSERT INTO drizzle.__drizzle_migrations (id, hash, created_at)
+          VALUES (${row.id}, ${row.hash}, ${when}::bigint)
+        `);
+      }
+    }
+    expect((await app.inject('/readyz')).statusCode).toBe(200);
   });
 
   it('/readyz ignores a stalled queue and reports database failure without details', async () => {

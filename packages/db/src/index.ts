@@ -7,10 +7,15 @@ export {
   type EraseExpertResult,
 } from './erasure.js';
 export {
+  ExpertErasedError,
+  lockExpertForPersonalData,
+  lockExpertsForPersonalData,
+} from './expert-lock.js';
+export {
   MIGRATIONS_FOLDER,
   NO_TRANSACTION_MARKER,
   runMigrations,
   type RunMigrationsOptions,
 } from './migrate.js';
-export { wipeDatabase } from './wipe.js';
 export { appendEventRow } from './append-event.js';
+export { lockUserRows } from './expert-lock.js';

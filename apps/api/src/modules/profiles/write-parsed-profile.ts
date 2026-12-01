@@ -1,12 +1,12 @@
-import { expertProfiles, files, users, type Tx } from '@aptura/db';
+import { expertProfiles, files, lockExpertForPersonalData, users, type Tx } from '@aptura/db';
 import { and, eq, isNotNull, isNull, sql } from 'drizzle-orm';
 
 export async function lockParseOwner(tx: Tx, expertId: string): Promise<boolean> {
+  await lockExpertForPersonalData(tx, expertId);
   const [owner] = await tx
     .select({ id: users.id })
     .from(users)
-    .where(and(eq(users.id, expertId), eq(users.role, 'expert'), eq(users.status, 'active')))
-    .for('update');
+    .where(and(eq(users.id, expertId), eq(users.status, 'active')));
   return owner !== undefined;
 }
 

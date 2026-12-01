@@ -11,6 +11,7 @@ import {
   applicationSteps,
   assessments,
   eraseExpertPersonalData,
+  ExpertErasedError,
   events,
   expertProfiles,
   files,
@@ -202,6 +203,47 @@ describe('profile.parse stub', () => {
     expect(await parsedEvents(cv.expertId)).toEqual([]);
   });
 
+  it.each(['direct', 'outbox'] as const)(
+    'completes an erased-expert %s job durably',
+    async (source) => {
+      const cv = await withCv();
+      const jobId =
+        source === 'outbox'
+          ? await db.transaction((tx) => enqueueInTx(tx, 'profile.parse', cv))
+          : newId();
+      const handler = vi.fn(() => {
+        throw new ExpertErasedError(cv.expertId);
+      });
+      const custom = buildJobHandlers(target.deps, [
+        defineHandlers({
+          'notification.dispatch': () => Promise.resolve(),
+          'step.completed': () => Promise.resolve(),
+          'profile.parse': handler,
+        }),
+      ]);
+      const meta = { jobId, messageId: randomUUID(), attempt: 1 };
+      await custom['profile.parse']?.(cv, meta);
+      await custom['profile.parse']?.(cv, meta);
+
+      const [saved] = await db.select().from(outboxMessages).where(eq(outboxMessages.id, jobId));
+      if (source === 'outbox') expect(saved?.completedAt).toBeInstanceOf(Date);
+      const receipts = await db.select().from(processedJobs).where(eq(processedJobs.jobId, jobId));
+      expect(receipts.map(({ effect }) => effect)).toContain('@obsolete');
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect((await profileOf(cv.expertId)).parsedCv).toBeNull();
+    },
+  );
+
+  it('clears a profile parsed before erasure and ignores a subsequent delivery', async () => {
+    const cv = await withCv();
+    await deliver('profile.parse', cv);
+    expect((await profileOf(cv.expertId)).parsedCv).toEqual({ stub: true });
+    await db.transaction((tx) => eraseExpertPersonalData(tx, cv.expertId, { actorUserId: null }));
+    await deliver('profile.parse', cv);
+    expect(await profileOf(cv.expertId)).toMatchObject({ parsedCv: null, parsedCvAt: null });
+    expect(await parsedEvents(cv.expertId)).toHaveLength(1);
+  });
+
   it('ignores a confirmed CV detached before delivery', async () => {
     const cv = await withCv();
     await db
@@ -316,6 +358,21 @@ describe('assessment step stub', () => {
       .select()
       .from(events)
       .where(and(eq(events.subjectId, stepId), eq(events.type, 'step.completed')));
+
+  it.each(['before', 'after'] as const)('orders erasure %s a stub step pass', async (when) => {
+    const step = await withStep('available');
+    const erase = () =>
+      db.transaction((tx) => eraseExpertPersonalData(tx, step.expertId, { actorUserId: null }));
+    if (when === 'before') {
+      await erase();
+      await expect(start(step)).rejects.toMatchObject({ name: 'ExpertErasedError' });
+    } else {
+      await start(step);
+      await erase();
+    }
+    expect((await stepRow(step.stepId)).status).toBe(when === 'before' ? 'available' : 'passed');
+    expect(await completions(step.stepId)).toHaveLength(when === 'before' ? 0 : 1);
+  });
 
   it('saves the pass and notification together and ignores late legacy delivery', async () => {
     const step = await withStep('available');

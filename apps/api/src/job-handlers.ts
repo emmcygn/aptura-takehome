@@ -1,7 +1,8 @@
+import { ExpertErasedError } from '@aptura/db';
 import { validJobId, type JobHandlers, type JobMeta } from '@aptura/ports';
 import { withWorkerDeadline, WorkerDeadlineError } from './core/jobs/worker-deadline.js';
-import { describeError, errorLabel } from './core/errors/describe-error.js';
-import { checkDelivery, finishDelivery } from './core/jobs/delivery.js';
+import { describeError, errorLabel, findDatabaseError } from './core/errors/describe-error.js';
+import { checkDelivery, finishDelivery, finishObsoleteDelivery } from './core/jobs/delivery.js';
 import { applyOnce } from './core/jobs/apply-once.js';
 import type { Handlers, JobContext } from './core/jobs/handler.js';
 import { mergeUnique } from './core/registry/merge.js';
@@ -86,27 +87,46 @@ export function buildJobHandlers(
             if (!(await checkDelivery(deps.db, meta.jobId, name, parsed))) return;
             deadline?.throwIfAborted();
             const { blob, llm, embedding, identity, esign, transcription, email } = deps.ports;
-            await handler(parsed, {
-              env: deps.env,
-              db: deps.db,
-              seams: deps.seams,
-              ports: { blob, llm, embedding, identity, esign, transcription, email },
-              log,
-              jobId: meta.jobId,
-              attempt: meta.attempt,
-              applyOnce: async (effect, change, prepare) => {
-                deadline?.throwIfAborted();
-                return applyOnce(
-                  deps.db,
-                  { jobId: meta.jobId, effect: `${name}/${effect}` },
-                  change,
-                  prepare,
-                );
-              },
-            });
+            let obsolete = false;
+            try {
+              await handler(parsed, {
+                env: deps.env,
+                db: deps.db,
+                seams: deps.seams,
+                ports: { blob, llm, embedding, identity, esign, transcription, email },
+                log,
+                jobId: meta.jobId,
+                attempt: meta.attempt,
+                applyOnce: async (effect, change, prepare) => {
+                  deadline?.throwIfAborted();
+                  return applyOnce(
+                    deps.db,
+                    { jobId: meta.jobId, effect: `${name}/${effect}` },
+                    change,
+                    prepare,
+                  );
+                },
+              });
+            } catch (error) {
+              const dbError = findDatabaseError(error);
+              if (
+                !(error instanceof ExpertErasedError) &&
+                !(
+                  dbError?.sqlState === '23001' &&
+                  dbError.constraint === 'expert_personal_data_erased'
+                )
+              )
+                throw error;
+              obsolete = true;
+            }
             deadline?.throwIfAborted();
-            await finishDelivery(deps.db, meta.jobId);
-            log.info({ durationMs: durationMs() }, 'job done');
+            if (obsolete) {
+              await finishObsoleteDelivery(deps.db, meta.jobId);
+              log.info({ durationMs: durationMs() }, 'job obsolete: expert erased');
+            } else {
+              await finishDelivery(deps.db, meta.jobId);
+              log.info({ durationMs: durationMs() }, 'job done');
+            }
           } catch (error) {
             log.error({ err: error, durationMs: durationMs() }, 'job failed');
             // Reject so the queue redelivers and eventually applies its redrive policy.

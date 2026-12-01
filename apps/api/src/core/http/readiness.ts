@@ -35,6 +35,9 @@ export async function checkReadiness(
           AND to_regclass('public.sessions') IS NOT NULL
           AND to_regclass('public.rate_limits') IS NOT NULL
           AND to_regclass('public.fake_provider_states') IS NOT NULL
+          AND to_regclass('public.fake_pdf_artifacts') IS NOT NULL
+          AND to_regclass('public.processed_jobs') IS NOT NULL
+          AND to_regclass('public.job_dedupe_keys') IS NOT NULL
           AND to_regclass('public.outbox_messages') IS NOT NULL AS compatible
       `);
         return row?.compatible === true;
