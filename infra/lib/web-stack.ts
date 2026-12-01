@@ -29,13 +29,24 @@ const SPA_REWRITE = String.raw`function handler(event) {
   for (var i = 0; i < segments.length; i++) {
     var raw = segments[i];
     if (!raw || /[?#]/.test(raw)) return request;
+    var decoded;
     try {
-      var decoded = decodeURIComponent(raw);
-      if (decoded === '.' || decoded === '..' || /[\\\/%\x00-\x1f\x7f]/.test(decoded)) {
-        return request;
-      }
+      decoded = decodeURIComponent(raw);
     } catch (error) {
       return request;
+    }
+
+    // Require valid first-pass encoding, then allow literal percent signs while rejecting unsafe segments or nesting beyond eight residual ASCII decoding passes.
+    for (var depth = 0; depth <= 8; depth++) {
+      if (decoded === '.' || decoded === '..' || /[\\\/\x00-\x1f\x7f-\x9f]|%c2%[89][0-9a-f]/i.test(decoded)) {
+        return request;
+      }
+      var next = decoded.replace(/%([0-7][0-9a-f])/gi, function (_, byte) {
+        return String.fromCharCode(parseInt(byte, 16));
+      });
+      if (next === decoded) break;
+      if (depth === 8) return request;
+      decoded = next;
     }
   }
 

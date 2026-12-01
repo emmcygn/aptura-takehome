@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { runInNewContext } from 'node:vm';
+import { Script } from 'node:vm';
 import { App } from 'aws-cdk-lib';
 import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -589,6 +589,24 @@ describe('infrastructure (dev defaults)', () => {
     });
   });
 
+  function distributionConfig(site: 'expert' | 'ops'): Json {
+    const domain = site === 'expert' ? 'experts.example.com' : 'ops.example.com';
+    const configs = Object.values(dev.web.findResources('AWS::CloudFront::Distribution')).map(
+      (resource) => asJson(asJson(resource['Properties'])['DistributionConfig']),
+    );
+    const config = configs.find((item) => (item['Aliases'] as string[]).includes(domain));
+    expect(config).toBeDefined();
+    return asJson(config);
+  }
+
+  function webAclArn(site: 'expert' | 'ops'): Json {
+    const acl = Object.entries(dev.web.findResources('AWS::WAFv2::WebACL')).find(
+      ([, resource]) => asJson(resource['Properties'])['Name'] === `aptura-dev-${site}`,
+    );
+    expect(acl).toBeDefined();
+    return { 'Fn::GetAtt': [acl?.[0], 'Arn'] };
+  }
+
   describe('CloudFront', () => {
     it('serves /api/* from the ALB on both distributions, over TLS 1.2+', () => {
       const distributions = Object.values(dev.web.findResources('AWS::CloudFront::Distribution'));
@@ -629,19 +647,10 @@ describe('infrastructure (dev defaults)', () => {
         Scope: 'CLOUDFRONT',
         Addresses: ['198.51.100.0/24'],
       });
-      const withAcl = Object.values(dev.web.findResources('AWS::CloudFront::Distribution')).filter(
-        (d) => asJson(asJson(d['Properties'])['DistributionConfig'])['WebACLId'] !== undefined,
-      );
-      // Every distribution has an ACL; only ops uses the allow-list one.
-      expect(withAcl).toHaveLength(2);
-      const opsAcl = Object.entries(dev.web.findResources('AWS::WAFv2::WebACL')).find(
-        ([, acl]) => asJson(acl['Properties'])['Name'] === 'aptura-dev-ops',
-      );
-      const opsDistribution = withAcl.find((d) => JSON.stringify(d).includes('ops.example.com'));
-      expect(JSON.stringify(opsDistribution)).toContain(String(opsAcl?.[0]));
+      expect(distributionConfig('ops')['WebACLId']).toEqual(webAclArn('ops'));
     });
 
-    it('does not rewrite API errors into the SPA shell', () => {
+    it('leaves distribution-wide error responses unset on both sites', () => {
       for (const distribution of Object.values(
         dev.web.findResources('AWS::CloudFront::Distribution'),
       )) {
@@ -649,16 +658,6 @@ describe('infrastructure (dev defaults)', () => {
         expect(config['CustomErrorResponses']).toBeUndefined();
       }
     });
-
-    function distributionConfig(site: 'expert' | 'ops'): Json {
-      const domain = site === 'expert' ? 'experts.example.com' : 'ops.example.com';
-      const configs = Object.values(dev.web.findResources('AWS::CloudFront::Distribution')).map(
-        (resource) => asJson(asJson(resource['Properties'])['DistributionConfig']),
-      );
-      const config = configs.find((item) => (item['Aliases'] as string[]).includes(domain));
-      expect(config).toBeDefined();
-      return asJson(config);
-    }
 
     it.each(['expert', 'ops'] as const)(
       'uses separate cache behaviors for %s pages and assets',
@@ -675,6 +674,16 @@ describe('infrastructure (dev defaults)', () => {
           (item) => item['Id'] === pages['TargetOriginId'],
         );
         expect(origin?.['OriginAccessControlId']).toBeDefined();
+        const [bucketId] = asJson(origin?.['DomainName'])['Fn::GetAtt'] as string[];
+        const policy = Object.values(dev.web.findResources('AWS::S3::BucketPolicy'))
+          .map((item) => asJson(item['Properties']))
+          .find((item) => asJson(item['Bucket'])['Ref'] === bucketId);
+        expect(policy).toBeDefined();
+        const statements = asJson(policy?.['PolicyDocument'])['Statement'] as Json[];
+        const allows = statements.filter((statement) => statement['Effect'] === 'Allow');
+        expect(allows.flatMap((statement) => asArray(statement['Action']))).toEqual([
+          's3:GetObject',
+        ]);
 
         const behaviors = config['CacheBehaviors'] as Json[];
         expect(behaviors.map((behavior) => behavior['PathPattern'])).toEqual([
@@ -749,18 +758,22 @@ describe('infrastructure (dev defaults)', () => {
       ] as string[];
       expect(attribute).toBe('FunctionARN');
       const functions = dev.web.findResources('AWS::CloudFront::Function');
-      const code = asJson(functions[functionId ?? '']?.['Properties'])['FunctionCode'];
+      const properties = asJson(functions[functionId ?? '']?.['Properties']);
+      expect(properties['FunctionConfig']).toMatchObject({ Runtime: 'cloudfront-js-2.0' });
+      const code = properties['FunctionCode'];
       if (typeof code !== 'string') throw new Error('Expected inline CloudFront function code');
-      const handler = runInNewContext(`${code}\nhandler`, {}, { timeout: 1000 }) as (event: {
-        request: { method: string; uri: string; querystring: Json };
-      }) => unknown;
+      expect(Buffer.byteLength(code)).toBeLessThanOrEqual(10 * 1024);
+      const invoke = new Script(`${code}\nhandler(event)`);
 
       function check(uri: string, expectedUri: string, method = 'GET') {
-        const querystring = { return: { value: '%2Fjobs' } };
-        expect(handler({ request: { method, uri, querystring } }), uri).toEqual({
+        const event = { request: { method, uri, querystring: { return: { value: '%2Fjobs' } } } };
+        expect(
+          invoke.runInNewContext({ event }, { timeout: 100 }),
+          `${method} ${uri.slice(0, 80)}`,
+        ).toEqual({
           method,
           uri: expectedUri,
-          querystring,
+          querystring: { return: { value: '%2Fjobs' } },
         });
       }
 
@@ -783,6 +796,41 @@ describe('infrastructure (dev defaults)', () => {
         check(uri, '/index.html');
       }
       check('/linden-compass-workbench-742', '/index.html', 'HEAD');
+      for (const method of ['GET', 'HEAD']) {
+        for (const uri of [
+          '/reports/100%25',
+          '/reports/%25off',
+          '/reports/%25A',
+          '/reports/%2541',
+          '/reports/50%25%20off',
+          `/reports/%${'25'.repeat(8)}41`,
+        ]) {
+          check(uri, '/index.html', method);
+        }
+        for (const uri of [
+          '/reports/%252F',
+          '/reports/%252e%252e',
+          '/reports/%255c',
+          '/reports/%25%32F',
+          '/reports/%25%32%65.',
+          '/reports/%25250a',
+          '/reports/%1F',
+          '/reports/%257F',
+          '/reports/%00',
+          '/reports/%C2%9F',
+          '/reports/%25C2%2580',
+          '/reports/100%',
+          '/reports/%2',
+          '/reports/%2G',
+          '/reports/%E2%82',
+          '/reports/%2525252525252F',
+          `/reports/%${'25'.repeat(9)}41`,
+          `/reports/%${'25'.repeat(4090)}2F`,
+        ]) {
+          check(uri, uri, method);
+        }
+        check(`/reports/${'%25'.repeat(2727)}`, '/index.html', method);
+      }
       check('/sign-in', '/sign-in', 'POST');
       for (const uri of [
         '/index.html',
@@ -839,26 +887,26 @@ describe('infrastructure (dev defaults)', () => {
 
   describe('review fixes', () => {
     it('tags each API origin with the distribution it came through', () => {
-      const edges: string[] = [];
-      for (const distribution of Object.values(
-        dev.web.findResources('AWS::CloudFront::Distribution'),
-      )) {
-        const config = asJson(asJson(distribution['Properties'])['DistributionConfig']);
+      for (const site of ['expert', 'ops'] as const) {
+        const config = distributionConfig(site);
+        const api = (config['CacheBehaviors'] as Json[]).find(
+          (item) => item['PathPattern'] === '/api/*',
+        );
+        expect(api).toBeDefined();
         const apiOrigin = (config['Origins'] as Json[]).find(
-          (o) => o['DomainName'] === 'api-origin.example.com',
+          (item) => item['Id'] === api?.['TargetOriginId'],
         );
         const headers = apiOrigin?.['OriginCustomHeaders'] as Json[];
         const edge = headers.find((h) => h['HeaderName'] === 'X-Aptura-Edge');
-        expect(edge, 'X-Aptura-Edge header').toBeDefined();
-        edges.push(String(edge?.['HeaderValue']));
+        expect(edge?.['HeaderValue'], `${site} X-Aptura-Edge header`).toBe(site);
       }
-      expect(edges.sort()).toEqual(['expert', 'ops']);
     });
 
     it('puts the expert distribution behind a rate limit (block) and the common rule set (count)', () => {
       const acls = Object.values(dev.web.findResources('AWS::WAFv2::WebACL'));
       expect(acls).toHaveLength(2);
       dev.web.hasResourceProperties('AWS::WAFv2::WebACL', {
+        Name: 'aptura-dev-expert',
         Scope: 'CLOUDFRONT',
         DefaultAction: { Allow: {} },
         Rules: Match.arrayWith([
@@ -879,10 +927,7 @@ describe('infrastructure (dev defaults)', () => {
           }),
         ]),
       });
-      const withAcl = Object.values(dev.web.findResources('AWS::CloudFront::Distribution')).filter(
-        (d) => asJson(asJson(d['Properties'])['DistributionConfig'])['WebACLId'] !== undefined,
-      );
-      expect(withAcl).toHaveLength(2);
+      expect(distributionConfig('expert')['WebACLId']).toEqual(webAclArn('expert'));
     });
 
     it('alarms on ELB-generated 5xx, unhealthy and healthy host counts, and a stopped worker', () => {
