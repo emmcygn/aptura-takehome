@@ -19,6 +19,7 @@ import {
   offers,
   projectAssignments,
   sessions,
+  uploadObjects,
   users,
 } from './schema/index.js';
 
@@ -35,7 +36,7 @@ export type EraseExpertOptions = {
 );
 
 export interface EraseExpertResult {
-  /** Pending tombstone keys. After commit and upload expiry, delete and acknowledge each purge once. */
+  /** Unmanaged pending tombstone keys. After commit and upload expiry, delete and acknowledge each purge once. */
   storageKeys: string[];
   /** Unfiled fake PDFs with durable cleanup records. These are not file tombstones. */
   fakePdfKeys: string[];
@@ -215,6 +216,10 @@ export async function eraseCoreExpertPersonalData(
     .select({ id: expertProfiles.userId })
     .from(expertProfiles)
     .where(eq(expertProfiles.cvFileId, files.id));
+  const managedUpload = tx
+    .select({ key: uploadObjects.storageKey })
+    .from(uploadObjects)
+    .where(and(eq(uploadObjects.fileId, files.id), eq(uploadObjects.storageKey, files.storageKey)));
   const erasedFiles = await tx
     .update(files)
     .set({
@@ -223,7 +228,11 @@ export async function eraseCoreExpertPersonalData(
       sha256: null,
     })
     .where(and(eq(files.ownerUserId, expertId), notExists(heldPdf), notExists(linkedCv)))
-    .returning({ storageKey: files.storageKey, purgedAt: files.purgedAt });
+    .returning({
+      storageKey: files.storageKey,
+      purgedAt: files.purgedAt,
+      unmanaged: notExists(managedUpload).mapWith(Boolean),
+    });
 
   await tx
     .update(notes)
@@ -288,7 +297,7 @@ export async function eraseCoreExpertPersonalData(
 
   return {
     storageKeys: erasedFiles
-      .filter((file) => file.purgedAt === null)
+      .filter((file) => file.purgedAt === null && file.unmanaged)
       .map((file) => file.storageKey),
     fakePdfKeys,
     identityChecks,

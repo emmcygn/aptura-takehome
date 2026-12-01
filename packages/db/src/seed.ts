@@ -1,5 +1,5 @@
 import { hash } from '@node-rs/argon2';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { isReservedAccountEmail } from './account-email.js';
 import { assessmentResults } from './assessment-results.js';
 import type { Db, Tx } from './client.js';
@@ -32,6 +32,7 @@ import {
   offers,
   projectAssignments,
   projects,
+  uploadObjects,
   users,
 } from './schema/index.js';
 import { seedContractPay, type SeedOffer } from './seed-contract-pay.js';
@@ -911,7 +912,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
           await tx.insert(applicationSteps).values(stepRow);
 
           if (step.kind === 'cv') {
-            await addCv(tx, { expertId, expert, at });
+            update.cvFileId = await addCv(tx, { expertId, expert, at });
           } else if (step.kind === 'details') {
             await tx
               .update(expertProfiles)
@@ -1371,22 +1372,70 @@ async function recordEvent(tx: Tx, input: EventInput): Promise<string> {
   return id;
 }
 
+function seedCvBytes(expert: ExpertSeed): Uint8Array {
+  return new TextEncoder().encode(
+    [
+      expert.fullName,
+      expert.headline,
+      `${expert.yearsExperience} years of experience`,
+      `Skills: ${expert.skills.join(', ')}`,
+      `Domains: ${expert.domains.join(', ')}`,
+    ].join('\n'),
+  );
+}
+
+/** Actual synthetic CV contents for the reset materializer, including interrupted runs. */
+export async function getDemoCvContents(db: Db): Promise<
+  readonly {
+    fileId: string;
+    bytes: Uint8Array;
+    contentType: 'text/plain';
+  }[]
+> {
+  const rows = await db
+    .select({ fileId: files.id, email: users.email })
+    .from(files)
+    .innerJoin(users, eq(users.id, files.ownerUserId))
+    .innerJoin(
+      uploadObjects,
+      and(
+        eq(uploadObjects.fileId, files.id),
+        eq(uploadObjects.kind, 'staging'),
+        sql`${uploadObjects.storageKey} = 'cv/demo/' || ${files.ownerUserId} || '/' || ${files.id}`,
+      ),
+    )
+    .where(and(eq(files.kind, 'cv'), isNull(files.deletedAt), isNull(users.anonymizedAt)));
+  const demos = new Map(EXPERTS.map((expert) => [expert.email, expert]));
+  return rows.flatMap(({ fileId, email }) => {
+    const expert = demos.get(email);
+    return expert === undefined
+      ? []
+      : [{ fileId, bytes: seedCvBytes(expert), contentType: 'text/plain' as const }];
+  });
+}
+
 async function addCv(
   tx: Tx,
   input: { expertId: string; expert: ExpertSeed; at: Date },
-): Promise<void> {
+): Promise<string> {
   const { expertId, expert, at } = input;
   const fileId = newId();
+  const stagingKey = `cv/demo/${expertId}/${fileId}`;
   await tx.insert(files).values({
     id: fileId,
     ownerUserId: expertId,
     kind: 'cv',
-    storageKey: `cv/${expertId}/${fileId}.pdf`,
-    contentType: 'application/pdf',
-    sizeBytes: 180_000 + expert.yearsExperience * 1_000,
-    originalFilename: `${expert.fullName.replaceAll(' ', '_')}_CV.pdf`,
-    uploadedAt: at,
+    storageKey: stagingKey,
+    contentType: 'text/plain',
+    sizeBytes: seedCvBytes(expert).byteLength,
+    originalFilename: `${expert.fullName.replaceAll(' ', '_')}_CV.txt`,
     createdAt: at,
+  });
+  await tx.insert(uploadObjects).values({
+    fileId,
+    storageKey: stagingKey,
+    kind: 'staging',
+    nextCleanupAt: sql`clock_timestamp() + interval '1 day'`,
   });
   await tx
     .update(expertProfiles)
@@ -1410,6 +1459,7 @@ async function addCv(
       parsedCvAt: at,
     })
     .where(eq(expertProfiles.userId, expertId));
+  return fileId;
 }
 
 async function addSignedMsa(
@@ -1475,6 +1525,10 @@ async function addCarriedOverApplication(
   },
 ): Promise<number> {
   const { expertId, jobId, steps, at } = input;
+  const [profile] = await tx
+    .select({ cvFileId: expertProfiles.cvFileId })
+    .from(expertProfiles)
+    .where(eq(expertProfiles.userId, expertId));
   const applicationId = newId();
   const current = await assessmentResults.getCurrent(tx, { expertIds: [expertId], asOf: at });
   await tx.insert(applications).values({
@@ -1484,6 +1538,7 @@ async function addCarriedOverApplication(
     status: 'submitted',
     statusChangedAt: at,
     submittedAt: at,
+    cvFileId: profile?.cvFileId,
     createdAt: at,
   });
   await tx.insert(applicationSteps).values(

@@ -7,6 +7,7 @@ import {
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   smallint,
   text,
   uuid,
@@ -125,3 +126,23 @@ export const expertProfiles = pgTable(
 
 export type ExpertProfile = typeof expertProfiles.$inferSelect;
 export type NewExpertProfile = typeof expertProfiles.$inferInsert;
+
+export const expertCvAttachments = pgTable(
+  'expert_cv_attachments',
+  {
+    expertId: uuid('expert_id')
+      .notNull()
+      .references(() => expertProfiles.userId, { onDelete: 'restrict' }),
+    fileId: uuid('file_id').notNull(),
+    firstAttachedAt: timestamptz('first_attached_at').notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.expertId, t.fileId] }),
+    foreignKey({
+      name: 'expert_cv_attachments_file_owner_fk',
+      columns: [t.fileId, t.expertId],
+      foreignColumns: [files.id, files.ownerUserId],
+    }).onDelete('restrict'),
+    index('expert_cv_attachments_file_idx').on(t.fileId, t.expertId),
+  ],
+);
