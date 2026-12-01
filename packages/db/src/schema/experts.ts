@@ -68,7 +68,8 @@ export const expertProfiles = pgTable(
     weeklyHoursAvailable: smallint('weekly_hours_available'),
     poolStatus: text('pool_status', { enum: POOL_STATUSES }).notNull().default('active'),
     detailsCompletedAt: timestamptz('details_completed_at'),
-    cvFileId: uuid('cv_file_id').references(() => files.id, { onDelete: 'set null' }),
+    /** The current CV; must be a file this expert owns. */
+    cvFileId: uuid('cv_file_id'),
     /** Parser output: nested, varies by profession and parser version. */
     parsedCv: jsonb('parsed_cv'),
     parsedCvAt: timestamptz('parsed_cv_at'),
@@ -84,6 +85,13 @@ export const expertProfiles = pgTable(
       columns: [t.userId, t.role],
       foreignColumns: [users.id, users.role],
     }).onDelete('cascade'),
+    // The migration says ON DELETE SET NULL (cv_file_id). Drizzle cannot name
+    // the column, and a plain SET NULL would also null user_id, the key.
+    foreignKey({
+      name: 'expert_profiles_cv_file_fk',
+      columns: [t.cvFileId, t.userId],
+      foreignColumns: [files.id, files.ownerUserId],
+    }).onDelete('set null'),
     check('expert_profiles_role_check', sql`role = 'expert'`),
     check('expert_profiles_pool_status_check', inList('pool_status', POOL_STATUSES)),
     check('expert_profiles_country_code_check', countryCode('country_code')),
@@ -109,8 +117,8 @@ export const expertProfiles = pgTable(
     index('expert_profiles_phone_normalized_idx')
       .on(t.phoneNormalized)
       .where(sql`phone_normalized IS NOT NULL`),
-    index('expert_profiles_cv_file_id_idx')
-      .on(t.cvFileId)
+    index('expert_profiles_cv_file_idx')
+      .on(t.cvFileId, t.userId)
       .where(sql`cv_file_id IS NOT NULL`),
   ],
 );

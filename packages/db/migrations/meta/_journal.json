@@ -22,6 +22,48 @@
       "when": 1796070793010,
       "tag": "20261130203313_triggers_and_rules",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796087280877,
+      "tag": "20261201010800_integrity_rules",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796087296031,
+      "tag": "20261201010816_file_owner_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796087298394,
+      "tag": "20261201010818_file_owner_keys",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796087299863,
+      "tag": "20261201010819_validate_file_owner_keys",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1796087301391,
+      "tag": "20261201010821_drop_replaced_file_keys",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1796092137804,
+      "tag": "20261201022857_contract_pdf_holds",
+      "breakpoints": true
     }
   ]
 }

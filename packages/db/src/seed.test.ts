@@ -3,6 +3,7 @@ import { count, eq, isNull, sql } from 'drizzle-orm';
 import type { PgTable } from 'drizzle-orm/pg-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDb, type Db } from './client.js';
+import { newId } from './ids.js';
 import { APPLICATION_STATUSES } from './enums.js';
 import {
   applicationSteps,
@@ -13,6 +14,7 @@ import {
   contractTemplates,
   events,
   expertProfiles,
+  files,
   integritySignals,
   jobs,
   projects,
@@ -174,11 +176,24 @@ describe('seed', () => {
 
   it('can be wiped, migrated and seeded again (db:reset twice)', async () => {
     for (let run = 0; run < 2; run += 1) {
+      const [owner] = await db.select({ id: users.id }).from(users).limit(1);
+      if (!owner) throw new Error('missing seeded owner');
+      const id = newId();
+      await db.insert(files).values({
+        id,
+        ownerUserId: owner.id,
+        kind: 'cv',
+        storageKey: id,
+        contentType: 'application/pdf',
+        sizeBytes: 1,
+      });
+      await db.update(files).set({ deletedAt: new Date() }).where(eq(files.id, id));
       await wipeDatabase(db);
       await runMigrations(db);
       const again = await seed(db, { password: PASSWORD });
 
       expect(again.seeded).toBe(true);
+      expect(await db.$count(files, eq(files.id, id))).toBe(0);
       expect(await countRows(users)).toBe(14);
     }
   });

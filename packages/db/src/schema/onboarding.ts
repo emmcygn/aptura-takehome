@@ -176,9 +176,12 @@ export const contracts = pgTable(
     esignReference: text('esign_reference'),
     sentAt: timestamptz('sent_at'),
     signedAt: timestamptz('signed_at'),
+    /** Permanently recorded when the approved erasure process releases this hold. */
+    holdReleasedAt: timestamptz('hold_released_at'),
     signerName: text('signer_name'),
     signerIp: inet('signer_ip'),
-    signedFileId: uuid('signed_file_id').references(() => files.id, { onDelete: 'restrict' }),
+    /** The signed PDF; must be a file this contract's expert owns. */
+    signedFileId: uuid('signed_file_id'),
     /** Hash of the signed PDF: proves the stored file is the one signed. */
     signedSha256: text('signed_sha256'),
     voidedAt: timestamptz('voided_at'),
@@ -196,6 +199,11 @@ export const contracts = pgTable(
       name: 'contracts_application_fk',
       columns: [t.applicationId, t.expertId],
       foreignColumns: [applications.id, applications.expertId],
+    }).onDelete('restrict'),
+    foreignKey({
+      name: 'contracts_signed_file_fk',
+      columns: [t.signedFileId, t.expertId],
+      foreignColumns: [files.id, files.ownerUserId],
     }).onDelete('restrict'),
     check('contracts_status_check', inList('status', CONTRACT_STATUSES)),
     check('contracts_signed_at_check', sql`status <> 'signed' OR signed_at IS NOT NULL`),
@@ -223,8 +231,8 @@ export const contracts = pgTable(
     index('contracts_offer_id_idx')
       .on(t.offerId)
       .where(sql`offer_id IS NOT NULL`),
-    index('contracts_signed_file_id_idx')
-      .on(t.signedFileId)
+    index('contracts_signed_file_idx')
+      .on(t.signedFileId, t.expertId)
       .where(sql`signed_file_id IS NOT NULL`),
   ],
 );

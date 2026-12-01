@@ -1,9 +1,11 @@
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, isNotNull, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDb, type Db } from './client.js';
 import { eraseExpertPersonalData } from './erasure.js';
-import { events, expertProfiles, sessions, users } from './schema/index.js';
+import { newId } from './ids.js';
+import { contracts, events, expertProfiles, sessions, users } from './schema/index.js';
 import { seed } from './seed.js';
+import { SQLSTATE, rejectionOf } from './testing/fixtures.js';
 import { createTestDatabase, loadTestEnv, type TestDatabase } from './testing/index.js';
 
 let database: TestDatabase;
@@ -52,7 +54,7 @@ async function tablesContaining(needle: string): Promise<Record<string, number>>
 }
 
 describe('eraseExpertPersonalData', () => {
-  it('leaves no trace of the name, email or phone in any table once the legal hold is lifted', async () => {
+  it('leaves no trace of seeded names, emails or phones once the legal hold is lifted', async () => {
     const expert = await expertByEmail('ines.castillo@example.com');
     await db.insert(sessions).values({
       userId: expert.id,
@@ -63,8 +65,16 @@ describe('eraseExpertPersonalData', () => {
     });
     const before = await tablesContaining('castillo');
 
+    const approved = await db
+      .select({ id: contracts.id })
+      .from(contracts)
+      .where(and(eq(contracts.expertId, expert.id), isNotNull(contracts.signedAt)));
     const result = await db.transaction((tx) =>
-      eraseExpertPersonalData(tx, expert.id, { actorUserId: null, keepSignedContracts: false }),
+      eraseExpertPersonalData(tx, expert.id, {
+        actorUserId: null,
+        keepSignedContracts: false,
+        approvedSignedContractIds: approved.map(({ id }) => id),
+      }),
     );
 
     expect(Object.keys(before)).toEqual(
@@ -120,8 +130,33 @@ describe('eraseExpertPersonalData', () => {
   it('refuses an id that is not an expert', async () => {
     const [ops] = await db.select().from(users).where(eq(users.role, 'ops'));
 
-    await expect(eraseExpertPersonalData(db, ops?.id ?? '', { actorUserId: null })).rejects.toThrow(
-      /No expert/,
+    await expect(
+      db.transaction((tx) => eraseExpertPersonalData(tx, ops?.id ?? '', { actorUserId: null })),
+    ).rejects.toThrow(/No expert/);
+  });
+
+  it('does NOT clean event payloads: personal data written there stays forever', async () => {
+    // The tests above find nothing because the seed only writes ids and enums
+    // to payloads, not because erasure or the database cleans them. Only the
+    // API's recordEvent (registered types, strict payloads) keeps it that way.
+    const expert = await expertByEmail('keiko.tanaka@example.com');
+    const eventId = newId();
+    await db.insert(events).values({
+      id: eventId,
+      actorRole: 'system',
+      type: 'user.imported',
+      subjectType: 'user',
+      subjectId: expert.id,
+      expertId: expert.id,
+      payload: { email: 'keiko.leaked@example.com' },
+    });
+
+    await db.transaction((tx) => eraseExpertPersonalData(tx, expert.id, { actorUserId: null }));
+    const redaction = await rejectionOf(
+      db.update(events).set({ payload: {} }).where(eq(events.id, eventId)),
     );
+
+    expect(await tablesContaining('keiko.leaked@example.com')).toEqual({ events: 1 });
+    expect(redaction).toEqual({ code: SQLSTATE.restrictViolation, constraint: null });
   });
 });

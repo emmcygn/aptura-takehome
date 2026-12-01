@@ -6,7 +6,7 @@ import type { Db } from './client.js';
  * `public`, and Drizzle's bookkeeping schema. Extensions are kept, because
  * re-creating `vector` needs a superuser.
  *
- * Destructive. The CLI refuses to call this in production.
+ * Local reset and disposable tests only. The CLI refuses to call this in production.
  */
 export async function wipeDatabase(db: Db): Promise<void> {
   await db.execute(sql`
