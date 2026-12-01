@@ -21,21 +21,44 @@ export const SQLSTATE = {
   foreignKeyViolation: '23503',
   checkViolation: '23514',
   restrictViolation: '23001',
+  invalidTransactionState: '25000',
+  serializationFailure: '40001',
+  deadlockDetected: '40P01',
+  insufficientPrivilege: '42501',
+  prerequisiteState: '55000',
 } as const;
 
-/** Run a statement that must fail and return the SQLSTATE it failed with. */
-export async function sqlStateOf(statement: Promise<unknown>): Promise<string> {
+/** What Postgres said when it refused a statement. */
+export interface Rejection {
+  code: string;
+  /** Name of the constraint, for errors that carry one. */
+  constraint: string | null;
+}
+
+/** Run a statement that must fail and return the error Postgres raised. */
+export async function rejectionOf(statement: Promise<unknown>): Promise<Rejection> {
   try {
     await statement;
   } catch (error) {
     let current: unknown = error;
     while (current instanceof Error) {
-      if ('code' in current && typeof current.code === 'string') return current.code;
+      if ('code' in current && typeof current.code === 'string') {
+        const constraint =
+          'constraint_name' in current && typeof current.constraint_name === 'string'
+            ? current.constraint_name
+            : null;
+        return { code: current.code, constraint };
+      }
       current = current.cause;
     }
     throw error;
   }
   throw new Error('expected the statement to be rejected, but it succeeded');
+}
+
+/** Run a statement that must fail and return the SQLSTATE it failed with. */
+export async function sqlStateOf(statement: Promise<unknown>): Promise<string> {
+  return (await rejectionOf(statement)).code;
 }
 
 function only<T>(rows: T[]): T {
