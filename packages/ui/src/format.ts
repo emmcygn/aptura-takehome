@@ -21,10 +21,12 @@ const MINOR_DIGITS: Readonly<Record<string, number>> = {
 
 const minorDigits = (currency: string): number => MINOR_DIGITS[currency.toUpperCase()] ?? 2;
 
-const isWhole = (amountMinor: number, currency: string): boolean =>
-  amountMinor % 10 ** minorDigits(currency) === 0;
-
-function money(amountMinor: number, currency: string, locale: string, decimals: boolean): string {
+/** `formatMoney(150000, 'GBP')` gives `£1,500.00`. The amount is in integer minor units (pence). */
+export function formatMoney(
+  amountMinor: number,
+  currency: string,
+  { locale = DEFAULT_LOCALE }: LocaleOption = {},
+): string {
   if (!Number.isSafeInteger(amountMinor)) {
     throw new RangeError(`Money must be a whole number of minor units, got ${amountMinor}`);
   }
@@ -34,59 +36,12 @@ function money(amountMinor: number, currency: string, locale: string, decimals: 
   const whole = padded.slice(0, padded.length - digits);
   const fraction = padded.slice(padded.length - digits);
   const decimal = `${amountMinor < 0 ? '-' : ''}${whole}${digits > 0 ? `.${fraction}` : ''}`;
-  const shown = decimals ? digits : 0;
   return new Intl.NumberFormat(locale, {
     style: 'currency',
     currency,
-    minimumFractionDigits: shown,
-    maximumFractionDigits: shown,
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
   }).format(decimal as `${number}`);
-}
-
-/** `formatMoney(150000, 'GBP')` gives `£1,500.00`. The amount is in integer minor units (pence). */
-export function formatMoney(
-  amountMinor: number,
-  currency: string,
-  { locale = DEFAULT_LOCALE }: LocaleOption = {},
-): string {
-  return money(amountMinor, currency, locale, true);
-}
-
-/** Job listings use `hour`, `task` or `case`. Offers can also use `day` or `fixed`. */
-export type PayUnit = 'hour' | 'day' | 'task' | 'case' | 'fixed';
-
-const PAY_UNIT_WORDS: Readonly<Record<PayUnit, string>> = {
-  hour: 'per hour',
-  day: 'per day',
-  task: 'per task',
-  case: 'per case',
-  fixed: 'fixed fee',
-};
-
-export type Pay = {
-  currency: string;
-  minMinor: number;
-  /** Leave out, or pass null, for a single rate. */
-  maxMinor?: number | null;
-  unit: PayUnit;
-};
-
-/**
- * `£45 per hour`, `US$1,500–US$2,000 per case` or `£5,000 fixed fee`. Decimals show only if an
- * amount needs them. Throws `RangeError` for an unknown unit, because guessing could misstate pay.
- */
-export function formatPay(
-  { currency, minMinor, maxMinor, unit }: Pay,
-  { locale = DEFAULT_LOCALE }: LocaleOption = {},
-): string {
-  // API data can be newer than these types. `hasOwn` also rejects names like "toString".
-  if (!Object.hasOwn(PAY_UNIT_WORDS, unit)) {
-    throw new RangeError(`Unknown pay unit: "${String(unit)}"`);
-  }
-  const amounts = [...new Set([minMinor, maxMinor ?? minMinor])].sort((a, b) => a - b);
-  const decimals = !amounts.every((amount) => isWhole(amount, currency));
-  const text = amounts.map((amount) => money(amount, currency, locale, decimals)).join('–');
-  return `${text} ${PAY_UNIT_WORDS[unit]}`;
 }
 
 // --- Dates -----------------------------------------------------------------
