@@ -427,6 +427,11 @@ describe('sign-up', () => {
 type FakeProviders = ApiScope['rpc']['fakeProviders'];
 type IdentityView = Awaited<ReturnType<FakeProviders['identity']['get']['query']>>;
 type SignView = Awaited<ReturnType<FakeProviders['esign']['get']['query']>>;
+type IdentityInput = Parameters<FakeProviders['identity']['resolve']['mutate']>[0];
+type SignInput = Parameters<FakeProviders['esign']['sign']['mutate']>[0];
+const identityRef = 'fake-idv-3aadfb1c-cd2e-424d-9848-02db046c8de0';
+const contractRef = 'fake-env-597027fb-1a18-463e-af15-76bfda53137d';
+const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 type SignAnswer = Awaited<ReturnType<FakeProviders['esign']['sign']['mutate']>>;
 
 describe('fake providers', () => {
@@ -437,12 +442,21 @@ describe('fake providers', () => {
     network((path, input) => {
       if (path === 'auth.me') return { data: { user: account } };
       if (path === 'fakeProviders.identity.resolve') {
-        expect(input).toEqual({ ref: 'id-1', outcome: result });
+        expect(input).toEqual({
+          ref: identityRef,
+          outcome: result,
+          answerId: expect.stringMatching(uuidV4),
+        });
+        expect(
+          Object.values(localStorage).some((marker) =>
+            marker.includes((input as IdentityInput).answerId),
+          ),
+        ).toBe(true);
         status = result;
       }
       return { data: { status, returnUrl } satisfies IdentityView };
     });
-    const router = open('/fake/identity/id-1');
+    const router = open(`/fake/identity/${identityRef}`);
     fireEvent.click(
       await screen.findByRole('button', {
         name: result === 'approved' ? 'Approve identity check' : 'Fail identity check',
@@ -453,7 +467,7 @@ describe('fake providers', () => {
     expect(await screen.findByText(resultMessage)).toBeVisible();
     expect(screen.getByRole('link', { name: 'Back to onboarding' })).toHaveAttribute('href', safe);
     await act(() => router.navigate({ to: safe }));
-    await act(() => router.navigate({ to: '/fake/identity/id-1' }));
+    await act(() => router.navigate({ to: `/fake/identity/${identityRef}` }));
     expect(await screen.findByText(resultMessage)).toBeVisible();
   });
 
@@ -474,12 +488,14 @@ describe('fake providers', () => {
         expect(path).toBe(
           status === 'signed' ? 'fakeProviders.esign.sign' : 'fakeProviders.esign.decline',
         );
-        expect(input).toEqual(
-          status === 'signed' ? { ref: 'sign-1', signature: 'alex example' } : { ref: 'sign-1' },
-        );
+        expect(input).toEqual({
+          ref: contractRef,
+          answerId: expect.stringMatching(uuidV4),
+          ...(status === 'signed' ? { signature: 'alex example' } : {}),
+        });
         return { data: { status, returnUrl } satisfies SignAnswer };
       });
-      open('/fake/sign/sign-1');
+      open(`/fake/sign/${contractRef}`);
       expect(await screen.findByText('Demo terms')).toBeVisible();
       expect(screen.queryByText(/bad\(\)/)).toBeNull();
       expect(document.querySelector('img[src*="evil"], img[src*="leak"]')).toBeNull();
@@ -526,9 +542,10 @@ describe('fake providers', () => {
         data: { status: path === 'fakeProviders.identity.get' ? 'pending' : 'rejected', returnUrl },
       };
     });
-    open('/fake/identity/first');
+    open(`/fake/identity/${identityRef}`);
     fireEvent.click(await screen.findByRole('button', { name: 'Approve identity check' }));
     expect(await screen.findByText('Identity check failed.')).toBeVisible();
+    expect(screen.getByText('A different answer was already saved.')).toBeVisible();
   });
 
   it('checks the saved result after a lost reply, blocking writes until it can check', async () => {
@@ -541,10 +558,11 @@ describe('fake providers', () => {
         checked = false;
         throw new TypeError('lost reply');
       }
+      if (!checked || saved) expect(path).toBe('fakeProviders.identity.status');
       if (!checked) throw new TypeError('offline');
       return { data: { status: saved ? 'approved' : 'pending', returnUrl } };
     });
-    open('/fake/identity/lost');
+    open(`/fake/identity/${identityRef}`);
     fireEvent.click(await screen.findByRole('button', { name: 'Approve identity check' }));
     await screen.findByRole('button', { name: 'Check status again' });
     expect(screen.queryByRole('button', { name: 'Approve identity check' })).toBeNull();
@@ -611,7 +629,7 @@ it('shows contract details and the saved result when a finished link is opened',
           },
         },
   );
-  open('/fake/sign/finished');
+  open(`/fake/sign/${contractRef}`);
   expect(await screen.findByText('Demo contract signed.')).toBeVisible();
   expect(screen.getByText('Previously signed contract')).toBeVisible();
   expect(screen.getByRole('link', { name: 'Back to projects' })).toHaveAttribute(
@@ -635,7 +653,7 @@ it('handles the server’s signature mismatch on the field and leaves the contra
       };
     return { reason: 'signature_mismatch', status: 400 };
   });
-  open('/fake/sign/mismatch');
+  open(`/fake/sign/${contractRef}`);
   const signature = await screen.findByLabelText(/^Your name\*$/);
   fireEvent.change(signature, { target: { value: 'Alex Example' } });
   fireEvent.click(screen.getByRole('button', { name: 'Sign demo contract' }));
@@ -644,31 +662,60 @@ it('handles the server’s signature mismatch on the field and leaves the contra
   expect(screen.getByText(`Request ID: ${requestId}`)).toBeVisible();
 });
 
-it('keeps answers blocked after pending status reads until the held write commits', async () => {
-  let writes = 0;
-  let committed = false;
-  network((path) => {
-    if (path === 'auth.me') return { data: { user: account } };
-    if (path === 'fakeProviders.identity.get')
-      return {
-        data: {
-          status: committed ? 'approved' : 'pending',
-          returnUrl: `${location.origin}/onboarding`,
-        },
-      };
-    writes++;
-    if (writes === 1) return { status: 500, reason: 'internal_error' };
-    return { data: { status: 'approved', returnUrl: `${location.origin}/onboarding` } };
-  });
-  open('/fake/identity/try-again');
-  fireEvent.click(await screen.findByRole('button', { name: 'Approve identity check' }));
-  expect(await screen.findByText("We don't know yet if your answer was saved")).toBeVisible();
-  expect(screen.queryByRole('button', { name: 'Approve identity check' })).toBeNull();
-  committed = true;
-  fireEvent.click(await screen.findByRole('button', { name: 'Check status again' }));
-  expect(await screen.findByText('Identity check approved.')).toBeVisible();
-  expect(writes).toBe(1);
-});
+it.each(['never', 'before retry', 'after retry'] as const)(
+  'recovers after reload while status is held and the first identity request arrives %s',
+  async (arrival) => {
+    const ref = 'fake-idv-0f6c5c31-763f-422e-b57a-b1d605641e26';
+    const url = `/fake/identity/${ref}`;
+    const returnUrl = `${location.origin}/onboarding`;
+    const writes: IdentityInput[] = [];
+    let saved: IdentityView['status'] = 'pending';
+    const late = deferred<void>();
+    const heldStatus = deferred();
+    let reads = 0;
+    const apply = ({ outcome }: IdentityInput) => {
+      if (saved === 'pending') saved = outcome;
+      return { data: { status: saved, returnUrl } satisfies IdentityView };
+    };
+    network((path, input) => {
+      if (path === 'auth.me') return { data: { user: account } };
+      if (path === 'fakeProviders.identity.status' && ++reads === 1) return heldStatus.promise;
+      if (path === 'fakeProviders.identity.get' || path === 'fakeProviders.identity.status')
+        return { data: { status: saved, returnUrl } satisfies IdentityView };
+      expect(path).toBe('fakeProviders.identity.resolve');
+      const choice = input as IdentityInput;
+      writes.push(choice);
+      if (writes.length === 1) {
+        if (arrival !== 'never') void late.promise.then(() => apply(choice));
+        throw new TypeError('request delayed past the lost reply');
+      }
+      return apply(choice);
+    });
+    const tab = () =>
+      render(<App router={createAppRouter(createMemoryHistory({ initialEntries: [url] }))} />);
+    const first = tab();
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve identity check' }));
+    await waitFor(() => expect(reads).toBe(1));
+    first.unmount();
+    tab();
+    const retry = await screen.findByRole('button', { name: 'Try again' });
+    if (arrival === 'before retry') await act(async () => late.resolve());
+    fireEvent.click(retry);
+    expect(await screen.findByText('Identity check approved.')).toBeVisible();
+    await act(async () => {
+      heldStatus.resolve({ data: { status: 'pending', returnUrl } satisfies IdentityView });
+      late.resolve();
+    });
+    expect(writes).toEqual([
+      { ref, answerId: expect.stringMatching(uuidV4), outcome: 'approved' },
+      writes[0],
+    ]);
+    expect(saved).toBe('approved');
+    expect(Object.keys(localStorage).filter((key) => key.includes(':fake-answer:'))).toHaveLength(
+      0,
+    );
+  },
+);
 
 it('keeps the menu and offers manual reload when a page chunk is unavailable', async () => {
   const definition = definePage({ path: '/projects/$id', title: 'Project details' });
@@ -719,11 +766,14 @@ it('reads back a signed contract after the reply is lost', async () => {
   network((path) => {
     if (path === 'auth.me') return { data: { user: account } };
     if (path === 'fakeProviders.esign.get')
-      return { data: { ...contract, status: writes ? 'signed' : 'sent' } };
+      return { data: { ...contract, status: 'sent' } satisfies SignView };
+    if (path === 'fakeProviders.esign.status')
+      return { data: { status: 'signed', returnUrl: contract.returnUrl } satisfies SignAnswer };
+    expect(path).toBe('fakeProviders.esign.sign');
     writes++;
     throw new TypeError('lost sign reply');
   });
-  open('/fake/sign/lost');
+  open(`/fake/sign/${contractRef}`);
   fireEvent.change(await screen.findByLabelText(/^Your name\*$/), {
     target: { value: account.fullName },
   });
@@ -1050,10 +1100,15 @@ it('keeps the typed signature while status is unresolved and refreshes without r
         },
       };
     }
+    if (path === 'fakeProviders.esign.status') {
+      reads++;
+      return { data: { status, returnUrl: `${location.origin}/onboarding` } satisfies SignAnswer };
+    }
+    expect(path).toBe('fakeProviders.esign.sign');
     writes++;
     throw new TypeError('lost reply');
   });
-  open('/fake/sign/held');
+  open(`/fake/sign/${contractRef}`);
   fireEvent.change(await screen.findByLabelText(/^Your name\*$/), {
     target: { value: account.fullName },
   });
@@ -1061,11 +1116,94 @@ it('keeps the typed signature while status is unresolved and refreshes without r
   const check = await screen.findByRole('button', { name: 'Check status again' });
   expect(screen.getByLabelText('Name you entered')).toHaveValue(account.fullName);
   expect(screen.queryByRole('button', { name: 'Sign demo contract' })).toBeNull();
-  expect(reads).toBe(3);
+  expect(reads).toBe(2);
   status = 'signed';
   fireEvent.click(check);
   expect(await screen.findByText('Demo contract signed.')).toBeVisible();
   expect(writes).toBe(1);
+});
+
+it('retries signing with the original id and signature only while the original draft is in memory', async () => {
+  const ref = 'fake-env-0f6c5c31-763f-422e-b57a-b1d605641e26';
+  const url = `/fake/sign/${ref}`;
+  const returnUrl = `${location.origin}/onboarding`;
+  const details: SignView = {
+    status: 'sent',
+    returnUrl,
+    html: '<p>Demo agreement</p>',
+    signerName: account.fullName,
+  };
+  const writes: SignInput[] = [];
+  network((path, input) => {
+    if (path === 'auth.me') return { data: { user: account } };
+    if (path === 'fakeProviders.esign.get') return { data: details };
+    if (path === 'fakeProviders.esign.status')
+      return { data: { status: 'sent', returnUrl } satisfies SignAnswer };
+    expect(path).toBe('fakeProviders.esign.sign');
+    writes.push(input as SignInput);
+    if (writes.length === 1) throw new TypeError('lost sign reply');
+    return { data: { status: 'signed', returnUrl } satisfies SignAnswer };
+  });
+  const tab = () =>
+    within(
+      render(<App router={createAppRouter(createMemoryHistory({ initialEntries: [url] }))} />)
+        .container,
+    );
+  const first = tab();
+  const signature = account.fullName.toUpperCase();
+  fireEvent.change(await first.findByLabelText(/^Your name\*$/), { target: { value: signature } });
+  fireEvent.click(first.getByRole('button', { name: 'Sign demo contract' }));
+  await first.findByRole('button', { name: 'Try again' });
+  expect(Object.values(localStorage).join()).not.toContain(signature);
+  expect(Object.values(sessionStorage).join()).not.toContain(signature);
+  const reloaded = tab();
+  await reloaded.findByRole('button', { name: 'Check status again' });
+  expect(reloaded.queryByRole('button', { name: 'Try again' })).toBeNull();
+  expect(reloaded.queryByRole('button', { name: 'Sign demo contract' })).toBeNull();
+  expect(reloaded.queryByRole('button', { name: 'Decline demo contract' })).toBeNull();
+  expect(reloaded.queryByLabelText('Name you entered')).toBeNull();
+  expect(reloaded.getByText(/signature is available only in the tab/i)).toBeVisible();
+  fireEvent.click(first.getByRole('button', { name: 'Try again' }));
+  expect(await first.findByText('Demo contract signed.')).toBeVisible();
+  expect(first.queryByLabelText('Name you entered')).toBeNull();
+  expect(writes).toEqual([{ ref, answerId: expect.stringMatching(uuidV4), signature }, writes[0]]);
+});
+
+it('never offers a previous account’s retry and preserves that account’s marker', async () => {
+  let user = account;
+  const other = {
+    ...account,
+    id: '22000000-0000-4000-8000-000000000003',
+    fullName: 'Other Expert',
+  };
+  const url = '/fake/identity/fake-idv-da72c5ab-8da3-445c-b31a-3ab60a58aea0';
+  const pending = {
+    status: 'pending',
+    returnUrl: location.origin + '/onboarding',
+  } satisfies IdentityView;
+  const writes = vi.fn(() => {
+    throw new TypeError('lost identity reply');
+  });
+  const fetch = network((path) => {
+    if (path === 'auth.me') return { data: { user } };
+    if (user === other) return { status: 404, reason: 'not_found' };
+    if (path === 'fakeProviders.identity.resolve') return writes();
+    return { data: pending };
+  });
+  open(url);
+  fireEvent.click(await screen.findByRole('button', { name: 'Fail identity check' }));
+  await screen.findByRole('button', { name: 'Try again' });
+  const marker = Object.entries(localStorage).find(([key]) => key.includes(':fake-answer:'));
+  if (!marker) throw new Error('Expected a pending answer marker');
+  user = other;
+  fireEvent(window, new Event('focus'));
+  expect(await screen.findByText('This link is unavailable or has expired.')).toBeVisible();
+  expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+  expect(localStorage.getItem(marker[0])).toBe(marker[1]);
+  expect(writes).toHaveBeenCalledTimes(1);
+  expect(fetch.mock.calls.filter(([request]) => String(request).endsWith('/auth.me'))).toHaveLength(
+    2,
+  );
 });
 
 it('uses safe headers only when a service error body is malformed', async () => {
@@ -1201,7 +1339,7 @@ it('withholds answers in a second app instance while an earlier answer may still
   let saved = false;
   network((path) => {
     if (path === 'auth.me') return { data: { user: account } };
-    if (path === 'fakeProviders.identity.get') {
+    if (path === 'fakeProviders.identity.get' || path === 'fakeProviders.identity.status') {
       return {
         data: {
           status: saved ? 'approved' : 'pending',
@@ -1212,14 +1350,14 @@ it('withholds answers in a second app instance while an earlier answer may still
     writes++;
     throw new TypeError('lost reply');
   });
-  open('/fake/identity/reload');
+  open(`/fake/identity/${identityRef}`);
   fireEvent.click(await screen.findByRole('button', { name: 'Approve identity check' }));
   await screen.findByRole('button', { name: 'Check status again' });
   const second = render(
     <App
       router={createAppRouter(
         createMemoryHistory({
-          initialEntries: ['/fake/identity/reload'],
+          initialEntries: [`/fake/identity/${identityRef}`],
         }),
       )}
     />,
@@ -1240,6 +1378,10 @@ it('clears the signature and status retry when recovery confirms a 404', async (
   let missing = false;
   network((path) => {
     if (path === 'auth.me') return { data: { user: account } };
+    if (path === 'fakeProviders.esign.status') {
+      expect(missing).toBe(true);
+      return { status: 404, reason: 'not_found' };
+    }
     if (path === 'fakeProviders.esign.get') {
       return missing
         ? { status: 404, reason: 'not_found' }
@@ -1252,10 +1394,11 @@ it('clears the signature and status retry when recovery confirms a 404', async (
             },
           };
     }
+    expect(path).toBe('fakeProviders.esign.sign');
     missing = true;
     throw new TypeError('lost reply');
   });
-  open('/fake/sign/gone-during-recovery');
+  open(`/fake/sign/${contractRef}`);
   fireEvent.change(await screen.findByLabelText(/^Your name\*$/), {
     target: { value: account.fullName },
   });
@@ -1263,16 +1406,46 @@ it('clears the signature and status retry when recovery confirms a 404', async (
   await screen.findByText('This link is unavailable or has expired.');
   expect(screen.queryByLabelText('Name you entered')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Check status again' })).toBeNull();
+  expect(Object.keys(localStorage).filter((key) => key.includes(':fake-answer:'))).toHaveLength(0);
+});
+
+it('clears the marker and draft on a confirmed mutation 404 even if status is offline', async () => {
+  const ref = 'fake-env-4ff65e77-860c-4744-b3e3-b613f9959306';
+  const details: SignView = {
+    status: 'sent',
+    html: '<p>Terms</p>',
+    signerName: account.fullName,
+    returnUrl: location.origin + '/onboarding',
+  };
+  const fetch = network((path) => {
+    if (path === 'auth.me') return { data: { user: account } };
+    if (path === 'fakeProviders.esign.get') return { data: details };
+    if (path === 'fakeProviders.esign.status') throw new TypeError('offline');
+    expect(path).toBe('fakeProviders.esign.sign');
+    return { status: 404, reason: 'not_found' };
+  });
+  open(`/fake/sign/${ref}`);
+  fireEvent.change(await screen.findByLabelText(/^Your name\*$/), {
+    target: { value: account.fullName },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Sign demo contract' }));
+  await screen.findByText('This link is unavailable or has expired.');
+  expect(screen.queryByLabelText('Name you entered')).toBeNull();
+  expect(screen.queryByRole('button', { name: /again/i })).toBeNull();
+  expect(Object.keys(localStorage).filter((key) => key.includes(':fake-answer:'))).toHaveLength(0);
+  expect(fetch.mock.calls.some(([url]) => String(url).endsWith('esign.status'))).toBe(false);
 });
 
 it('blocks a second tab that still shows an answer when the first tab starts saving', async () => {
   const pending: IdentityView = { status: 'pending', returnUrl: location.origin + '/onboarding' };
+  let status = pending;
   const write = vi.fn(() => {
     throw new TypeError('lost reply');
   });
   network((path) => {
     if (path === 'auth.me') return { data: { user: account } };
-    if (path === 'fakeProviders.identity.get') return { data: pending };
+    if (path === 'fakeProviders.identity.get' || path === 'fakeProviders.identity.status')
+      return { data: status };
     expect(path).toBe('fakeProviders.identity.resolve');
     return write();
   });
@@ -1281,7 +1454,7 @@ it('blocks a second tab that still shows an answer when the first tab starts sav
       <App
         router={createAppRouter(
           createMemoryHistory({
-            initialEntries: ['/fake/identity/concurrent'],
+            initialEntries: [`/fake/identity/${identityRef}`],
           }),
         )}
       />,
@@ -1295,6 +1468,12 @@ it('blocks a second tab that still shows an answer when the first tab starts sav
   // JSDOM shares storage here and does not dispatch a cross-window storage event.
   fireEvent.click(secondAnswer);
   await second.findByRole('button', { name: 'Check status again' });
+  expect(second.getByText('Answer to retry: Approve identity check')).toBeVisible();
+  expect(second.queryByRole('button', { name: 'Fail identity check' })).toBeNull();
+  status = { ...pending, status: 'approved' };
+  fireEvent.click(second.getByRole('button', { name: 'Check status again' }));
+  expect(await second.findByText('Identity check approved.')).toBeVisible();
+  expect(second.getByText('A different answer was already saved.')).toBeVisible();
   expect(write).toHaveBeenCalledTimes(1);
 });
 
@@ -1454,7 +1633,7 @@ it.each([
     let reads = 0;
     const details = {
       status: 'sent',
-      returnUrl: '/onboarding',
+      returnUrl: location.origin + '/onboarding',
       html: '<p>Terms</p>',
       signerName: 'Alex Example',
     };
@@ -1471,7 +1650,7 @@ it.each([
       reads++;
       return { data: { ...details, status: signed ? 'signed' : 'sent' } };
     });
-    open('/fake/sign/focus');
+    open(`/fake/sign/${contractRef}`);
     const signature = await screen.findByLabelText<HTMLInputElement>(/^Your name\*$/);
     fireEvent.change(signature, { target: { value: details.signerName } });
     signature.focus();
@@ -1504,7 +1683,9 @@ it.each([
           expect(fetch.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
         else expect(signal?.aborted).toBe(false);
         await act(async () =>
-          answer.resolve({ data: { status: 'signed', returnUrl: '/onboarding' } }),
+          answer.resolve({
+            data: { status: 'signed', returnUrl: location.origin + '/onboarding' },
+          }),
         );
         expect(screen.getByRole('navigation')).toBeVisible();
         expect(screen.queryByText('Demo contract signed.')).toBeNull();
@@ -1762,7 +1943,7 @@ it('releases an answer marker when session verification fails before dispatch', 
   let writes = 0;
   const details = {
     status: 'sent',
-    returnUrl: '/onboarding',
+    returnUrl: location.origin + '/onboarding',
     html: '<p>Terms</p>',
     signerName: account.fullName,
   };
@@ -1771,9 +1952,9 @@ it('releases an answer marker when session verification fails before dispatch', 
     if (path === 'fakeProviders.esign.get') return { data: details };
     expect(path).toBe('fakeProviders.esign.sign');
     writes++;
-    return { data: { status: 'signed', returnUrl: '/onboarding' } };
+    return { data: { status: 'signed', returnUrl: location.origin + '/onboarding' } };
   });
-  open('/fake/sign/before-dispatch');
+  open(`/fake/sign/${contractRef}`);
   const signature = await screen.findByLabelText<HTMLInputElement>(/^Your name\*$/);
   fireEvent.change(signature, { target: { value: details.signerName } });
   checking = true;
@@ -1808,7 +1989,7 @@ it('keeps the second contract field mounted but blocks answers while the saved r
   const refresh = deferred();
   const details = {
     status: 'sent',
-    returnUrl: '/onboarding',
+    returnUrl: location.origin + '/onboarding',
     html: '<p>Terms</p>',
     signerName: account.fullName,
   };
@@ -1817,24 +1998,28 @@ it('keeps the second contract field mounted but blocks answers while the saved r
   let writes = 0;
   network((path) => {
     if (path === 'auth.me') return { data: { user: account } };
-    if (path === 'fakeProviders.esign.get') {
+    if (path === 'fakeProviders.esign.get') return { data: details };
+    if (path === 'fakeProviders.esign.status') {
       reads++;
-      return refreshing ? refresh.promise : { data: details };
+      expect(refreshing).toBe(true);
+      return refresh.promise;
     }
+    expect(path).toBe('fakeProviders.esign.sign');
     writes++;
     return response.promise;
   });
   function tab() {
-    return within(
-      render(
-        <App
-          router={createAppRouter(createMemoryHistory({ initialEntries: ['/fake/sign/two-tabs'] }))}
-        />,
-      ).container,
+    return render(
+      <App
+        router={createAppRouter(
+          createMemoryHistory({ initialEntries: [`/fake/sign/${contractRef}`] }),
+        )}
+      />,
     );
   }
-  const first = tab();
-  const second = tab();
+  const writer = tab();
+  const first = within(writer.container);
+  const second = within(tab().container);
   for (const view of [first, second]) {
     fireEvent.change(await view.findByLabelText(/^Your name\*$/), {
       target: { value: details.signerName },
@@ -1853,9 +2038,10 @@ it('keeps the second contract field mounted but blocks answers while the saved r
   );
   expect(await first.findByText('Demo contract signed.')).toBeVisible();
   expect(localStorage.getItem(key)).toBeNull();
+  writer.unmount();
   refreshing = true;
   fireEvent(window, new StorageEvent('storage', { key, oldValue }));
-  await waitFor(() => expect(reads).toBeGreaterThan(2));
+  await waitFor(() => expect(reads).toBe(1));
   expect(second.getByLabelText(/^Your name\*$/)).toBe(field);
   expect(field).toHaveFocus();
   expect(field.selectionStart).toBe(3);
@@ -1872,7 +2058,11 @@ it('keeps the second contract field mounted but blocks answers while the saved r
     fireEvent.submit(form);
   });
   expect(writes).toBe(1);
-  await act(async () => refresh.resolve({ data: { ...details, status: 'signed' } }));
+  await act(async () =>
+    refresh.resolve({
+      data: { returnUrl: details.returnUrl, status: 'signed' } satisfies SignAnswer,
+    }),
+  );
   expect(await second.findByText('Demo contract signed.')).toBeVisible();
   expect(second.queryByRole('button', { name: 'Sign demo contract' })).toBeNull();
 });

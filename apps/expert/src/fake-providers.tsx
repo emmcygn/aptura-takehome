@@ -5,7 +5,7 @@ import { PageLoading } from './page-view';
 import type { PageProps } from './pages';
 import { SessionFenceError, describeProblem } from './problems';
 import { safeReturnPath } from './return-path';
-import { usePrivateApi } from './router';
+import { usePrivateAccountId, usePrivateApi } from './router';
 import type { ApiScope } from './trpc';
 
 type Rpc = ApiScope['rpc'];
@@ -18,20 +18,58 @@ type Problem = ReturnType<typeof describeProblem>;
 const uncertainMessage = "We don't know yet if your answer was saved";
 const answerPrefix = 'aptura:expert:fake-answer:';
 
-async function answerKey(ref: string) {
-  // The provider reference is private. Persist only a digest and a random marker.
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(ref));
-  return (
-    answerPrefix +
-    new Uint8Array(digest).reduce((key, byte) => key + byte.toString(16).padStart(2, '0'), '')
-  );
+async function digest(value: string) {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return new Uint8Array(hash).reduce((key, byte) => key + byte.toString(16).padStart(2, '0'), '');
 }
 
-function releaseAnswer(key: string, marker: string | null) {
-  if (marker === null) return;
-  return navigator.locks.request(key, () => {
-    if (localStorage.getItem(key) === marker) localStorage.removeItem(key);
+type Provider = 'identity' | 'sign';
+type Outcome = keyof typeof results;
+type Marker = { owner: string; answerId: string; outcome: Outcome; retried: boolean };
+
+function isOutcome(value: unknown, provider: Provider): value is Outcome {
+  return provider === 'identity'
+    ? value === 'approved' || value === 'rejected'
+    : value === 'signed' || value === 'declined';
+}
+
+function parseMarker(raw: string | null, provider: Provider): Marker | undefined {
+  if (raw === null) return;
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (typeof value !== 'object' || value === null) return;
+    const { owner, answerId, outcome, retried } = value as Partial<Record<keyof Marker, unknown>>;
+    if (
+      typeof owner === 'string' &&
+      typeof answerId === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(answerId) &&
+      typeof retried === 'boolean' &&
+      isOutcome(outcome, provider)
+    ) {
+      return { owner, answerId, outcome, retried };
+    }
+  } catch {
+    // Older or damaged markers can be checked, but cannot be replayed safely.
+  }
+}
+
+function changeMarker(slot: string, change: (raw: string | null) => boolean, signal?: AbortSignal) {
+  return navigator.locks.request(slot, { signal }, () => {
+    signal?.throwIfAborted();
+    return change(localStorage.getItem(slot));
   });
+}
+
+function clearMarker(slot: string, matches: (raw: string) => boolean, signal?: AbortSignal) {
+  return changeMarker(
+    slot,
+    (raw) => {
+      if (raw === null || !matches(raw)) return false;
+      localStorage.removeItem(slot);
+      return true;
+    },
+    signal,
+  );
 }
 
 const fallback = '/onboarding';
@@ -68,69 +106,188 @@ function contractText(html: string) {
   return template.content.textContent?.trim() ?? '';
 }
 
+type Retry = { marker: Marker; raw: string };
 type State<T> =
   | { phase: 'loading' }
   | { phase: 'reading-result' }
-  | { phase: 'uncertain'; problem?: Problem }
+  | { phase: 'uncertain'; problem: Problem }
+  | { phase: 'pending'; retry?: Retry; needsSignature: boolean }
   | { phase: 'error'; problem: Problem }
   | { phase: 'open'; view: T; problem?: Problem }
-  | { phase: 'finished'; answer: Answer; details: T };
+  | { phase: 'finished'; answer: Answer; details?: T; different: boolean };
 
-function useFakePage<T extends View>(key: string, read: (signal: AbortSignal) => Promise<T>) {
+function validateAnswer(answer: Answer, provider: Provider) {
+  if (
+    typeof answer?.returnUrl !== 'string' ||
+    (answer.status !== (provider === 'identity' ? 'pending' : 'sent') &&
+      !isOutcome(answer.status, provider))
+  ) {
+    throw new Error('Invalid provider response');
+  }
+}
+
+function sendAnswer(
+  rpc: Rpc,
+  ref: string,
+  marker: Marker,
+  signature: string | undefined,
+  signal: AbortSignal,
+) {
+  const { answerId, outcome } = marker;
+  switch (outcome) {
+    case 'approved':
+    case 'rejected':
+      return rpc.fakeProviders.identity.resolve.mutate({ ref, answerId, outcome }, { signal });
+    case 'declined':
+      return rpc.fakeProviders.esign.decline.mutate({ ref, answerId }, { signal });
+    case 'signed':
+      if (!signature) throw new Error('Original signature is unavailable');
+      return rpc.fakeProviders.esign.sign.mutate({ ref, answerId, signature }, { signal });
+  }
+}
+
+function useFakePage<T extends View>(
+  provider: Provider,
+  ref: string,
+  read: (signal: AbortSignal) => Promise<T>,
+  readStatus: (signal: AbortSignal) => Promise<Answer>,
+) {
   const [state, setState] = useState<State<T>>({ phase: 'loading' });
   const scope = usePrivateApi();
+  const accountId = usePrivateAccountId();
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const active = useRef<AbortController | null>(null);
   const locked = useRef(false);
   const storageKey = useRef<string | undefined>(undefined);
+  const ownerKey = useRef<string | undefined>(undefined);
+  const details = useRef<T | undefined>(undefined);
+  const submitted = useRef<Outcome | undefined>(undefined);
+  const originalSignature = useRef<{ answerId: string; value: string } | undefined>(undefined);
+
+  const unavailable = useCallback(
+    async (problem: Problem, slot: string, owner: string, signal: AbortSignal) => {
+      await clearMarker(slot, (raw) => parseMarker(raw, provider)?.owner === owner, signal).catch(
+        () => undefined,
+      );
+      if (signal.aborted) return;
+      originalSignature.current = undefined;
+      details.current = undefined;
+      setState({ phase: 'error', problem });
+    },
+    [provider],
+  );
+
+  const finish = useCallback((answer: Answer, attempted?: Outcome) => {
+    originalSignature.current = undefined;
+    setState({
+      phase: 'finished',
+      answer,
+      details: details.current,
+      different: attempted !== undefined && attempted !== answer.status,
+    });
+  }, []);
 
   const check = useCallback(
-    async (attempts = 1, original?: Problem, keepOpen = false) => {
+    async (keepOpen = false) => {
       active.current?.abort();
       const operation = new AbortController();
+      const { signal } = operation;
       active.current = operation;
       setRefreshing(true);
+      let slot: string | undefined;
+      let owner: string | undefined;
       let uncertain = false;
       try {
-        const slot = await answerKey(key);
-        if (operation.signal.aborted) return;
+        [slot, owner] = await Promise.all([
+          digest(`${provider}:${ref}`).then((key) => answerPrefix + key),
+          digest(JSON.stringify([provider, ref, accountId])),
+        ]);
+        signal.throwIfAborted();
         storageKey.current = slot;
-        const marker = localStorage.getItem(slot);
-        uncertain = marker !== null;
+        ownerKey.current = owner;
+        let raw = localStorage.getItem(slot);
+        uncertain = raw !== null;
         setState((current) =>
-          keepOpen && current.phase === 'open'
+          current.phase === 'finished' || (keepOpen && current.phase === 'open')
             ? current
             : uncertain
               ? { phase: 'reading-result' }
-              : current.phase === 'open' || current.phase === 'finished'
-                ? current
-                : { phase: 'loading' },
+              : { phase: 'loading' },
         );
-        for (let attempt = 0; attempt < attempts; attempt++) {
-          const view = await read(operation.signal);
-          if (operation.signal.aborted) return;
-          if (typeof view.returnUrl !== 'string') throw new Error('Invalid provider response');
-          if (isResult(view.status)) {
-            await releaseAnswer(slot, marker);
-            if (operation.signal.aborted) return;
-            setState({ phase: 'finished', answer: view, details: view });
+        let statusOnly = uncertain || keepOpen;
+        while (true) {
+          const view = statusOnly ? undefined : await read(signal);
+          const answer = view ?? (await readStatus(signal));
+          signal.throwIfAborted();
+          validateAnswer(answer, provider);
+          if (view) details.current = view;
+          const marker = parseMarker(raw, provider);
+          const ownMarker = marker?.owner === owner ? marker : undefined;
+          if (isResult(answer.status)) {
+            if (raw !== null || localStorage.getItem(slot) !== null) {
+              await clearMarker(
+                slot,
+                (value) => {
+                  const current = parseMarker(value, provider);
+                  return !current || current.owner === owner;
+                },
+                signal,
+              ).catch(() => undefined);
+            }
+            if (provider === 'sign' && !details.current) {
+              try {
+                const contract = await read(signal);
+                signal.throwIfAborted();
+                validateAnswer(contract, provider);
+                details.current = contract;
+              } catch (error) {
+                if (describeProblem(error, 'fake').unavailable) throw error;
+              }
+            }
+            signal.throwIfAborted();
+            finish(answer, submitted.current ?? ownMarker?.outcome);
             return;
           }
-          if (view.status !== 'pending' && view.status !== 'sent')
-            throw new Error('Invalid provider status');
-          uncertain = localStorage.getItem(slot) !== null;
-          if (!uncertain) {
-            setState({ phase: 'open', view });
+          const current = localStorage.getItem(slot);
+          uncertain = current !== null;
+          if (current !== raw) {
+            // A pending read can predate a write whose tab has already cleared the marker.
+            raw = current;
+            statusOnly = true;
+            continue;
+          }
+          if (raw !== null) {
+            const needsSignature =
+              ownMarker?.outcome === 'signed' &&
+              originalSignature.current?.answerId !== ownMarker.answerId;
+            setState({
+              phase: 'pending',
+              retry: ownMarker && !needsSignature ? { marker: ownMarker, raw } : undefined,
+              needsSignature,
+            });
             return;
           }
+          // If this tab has not loaded the page details yet, fetch them before offering answers.
+          if (!details.current) {
+            statusOnly = false;
+            continue;
+          }
+          setState({ phase: 'open', view: details.current });
+          return;
         }
-        setState({ phase: 'uncertain', problem: original });
       } catch (error) {
-        if (!operation.signal.aborted) {
-          const problem = describeProblem(error, 'fake');
-          setState({ phase: uncertain && !problem.unavailable ? 'uncertain' : 'error', problem });
+        if (signal.aborted) return;
+        const problem = describeProblem(error, 'fake');
+        if (problem.unavailable && slot && owner) {
+          await unavailable(problem, slot, owner, signal);
+          return;
         }
+        setState(
+          uncertain && !problem.unavailable
+            ? { phase: 'uncertain', problem }
+            : { phase: 'error', problem },
+        );
       } finally {
         if (active.current === operation) {
           active.current = null;
@@ -138,88 +295,114 @@ function useFakePage<T extends View>(key: string, read: (signal: AbortSignal) =>
         }
       }
     },
-    [key, read],
+    [accountId, finish, provider, read, readStatus, ref, unavailable],
   );
 
   useEffect(() => {
     if (!locked.current) void check();
     const onStorage = (event: StorageEvent) => {
       if (!locked.current && (event.key === null || event.key === storageKey.current)) {
-        void check(1, undefined, true);
+        void check(true);
       }
     };
     window.addEventListener('storage', onStorage);
     return () => {
       window.removeEventListener('storage', onStorage);
-      // Activity also cleans up effects while the session cover is up. Let an
-      // answer finish, with its reply still subject to the session fence.
+      // A session cover preserves this page instance. In-flight replies still use the session fence.
       if (!locked.current) active.current?.abort();
     };
   }, [check]);
 
-  async function answer(send: (rpc: Rpc, signal: AbortSignal) => Promise<Answer>) {
-    if (locked.current || active.current || state.phase !== 'open') return;
+  async function answer(outcome: Outcome, signature?: string) {
+    if (locked.current || active.current) return;
+    const retry = state.phase === 'pending' ? state.retry : undefined;
+    if (state.phase !== 'open' && !retry) return;
+    if (retry && retry.marker.outcome !== outcome) return;
+    const slot = storageKey.current;
+    const owner = ownerKey.current;
+    if (!slot || !owner || !navigator.locks) {
+      setState({ phase: 'error', problem: describeProblem(new SessionFenceError('unavailable')) });
+      return;
+    }
+    const marker = retry
+      ? { ...retry.marker, retried: true }
+      : {
+          owner,
+          answerId: crypto.randomUUID(),
+          outcome,
+          retried: false,
+        };
+    if (retry?.marker.outcome === 'signed') {
+      const original = originalSignature.current;
+      if (!original || original.answerId !== marker.answerId) return;
+      signature = original.value;
+    }
     locked.current = true;
     setSaving(true);
+    submitted.current = outcome;
     const operation = new AbortController();
+    const { signal } = operation;
     active.current = operation;
-    const slot = storageKey.current;
-    const marker = crypto.randomUUID();
+    const raw = JSON.stringify(marker);
     let claimed = false;
     let dispatched = false;
     try {
-      if (!slot || !navigator.locks) throw new SessionFenceError('unavailable');
-      try {
-        claimed = await navigator.locks.request(slot, { signal: operation.signal }, () => {
-          operation.signal.throwIfAborted();
-          if (localStorage.getItem(slot) !== null) return false;
-          localStorage.setItem(slot, marker);
-          if (localStorage.getItem(slot) !== marker) throw new SessionFenceError('unavailable');
+      claimed = await changeMarker(
+        slot,
+        (current) => {
+          if (current !== (retry?.raw ?? null)) return false;
+          localStorage.setItem(slot, raw);
+          if (localStorage.getItem(slot) !== raw) throw new SessionFenceError('unavailable');
           return true;
-        });
-      } catch {
-        throw new SessionFenceError('unavailable');
-      }
+        },
+        signal,
+      );
       if (!claimed) {
+        await check(true);
+        return;
+      }
+      if (signature !== undefined)
+        originalSignature.current = { answerId: marker.answerId, value: signature };
+      const saved = await sendAnswer(
+        scope.forWrite(() => {
+          dispatched = true;
+        }),
+        ref,
+        marker,
+        signature,
+        signal,
+      );
+      signal.throwIfAborted();
+      validateAnswer(saved, provider);
+      if (!isResult(saved.status)) {
         await check();
         return;
       }
-      if (operation.signal.aborted) {
-        await releaseAnswer(slot, marker);
-        return;
-      }
-      const rpc = scope.forWrite(() => {
-        dispatched = true;
-      });
-      const saved = await send(rpc, operation.signal);
-      if (!operation.signal.aborted) {
-        if (!isResult(saved.status) || typeof saved.returnUrl !== 'string') {
-          throw new Error('Unknown saved result');
-        }
-        await releaseAnswer(slot, marker);
-        if (!operation.signal.aborted)
-          setState({ phase: 'finished', answer: saved, details: state.view });
-      }
+      await clearMarker(
+        slot,
+        (value) => parseMarker(value, provider)?.owner === owner,
+        signal,
+      ).catch(() => undefined);
+      signal.throwIfAborted();
+      finish(saved, outcome);
     } catch (error) {
+      if (signal.aborted) return;
       const problem = describeProblem(error, 'fake');
-      if (!claimed || !slot) {
-        if (!operation.signal.aborted) setState({ phase: 'error', problem });
+      if (!claimed) {
+        setState({ phase: 'error', problem });
+      } else if (problem.unavailable) {
+        await unavailable(problem, slot, owner, signal);
       } else if (
-        !dispatched ||
-        (!problem.unavailable &&
-          !problem.uncertain &&
-          problem.reason !== 'try_again' &&
-          problem.reason !== 'conflict')
+        state.phase === 'open' &&
+        (!dispatched || problem.reason === 'signature_mismatch') &&
+        (await clearMarker(slot, (value) => value === raw, signal).catch(() => false))
       ) {
-        try {
-          await releaseAnswer(slot, marker);
-          if (!operation.signal.aborted) setState({ phase: 'open', view: state.view, problem });
-        } catch {
-          if (!operation.signal.aborted) setState({ phase: 'uncertain', problem });
-        }
-      } else if (!operation.signal.aborted) {
-        if (problem.unavailable) setState({ phase: 'error', problem });
-        else await check(2, problem.retryable ? problem : undefined);
+        // A retry in another tab changes the marker before it can send, fencing this release.
+        originalSignature.current = undefined;
+        submitted.current = undefined;
+        if (!signal.aborted) setState({ ...state, problem });
+      } else {
+        await check();
       }
     } finally {
       if (active.current === operation) active.current = null;
@@ -235,12 +418,23 @@ function validRef(ref: unknown): ref is string {
   return typeof ref === 'string' && ref.length > 0 && ref.length <= 100;
 }
 
+const choices: Record<Outcome, string> = {
+  approved: 'Approve identity check',
+  rejected: 'Fail identity check',
+  signed: 'Sign demo contract',
+  declined: 'Decline demo contract',
+};
+
 function Status({
   state,
   check,
+  answer,
+  busy,
 }: {
   state: Exclude<State<View>, { phase: 'open' }>;
   check: () => Promise<void>;
+  answer: (outcome: Outcome) => Promise<void>;
+  busy: boolean;
 }) {
   if (state.phase === 'loading') return <PageLoading title="demo details" />;
   if (state.phase === 'reading-result') {
@@ -251,17 +445,46 @@ function Status({
       </>
     );
   }
-  if (state.phase === 'uncertain') {
+  if (state.phase === 'pending' || state.phase === 'uncertain') {
     return (
       <Card>
-        <p role="status">{uncertainMessage}</p>
-        <p>
-          A pending status can mean your answer is still saving. This browser blocks another answer
-          while it checks your saved result. Another browser may still offer an answer. Only the
-          first saved answer counts.
+        <p role="status">
+          {state.phase === 'pending' ? 'No answer was saved when we checked.' : uncertainMessage}
         </p>
-        {state.problem && <ProblemText problem={state.problem} />}
-        <Button onClick={() => check()}>Check status again</Button>
+        <p>The earlier request may still finish. The first saved answer counts.</p>
+        {state.phase === 'pending' && state.needsSignature && (
+          <p>
+            The original signature is available only in the tab where you entered it. You can check
+            the saved status here.
+          </p>
+        )}
+        {state.phase === 'uncertain' && <ProblemText problem={state.problem} />}
+        <div className="flex flex-wrap gap-3">
+          {state.phase === 'pending' && state.retry && (
+            <>
+              <p id="pending-answer" className="w-full">
+                Answer to retry: {choices[state.retry.marker.outcome]}
+              </p>
+              <Button
+                aria-describedby="pending-answer"
+                aria-disabled={busy}
+                onClick={() => {
+                  if (state.retry) return answer(state.retry.marker.outcome);
+                }}
+              >
+                Try again
+              </Button>
+            </>
+          )}
+          <Button
+            aria-disabled={busy}
+            onClick={() => {
+              if (!busy) return check();
+            }}
+          >
+            Check status again
+          </Button>
+        </div>
         <BackLink href={fallback} />
       </Card>
     );
@@ -269,7 +492,10 @@ function Status({
   if (state.phase === 'finished' && isResult(state.answer.status)) {
     return (
       <Card>
-        <p role="status">{results[state.answer.status]}</p>
+        <div role="status">
+          {state.different && <p>A different answer was already saved.</p>}
+          <p>{results[state.answer.status]}</p>
+        </div>
         <BackLink href={returnLink(state.answer.returnUrl)} />
       </Card>
     );
@@ -329,34 +555,28 @@ function IdentityPage({ providerRef: ref }: { providerRef: string }) {
   const scope = usePrivateApi();
   const { rpc } = scope;
   const read = useCallback(
+    (signal: AbortSignal) => rpc.fakeProviders.identity.status.query({ ref }, { signal }),
+    [rpc, ref],
+  );
+  const get = useCallback(
     (signal: AbortSignal) => rpc.fakeProviders.identity.get.query({ ref }, { signal }),
     [rpc, ref],
   );
-  const { state, saving, refreshing, answer, check } = useFakePage(`identity:${ref}`, read);
-  if (state.phase !== 'open') return <Status state={state} check={check} />;
+  const { state, saving, refreshing, answer, check } = useFakePage('identity', ref, get, read);
+  if (state.phase !== 'open')
+    return <Status state={state} check={check} answer={answer} busy={saving || refreshing} />;
   return (
     <Card>
       <div className="flex flex-wrap gap-3">
         <Button
           variant="primary"
           aria-disabled={saving || refreshing}
-          onClick={() =>
-            answer((rpc, signal) =>
-              rpc.fakeProviders.identity.resolve.mutate({ ref, outcome: 'approved' }, { signal }),
-            )
-          }
+          onClick={() => answer('approved')}
         >
-          Approve identity check
+          {choices.approved}
         </Button>
-        <Button
-          aria-disabled={saving || refreshing}
-          onClick={() =>
-            answer((rpc, signal) =>
-              rpc.fakeProviders.identity.resolve.mutate({ ref, outcome: 'rejected' }, { signal }),
-            )
-          }
-        >
-          Fail identity check
+        <Button aria-disabled={saving || refreshing} onClick={() => answer('rejected')}>
+          {choices.rejected}
         </Button>
       </div>
       {saving && <p role="status">Saving your answer…</p>}
@@ -382,39 +602,42 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
   const read = useCallback(
     async (signal: AbortSignal) => {
       const view = await rpc.fakeProviders.esign.get.query({ ref }, { signal });
-      if (typeof view.html !== 'string' || typeof view.signerName !== 'string')
+      if (typeof view?.html !== 'string' || typeof view.signerName !== 'string')
         throw new Error('Invalid contract response');
       return view;
     },
     [rpc, ref],
   );
-  const { state, saving, refreshing, answer, check } = useFakePage(`sign:${ref}`, read);
+  const readStatus = useCallback(
+    (signal: AbortSignal) => rpc.fakeProviders.esign.status.query({ ref }, { signal }),
+    [rpc, ref],
+  );
+  const { state, saving, refreshing, answer, check } = useFakePage('sign', ref, read, readStatus);
   const [signatureDraft, setSignatureDraft] = useState('');
   const [invalidSignature, setInvalidSignature] = useState<string>();
-  const unavailable = state.phase === 'error' && state.problem.unavailable;
+  const clearDraft =
+    state.phase === 'finished' || (state.phase === 'error' && state.problem.unavailable);
   useEffect(() => {
-    if (unavailable) {
+    if (clearDraft) {
       setSignatureDraft('');
       setInvalidSignature(undefined);
     }
-  }, [unavailable]);
-  if (state.phase === 'finished') {
-    return (
-      <>
-        <Status state={state} check={check} />
-        <ContractDetails html={state.details.html} />
-      </>
-    );
-  }
+  }, [clearDraft]);
   if (state.phase !== 'open') {
     return (
       <>
-        <Status state={state} check={check} />
-        {signatureDraft && (state.phase === 'reading-result' || state.phase === 'uncertain') && (
-          <Field label="Name you entered">
-            <Input value={signatureDraft} readOnly />
-          </Field>
+        <Status state={state} check={check} answer={answer} busy={saving || refreshing} />
+        {state.phase === 'finished' && state.details && (
+          <ContractDetails html={state.details.html} />
         )}
+        {signatureDraft &&
+          (state.phase === 'reading-result' ||
+            state.phase === 'uncertain' ||
+            state.phase === 'pending') && (
+            <Field label="Name you entered">
+              <Input value={signatureDraft} readOnly />
+            </Field>
+          )}
       </>
     );
   }
@@ -437,9 +660,7 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
               return;
             }
             setInvalidSignature(undefined);
-            return answer((rpc, signal) =>
-              rpc.fakeProviders.esign.sign.mutate({ ref, signature }, { signal }),
-            );
+            return answer('signed', signature);
           }}
         >
           <Field
@@ -462,12 +683,7 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
             <Button type="submit" variant="primary" aria-disabled={saving || refreshing}>
               Sign demo contract
             </Button>
-            <Button
-              aria-disabled={saving || refreshing}
-              onClick={() =>
-                answer((rpc, signal) => rpc.fakeProviders.esign.decline.mutate({ ref }, { signal }))
-              }
-            >
+            <Button aria-disabled={saving || refreshing} onClick={() => answer('declined')}>
               Decline demo contract
             </Button>
           </div>

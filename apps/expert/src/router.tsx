@@ -74,12 +74,20 @@ const AppLink: LinkComponent = ({ href, ...props }) => {
     <Link {...props} to={url.pathname} search={parseSearch(url.search)} hash={url.hash.slice(1)} />
   );
 };
-const PrivateApi = createContext<ApiScope | undefined>(undefined);
+const PrivateApi = createContext<{ scope: ApiScope; accountId: string } | undefined>(undefined);
+
+function usePrivateSession() {
+  const session = useContext(PrivateApi);
+  if (!session) throw new Error('Private API requires a verified session');
+  return session;
+}
 
 export function usePrivateApi() {
-  const scope = useContext(PrivateApi);
-  if (!scope) throw new Error('Private API requires a verified session');
-  return scope;
+  return usePrivateSession().scope;
+}
+
+export function usePrivateAccountId() {
+  return usePrivateSession().accountId;
 }
 
 type RouterContext = { session: Session; pages: readonly Page[] };
@@ -271,7 +279,7 @@ function SignedInLayout() {
           inert={covered}
         >
           <Activity key={revision} mode={covered ? 'hidden' : 'visible'}>
-            <PrivateApi.Provider value={scope}>
+            <PrivateApi.Provider value={{ scope, accountId: account.user.id }}>
               <QueryClientProvider client={scope.queryClient}>
                 <UiProvider density={DENSITY} linkComponent={AppLink}>
                   <PrivateShell

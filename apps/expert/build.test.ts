@@ -92,6 +92,58 @@ it.each([
   });
 });
 
+it.each(['extra.html', '.hidden', 'nested/index.html', 'assets-extra/file.js'])(
+  'rejects a Vite-emitted release file outside the allowed paths (%s)',
+  async (fileName) => {
+    await fixture(async (root) => {
+      await expect(
+        build({
+          plugins: [
+            {
+              name: 'test-emitted-file',
+              generateBundle() {
+                this.emitFile({ type: 'asset', fileName, source: 'Synthetic fixture' });
+              },
+            },
+          ],
+          build: { outDir: resolve(root, 'dist'), emptyOutDir: true },
+        }),
+      ).rejects.toThrow(`Unexpected release path: ${fileName}`);
+    });
+  },
+);
+
+it.each(['public', 'writeBundle', 'closeBundle'] as const)(
+  'checks hidden disk output from %s',
+  async (source) => {
+    await fixture(async (root) => {
+      const outDir = resolve(root, 'dist');
+      const publicDir = resolve(root, 'public');
+      await mkdir(publicDir);
+      if (source === 'public') await writeFile(resolve(publicDir, '.hidden'), 'Synthetic fixture');
+      await expect(
+        build({
+          publicDir,
+          plugins: [
+            {
+              name: 'test-written-file',
+              async writeBundle() {
+                if (source === 'writeBundle')
+                  await writeFile(resolve(outDir, '.hidden'), 'Synthetic fixture');
+              },
+              async closeBundle() {
+                if (source === 'closeBundle')
+                  await writeFile(resolve(outDir, '.hidden'), 'Synthetic fixture');
+              },
+            },
+          ],
+          build: { outDir, emptyOutDir: true },
+        }),
+      ).rejects.toThrow('Unexpected release path: .hidden');
+    });
+  },
+);
+
 it('rejects a reachable tRPC server dispatch buried in an options proxy', async () => {
   await expect(
     build({

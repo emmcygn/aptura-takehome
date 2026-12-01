@@ -82,6 +82,43 @@ demo database, then `pnpm dev`. Use the seed accounts in
   second tab’s name field should stay in place with the typed text, focus and
   caret. Sign, decline and Enter should send no POST while it refreshes.
 
+### Answer recovery in Expert
+
+Use a fresh fixture for each outcome. In DevTools preserve the network log and
+inspect the JSON sent to the identity and contract answer procedures.
+
+1. On an identity link, intercept the answer POST so it reaches neither the
+   API nor the provider, then let the browser see a failed request. The next
+   request should be a GET to `fakeProviders.identity.status`. While that GET
+   is held, reload. When a status check returns `pending`, confirm the page
+   shows the original choice and **Try again**. Open the same link in a second
+   tab and try again there. Compare the two POST bodies. The UUID and outcome
+   should match, and the saved result should replace the retry controls.
+2. Repeat with the first POST delayed until after a pending status response.
+   Release it before the retry in one run and after it in another. Both
+   responses should agree on the saved result. Repeat with the reply lost
+   after the API saves the answer. A status GET should show the result without
+   a second POST. Reload the finished page and verify the result remains.
+3. Open a fresh identity link in two tabs. Delay the second tab’s answer
+   storage notices with a DevTools override so its initial choices stay
+   visible. Hold the response to Approve in the first tab, then select Fail
+   in the second tab. Confirm the second tab makes no conflicting POST. When it checks
+   status and sees an approval, it should say that a different answer was
+   already saved. Open the link as another expert and verify it is unavailable,
+   with no retry. Return to the owner to confirm the saved outcome.
+4. Repeat the lost-reply check on a decline and compare the two UUIDs.
+   For signing, change the case of part of the typed name, lose the POST
+   before it saves and verify the original tab resends the same spelling and
+   UUID on **Try again**. Open the same pending signature in another tab or
+   reload it. Verify that only **Check status again** is available and the
+   old typed text is absent. After the answer saves, check status again and
+   confirm the result replaces the recovery controls.
+5. Make a pending link unavailable after a lost reply. Expire the identity
+   check or void the unsigned contract in the disposable database. Select
+   **Check status again** and verify that the unavailable message replaces
+   the controls and any name draft. Confirm that a reload still shows the
+   unavailable message.
+
 ### Session recovery in both apps
 
 Run these checks in Firefox 114 and current Chromium with DevTools preserving
@@ -154,9 +191,10 @@ the network log. Use two tabs on the same app origin. Repeat for the other app.
 Run the command from the repository root with the API development settings
 and `DATABASE_URL` pointing to the disposable, freshly seeded demo database.
 It creates a live identity check and a separate draft contract, then links and
-sends the contract using the API’s fake providers. Open the two full URLs it
-prints as `jonas.weber@example.com`. Use a freshly reset demo database to get
-new links for a second pass or after a failed setup.
+sends the contract using the API’s fake providers. Each provider operation gets
+a fresh UUID. Open the two full URLs it prints as `jonas.weber@example.com`.
+Use a freshly reset demo database to get new links for a second pass or after a
+failed setup.
 
 ```sh
 pnpm --filter @aptura/api exec tsx --eval '
@@ -269,8 +307,13 @@ async function main() {
 
     // The envelope store finds the owner through a committed contract.
     const returnUrl = new URL("/onboarding", env.EXPERT_APP_URL).href;
-    const identity = await ports.identity.createSession({ expertId, returnUrl });
+    const identity = await ports.identity.createSession({
+      operationId: newId(),
+      expertId,
+      returnUrl,
+    });
     const sign = await ports.esign.createEnvelope({
+      operationId: newId(),
       contractId,
       signer: { name: staged.name, email },
       html: "<p>" + terms + "</p>",
