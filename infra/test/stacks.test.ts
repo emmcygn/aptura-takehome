@@ -93,8 +93,8 @@ describe('infrastructure (dev defaults)', () => {
           expect(asJson(bucket['Properties'])['BucketEncryption']).toBeDefined();
         }
       }
-      // uploads + access-logs (data) and expert + ops (web).
-      expect(buckets).toBe(4);
+      // Uploads (data), expert and ops (web).
+      expect(buckets).toBe(3);
     });
 
     it('denies non-TLS requests on every bucket', () => {
@@ -305,6 +305,12 @@ describe('infrastructure (dev defaults)', () => {
           // bucket-wide ARN (no object path) would allow ListBucket etc.
           expect(asArray(statement['Resource'])).toHaveLength(3);
         }
+        const queueActions = sqs.flatMap((statement) => asArray(statement['Action'])).sort();
+        expect(queueActions).toEqual(
+          service === 'api'
+            ? ['sqs:GetQueueAttributes']
+            : ['sqs:DeleteMessage', 'sqs:ReceiveMessage', 'sqs:SendMessage'],
+        );
         for (const statement of sqs) {
           expect(asArray(statement['Resource'])).toHaveLength(1);
           expect(JSON.stringify(statement['Resource'])).not.toContain('dlq');
@@ -340,10 +346,10 @@ describe('infrastructure (dev defaults)', () => {
       });
     });
 
-    it('gates readiness on /readyz', () => {
+    it('uses process liveness for target health', () => {
       dev.services.hasResourceProperties('AWS::ElasticLoadBalancingV2::TargetGroup', {
         Port: 4000,
-        HealthCheckPath: '/readyz',
+        HealthCheckPath: '/healthz',
         TargetType: 'ip',
       });
     });
@@ -375,6 +381,91 @@ describe('infrastructure (dev defaults)', () => {
         Namespace: 'AWS/RDS',
         MetricName: 'CPUUtilization',
         Threshold: 80,
+      });
+    });
+
+    it('monitors readiness independently of health and queue recovery windows', () => {
+      dev.services.hasResourceProperties('AWS::Logs::MetricFilter', {
+        FilterPattern: '{ $.msg = "database readiness failed" }',
+      });
+      for (const suffix of [
+        'database-readiness',
+        'queue-age-source',
+        'queue-age-dlq',
+        'oldest-unsent-outbox',
+        'quarantined-outbox',
+        'queue-io-failure',
+      ]) {
+        dev.services.hasResourceProperties('AWS::CloudWatch::Alarm', {
+          AlarmName: `aptura-dev-${suffix}`,
+          AlarmActions: Match.anyValue(),
+        });
+      }
+      for (const queueName of ['aptura-dev-jobs', 'aptura-dev-jobs-dlq']) {
+        dev.data.hasResourceProperties('AWS::SQS::Queue', {
+          QueueName: queueName,
+          MessageRetentionPeriod: 1_209_600,
+        });
+      }
+      dev.services.hasResourceProperties('AWS::ECS::TaskDefinition', {
+        ContainerDefinitions: Match.arrayWith([
+          Match.objectLike({
+            Name: 'api',
+            HealthCheck: Match.objectLike({
+              Command: ['CMD-SHELL', Match.stringLikeRegexp('/healthz')],
+              StartPeriod: 90,
+            }),
+          }),
+          Match.objectLike({
+            Name: 'readiness',
+            Essential: false,
+            DependsOn: [{ ContainerName: 'api', Condition: 'HEALTHY' }],
+            Command: ['node', '-e', Match.stringLikeRegexp('/readyz')],
+          }),
+        ]),
+      });
+    });
+
+    it('sets an explicit unusable hosted default for both onboarding providers', () => {
+      for (const name of ['api', 'worker']) {
+        dev.services.hasResourceProperties('AWS::ECS::TaskDefinition', {
+          ContainerDefinitions: Match.arrayWith([
+            Match.objectLike({
+              Name: name,
+              Environment: Match.arrayWith([
+                { Name: 'NODE_ENV', Value: 'production' },
+                { Name: 'IDENTITY_PROVIDER', Value: 'unconfigured' },
+                { Name: 'ESIGN_PROVIDER', Value: 'unconfigured' },
+              ]),
+            }),
+          ]),
+        });
+      }
+      const chosen = configFor({ identityProvider: 'real-id', esignProvider: 'real-sign' });
+      expect([chosen.identityProvider, chosen.esignProvider]).toEqual(['real-id', 'real-sign']);
+    });
+
+    it('suppresses sampled requests, query data and upload access logging', () => {
+      for (const item of Object.values(dev.web.findResources('AWS::WAFv2::WebACL'))) {
+        const properties = asJson(item['Properties']);
+        expect(asJson(properties['VisibilityConfig'])['SampledRequestsEnabled']).toBe(false);
+        for (const rule of properties['Rules'] as Json[]) {
+          expect(asJson(rule['VisibilityConfig'])['SampledRequestsEnabled']).toBe(false);
+        }
+      }
+      dev.data.hasResourceProperties('AWS::RDS::DBParameterGroup', {
+        Parameters: Match.objectLike({
+          log_error_verbosity: 'terse',
+          log_min_error_statement: 'panic',
+          log_min_messages: 'log',
+          log_parameter_max_length: '0',
+          log_parameter_max_length_on_error: '0',
+          log_statement: 'none',
+        }),
+      });
+      dev.data.hasResourceProperties('AWS::S3::Bucket', {
+        VersioningConfiguration: { Status: 'Enabled' },
+        LoggingConfiguration: Match.absent(),
       });
     });
 

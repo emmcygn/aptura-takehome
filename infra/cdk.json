@@ -1,5 +1,5 @@
 {
-  "app": "tsx bin/app.ts",
+  "app": "node --import tsx bin/app.ts",
   "versionReporting": false,
   "pathMetadata": false,
   "assetMetadata": false,

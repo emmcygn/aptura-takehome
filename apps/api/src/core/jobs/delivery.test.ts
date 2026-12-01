@@ -1,4 +1,15 @@
-import { events, jobDedupeKeys, outboxMessages, processedJobs, type Db, type Tx } from '@aptura/db';
+import {
+  createDb,
+  events,
+  expertProfiles,
+  files,
+  jobDedupeKeys,
+  newId,
+  outboxMessages,
+  processedJobs,
+  type Db,
+  type Tx,
+} from '@aptura/db';
 import { MemoryQueue, type Queue } from '@aptura/ports';
 import { eq, sql } from 'drizzle-orm';
 import { beforeEach, describe, expect, expectTypeOf, it } from 'vitest';
@@ -6,6 +17,9 @@ import { insertUser, useTestDatabase } from '../../testing/database.js';
 import { silentLogger } from '../../testing/logger.js';
 import { recordEvent } from '../events/record-event.js';
 import { applyOnce } from './apply-once.js';
+import { checkDelivery, finishDelivery } from './delivery.js';
+import { listRecoverableJobs, replayJob } from './recovery.js';
+import { retryableTransaction } from '../transaction.js';
 import { PgDedupeStore } from './dedupe-store.js';
 import { enqueueInTx } from './outbox.js';
 import { claimDue, markFailed, markSent, relayOnce, runRelay, type RelayDeps } from './relay.js';
@@ -32,11 +46,16 @@ interface Sent {
 /** Records what is sent; `onSend` can fail it or run something in the middle. */
 class RecordingQueue extends MemoryQueue {
   readonly sent: Sent[] = [];
-  onSend: () => Promise<void> = () => Promise.resolve();
+  onSend: (signal?: AbortSignal) => Promise<void> = () => Promise.resolve();
 
   override enqueue: Queue['enqueue'] = async (name, payload, opts) => {
-    await this.onSend();
+    await this.onSend(opts?.signal);
     this.sent.push({ name, payload, jobId: opts?.jobId });
+  };
+
+  override sendEnvelope: Queue['sendEnvelope'] = async ({ name, payload, jobId }, signal) => {
+    await this.onSend(signal);
+    this.sent.push({ name, payload, jobId });
   };
 }
 
@@ -61,15 +80,29 @@ async function onlyRow() {
 }
 
 describe('recordEvent', () => {
-  const uploaded = (expertId: string) =>
+  const uploaded = (expertId: string, fileId = ID) =>
     ({
       actor: { id: expertId, role: 'expert' },
       type: 'file.uploaded',
       subjectType: 'file',
-      subjectId: ID,
+      subjectId: fileId,
       expertId,
       payload: { kind: 'cv' },
     }) as const;
+
+  async function confirmedFile(ownerId: string): Promise<string> {
+    const id = newId();
+    await db.insert(files).values({
+      id,
+      ownerUserId: ownerId,
+      storageKey: `cv/${id}`,
+      kind: 'cv',
+      contentType: 'application/pdf',
+      sizeBytes: 1,
+      uploadedAt: new Date(),
+    });
+    return id;
+  }
 
   const eventsOf = (expertId: string) =>
     db.select().from(events).where(eq(events.expertId, expertId));
@@ -77,7 +110,8 @@ describe('recordEvent', () => {
   it('writes the event and its notification.dispatch job together', async () => {
     const expert = await insertUser(db, 'expert');
 
-    const eventId = await db.transaction((tx) => recordEvent(tx, uploaded(expert.id)));
+    const fileId = await confirmedFile(expert.id);
+    const eventId = await db.transaction((tx) => recordEvent(tx, uploaded(expert.id, fileId)));
 
     expect(await eventsOf(expert.id)).toMatchObject([
       { id: eventId, actorUserId: expert.id, actorRole: 'expert', payload: { kind: 'cv' } },
@@ -92,9 +126,10 @@ describe('recordEvent', () => {
   it('leaves no event and no job when the transaction rolls back', async () => {
     const expert = await insertUser(db, 'expert');
 
+    const fileId = await confirmedFile(expert.id);
     await expect(
       db.transaction(async (tx) => {
-        await recordEvent(tx, uploaded(expert.id));
+        await recordEvent(tx, uploaded(expert.id, fileId));
         throw new Error('the state change failed');
       }),
     ).rejects.toThrow('the state change failed');
@@ -126,7 +161,21 @@ describe('recordEvent', () => {
   it('records the system as the actor when there is none', async () => {
     const expert = await insertUser(db, 'expert');
 
-    await db.transaction((tx) => recordEvent(tx, { ...uploaded(expert.id), actor: null }));
+    const fileId = await confirmedFile(expert.id);
+    await db
+      .update(expertProfiles)
+      .set({ cvFileId: fileId })
+      .where(eq(expertProfiles.userId, expert.id));
+    await db.transaction((tx) =>
+      recordEvent(tx, {
+        actor: null,
+        type: 'profile.parsed',
+        subjectType: 'expert_profile',
+        subjectId: expert.id,
+        expertId: expert.id,
+        payload: { fileId },
+      }),
+    );
 
     expect(await eventsOf(expert.id)).toMatchObject([{ actorUserId: null, actorRole: 'system' }]);
   });
@@ -139,7 +188,7 @@ describe('recordEvent', () => {
 
     await db.transaction(async (tx) => {
       await expect(record(tx, { ...good, type: 'file.imagined' })).rejects.toThrow(
-        /"file\.imagined" is not registered/,
+        /event type is not registered/,
       );
       await expect(
         record(tx, { ...good, payload: { kind: 'cv', filename: 'ines-castillo.pdf' } }),
@@ -151,6 +200,26 @@ describe('recordEvent', () => {
       await tx.execute(sql`SELECT 1`);
     });
 
+    expect(await eventsOf(expert.id)).toEqual([]);
+    expect(await db.select().from(outboxMessages)).toEqual([]);
+  });
+
+  it('rejects mismatched actor, unrelated timelines, nonexistent subjects and extra envelope fields', async () => {
+    const expert = await insertUser(db, 'expert');
+    const other = await insertUser(db, 'expert');
+    const fileId = await confirmedFile(expert.id);
+    const good = uploaded(expert.id, fileId);
+    const record = recordEvent as (tx: Tx, event: unknown) => Promise<string>;
+    await db.transaction(async (tx) => {
+      for (const invalid of [
+        { ...good, actor: { id: expert.id, role: 'ops' } },
+        { ...good, expertId: other.id },
+        { ...good, subjectId: newId() },
+        { ...good, diagnostic: true },
+      ]) {
+        await expect(record(tx, invalid)).rejects.toThrow(/invalid event/);
+      }
+    });
     expect(await eventsOf(expert.id)).toEqual([]);
     expect(await db.select().from(outboxMessages)).toEqual([]);
   });
@@ -167,9 +236,7 @@ describe('enqueueInTx', () => {
     const add = enqueueInTx as (tx: Tx, name: string, payload: unknown) => Promise<unknown>;
 
     await db.transaction(async (tx) => {
-      await expect(add(tx, 'job.imagined', {})).rejects.toThrow(
-        /"job\.imagined" is not registered/,
-      );
+      await expect(add(tx, 'job.imagined', {})).rejects.toThrow(/job is not registered/);
       await expect(
         add(tx, 'notification.dispatch', { eventId: ID, email: 'ines@example.com' }),
       ).rejects.toThrow(/1 unknown field/);
@@ -204,7 +271,26 @@ describe('enqueueInTx', () => {
     it('queues once, also when two transactions race', async () => {
       const ids = await Promise.all(Array.from({ length: 8 }, () => db.transaction(add)));
 
-      expect(ids.filter((id) => id !== null)).toEqual([(await onlyRow()).id]);
+      expect(ids).toEqual(Array.from({ length: 8 }, () => ids[0]));
+      expect((await onlyRow()).id).toBe(ids[0]);
+    });
+
+    it('rejects a different mutation on the same key and rolls back its changes', async () => {
+      await db.transaction(add);
+      await expect(
+        db.transaction(async (tx) => {
+          await enqueueInTx(tx, 'notification.dispatch', { eventId: ID });
+          await enqueueInTx(
+            tx,
+            'notification.dispatch',
+            {
+              eventId: '01936f3e-7b1a-7c3d-8e4f-0123456789ac',
+            },
+            { dedupeKey: 'once' },
+          );
+        }),
+      ).rejects.toThrow(/conflicting job key/);
+      expect(await db.select().from(outboxMessages)).toHaveLength(1);
     });
 
     it('does not use up the key when the transaction rolls back', async () => {
@@ -363,31 +449,51 @@ describe('relay', () => {
     expect(await relayOnce(relayDeps(queue))).toEqual({ claimed: 3, sent: 2 });
   });
 
-  it('gives up on a send that hangs, and keeps the job', async () => {
+  it('cancels each hung send before another batch can start', async () => {
     const queue = new RecordingQueue();
-    queue.onSend = () => new Promise(() => undefined);
-    await enqueue();
-
-    expect(await relayOnce({ ...relayDeps(queue), sendTimeoutMs: 20 })).toEqual({
-      claimed: 1,
-      sent: 0,
-    });
-    expect((await onlyRow()).lastError).toBe('TimeoutError');
+    let live = 0;
+    let peak = 0;
+    queue.onSend = (signal) =>
+      new Promise((_resolve, reject) => {
+        live += 1;
+        peak = Math.max(peak, live);
+        const stop = () => {
+          live -= 1;
+          reject(signal?.reason);
+        };
+        if (signal?.aborted) stop();
+        else signal?.addEventListener('abort', stop, { once: true });
+      });
+    await Promise.all(Array.from({ length: 4 }, () => enqueue()));
+    for (let i = 0; i < 2; i += 1) {
+      expect(await relayOnce({ ...relayDeps(queue), batchSize: 2, sendTimeoutMs: 20 })).toEqual({
+        claimed: 2,
+        sent: 0,
+      });
+      expect(live).toBe(0);
+    }
+    expect(peak).toBe(2);
+    expect((await db.select().from(outboxMessages)).every((row) => row.sentAt === null)).toBe(true);
   });
 
-  it('runs until aborted, and finishes the batch it is sending', async () => {
+  it('aborts an active send on shutdown and preserves it for retry', async () => {
     const queue = new RecordingQueue();
     const controller = new AbortController();
-    queue.onSend = async () => {
-      controller.abort();
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    };
-    const running = runRelay(relayDeps(queue), controller.signal);
+    let announce = (): void => undefined;
+    const entered = new Promise<void>((resolve) => {
+      announce = resolve;
+    });
+    queue.onSend = (signal) =>
+      new Promise((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+        announce();
+      });
     await enqueue();
-
+    const running = runRelay(relayDeps(queue), controller.signal);
+    await entered;
+    controller.abort();
     await running;
-
-    expect((await onlyRow()).sentAt).not.toBeNull();
+    expect((await onlyRow()).sentAt).toBeNull();
   });
 });
 
@@ -458,25 +564,92 @@ describe('PgDedupeStore', () => {
   it('is shared between processes, and only one of many claims wins', async () => {
     const stores = Array.from({ length: 6 }, () => new PgDedupeStore(db));
 
-    const claims = await Promise.all(stores.map((store) => store.claim('key', 60)));
+    const claims = await Promise.all(stores.map((store) => store.claim('key', 60, 'a'.repeat(64))));
 
     expect(claims.filter(Boolean)).toHaveLength(1);
   });
 
   it('lets a key be claimed again after it expires or is released', async () => {
     const store = new PgDedupeStore(db);
-    expect(await store.claim('key', 60)).toBe(true);
+    const expired = await store.claim('key', 60, 'a'.repeat(64));
+    if (!expired) throw new Error('missing claim');
     await db.update(jobDedupeKeys).set({ expiresAt: new Date(Date.now() - 1000) });
-    expect(await store.claim('key', 60)).toBe(true);
-    expect(await store.claim('key', 60)).toBe(false);
+    const current = await store.claim('key', 60, 'a'.repeat(64));
+    if (!current) throw new Error('missing replacement claim');
+    await store.release('key', expired);
+    expect(await store.claim('key', 60, 'a'.repeat(64))).toBe(false);
 
-    await store.release('key');
-    expect(await store.claim('key', 60)).toBe(true);
+    await store.release('key', current);
+    expect(await store.claim('key', 60, 'a'.repeat(64))).toEqual(expect.any(String));
   });
 
   it('does not store the key itself', async () => {
-    await new PgDedupeStore(db).claim('welcome:ines@example.com', 60);
+    await new PgDedupeStore(db).claim('welcome:ines@example.com', 60, 'a'.repeat(64));
 
     expect(JSON.stringify(await db.select().from(jobDedupeKeys))).not.toContain('ines');
   });
+});
+
+it('starts READ COMMITTED under an explicitly different session default', async () => {
+  const single = createDb(database.url, { max: 1 });
+  try {
+    await single.execute(sql`SET SESSION default_transaction_isolation TO 'repeatable read'`);
+    const [session] = await single.execute<{ transaction_isolation: string }>(
+      sql`SHOW transaction_isolation`,
+    );
+    expect(session?.transaction_isolation).toBe('repeatable read');
+    await retryableTransaction(single, async (tx) => {
+      const [setting] = await tx.execute<{ transaction_isolation: string }>(
+        sql`SHOW transaction_isolation`,
+      );
+      expect(setting?.transaction_isolation).toBe('read committed');
+    });
+  } finally {
+    await single.$client.end();
+  }
+});
+
+it('binds a delivery ID across job names and different payloads', async () => {
+  const id = newId();
+  const original = { eventId: ID };
+  expect(await checkDelivery(db, id, 'notification.dispatch', original)).toBe(true);
+  expect(await checkDelivery(db, id, 'notification.dispatch', original)).toBe(true);
+  await expect(
+    checkDelivery(db, id, 'notification.dispatch', { eventId: newId() }),
+  ).rejects.toThrow(/conflicting job identity/);
+  await expect(checkDelivery(db, id, 'step.completed', original)).rejects.toThrow(
+    /conflicting job identity/,
+  );
+});
+
+it('can recover an expired send using the same ID but declines completed jobs', async () => {
+  const queue = new RecordingQueue();
+  const id = await enqueue();
+  await relayOnce(relayDeps(queue));
+  // Simulate age beyond either SQS retention period without waiting.
+  await db.update(outboxMessages).set({ sentAt: sql`now() - interval '31 days'` });
+  expect(Array.from(await listRecoverableJobs(db))).toEqual([{ id, state: 'sent_unresolved' }]);
+  expect(await replayJob(db, id)).toBe(true);
+  await relayOnce(relayDeps(queue));
+  expect(queue.sent.map((job) => job.jobId)).toEqual([id, id]);
+  expect(await checkDelivery(db, id, 'notification.dispatch', { eventId: ID })).toBe(true);
+  await finishDelivery(db, id);
+  expect(await replayJob(db, id)).toBe(false);
+  expect(await checkDelivery(db, id, 'notification.dispatch', { eventId: ID })).toBe(false);
+  expect(Array.from(await listRecoverableJobs(db))).toEqual([]);
+});
+
+it('quarantines invalid and retired jobs before they leave the database', async () => {
+  const queue = new RecordingQueue();
+  const ids = [newId(), newId()];
+  await db.insert(outboxMessages).values([
+    { id: ids[0], jobName: 'notification.dispatch', payload: { eventId: 'invalid' } },
+    { id: ids[1], jobName: 'job.retired', payload: {} },
+  ]);
+  expect(await relayOnce(relayDeps(queue))).toEqual({ claimed: 2, sent: 0 });
+  expect(queue.sent).toEqual([]);
+  expect(await relayOnce(relayDeps(queue))).toEqual({ claimed: 0, sent: 0 });
+  const listed = Array.from(await listRecoverableJobs(db));
+  expect(listed).toEqual(ids.sort().map((id) => ({ id, state: 'quarantined' })));
+  for (const { id } of listed) await expect(replayJob(db, id)).rejects.toThrow();
 });

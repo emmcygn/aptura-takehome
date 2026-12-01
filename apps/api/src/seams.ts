@@ -13,7 +13,7 @@ import { createOnboardingRunners } from './modules/onboarding/step-runner.js';
 
 export interface SeamDeps {
   db: Db;
-  ports: Ports;
+  ports: Omit<Ports, 'queue' | 'dedupe'>;
   env: Env;
 }
 

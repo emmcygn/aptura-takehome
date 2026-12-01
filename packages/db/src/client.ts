@@ -16,6 +16,7 @@ export interface CreateDbOptions {
 export function createDb(url: string, options: CreateDbOptions = {}): Db {
   const client = postgres(url, {
     max: options.max ?? 10,
+    connection: { default_transaction_isolation: 'read committed' },
     // "already exists, skipping" notices from idempotent DDL are not errors.
     onnotice: () => {},
   });

@@ -18,7 +18,7 @@ export async function readEvent<Type extends EventType>(
     .from(events)
     .where(and(eq(events.id, eventId), eq(events.type, type)));
   if (definition === undefined || event === undefined) {
-    throw new InvalidPayloadError(`there is no ${type} event with id ${eventId}`);
+    throw new InvalidPayloadError('event not found');
   }
   const payload = parsePayload(type, definition.schema, event.payload);
   return { ...event, payload: payload as StoredPayload<Type> };

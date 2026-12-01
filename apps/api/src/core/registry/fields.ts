@@ -39,7 +39,9 @@ export const f = {
   /** A UUID. */
   id: () => makeField(z.uuid()),
   /** One of a fixed list of lower-case identifiers, e.g. a status. */
-  enum: <const T extends readonly [string, ...string[]]>(values: T) => {
+  enum: <const T extends readonly [string, ...string[]]>(
+    values: T & (string extends T[number] ? never : unknown),
+  ) => {
     const bad = values.find((value) => !ENUM_VALUE.test(value));
     if (bad !== undefined) {
       throw new Error(`enum value "${bad}" must be a lower-case identifier`);
@@ -111,8 +113,13 @@ export function parsePayload(
   schema: PayloadSchema,
   payload: unknown,
 ): Record<string, unknown> {
-  const result = schema.safeParse(payload ?? {});
-  if (result.success) return result.data;
+  const result = schema.safeParse(payload === undefined ? {} : payload);
+  if (result.success) {
+    if (Buffer.byteLength(JSON.stringify(result.data)) > 8192) {
+      throw new InvalidPayloadError(`${owner}: payload exceeds 8192 bytes`);
+    }
+    return result.data;
+  }
   const problems = result.error.issues.map((issue) =>
     issue.code === 'unrecognized_keys'
       ? `${issue.keys.length} unknown field(s)`

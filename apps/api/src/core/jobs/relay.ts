@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { outboxMessages, type Db } from '@aptura/db';
-import type { JobPayloads, Queue } from '@aptura/ports';
+import type { Queue } from '@aptura/ports';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { errorLabel } from '../errors/describe-error.js';
+import { validateSavedJob } from './recovery.js';
 import type { AppLogger } from '../logger.js';
 
 /*
@@ -25,6 +26,8 @@ const BASE_RETRY_MS = 1_000;
 const MAX_RETRY_MS = 5 * 60_000;
 /** From this many attempts on, failures are logged as errors. */
 const STUCK_AFTER_ATTEMPTS = 5;
+const MAX_BATCH = 10;
+const OUTBOX_AGE_THRESHOLD_SECONDS = 300;
 
 export interface ClaimedMessage {
   id: string;
@@ -49,7 +52,7 @@ export async function claimDue(
   }>(sql`
     WITH due AS MATERIALIZED (
       SELECT id FROM outbox_messages
-      WHERE sent_at IS NULL AND next_attempt_at <= now()
+      WHERE sent_at IS NULL AND completed_at IS NULL AND quarantined_at IS NULL AND next_attempt_at <= now()
       ORDER BY next_attempt_at, id
       LIMIT ${options.limit}
       FOR UPDATE SKIP LOCKED
@@ -116,7 +119,7 @@ function retryDelayMs(attempts: number): number {
 
 export interface RelayDeps {
   db: Db;
-  queue: Pick<Queue, 'enqueue'>;
+  queue: Pick<Queue, 'sendEnvelope'>;
   log: AppLogger;
   batchSize?: number;
   /** Must be well above `sendTimeoutMs`, or slow sends are sent twice. */
@@ -126,26 +129,46 @@ export interface RelayDeps {
 }
 
 /** Claims and sends one batch. */
-export async function relayOnce(deps: RelayDeps): Promise<{ claimed: number; sent: number }> {
+export async function relayOnce(
+  deps: RelayDeps,
+  signal?: AbortSignal,
+): Promise<{ claimed: number; sent: number }> {
   const messages = await claimDue(deps.db, {
-    limit: deps.batchSize ?? 20,
+    limit: Math.min(deps.batchSize ?? MAX_BATCH, MAX_BATCH),
     leaseMs: deps.leaseMs ?? 30_000,
   });
-  const results = await Promise.all(messages.map((message) => relayMessage(deps, message)));
-  return { claimed: messages.length, sent: results.filter(Boolean).length };
+  const results = await Promise.allSettled(
+    messages.map((message) => relayMessage(deps, message, signal)),
+  );
+  const failed = results.find((result) => result.status === 'rejected');
+  if (failed !== undefined) throw failed.reason;
+  return {
+    claimed: messages.length,
+    sent: results.filter((result) => result.status === 'fulfilled' && result.value).length,
+  };
 }
 
-async function relayMessage(deps: RelayDeps, message: ClaimedMessage): Promise<boolean> {
+async function relayMessage(
+  deps: RelayDeps,
+  message: ClaimedMessage,
+  shutdown?: AbortSignal,
+): Promise<boolean> {
+  let payload: Record<string, unknown>;
   try {
-    await withTimeout(
-      // Both were checked against the job registry when the row was written.
-      deps.queue.enqueue(
-        message.jobName as keyof JobPayloads,
-        message.payload as JobPayloads[keyof JobPayloads],
-        { jobId: message.id },
-      ),
-      deps.sendTimeoutMs ?? 10_000,
-    );
+    payload = validateSavedJob(message.jobName, message.payload);
+  } catch {
+    const quarantined = await deps.db
+      .update(outboxMessages)
+      .set({ quarantinedAt: sql`now()`, leaseToken: null, lastError: 'InvalidPayloadError' })
+      .where(stillHeld(message))
+      .returning({ id: outboxMessages.id });
+    if (quarantined.length > 0) deps.log.error('outbox: invalid or retired job quarantined');
+    return false;
+  }
+  const deadline = AbortSignal.timeout(deps.sendTimeoutMs ?? 10_000);
+  const signal = shutdown === undefined ? deadline : AbortSignal.any([deadline, shutdown]);
+  try {
+    await deps.queue.sendEnvelope({ name: message.jobName, payload, jobId: message.id }, signal);
   } catch (error) {
     const retryMs = retryDelayMs(message.attempts);
     await markFailed(deps.db, message, errorLabel(error), retryMs);
@@ -171,7 +194,7 @@ export async function runRelay(deps: RelayDeps, signal: AbortSignal): Promise<vo
   while (!signal.aborted) {
     let pauseMs = pollIntervalMs;
     try {
-      if ((await relayOnce(deps)).claimed > 0) pauseMs = 0;
+      if ((await relayOnce(deps, signal)).claimed > 0) pauseMs = 0;
     } catch (error) {
       // The database is unavailable. Claimed rows come back when their lease ends.
       deps.log.error({ err: error }, 'outbox: relay failed; will retry');
@@ -181,18 +204,26 @@ export async function runRelay(deps: RelayDeps, signal: AbortSignal): Promise<vo
   }
 }
 
-async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => {
-      const error = new Error('timed out');
-      error.name = 'TimeoutError';
-      reject(error);
-    }, ms);
-  });
-  try {
-    return await Promise.race([work, timeout]);
-  } finally {
-    clearTimeout(timer);
+/** Samples independently of relay throughput, using the original due time. */
+export async function monitorOutbox(
+  deps: Pick<RelayDeps, 'db' | 'log'>,
+  signal: AbortSignal,
+): Promise<void> {
+  while (!signal.aborted) {
+    try {
+      const [oldest] = await deps.db.execute<{ seconds: string }>(sql`
+        SELECT extract(epoch FROM now() - available_at) AS seconds
+        FROM outbox_messages
+        WHERE sent_at IS NULL AND completed_at IS NULL AND quarantined_at IS NULL
+          AND available_at <= now()
+        ORDER BY available_at LIMIT 1
+      `);
+      if (Number(oldest?.seconds ?? 0) >= OUTBOX_AGE_THRESHOLD_SECONDS) {
+        deps.log.warn('outbox: oldest unsent job exceeds five minutes');
+      }
+    } catch (error) {
+      deps.log.error({ err: error }, 'outbox: age check failed');
+    }
+    await sleep(60_000, undefined, { signal }).catch(() => undefined);
   }
 }

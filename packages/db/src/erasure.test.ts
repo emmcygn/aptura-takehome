@@ -184,8 +184,8 @@ describe('eraseExpertPersonalData', () => {
   it('refuses an id that is not an expert', async () => {
     const [ops] = await db.select().from(users).where(eq(users.role, 'ops'));
 
-    await expect(eraseExpertPersonalData(db, ops?.id ?? '', { actorUserId: null })).rejects.toThrow(
-      /No expert/,
-    );
+    await expect(
+      db.transaction((tx) => eraseExpertPersonalData(tx, ops?.id ?? '', { actorUserId: null })),
+    ).rejects.toThrow(/No expert/);
   });
 });

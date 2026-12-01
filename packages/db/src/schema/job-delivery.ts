@@ -30,21 +30,37 @@ export const outboxMessages = pgTable(
     /** Error name and code of the last failure. Never a message: those can quote data. */
     lastError: text('last_error'),
     sentAt: timestamptz('sent_at'),
+    completedAt: timestamptz('completed_at'),
+    quarantinedAt: timestamptz('quarantined_at'),
+    availableAt: timestamptz('available_at').notNull().defaultNow(),
+    mutationKeyHash: text('mutation_key_hash').unique('outbox_messages_mutation_key_unique'),
+    fingerprint: text('fingerprint'),
     createdAt: createdAt(),
   },
   (t) => [
     check('outbox_messages_job_name_check', dottedTypeName('job_name')),
     check('outbox_messages_payload_object_check', jsonObject('payload')),
     check('outbox_messages_payload_size_check', sql`octet_length(payload::text) <= 8192`),
+    check('outbox_messages_mutation_key_hash_check', sha256Hex('mutation_key_hash')),
+    check('outbox_messages_fingerprint_check', sha256Hex('fingerprint')),
+    check(
+      'outbox_messages_mutation_key_fingerprint_check',
+      sql`mutation_key_hash IS NULL OR fingerprint IS NOT NULL`,
+    ),
     check('outbox_messages_attempts_check', sql`attempts >= 0`),
     // The relay's claim query. Holds only unsent rows, so it stays tiny.
     index('outbox_messages_due_idx')
       .on(t.nextAttemptAt, t.id)
-      .where(sql`sent_at IS NULL`),
-    // The cleanup job.
-    index('outbox_messages_sent_at_idx')
-      .on(t.sentAt)
-      .where(sql`sent_at IS NOT NULL`),
+      .where(sql`sent_at IS NULL AND completed_at IS NULL AND quarantined_at IS NULL`),
+    index('outbox_messages_completed_at_idx')
+      .on(t.completedAt)
+      .where(sql`completed_at IS NOT NULL`),
+    index('outbox_messages_unsent_age_idx')
+      .on(t.availableAt)
+      .where(sql`sent_at IS NULL AND completed_at IS NULL AND quarantined_at IS NULL`),
+    index('outbox_messages_unresolved_idx')
+      .on(t.id)
+      .where(sql`completed_at IS NULL`),
   ],
 );
 
@@ -61,10 +77,12 @@ export const processedJobs = pgTable(
     effect: text('effect').notNull(),
     /** The outbox id, or the queue's message id for a job sent without one. */
     jobId: text('job_id').notNull(),
+    fingerprint: text('fingerprint'),
     processedAt: timestamptz('processed_at').notNull().defaultNow(),
   },
   (t) => [
     primaryKey({ name: 'processed_jobs_pk', columns: [t.jobId, t.effect] }),
+    check('processed_jobs_fingerprint_check', sha256Hex('fingerprint')),
     index('processed_jobs_processed_at_idx').on(t.processedAt),
   ],
 );
@@ -74,11 +92,14 @@ export const jobDedupeKeys = pgTable(
   'job_dedupe_keys',
   {
     keyHash: text('key_hash').primaryKey(),
+    token: uuid('token').notNull().defaultRandom(),
+    fingerprint: text('fingerprint'),
     expiresAt: timestamptz('expires_at').notNull(),
     createdAt: createdAt(),
   },
   (t) => [
     check('job_dedupe_keys_key_hash_check', sha256Hex('key_hash')),
+    check('job_dedupe_keys_fingerprint_check', sha256Hex('fingerprint')),
     index('job_dedupe_keys_expires_at_idx').on(t.expiresAt),
   ],
 );

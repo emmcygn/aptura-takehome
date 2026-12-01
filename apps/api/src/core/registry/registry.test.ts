@@ -128,3 +128,19 @@ describe('definitions', () => {
     ).toThrow(/event type "a\.done" is defined twice/);
   });
 });
+
+it('distinguishes an omitted payload from explicit null', () => {
+  const schema = payloadSchema('test', {});
+  expect(parsePayload('test', schema, undefined)).toEqual({});
+  expect(() => parsePayload('test', schema, null)).toThrow(/invalid payload/);
+});
+
+it('rejects an oversized otherwise-valid flat payload', () => {
+  const fields = Object.fromEntries(
+    Array.from({ length: 300 }, (_, index) => [`row${index}`, f.id()]),
+  );
+  const payload = Object.fromEntries(Object.keys(fields).map((key) => [key, ID]));
+  expect(() => parsePayload('test', payloadSchema('test', fields), payload)).toThrow(
+    /exceeds 8192 bytes/,
+  );
+});

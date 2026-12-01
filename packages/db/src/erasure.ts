@@ -1,12 +1,12 @@
 import { and, eq, inArray, isNull, notInArray, or, sql } from 'drizzle-orm';
-import type { Db, Tx } from './client.js';
+import { appendEventRow } from './append-event.js';
+import type { Tx } from './client.js';
 import { eraseFakeProviderStates } from './erasure-fake-providers.js';
 import { newId } from './ids.js';
 import {
   applications,
   assessmentAttempts,
   contracts,
-  events,
   expertProfiles,
   files,
   identityVerifications,
@@ -49,12 +49,27 @@ export interface EraseExpertResult {
  * transaction, right after calling this.
  */
 export async function eraseExpertPersonalData(
-  tx: Db | Tx,
+  tx: Tx,
   expertId: string,
   options: EraseExpertOptions,
 ): Promise<EraseExpertResult> {
   const keepSigned = options.keepSignedContracts ?? true;
   const now = new Date();
+
+  const ids = options.actorUserId === null ? [expertId] : [expertId, options.actorUserId];
+  const subjects = await tx
+    .select({ id: users.id, role: users.role })
+    .from(users)
+    .where(inArray(users.id, ids))
+    .orderBy(users.id)
+    .for('update');
+  if (!subjects.some((user) => user.id === expertId && user.role === 'expert')) {
+    throw new Error('No expert with the supplied id');
+  }
+  const actor = subjects.find((user) => user.id === options.actorUserId);
+  if (options.actorUserId !== null && actor?.role !== 'ops') {
+    throw new Error('Invalid erasure actor');
+  }
 
   const [user] = await tx
     .update(users)
@@ -69,7 +84,7 @@ export async function eraseExpertPersonalData(
     })
     .where(and(eq(users.id, expertId), eq(users.role, 'expert')))
     .returning({ id: users.id });
-  if (!user) throw new Error(`No expert with id ${expertId}`);
+  if (!user) throw new Error('No expert with the supplied id');
 
   await tx
     .update(expertProfiles)
@@ -177,10 +192,10 @@ export async function eraseExpertPersonalData(
   await tx.delete(sessions).where(eq(sessions.userId, expertId));
   await tx.delete(notifications).where(eq(notifications.recipientUserId, expertId));
 
-  await tx.insert(events).values({
+  await appendEventRow(tx, {
     id: newId(),
-    actorUserId: options.actorUserId,
-    actorRole: options.actorUserId === null ? 'system' : 'ops',
+    actorUserId: actor?.id ?? null,
+    actorRole: actor?.role ?? 'system',
     type: 'user.erased',
     subjectType: 'user',
     subjectId: expertId,

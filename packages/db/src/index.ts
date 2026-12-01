@@ -13,3 +13,4 @@ export {
   type RunMigrationsOptions,
 } from './migrate.js';
 export { wipeDatabase } from './wipe.js';
+export { appendEventRow } from './append-event.js';
