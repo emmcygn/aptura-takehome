@@ -1191,9 +1191,9 @@ checks every function in `public`; add
 
    During erasure, the advice to take shared parent locks before writing children
    applies to `beforeErase`. Before its first write, plan and lock every non-null
-   FK parent of each row that both `beforeErase` and core may update, even when the
-   key stays the same. PostgreSQL can recheck unchanged FKs on the second update.
-   Put parent users in `discoverUsers` and take at least `FOR KEY SHARE` at each
+   FK parent of any row updated more than once in the transaction, including by core
+   or `run`, even when the key stays the same. PostgreSQL can recheck unchanged FKs
+   on a later update. Put parent users in `discoverUsers` and take at least `FOR KEY SHARE` at each
    parent's place in the order, using the mode needed by the whole transaction.
    Lock the expert's profile `FOR NO KEY UPDATE` before applications. Lock repeated
    rows by ID and leave integrity signals to core. Core scrubs the expert's rows
@@ -1202,8 +1202,9 @@ checks every function in `public`; add
 
    By the time `run` executes, core holds the integrity-signal locks. No module's
    `run` may acquire locks on shared rows earlier in the order, including locks
-   taken by FKs or triggers. Do that work in `beforeErase` or in a separate
-   transaction, such as a queued job.
+   taken by FKs or triggers. This includes unchanged FKs rechecked when a row is
+   updated again, even on repeat erasure. Do that work in `beforeErase` or in a
+   separate transaction, such as a queued job.
 
 Grant and limited Start serialize on the expert's `FOR NO KEY UPDATE` lock.
 Grant takes `FOR SHARE` on the active ops actor in ascending user-ID order so the

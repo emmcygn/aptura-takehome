@@ -841,6 +841,7 @@ it.each(['first', 'repeat'] as const)(
       const [leadingId, followingId] =
         lead === 'first' ? [expertId, repeatId] : [repeatId, expertId];
       const signalLock = /select .* from "integrity_signals" .* for no key update$/i;
+      let projectProbe: string | undefined;
       await lockRace(
         { db, url },
         {
@@ -850,17 +851,21 @@ it.each(['first', 'repeat'] as const)(
           waitsOn: signalLock,
           async inspectWhileBlocked() {
             // The first erasure holds the project in either order, including
-            // when it is waiting on the signal held by the repeat erasure.
-            await expect(
-              db
-                .select({ id: projects.id })
-                .from(projects)
-                .where(eq(projects.id, projectId))
-                .for('no key update', { noWait: true }),
-            ).rejects.toSatisfy((error: unknown) => findDatabaseError(error)?.sqlState === '55P03');
+            // when it is waiting on the signal held by the repeat erasure. Check the
+            // result after the race: erasure would hide a failed assertion here.
+            projectProbe = await db
+              .select({ id: projects.id })
+              .from(projects)
+              .where(eq(projects.id, projectId))
+              .for('no key update', { noWait: true })
+              .then(
+                () => 'not locked',
+                (error: unknown) => findDatabaseError(error)?.sqlState,
+              );
           },
         },
       );
+      expect(projectProbe).toBe('55P03');
 
       expect(beforeErase.mock.calls.map(([, input]) => input.expertId)).toEqual([expertId]);
       expect(run.mock.calls.map(([, input]) => input.expertId)).toEqual([leadingId, followingId]);

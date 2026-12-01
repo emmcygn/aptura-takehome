@@ -27,6 +27,8 @@ export type NamedErasureHook = {
    * includes the actor with KEY SHARE and merges all declared user lock modes.
    * Include every FK parent user and every user named in beforeErase events.
    * Neither step may call helpers that lock a late user or strengthen a user lock.
+   * Each step must recheck the links it discovered before its own writes,
+   * without taking banned locks. If a link changed, abort.
    */
   discoverUsers?(
     tx: Pick<Tx, 'select' | 'selectDistinct'>,
@@ -42,10 +44,10 @@ export type NamedErasureHook = {
    * events before core anonymizes the expert. One owner keeps separate hooks
    * from taking the same groups in reverse order.
    *
-   * Before the first write, plan and lock every non-null FK parent of a row
-   * both this step and core may update, even for unchanged keys. Postgres can
-   * recheck those keys on the second update. Use at least KEY SHARE at each
-   * parent's place in the lock order. Lock the expert profile FOR NO KEY UPDATE
+   * Before the first write, plan and lock every non-null FK parent of any row
+   * updated more than once in this transaction, including by core or run, even
+   * for unchanged keys. Postgres can recheck those keys on a later update. Use
+   * at least KEY SHARE at each parent's place in the lock order. Lock the expert profile FOR NO KEY UPDATE
    * before applications, lock repeated rows by ID and leave signals to core.
    * Recheck discovered links after taking the planned locks. If a link changed,
    * abort. A normal error is not retried automatically. The hook owner must
@@ -63,7 +65,8 @@ export type NamedErasureHook = {
   /**
    * Scrub module data and queue cleanup after core writes, including on repeat
    * erasure. Core already holds signal locks. Do not acquire locks on shared rows
-   * earlier than integrity signals, including through FKs or triggers. Put work
+   * earlier than integrity signals, including through FKs or triggers. A second
+   * update to a row can recheck its unchanged FKs, even on repeat erasure. Put work
    * that needs those rows in beforeErase or a separate transaction (e.g. a job).
    */
   run(tx: Tx, input: ErasureInput & { enqueueCleanup: EnqueueErasureCleanup }): Promise<void>;
