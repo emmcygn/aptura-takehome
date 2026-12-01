@@ -5,7 +5,8 @@ import type { StepState } from './steps.js';
  * Every allowed status change, as data. Read it row by row: "from X you may go to ...".
  *
  * Happy path: draft > submitted > in_assessment > passed > offered > onboarding > ready > staffed.
- * - submitted > passed: allowed when the job has no unfinished assessment or project test steps.
+ * - submitted > passed: the caller must first check that every assessment and project test step
+ *   is finished. `canTransition` only sees statuses, so it can't check that.
  * - declined: ops decision from submitted / in_assessment / passed / onboarding;
  *   the expert's choice from offered.
  * - withdrawn: the expert, from any non-terminal status.

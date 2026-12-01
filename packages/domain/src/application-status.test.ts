@@ -161,6 +161,7 @@ describe('nextStatus', () => {
       new Date('2026-06-02T00:00:00Z'),
     );
 
+    expect(resolved).toEqual([{ jobStepId: 'test', state: 'passed', carriedOver: true }]);
     expect(
       nextStatus({ status: 'submitted' }, [
         { kind: 'assessment', state: 'waived' },
