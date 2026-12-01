@@ -1,5 +1,6 @@
 import { and, eq, inArray, isNull, notInArray, or, sql } from 'drizzle-orm';
 import type { Db, Tx } from './client.js';
+import { eraseFakeProviderStates } from './erasure-fake-providers.js';
 import { newId } from './ids.js';
 import {
   applications,
@@ -171,6 +172,8 @@ export async function eraseExpertPersonalData(
     .set({ removalNote: null, roleTitle: null })
     .where(eq(projectAssignments.expertId, expertId));
 
+  const unfiledKeys = await eraseFakeProviderStates(tx, expertId);
+
   await tx.delete(sessions).where(eq(sessions.userId, expertId));
   await tx.delete(notifications).where(eq(notifications.recipientUserId, expertId));
 
@@ -186,9 +189,10 @@ export async function eraseExpertPersonalData(
   });
 
   return {
-    storageKeys: erasedFiles
-      .filter((file) => file.purgedAt === null)
-      .map((file) => file.storageKey),
+    storageKeys: [
+      ...erasedFiles.filter((file) => file.purgedAt === null).map((file) => file.storageKey),
+      ...unfiledKeys,
+    ],
     identityChecks,
   };
 }

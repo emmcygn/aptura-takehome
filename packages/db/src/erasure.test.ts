@@ -2,7 +2,15 @@ import { eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDb, type Db } from './client.js';
 import { eraseExpertPersonalData } from './erasure.js';
-import { events, expertProfiles, sessions, users } from './schema/index.js';
+import {
+  contracts,
+  events,
+  expertProfiles,
+  fakeProviderStates,
+  files,
+  sessions,
+  users,
+} from './schema/index.js';
 import { seed } from './seed.js';
 import { createTestDatabase, loadTestEnv, type TestDatabase } from './testing/index.js';
 
@@ -50,6 +58,62 @@ async function tablesContaining(needle: string): Promise<Record<string, number>>
   }
   return hits;
 }
+
+/** A fake e-sign envelope, as the adapter stores it. */
+async function makeEnvelope(
+  expert: { id: string; fullName: string },
+  ref: string,
+  extra: Record<string, string> = {},
+) {
+  await db.insert(fakeProviderStates).values({
+    ref,
+    expertId: expert.id,
+    value: {
+      html: `<p>Agreement with ${expert.fullName}</p>`,
+      signer: { name: expert.fullName, email: 'signer@example.test' },
+      ...extra,
+    },
+  });
+}
+
+describe('eraseExpertPersonalData and the fake providers', () => {
+  it('deletes their state, and returns a signed PDF that has no files row yet', async () => {
+    const expert = await expertByEmail('keiko.tanaka@example.com');
+    const other = await expertByEmail('hugo.almeida@example.com');
+    const orphanKey = 'document/contracts/orphan/signed.pdf';
+    await makeEnvelope(expert, 'fake-env-orphan', { signedPdfKey: orphanKey });
+    await makeEnvelope(other, 'fake-env-other');
+
+    const result = await db.transaction((tx) =>
+      eraseExpertPersonalData(tx, expert.id, { actorUserId: null }),
+    );
+
+    expect(result.storageKeys).toContain(orphanKey);
+    const left = await db.select({ ref: fakeProviderStates.ref }).from(fakeProviderStates);
+    expect(left).toEqual([{ ref: 'fake-env-other' }]);
+  });
+
+  it('never returns the PDF of a signed contract that is under a legal hold', async () => {
+    const expert = await expertByEmail('ines.castillo@example.com');
+    const [held] = await db
+      .select({ storageKey: files.storageKey })
+      .from(contracts)
+      .innerJoin(files, eq(files.id, contracts.signedFileId))
+      .where(eq(contracts.expertId, expert.id));
+    if (!held) throw new Error('the seed has no signed contract for this expert');
+    await makeEnvelope(expert, 'fake-env-held', { signedPdfKey: held.storageKey });
+
+    // Rolled back: the next test erases the same expert without the hold.
+    const rollback = new Error('rollback');
+    await expect(
+      db.transaction(async (tx) => {
+        const result = await eraseExpertPersonalData(tx, expert.id, { actorUserId: null });
+        expect(result.storageKeys).not.toContain(held.storageKey);
+        throw rollback;
+      }),
+    ).rejects.toBe(rollback);
+  });
+});
 
 describe('eraseExpertPersonalData', () => {
   it('leaves no trace of the name, email or phone in any table once the legal hold is lifted', async () => {
