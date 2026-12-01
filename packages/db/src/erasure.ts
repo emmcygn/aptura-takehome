@@ -1,5 +1,6 @@
 import { and, eq, inArray, isNull, notInArray, or, sql } from 'drizzle-orm';
-import type { Db, Tx } from './client.js';
+import type { Tx } from './client.js';
+import { assertTransaction } from './expert-lock.js';
 import { newId } from './ids.js';
 import {
   applications,
@@ -39,23 +40,47 @@ export interface EraseExpertResult {
 
 /**
  * Remove an expert's personal data from every core table, keeping the rows so
- * history, counts and foreign keys stay intact. Run it inside a transaction.
+ * history, counts and foreign keys stay intact.
  *
- * `events` is not touched: it is append-only and holds ids only, which no
- * longer lead to a person once this has run. One `user.erased` event is added.
+ * Needs a READ COMMITTED transaction, so it is all or nothing and sees every
+ * row written before it got the lock. Make it the first statement that touches
+ * the expert, and erase one expert per transaction. It waits for transactions
+ * that are writing this expert's data, then clears what they wrote; later
+ * writers are refused (see `lockExpertForPersonalData`). Delete the returned
+ * S3 objects only after the transaction has committed.
+ *
+ * `events` is not touched: it is append-only, so whatever a payload holds
+ * stays. Nothing in the database keeps personal data out of payloads; the
+ * API's `recordEvent` does. One `user.erased` event is added.
  *
  * Feature teams: if your tables hold personal data, erase it in the same
  * transaction, right after calling this.
  */
 export async function eraseExpertPersonalData(
-  tx: Db | Tx,
+  tx: Tx,
   expertId: string,
   options: EraseExpertOptions,
 ): Promise<EraseExpertResult> {
+  assertTransaction(tx);
   const keepSigned = options.keepSignedContracts ?? true;
-  const now = new Date();
 
-  const [user] = await tx
+  // The shared per-expert lock, at its full strength from the start. Erasure
+  // changes the email, which needs this strength anyway, and upgrading later
+  // could deadlock with a transaction that took a weaker lock in between.
+  const [locked] = await tx
+    .select({ isolation: sql<string>`current_setting('transaction_isolation')` })
+    .from(users)
+    .where(and(eq(users.id, expertId), eq(users.role, 'expert')))
+    .for('update');
+  if (!locked) throw new Error(`No expert with id ${expertId}`);
+  if (locked.isolation !== 'read committed' && locked.isolation !== 'read uncommitted') {
+    throw new Error(
+      `Erasure must run at READ COMMITTED, not ${locked.isolation}: ` +
+        'an older snapshot would miss rows committed while it waited for the lock',
+    );
+  }
+
+  await tx
     .update(users)
     .set({
       // No "+": normalize_email drops a +tag, which would give every erased
@@ -64,11 +89,10 @@ export async function eraseExpertPersonalData(
       fullName: 'Erased user',
       passwordHash: '!erased',
       status: 'deactivated',
-      anonymizedAt: now,
+      // A second run (legal hold lifted) keeps the original date.
+      anonymizedAt: sql`coalesce(${users.anonymizedAt}, now())`,
     })
-    .where(and(eq(users.id, expertId), eq(users.role, 'expert')))
-    .returning({ id: users.id });
-  if (!user) throw new Error(`No expert with id ${expertId}`);
+    .where(eq(users.id, expertId));
 
   await tx
     .update(expertProfiles)
@@ -123,9 +147,11 @@ export async function eraseExpertPersonalData(
   await tx
     .update(contracts)
     .set({ mergeData: {}, signerName: null, signerIp: null, voidReason: null })
-    .where(
-      and(eq(contracts.expertId, expertId), keepSigned ? isNull(contracts.signedAt) : undefined),
-    );
+    .where(and(eq(contracts.expertId, expertId), isNull(contracts.signedAt)));
+  if (!keepSigned) {
+    // Signed contracts are frozen: only this database function may clear them.
+    await tx.execute(sql`SELECT public.clear_signed_contract_personal_data(${expertId}::uuid)`);
+  }
 
   await tx
     .update(notes)
@@ -146,12 +172,19 @@ export async function eraseExpertPersonalData(
       providerReference: identityVerifications.providerReference,
     });
 
+  // A signal can belong to two experts, so two erasures can need the same rows.
+  // Lock them in id order: they then wait for each other instead of deadlocking.
+  const namesExpert = or(
+    eq(integritySignals.expertId, expertId),
+    eq(integritySignals.relatedExpertId, expertId),
+  );
   await tx
-    .update(integritySignals)
-    .set({ evidence: {}, resolutionNote: null })
-    .where(
-      or(eq(integritySignals.expertId, expertId), eq(integritySignals.relatedExpertId, expertId)),
-    );
+    .select({ id: integritySignals.id })
+    .from(integritySignals)
+    .where(namesExpert)
+    .orderBy(integritySignals.id)
+    .for('no key update');
+  await tx.update(integritySignals).set({ evidence: {}, resolutionNote: null }).where(namesExpert);
 
   const applicationIds = (
     await tx

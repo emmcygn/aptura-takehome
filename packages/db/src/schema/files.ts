@@ -29,6 +29,9 @@ export const files = pgTable(
   },
   (t) => [
     unique('files_storage_key_unique').on(t.storageKey),
+    // Target of the composite foreign keys that tie a linked file to its
+    // expert. Erasure finds files by owner, so a link must never cross owners.
+    unique('files_id_owner_unique').on(t.id, t.ownerUserId),
     check('files_kind_check', inList('kind', FILE_KINDS)),
     check('files_size_bytes_check', sql`size_bytes >= 0`),
     check('files_sha256_check', sha256Hex('sha256')),
