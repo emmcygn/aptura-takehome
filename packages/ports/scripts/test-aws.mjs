@@ -5,7 +5,7 @@ import { HeadBucketCommand, S3Client } from '@aws-sdk/client-s3';
 
 const PROFILE = 'aptura-test';
 const REGION = 'eu-west-2';
-const BUCKET = process.env.APTURA_AWS_TEST_BUCKET || 'aptura-test-000000000000-euw2';
+const BUCKET = process.env.APTURA_AWS_TEST_BUCKET;
 
 const env = { ...process.env };
 // Make sure only the aptura-test profile is used, never keys or endpoints left in the shell.
@@ -30,6 +30,13 @@ Object.assign(env, {
 function fail(message) {
   console.error(`\ntest:aws: ${message}\n`);
   process.exit(1);
+}
+
+// No default: bucket names are shared by everyone on AWS, so a guessed one could be someone else's.
+if (!BUCKET) {
+  fail(
+    'set APTURA_AWS_TEST_BUCKET to the name of your own test bucket. See docs/testing-against-aws.md.',
+  );
 }
 
 const missingProfile =

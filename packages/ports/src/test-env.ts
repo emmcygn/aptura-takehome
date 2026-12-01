@@ -26,7 +26,6 @@ export function testEnv(overrides: Record<string, string> = {}): Env {
 export const MAILPIT_API_URL = 'http://localhost:8025';
 
 export const AWS_TEST_REGION = 'eu-west-2';
-export const AWS_TEST_DEFAULT_BUCKET = 'aptura-test-000000000000-euw2';
 /** The test IAM user may only touch queues whose name starts with this. */
 export const AWS_TEST_QUEUE_PREFIX = 'aptura-test-';
 
@@ -43,7 +42,9 @@ export function awsTestEnv(overrides: Record<string, string> = {}): Env {
   return testEnv({
     S3_ENDPOINT: '',
     S3_REGION: region,
-    S3_BUCKET: process.env.APTURA_AWS_TEST_BUCKET ?? AWS_TEST_DEFAULT_BUCKET,
+    // `pnpm test:aws` refuses to start without it. Other runs never use this
+    // value, and AWS doesn't allow a bucket with this name.
+    S3_BUCKET: process.env.APTURA_AWS_TEST_BUCKET ?? 'UNSET_TEST_BUCKET',
     S3_ACCESS_KEY_ID: '',
     S3_SECRET_ACCESS_KEY: '',
     SQS_ENDPOINT: '',
