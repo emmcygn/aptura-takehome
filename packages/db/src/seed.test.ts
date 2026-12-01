@@ -1,5 +1,5 @@
 import { verify } from '@node-rs/argon2';
-import { count, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { count, eq, isNull, sql } from 'drizzle-orm';
 import type { PgTable } from 'drizzle-orm/pg-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDb, type Db } from './client.js';
@@ -163,15 +163,24 @@ async function readSeedPay() {
       offer: offers,
       application: applications,
       email: users.email,
+      sentAtText: sql<string | null>`${offers.sentAt}::text`,
+      respondedAtText: sql<string | null>`${offers.respondedAt}::text`,
     })
     .from(offers)
     .innerJoin(applications, eq(applications.id, offers.applicationId))
     .innerJoin(users, eq(users.id, applications.expertId))
     .orderBy(sql`${users.email}::text COLLATE "C"`);
   const offerEvents = await db
-    .select()
+    .select({
+      subjectId: events.subjectId,
+      type: events.type,
+      payload: events.payload,
+      expertId: events.expertId,
+      subjectType: events.subjectType,
+      occurredAt: sql<string>`${events.occurredAt}::text`,
+    })
     .from(events)
-    .where(inArray(events.type, ['offer.sent', 'offer.accepted']));
+    .where(sql`${events.type} LIKE 'offer.%'`);
   const contractRows = await db
     .select({
       contract: contracts,
@@ -193,6 +202,7 @@ async function readSeedPay() {
     .innerJoin(projects, eq(projects.id, projectAssignments.projectId));
 
   expect(offerRows.map(({ email }) => email)).toEqual(expectedOffers.map(({ email }) => email));
+  expect(offerRows).toHaveLength(await countRows(offers));
   expect(offerEvents).toHaveLength(9);
   expect(contractRows).toHaveLength(3);
   expect(assignments).toHaveLength(3);
@@ -210,7 +220,14 @@ async function readSeedPay() {
     expect(application).toMatchObject({ id: offer.applicationId, jobId: listing.id });
     expect(offer.projectId).toBe(listing.projectId);
     expect(offer.status).toBe(expected.status);
-    expect(offer.respondedAt).toEqual(expected.status === 'accepted' ? expect.any(Date) : null);
+    const { sentAt, respondedAt } = offer;
+    if (!sentAt) throw new Error('Missing demo offer send time');
+    if (expected.status === 'accepted') {
+      if (!respondedAt) throw new Error('Missing demo offer response time');
+      expect(respondedAt.getTime()).toBeGreaterThan(sentAt.getTime());
+    } else {
+      expect(respondedAt).toBeNull();
+    }
     expect(pay).toEqual({
       rateMinor: listing.rateMinMinor,
       currency: listing.currency,
@@ -223,7 +240,7 @@ async function readSeedPay() {
     expect(linkedEvents.map((event) => event.type)).toEqual(
       expected.status === 'accepted' ? ['offer.accepted', 'offer.sent'] : ['offer.sent'],
     );
-    const eventPay = linkedEvents.map(({ type, payload, expertId, subjectType }) => {
+    const eventPay = linkedEvents.map(({ type, payload, expertId, subjectType, occurredAt }) => {
       expect({ expertId, subjectType }).toEqual({
         expertId: application.expertId,
         subjectType: 'offer',
@@ -233,7 +250,8 @@ async function readSeedPay() {
           ? { applicationId: application.id, ...pay }
           : { applicationId: application.id },
       );
-      return { type, pay: type === 'offer.sent' ? pay : null };
+      expect(occurredAt).toBe(type === 'offer.sent' ? row.sentAtText : row.respondedAtText);
+      return { type, occurredAt, pay: type === 'offer.sent' ? pay : null };
     });
 
     const linkedContracts = contractRows.filter(
@@ -249,7 +267,9 @@ async function readSeedPay() {
         templateId: template.templateId,
       });
       expect(template.publishedAt).toBeInstanceOf(Date);
-      expect(contract.signedAt).toBeInstanceOf(Date);
+      const { signedAt } = contract;
+      if (!signedAt || !respondedAt) throw new Error('Missing demo signing or response time');
+      expect(signedAt.getTime()).toBeGreaterThan(respondedAt.getTime());
       expect(contract.signedFileId).toEqual(expect.any(String));
       const clause =
         `Fees for this engagement: ${expected.contractAmount}.` +
@@ -262,7 +282,7 @@ async function readSeedPay() {
       });
       const text = renderContract(template.body, contract.mergeData);
       expect(text).toContain(clause);
-      return { status: contract.status, mergeData: contract.mergeData, text };
+      return { status: contract.status, signedAt, mergeData: contract.mergeData, text };
     });
 
     const linkedAssignments = assignments.filter(
@@ -277,12 +297,17 @@ async function readSeedPay() {
         applicationId: application.id,
         projectId: offer.projectId,
       });
-      return { status: assignment.status, project, pay };
+      const signedAt = contractPay[0]?.signedAt;
+      if (!signedAt) throw new Error('Missing demo signing time for assignment');
+      expect(assignment.assignedAt.getTime()).toBeGreaterThan(signedAt.getTime());
+      return { status: assignment.status, assignedAt: assignment.assignedAt, project, pay };
     });
     return {
       email: row.email,
       listing: listing.title,
       status: offer.status,
+      sentAt,
+      respondedAt,
       pay,
       eventPay,
       contractPay,

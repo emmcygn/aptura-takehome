@@ -2,6 +2,32 @@ import { sql } from 'drizzle-orm';
 import type { Db } from '../client.js';
 import { newId } from '../ids.js';
 
+export const CA6DF7F_ROW_COUNTS = {
+  application_steps: 1,
+  applications: 1,
+  assessment_attempts: 1,
+  assessment_versions: 1,
+  assessments: 1,
+  contract_template_versions: 1,
+  contract_templates: 1,
+  contracts: 1,
+  events: 1,
+  expert_profiles: 2,
+  expert_step_results: 1,
+  files: 2,
+  identity_verifications: 1,
+  integrity_signals: 1,
+  job_steps: 1,
+  jobs: 1,
+  notes: 1,
+  notifications: 1,
+  offers: 1,
+  project_assignments: 1,
+  projects: 1,
+  sessions: 1,
+  users: 3,
+};
+
 /** Populate the schema as it stood at 20261130203313_triggers_and_rules. */
 export async function populateCa6df7f(db: Db): Promise<void> {
   const ops = newId();
@@ -29,6 +55,11 @@ export async function populateCa6df7f(db: Db): Promise<void> {
         (${ops}, 'ops', 'ops@example.invalid', 'fixture', 'Historical Ops'),
         (${expert}, 'expert', 'expert@example.invalid', 'fixture', 'Historical Expert'),
         (${relatedExpert}, 'expert', 'related@example.invalid', 'fixture', 'Related Expert')
+    `);
+    await tx.execute(sql`
+      INSERT INTO public.sessions (id, user_id, token_hash, expires_at, last_seen_at, created_at)
+      VALUES (${newId()}, ${expert}, encode(sha256('historical-session-fixture'::bytea), 'hex'),
+              '2026-12-29T10:00:00.123456Z', ${at}, ${at})
     `);
     await tx.execute(sql`
       INSERT INTO public.files (id, owner_user_id, kind, storage_key, content_type, size_bytes)

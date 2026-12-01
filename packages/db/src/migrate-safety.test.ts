@@ -1,4 +1,4 @@
-import { appendFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eq, inArray, sql } from 'drizzle-orm';
@@ -16,10 +16,15 @@ import {
   files,
   users,
 } from './schema/index.js';
-import { populateCa6df7f } from './testing/ca6df7f-fixture.js';
+import { CA6DF7F_ROW_COUNTS, populateCa6df7f } from './testing/ca6df7f-fixture.js';
 import { openTransaction, untilBlocked } from './testing/concurrency.js';
 import { makeAssessment, makeContractTemplate, makeUser, rejectionOf } from './testing/fixtures.js';
 import { loadTestEnv } from './testing/index.js';
+import {
+  assertContentsPreserved,
+  readTableContents,
+  tableRowCounts,
+} from './testing/migration-contents.js';
 import {
   CA6DF7F_LAST_TAG,
   createScratchDatabase,
@@ -336,54 +341,9 @@ describe('upgrading a database from ca6df7f', () => {
     return db;
   }
 
-  const rowCounts = {
-    application_steps: 1,
-    applications: 1,
-    assessment_attempts: 1,
-    assessment_versions: 1,
-    assessments: 1,
-    contract_template_versions: 1,
-    contract_templates: 1,
-    contracts: 1,
-    events: 1,
-    expert_profiles: 2,
-    expert_step_results: 1,
-    files: 2,
-    identity_verifications: 1,
-    integrity_signals: 1,
-    job_steps: 1,
-    jobs: 1,
-    notes: 1,
-    notifications: 1,
-    offers: 1,
-    project_assignments: 1,
-    projects: 1,
-    sessions: 0,
-    users: 3,
-  };
-
-  /** Compare whole rows as text to retain exact timestamp and numeric precision. */
-  async function contents(db: Db): Promise<Record<string, string[]>> {
-    const tables = await db.execute<{ name: string }>(
-      sql`SELECT tablename::text AS name FROM pg_tables WHERE schemaname = 'public'`,
-    );
-    const result: Record<string, string[]> = {};
-    for (const { name } of tables) {
-      const rows = await db.execute<{ row: string }>(sql`
-        SELECT to_jsonb(t)::text AS row
-        FROM public.${sql.identifier(name)} AS t
-        ORDER BY to_jsonb(t)::text COLLATE "C"
-      `);
-      result[name] = rows.map(({ row }) => row);
-    }
-    return result;
-  }
-
   async function populatedContents(db: Db) {
-    const tables = await contents(db);
-    expect(
-      Object.fromEntries(Object.entries(tables).map(([table, rows]) => [table, rows.length])),
-    ).toEqual(rowCounts);
+    const tables = await readTableContents(db);
+    expect(tableRowCounts(tables)).toEqual(CA6DF7F_ROW_COUNTS);
     return tables;
   }
 
@@ -403,7 +363,7 @@ describe('upgrading a database from ca6df7f', () => {
       ORDER BY conname
     `);
     expect(applied).toHaveLength(5);
-    expect(await contents(db)).toEqual(before);
+    assertContentsPreserved(before, await readTableContents(db));
     expect(keys.map((key) => ({ ...key }))).toEqual([
       {
         name: 'contracts_signed_file_fk',
@@ -421,27 +381,36 @@ describe('upgrading a database from ca6df7f', () => {
   });
 
   it.each([
-    ['offers', 'UPDATE public.offers SET message = NULL'],
+    // A column rewrite changes the message without touching updated_at.
+    [
+      'offers',
+      'ALTER TABLE public.offers ALTER COLUMN message TYPE text USING NULL::text',
+      'field message changed',
+    ],
     // A DDL rewrite can change an event even with its append-only row trigger enabled.
     [
       'events',
       `ALTER TABLE public.events ALTER COLUMN payload TYPE jsonb
       USING CASE WHEN type = 'offer.sent' THEN '{}'::jsonb ELSE payload END`,
+      'field payload changed',
     ],
-    ['project_assignments', 'DELETE FROM public.project_assignments'],
-  ])('detects a destructive earlier migration in %s', async (table, mutation) => {
+    ['project_assignments', 'DELETE FROM public.project_assignments', 'is missing'],
+  ])('detects a destructive earlier migration in %s', async (table, mutation, diagnostic) => {
     const db = await seededAtCa6df7f();
     const before = await populatedContents(db);
     const folder = migrationsUpTo(fileKeysMigration);
-    appendFileSync(
-      join(folder, '20261201010800_integrity_rules.sql'),
-      `\n--> statement-breakpoint\n${mutation};\n`,
-    );
+    const file = join(folder, '20261201010800_integrity_rules.sql');
+    // Run the rewrite before this file creates the trigger that depends on offers.message.
+    writeFileSync(file, `${mutation};\n--> statement-breakpoint\n${readFileSync(file, 'utf8')}`);
 
     expect(await runMigrations(db, { migrationsFolder: folder })).toHaveLength(5);
 
-    const after = await contents(db);
-    expect(after[table]).not.toEqual(before[table]);
+    const after = await readTableContents(db);
+    const [key] = before.get(table)?.rows.keys() ?? [];
+    if (!key) throw new Error(`Missing historical row in ${table}`);
+    expect(() => assertContentsPreserved(before, after)).toThrow(
+      new Error(`${table} row ${key} ${diagnostic}`),
+    );
   });
 
   const ownershipViolations: {
@@ -508,7 +477,7 @@ describe('upgrading a database from ca6df7f', () => {
     it(`stops at the ownership check, preserves every row and names the row: ${rule}`, async () => {
       const db = await seededAtCa6df7f();
       const id = await create(db);
-      const before = await contents(db);
+      const before = await readTableContents(db);
       const folder = migrationsUpTo('20261201010818_file_owner_keys');
 
       const failure = runMigrations(db, { migrationsFolder: folder });
@@ -527,7 +496,7 @@ describe('upgrading a database from ca6df7f', () => {
       expect(message).not.toContain('SECRET');
       // Integrity rules and indexes commit before the ownership check runs.
       expect({ ...state }).toEqual({ applied: 5, added: 1, keys: 0 });
-      expect(await contents(db)).toEqual(before);
+      assertContentsPreserved(before, await readTableContents(db));
     });
   }
 
@@ -597,7 +566,7 @@ describe('upgrading a database from ca6df7f', () => {
     it(`stops, changes nothing and names the row: ${rule}`, async () => {
       const db = await seededAtCa6df7f();
       const id = await create(db);
-      const before = await contents(db);
+      const before = await readTableContents(db);
 
       const message = await messageOf(
         runMigrations(db, { migrationsFolder: migrationsUpTo('20261201010800_integrity_rules') }),
@@ -612,7 +581,7 @@ describe('upgrading a database from ca6df7f', () => {
       expect(message).toContain(id);
       expect(message).not.toContain('SECRET');
       expect({ ...state }).toEqual({ applied: 3, added: 0 });
-      expect(await contents(db)).toEqual(before);
+      assertContentsPreserved(before, await readTableContents(db));
     });
   }
 

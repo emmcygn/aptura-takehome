@@ -816,6 +816,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
           if (reached(REACHED_OFFERED)) {
             const accepted = reached(REACHED_ONBOARDING);
             const sentAt = clock.tick();
+            const respondedAt = accepted ? clock.tick() : null;
             const { project: projectKey, rate } = jobSeeds[expert.job];
             seededOffer = {
               id: newId(),
@@ -834,7 +835,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
               message: 'We would like to bring you onto the project at the rate below.',
               sentAt,
               expiresAt: new Date(sentAt.getTime() + 7 * DAY_MS),
-              respondedAt: accepted ? new Date(sentAt.getTime() + 8 * HOUR_MS) : null,
+              respondedAt,
               createdBy: byOps.actorUserId,
               createdAt: sentAt,
             });
@@ -875,12 +876,11 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
                 createdAt: sentAt,
               },
             ]);
-            if (accepted) {
-              const at = clock.tick();
-              update.statusChangedAt = at;
+            if (respondedAt) {
+              update.statusChangedAt = respondedAt;
               await recordEvent(tx, {
                 ...actor,
-                occurredAt: at,
+                occurredAt: respondedAt,
                 type: 'offer.accepted',
                 subjectType: 'offer',
                 subjectId: offerId,
