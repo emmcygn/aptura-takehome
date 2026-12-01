@@ -1,7 +1,8 @@
 -- BEGIN HAND-WRITTEN ASSESSMENT TIMESTAMP PREFLIGHT
--- Run before generated DDL. Hold the same table locks needed by the DDL so
--- a writer cannot invalidate the scan before the checks are in place.
-LOCK TABLE public.assessment_attempts, public.expert_step_results IN ACCESS EXCLUSIVE MODE;
+-- Run before generated DDL. Hold the same table locks needed by the DDL, in
+-- the same order, so a writer cannot invalidate the scan before the checks are
+-- in place, and the upgrade cannot deadlock with a reader.
+LOCK TABLE public.application_steps, public.expert_step_results, public.assessment_attempts IN ACCESS EXCLUSIVE MODE;
 --> statement-breakpoint
 DO $$
 DECLARE

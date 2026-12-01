@@ -143,6 +143,7 @@ function forbiddenWrites(
   }
 
   function savedBuilder(expression: ts.Expression): ts.Expression | undefined {
+    while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
     if (!ts.isIdentifier(expression)) return expression;
     const declaration = checker?.getSymbolAtLocation(expression)?.valueDeclaration;
     if (
@@ -150,7 +151,11 @@ function forbiddenWrites(
       ts.isVariableDeclaration(declaration) &&
       declaration.getSourceFile() === source
     ) {
-      return declaration.initializer;
+      let { initializer } = declaration;
+      while (initializer !== undefined && ts.isParenthesizedExpression(initializer)) {
+        initializer = initializer.expression;
+      }
+      return initializer;
     }
     return undefined;
   }
@@ -275,6 +280,12 @@ it.each([
     name: 'reports a void on a saved attempt update builder',
     writes: `const attemptUpdate = tx.update(assessmentAttempts);
              attemptUpdate.set({ status: 'voided' });`,
+    expected: ['ORM attempt void'],
+  },
+  {
+    name: 'reports a void on a saved builder in parentheses',
+    writes: `const attemptUpdate = ((tx.update(assessmentAttempts)));
+             (attemptUpdate).set({ status: 'voided' });`,
     expected: ['ORM attempt void'],
   },
   {
