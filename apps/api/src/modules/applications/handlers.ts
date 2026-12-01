@@ -1,7 +1,8 @@
 import { defineHandlers } from '../../core/jobs/handler.js';
+import { reconcileAttempt } from './reconcile.js';
 
 export const handlers = defineHandlers({
-  // The temporary runner now commits the pass itself. Acknowledge any legacy
-  // message without replaying an event as state. Keep through the replay window.
+  'pipeline.reconcile_attempt': reconcileAttempt,
+  // Acknowledge old requests without treating their events as attempt outcomes.
   'step.completed': () => Promise.resolve(),
 });

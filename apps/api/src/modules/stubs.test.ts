@@ -1,3 +1,6 @@
+import { spawn } from 'node:child_process';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import {
   CreateQueueCommand,
@@ -10,6 +13,9 @@ import {
   applications,
   applicationSteps,
   assessments,
+  assessmentAttempts,
+  assessmentVersions,
+  expertStepResults,
   ExpertErasedError,
   eraseExpertPersonalData,
   events,
@@ -18,9 +24,11 @@ import {
   jobs,
   jobSteps,
   newId,
+  notifications,
   outboxMessages,
   processedJobs,
   projects,
+  users,
   type ApplicationStepState,
   type Db,
 } from '@aptura/db';
@@ -33,7 +41,8 @@ import {
 } from '@aptura/ports';
 import { and, eq, sql } from 'drizzle-orm';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { completeStubStep } from '../core/steps.js';
+import { getPracticePage, startPractice, updatePractice } from './assessments/practice.js';
+import { voidAndQueueAttempt } from './applications/change.js';
 import { enqueueInTx, type JobInput } from '../core/jobs/outbox.js';
 import { relayOnce } from '../core/jobs/relay.js';
 import { defineHandlers } from '../core/jobs/handler.js';
@@ -93,6 +102,7 @@ describe('job handlers', () => {
       'notification.dispatch': () => Promise.reject(new Error('Ines Castillo')),
       'profile.parse': () => Promise.resolve(),
       'step.completed': () => Promise.resolve(),
+      'pipeline.reconcile_attempt': () => Promise.resolve(),
     });
     handlers = buildJobHandlers(target.deps, [failing]);
 
@@ -265,6 +275,7 @@ describe('legacy profile.parse deliveries', () => {
         defineHandlers({
           'notification.dispatch': () => Promise.resolve(),
           'step.completed': () => Promise.resolve(),
+          'pipeline.reconcile_attempt': () => Promise.resolve(),
           'profile.parse': handler,
         }),
       ]);
@@ -364,201 +375,619 @@ describe('legacy profile.parse deliveries', () => {
   });
 });
 
-describe('assessment step stub', () => {
-  async function withStep(status: ApplicationStepState) {
-    const expert = await insertUser(db, 'expert');
-    const [assessmentId, jobId, jobStepId] = [newId(), newId(), newId()];
-    const [applicationId, stepId] = [newId(), newId()];
-    await db
-      .insert(assessments)
-      .values({ id: assessmentId, kind: 'quiz', title: 'SQL', createdBy: ops.id });
-    await db
-      .insert(jobs)
-      .values({ id: jobId, title: 'Engineer', description: 'Build.', createdBy: ops.id });
-    await db
-      .insert(jobSteps)
-      .values({ id: jobStepId, jobId, position: 1, kind: 'assessment', assessmentId });
-    await db.insert(applications).values({ id: applicationId, expertId: expert.id, jobId });
-    await db
-      .insert(applicationSteps)
-      .values({ id: stepId, applicationId, jobId, jobStepId, status });
-    return { expertId: expert.id, applicationId, stepId };
-  }
-
-  const applicationLock = /select .* from "applications" .* for update of "applications"$/i;
-  const start = (step: { expertId: string; stepId: string }, connection = db) => {
-    const runner = createSeams({ ...target.deps, db: connection }).stepRunners.get('assessment');
-    if (runner === undefined) throw new Error('no assessment runner');
-    return runner.start({ applicationStepId: step.stepId, expertId: step.expertId });
+async function withPracticeStep(
+  status: ApplicationStepState = 'available',
+  existingExpert?: { id: string; email: string },
+) {
+  const expert = existingExpert ?? (await insertAccount(db, 'expert'));
+  const [assessmentId, versionId, jobId, jobStepId, applicationId, stepId] = [
+    newId(),
+    newId(),
+    newId(),
+    newId(),
+    newId(),
+    newId(),
+  ];
+  await db.insert(assessments).values({
+    id: assessmentId,
+    status: 'active',
+    kind: 'quiz',
+    title: 'Practice SQL',
+    createdBy: ops.id,
+  });
+  await db.insert(assessmentVersions).values({
+    id: versionId,
+    assessmentId,
+    version: 1,
+    publishedAt: new Date(),
+    passScore: 70,
+    timeLimitSeconds: 120,
+    maxAttempts: 2,
+    resultValidDays: 1,
+    createdBy: ops.id,
+    content: {
+      questions: [
+        { id: 'q1', prompt: 'Choose the second option', options: ['One', 'Two'], answer: 1 },
+      ],
+    },
+  });
+  await db
+    .insert(jobs)
+    .values({ id: jobId, title: 'Engineer', description: 'Build.', createdBy: ops.id });
+  await db
+    .insert(jobSteps)
+    .values({ id: jobStepId, jobId, position: 1, kind: 'assessment', assessmentId });
+  await db.insert(applications).values({
+    id: applicationId,
+    expertId: expert.id,
+    jobId,
+    status: 'submitted',
+    submittedAt: new Date(),
+  });
+  await db.insert(applicationSteps).values({ id: stepId, applicationId, jobId, jobStepId, status });
+  return {
+    expertId: expert.id,
+    applicationId,
+    stepId,
+    assessmentId,
+    versionId,
+    email: expert.email,
+    input: { kind: 'application_step' as const, applicationStepId: stepId },
   };
+}
 
-  async function stepRow(id: string) {
-    const [row] = await db.select().from(applicationSteps).where(eq(applicationSteps.id, id));
-    if (row === undefined) throw new Error('no step');
-    return row;
-  }
-
-  const completions = (stepId: string) =>
-    db
-      .select()
-      .from(events)
-      .where(and(eq(events.subjectId, stepId), eq(events.type, 'step.completed')));
-
-  it.each(['before', 'after'] as const)('orders erasure %s a stub step pass', async (when) => {
-    const step = await withStep('available');
-    await raceErasure(database, when, step.expertId, async (db) => {
-      const pass = start(step, db);
-      if (when === 'before') {
-        await expect(pass).rejects.toMatchObject({ name: 'ExpertErasedError' });
-      } else {
-        await expect(pass).resolves.toMatchObject({ url: 'http://localhost:5173/applications' });
-      }
-    });
-    expect((await stepRow(step.stepId)).status).toBe(when === 'before' ? 'available' : 'passed');
-    expect(await completions(step.stepId)).toHaveLength(when === 'before' ? 0 : 1);
+type PracticeFixture = Awaited<ReturnType<typeof withPracticeStep>>;
+const practiceDeps = (connection: Db) => ({ ...target.deps, db: connection });
+const start = (step: PracticeFixture, connection = db) =>
+  startPractice(practiceDeps(connection), step.expertId, step.input);
+const save = (step: PracticeFixture, attemptId: string, connection = db, answer = 1) =>
+  updatePractice(practiceDeps(connection), step.expertId, attemptId, {
+    kind: 'save',
+    revision: 0,
+    answers: { q1: answer },
   });
+const handIn = (step: PracticeFixture, attemptId: string, connection = db, revision = 1) =>
+  updatePractice(practiceDeps(connection), step.expertId, attemptId, { kind: 'submit', revision });
+const stepRow = async (id: string) => {
+  const [row] = await db.select().from(applicationSteps).where(eq(applicationSteps.id, id));
+  return row;
+};
+const completions = (stepId: string) =>
+  db
+    .select()
+    .from(events)
+    .where(and(eq(events.subjectId, stepId), eq(events.type, 'step.completed')));
+const userForNoKeyUpdate = /select .* from "users" .* for no key update$/i;
+const applicationForNoKeyUpdate = /select .* from "applications" .* for no key update$/i;
+const stepForNoKeyUpdate = /select .* from "application_steps" .* for no key update$/i;
+const attemptForNoKeyUpdate = /select .* from "assessment_attempts" .* for no key update$/i;
 
-  it('saves the pass and notification together and ignores late legacy delivery', async () => {
-    const step = await withStep('available');
+async function begin(step: PracticeFixture) {
+  const page = await start(step);
+  if (page.attempt === null) throw new Error('Missing saved practice attempt');
+  return page.attempt.id;
+}
 
-    expect((await start(step)).url).toBe('http://localhost:5173/applications');
-
-    const [event] = await completions(step.stepId);
-    expect(event).toMatchObject({
-      expertId: step.expertId,
-      payload: {
-        applicationId: step.applicationId,
-        kind: 'assessment',
-        passed: true,
-        score: 100,
-      },
-    });
-    expect((await stepRow(step.stepId)).status).toBe('passed');
-    const queued = await db.select().from(outboxMessages);
+describe('saved practice quiz', () => {
+  it('opens without changing the step or creating an attempt, and never sends the key or score', async () => {
+    const step = await withPracticeStep();
+    const browser = new TestBrowser(target);
+    await browser.signIn('expert', step.email);
+    const page = await browser.query('expert', 'assessments.startPage', step.input);
+    expect(page.data).toMatchObject({ attempt: null, timeLimitSeconds: 120, remaining: 2 });
+    const runner = createSeams(target.deps).stepRunners.get('assessment');
     expect(
-      queued.filter((row) => (row.payload as { eventId: string }).eventId === event?.id),
-    ).toMatchObject([{ jobName: 'notification.dispatch' }]);
-    if (event === undefined) throw new Error('missing completion');
-    const run = (handlers as Record<string, (p: unknown, meta: JobMeta) => Promise<void>>)[
-      'step.completed'
-    ];
-    const meta = { jobId: newId(), messageId: newId(), attempt: 1 };
-    await run?.({ eventId: event.id }, meta);
-    await run?.({ eventId: event.id }, meta);
-
-    expect(await stepRow(step.stepId)).toMatchObject({ status: 'passed', score: 100 });
+      (await runner?.start({ applicationStepId: step.stepId, expertId: step.expertId }))?.url,
+    ).toContain(`/assessments/start/step/${step.stepId}`);
+    expect(
+      await db
+        .select()
+        .from(assessmentAttempts)
+        .where(eq(assessmentAttempts.expertId, step.expertId)),
+    ).toEqual([]);
+    expect(await stepRow(step.stepId)).toMatchObject({ status: 'available', score: null });
+    const pageAfterStart = await start(step);
+    expect(pageAfterStart.attempt?.questions).toEqual([
+      { id: 'q1', prompt: 'Choose the second option', options: ['One', 'Two'] },
+    ]);
+    expect(JSON.stringify(pageAfterStart)).not.toMatch(/"answer"|"score"|passScore|finalScore/);
+    if (pageAfterStart.attempt === null) throw new Error('Missing attempt');
+    await save(step, pageAfterStart.attempt.id);
+    const result = await handIn(step, pageAfterStart.attempt.id);
+    expect(result.attempt.state).toBe('passed');
+    expect(JSON.stringify(result)).not.toMatch(/"score"|passScore|finalScore/);
   });
 
-  it('completes concurrent starts once, with only one notification job', async () => {
-    const step = await withStep('available');
-    const run = (db: Db) => start(step, db);
-    await lockRace(database, {
+  it('serializes duplicate Start on the expert row and resumes the same attempt', async () => {
+    const step = await withPracticeStep();
+    const run = (connection: Db) => start(step, connection);
+    const [a, b] = await lockRace(database, {
       first: run,
-      pauseAfter: applicationLock,
+      pauseAfter: userForNoKeyUpdate,
+      userId: step.expertId,
       second: run,
-      waitsOn: userForUpdate,
+      waitsOn: userForNoKeyUpdate,
     });
-    expect(await stepRow(step.stepId)).toMatchObject({ status: 'passed', score: 100 });
-    const [event, duplicate] = await completions(step.stepId);
-    expect(event).toBeDefined();
-    expect(duplicate).toBeUndefined();
+    expect(a.attempt?.id).toBeDefined();
+    expect(b.attempt?.id).toBe(a.attempt?.id);
     expect(
-      (await db.select().from(outboxMessages)).filter(
-        (row) =>
-          row.jobName === 'notification.dispatch' &&
-          (row.payload as { eventId: string }).eventId === event?.id,
-      ),
+      await db
+        .select()
+        .from(assessmentAttempts)
+        .where(eq(assessmentAttempts.expertId, step.expertId)),
     ).toHaveLength(1);
   });
 
-  it('rolls the step and event back if notification enqueue fails', async () => {
-    const step = await withStep('available');
-    await expect(
-      db.transaction(async (tx) => {
-        await tx.execute(sql`SELECT set_config('aptura.test_step_id', ${step.stepId}, true)`);
-        await tx.execute(sql`
-          CREATE FUNCTION pg_temp.reject_notification() RETURNS trigger LANGUAGE plpgsql AS $$
-          BEGIN
-            IF NEW.job_name = 'notification.dispatch' THEN
-              IF NOT EXISTS (
-                SELECT 1 FROM application_steps
-                WHERE id = current_setting('aptura.test_step_id')::uuid AND status = 'passed'
-              ) THEN
-                RAISE EXCEPTION 'step must pass before enqueue';
-              END IF;
-              RAISE EXCEPTION USING ERRCODE = '23514', CONSTRAINT = 'test_no_notification',
-                MESSAGE = 'test notification rejection';
-            END IF;
-            RETURN NEW;
-          END;
-          $$
-        `);
-        await tx.execute(sql`
-          CREATE TRIGGER test_no_notification BEFORE INSERT ON outbox_messages
-          FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_notification()
-        `);
-        await completeStubStep(tx, {
-          applicationStepId: step.stepId,
-          expertId: step.expertId,
-          kind: 'assessment',
-        });
-      }),
-    ).rejects.toMatchObject({ cause: { constraint_name: 'test_no_notification' } });
-    expect((await stepRow(step.stepId)).status).toBe('available');
-    expect(await completions(step.stepId)).toEqual([]);
+  it('waits on the saved attempt row before resuming Start', async () => {
+    const step = await withPracticeStep();
+    const id = await begin(step);
+    const [, resumed] = await lockRace(database, {
+      first: (connection) =>
+        connection.transaction(async (tx) => {
+          await tx
+            .select({ id: assessmentAttempts.id })
+            .from(assessmentAttempts)
+            .where(eq(assessmentAttempts.id, id))
+            .for('no key update');
+        }),
+      second: (connection) => start(step, connection),
+      waitsOn: attemptForNoKeyUpdate,
+    });
+    expect(resumed.attempt).toMatchObject({ id, state: 'open' });
   });
 
-  it.each(['close', 'start'] as const)(
-    'orders a step start when %s locks the application first',
-    async (first) => {
-      const step = await withStep('available');
-      const close = (db: Db) =>
-        db.transaction(async (tx) => {
+  it('commits a grade and only one set of events despite lost or repeated save and hand-in replies', async () => {
+    const step = await withPracticeStep();
+    const id = await begin(step);
+    expect((await save(step, id)).attempt.revision).toBe(1);
+    expect((await save(step, id)).attempt.revision).toBe(1);
+    expect((await save(step, id, db, 0)).outcome).toBe('conflict');
+    expect((await handIn(step, id)).attempt.state).toBe('passed');
+    expect(await handIn(step, id)).toMatchObject({
+      outcome: 'closed',
+      attempt: { state: 'passed' },
+    });
+    const jobs = (await db.select().from(outboxMessages)).filter(
+      (row) =>
+        row.jobName === 'pipeline.reconcile_attempt' &&
+        JSON.stringify(row.payload) === JSON.stringify({ attemptId: id }),
+    );
+    expect(jobs).toHaveLength(4);
+    expect(new Set(jobs.map(({ mutationKeyHash }) => mutationKeyHash)).size).toBe(4);
+    expect(await stepRow(step.stepId)).toMatchObject({ status: 'available' });
+    for (const row of [...jobs].reverse())
+      await deliver('pipeline.reconcile_attempt', { attemptId: id }, row.id);
+    expect(await stepRow(step.stepId)).toMatchObject({
+      status: 'passed',
+      resultAttemptId: id,
+      score: 100,
+    });
+    const [event] = await completions(step.stepId);
+    expect(event?.payload).toMatchObject({ attemptId: id, passed: true, endReason: 'handed_in' });
+    const legacy = { eventId: newId() };
+    const legacyId = await db.transaction((tx) => enqueueInTx(tx, 'step.completed', legacy));
+    await deliver('step.completed', legacy, legacyId);
+    const [legacyJob] = await db
+      .select()
+      .from(outboxMessages)
+      .where(eq(outboxMessages.id, legacyId));
+    expect(legacyJob?.completedAt).toBeInstanceOf(Date);
+    expect(await completions(step.stepId)).toHaveLength(1);
+    expect(await stepRow(step.stepId)).toMatchObject({ status: 'passed', resultAttemptId: id });
+  });
+
+  it('rolls back the step and completion when the notification outbox write fails', async () => {
+    const step = await withPracticeStep();
+    const id = await begin(step);
+    await save(step, id);
+    await handIn(step, id);
+    const reject = db.$client;
+    try {
+      await reject`CREATE FUNCTION public.reject_practice_notice() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF NEW.job_name = 'notification.dispatch' THEN
+            IF NOT EXISTS (
+              SELECT 1 FROM application_steps s JOIN events e ON e.subject_id = s.id
+              WHERE e.id = (NEW.payload ->> 'eventId')::uuid AND s.status = 'passed'
+            ) THEN
+              RAISE EXCEPTION 'step must pass before enqueue';
+            END IF;
+            RAISE EXCEPTION USING ERRCODE = '23514', CONSTRAINT = 'test_no_notification', MESSAGE = 'test notification rejection';
+          END IF;
+          RETURN NEW;
+        END;
+      $$`;
+      await reject`CREATE TRIGGER test_no_notification BEFORE INSERT ON outbox_messages
+        FOR EACH ROW EXECUTE FUNCTION public.reject_practice_notice()`;
+      await expect(deliver('pipeline.reconcile_attempt', { attemptId: id })).rejects.toThrow(
+        /job failed/,
+      );
+      expect(await stepRow(step.stepId)).toMatchObject({
+        status: 'available',
+        resultAttemptId: null,
+      });
+      expect(await completions(step.stepId)).toEqual([]);
+    } finally {
+      await reject`DROP TRIGGER IF EXISTS test_no_notification ON outbox_messages`;
+      await reject`DROP FUNCTION IF EXISTS public.reject_practice_notice()`;
+    }
+  });
+
+  it.each(['start', 'save', 'submit'] as const)(
+    'orders erasure before %s on the expert lock',
+    async (command) => {
+      const step = await withPracticeStep();
+      const id = command === 'start' ? '' : await begin(step);
+      if (command === 'submit') await save(step, id);
+      const run = (connection: Db) =>
+        command === 'start'
+          ? start(step, connection)
+          : command === 'save'
+            ? save(step, id, connection)
+            : handIn(step, id, connection);
+      await raceErasure(
+        database,
+        'before',
+        step.expertId,
+        async (connection) => {
+          await expect(run(connection)).rejects.toMatchObject({ reason: 'not_found' });
+        },
+        { writerLock: userForNoKeyUpdate },
+      );
+      expect(await completions(step.stepId)).toEqual([]);
+    },
+  );
+
+  it.each(['start', 'save', 'submit'] as const)(
+    'orders %s before erasure and clears its saved answers',
+    async (command) => {
+      const step = await withPracticeStep();
+      const existingId = command === 'start' ? null : await begin(step);
+      if (command === 'submit' && existingId !== null) await save(step, existingId);
+      const { result: id } = await raceErasure(
+        database,
+        'after',
+        step.expertId,
+        async (connection) => {
+          if (existingId === null) {
+            const page = await start(step, connection);
+            if (page.attempt === null) throw new Error('Missing practice attempt');
+            return page.attempt.id;
+          }
+          if (command === 'save') await save(step, existingId, connection);
+          else await handIn(step, existingId, connection);
+          return existingId;
+        },
+        { writerLock: userForNoKeyUpdate },
+      );
+      const [row] = await db.select().from(assessmentAttempts).where(eq(assessmentAttempts.id, id));
+      expect(row?.responses).toEqual({});
+      await deliver('pipeline.reconcile_attempt', { attemptId: id });
+      expect(await completions(step.stepId)).toEqual([]);
+    },
+  );
+
+  it('waits on the application lock and refuses a Start racing withdrawal', async () => {
+    const step = await withPracticeStep();
+    const [, result] = await lockRace(database, {
+      first: (connection) =>
+        connection.transaction(async (tx) => {
           await tx
             .update(applications)
             .set({ status: 'withdrawn', withdrawnAt: new Date() })
             .where(eq(applications.id, step.applicationId));
-        });
-      const run = (db: Db) => start(step, db);
-      if (first === 'close') {
-        await lockRace(database, { first: close, second: run, waitsOn: applicationLock });
-      } else {
-        await lockRace(database, {
-          first: run,
-          pauseAfter: applicationLock,
-          second: close,
-          waitsOn: /update "applications" set "status" = /i,
-        });
-      }
-
-      const [application] = await db
-        .select()
-        .from(applications)
-        .where(eq(applications.id, step.applicationId));
-      expect(application?.status).toBe('withdrawn');
-      expect((await stepRow(step.stepId)).status).toBe(first === 'close' ? 'available' : 'passed');
-      expect(await completions(step.stepId)).toHaveLength(first === 'close' ? 0 : 1);
-    },
-  );
-
-  it('refuses a locked step, and reports nothing for a finished one', async () => {
-    const locked = await withStep('locked');
-    const failed = await withStep('failed');
-
-    await expect(start(locked)).rejects.toMatchObject({ reason: 'step_locked' });
-    await start(failed);
-
-    expect(await completions(locked.stepId)).toEqual([]);
-    expect(await completions(failed.stepId)).toEqual([]);
+        }),
+      second: (connection) => start(step, connection),
+      waitsOn: applicationForNoKeyUpdate,
+    });
+    expect(result).toMatchObject({
+      status: { status: 'blocked', reason: 'application_closed' },
+      attempt: null,
+    });
   });
 
-  it("does not start another expert's step", async () => {
-    const step = await withStep('available');
-    const other = await insertUser(db, 'expert');
-
-    await expect(start({ ...step, expertId: other.id })).rejects.toMatchObject({
-      reason: 'step_not_found',
+  it('waits on the step lock and refuses Start when the step was waived', async () => {
+    const step = await withPracticeStep();
+    const [, result] = await lockRace(database, {
+      first: (connection) =>
+        connection.transaction(async (tx) => {
+          await tx
+            .update(applicationSteps)
+            .set({ status: 'waived' })
+            .where(eq(applicationSteps.id, step.stepId));
+        }),
+      second: (connection) => start(step, connection),
+      waitsOn: stepForNoKeyUpdate,
     });
+    expect(result).toMatchObject({
+      status: { status: 'blocked', reason: 'step_done' },
+      attempt: null,
+    });
+  });
+
+  it('samples cutoff after the expert lock and hands in only previously saved answers', async () => {
+    const step = await withPracticeStep();
+    const id = await begin(step);
+    await save(step, id);
+    const [, outcome] = await lockRace(database, {
+      first: (connection) =>
+        connection.transaction(async (tx) => {
+          await tx
+            .select({ id: users.id })
+            .from(users)
+            .where(eq(users.id, step.expertId))
+            .for('no key update');
+          await tx
+            .update(assessmentAttempts)
+            .set({ dueAt: sql`clock_timestamp() - interval '5 seconds'` })
+            .where(eq(assessmentAttempts.id, id));
+        }),
+      second: (connection) =>
+        updatePractice(practiceDeps(connection), step.expertId, id, {
+          kind: 'save',
+          revision: 1,
+          answers: { q1: 0 },
+        }),
+      waitsOn: userForNoKeyUpdate,
+    });
+    expect(outcome.attempt).toMatchObject({
+      state: 'passed',
+      endReason: 'time_limit',
+      answers: { q1: 1 },
+    });
+    await deliver('pipeline.reconcile_attempt', { attemptId: id });
+    const audit = await db.select().from(events).where(eq(events.expertId, step.expertId));
+    const submissions = audit.filter((event) => event.type === 'assessment_attempt.submitted');
+    expect(submissions).toHaveLength(1);
+    expect(audit.filter((event) => event.type === 'step.submitted')).toHaveLength(0);
+    for (const event of audit) {
+      await deliver('notification.dispatch', { eventId: event.id });
+      await deliver('notification.dispatch', { eventId: event.id });
+    }
+    const notices = await db
+      .select()
+      .from(notifications)
+      .where(eq(notifications.recipientUserId, step.expertId));
+    expect(notices).toMatchObject([{ eventId: submissions[0]?.id, channel: 'in_app' }]);
+    expect(await completions(step.stepId)).toMatchObject([
+      { payload: { endReason: 'time_limit', attemptId: id } },
+    ]);
+  });
+
+  it('the cutoff job ends an empty attempt without a grade or step result', async () => {
+    const step = await withPracticeStep();
+    const id = await begin(step);
+    await db
+      .update(assessmentAttempts)
+      .set({ dueAt: sql`clock_timestamp() - interval '10 seconds'` })
+      .where(eq(assessmentAttempts.id, id));
+    await deliver('pipeline.reconcile_attempt', { attemptId: id });
+    const page = await getPracticePage(practiceDeps(db), step.expertId, step.input);
+    expect(page.attempt).toMatchObject({ state: 'ended', endReason: 'time_limit' });
+    expect(await completions(step.stepId)).toEqual([]);
+    expect(await stepRow(step.stepId)).toMatchObject({ status: 'available', completedAt: null });
+  });
+
+  it('waits for a concurrent void before a cutoff job reads the attempt again', async () => {
+    const step = await withPracticeStep();
+    const id = await begin(step);
+    await save(step, id);
+    await db
+      .update(assessmentAttempts)
+      .set({ dueAt: sql`clock_timestamp() - interval '10 seconds'` })
+      .where(eq(assessmentAttempts.id, id));
+    const [voided] = await lockRace(database, {
+      first: (connection) => connection.transaction((tx) => voidAndQueueAttempt(tx, id)),
+      pauseAfter: userForUpdate,
+      userId: step.expertId,
+      second: async (connection) => {
+        const handle = buildJobHandlers({ ...target.deps, db: connection })[
+          'pipeline.reconcile_attempt'
+        ];
+        if (handle === undefined) throw new Error('Missing reconcile handler');
+        await handle({ attemptId: id }, { jobId: newId(), messageId: newId(), attempt: 1 });
+      },
+      waitsOn: userForNoKeyUpdate,
+    });
+    expect(voided).toBe('voided');
+    const [attempt] = await db
+      .select()
+      .from(assessmentAttempts)
+      .where(eq(assessmentAttempts.id, id));
+    expect(attempt).toMatchObject({ status: 'voided', gradedAt: null, passed: null });
+    expect(await completions(step.stepId)).toEqual([]);
+  });
+
+  it('refuses locked steps and filters out another expert’s attempt', async () => {
+    const step = await withPracticeStep('locked');
+    expect(await start(step)).toMatchObject({
+      status: { status: 'blocked', reason: 'step_locked' },
+      attempt: null,
+    });
+    const other = await insertUser(db, 'expert');
+    expect(await getPracticePage(practiceDeps(db), other.id, step.input)).toMatchObject({
+      status: { status: 'blocked', reason: 'not_found' },
+      attempt: null,
+    });
+  });
+
+  it('keeps a paused expert’s existing sitting available but refuses a fresh Start', async () => {
+    const step = await withPracticeStep();
+    const id = await begin(step);
+    await db
+      .update(expertProfiles)
+      .set({ poolStatus: 'paused' })
+      .where(eq(expertProfiles.userId, step.expertId));
+    expect(await start(step)).toMatchObject({ status: { status: 'resume', attemptId: id } });
+    await save(step, id);
+    expect((await handIn(step, id)).attempt.state).toBe('passed');
+    expect(await start(step)).toMatchObject({
+      status: { status: 'blocked', reason: 'account_blocked' },
+    });
+  });
+
+  it('does not take a project attempt with an unverified consent generation', async () => {
+    const step = await withPracticeStep();
+    const projectTarget = {
+      kind: 'project_requirement' as const,
+      projectId: newId(),
+      assessmentId: step.assessmentId,
+      consent: { kind: 'offer' as const, id: newId() },
+    };
+    const unavailable = {
+      status: { status: 'blocked', reason: 'consent_required' },
+      attempt: null,
+    };
+    expect(await getPracticePage(practiceDeps(db), step.expertId, projectTarget)).toMatchObject(
+      unavailable,
+    );
+    expect(await startPractice(practiceDeps(db), step.expertId, projectTarget)).toMatchObject(
+      unavailable,
+    );
+    expect(
+      await db
+        .select()
+        .from(assessmentAttempts)
+        .where(eq(assessmentAttempts.expertId, step.expertId)),
+    ).toEqual([]);
+  });
+
+  it('uses an expired exact-source pass to distinguish exhausted quota from a current pass', async () => {
+    const step = await withPracticeStep();
+    const now = new Date();
+    const prior = new Date(now.getTime() - 2 * 86_400_000);
+    const firstId = newId();
+    const lastId = newId();
+    await db.insert(assessmentAttempts).values([
+      {
+        id: firstId,
+        expertId: step.expertId,
+        assessmentId: step.assessmentId,
+        assessmentVersionId: step.versionId,
+        applicationStepId: step.stepId,
+        applicationId: step.applicationId,
+        attemptNumber: 1,
+        status: 'graded',
+        startedAt: prior,
+        submittedAt: prior,
+        gradedAt: prior,
+        passed: false,
+        finalScore: 0,
+      },
+      {
+        id: lastId,
+        expertId: step.expertId,
+        assessmentId: step.assessmentId,
+        assessmentVersionId: step.versionId,
+        applicationStepId: step.stepId,
+        applicationId: step.applicationId,
+        attemptNumber: 2,
+        status: 'graded',
+        startedAt: prior,
+        submittedAt: prior,
+        gradedAt: prior,
+        passed: true,
+        finalScore: 100,
+      },
+    ]);
+    await db
+      .update(applicationSteps)
+      .set({
+        status: 'passed',
+        resultAttemptId: lastId,
+        score: 100,
+        completedAt: prior,
+      })
+      .where(eq(applicationSteps.id, step.stepId));
+    expect(await getPracticePage(practiceDeps(db), step.expertId, step.input)).toMatchObject({
+      status: { status: 'ops_required', reason: 'no_attempts_left' },
+      remaining: 0,
+    });
+    await deliver('pipeline.reconcile_attempt', { attemptId: firstId });
+    expect(await stepRow(step.stepId)).toMatchObject({ status: 'available', score: null });
+    const result = await target.deps.seams.attemptOpsActions.grant(db, {
+      expertId: step.expertId,
+      actorId: ops.id,
+      target: step.input,
+      requestId: newId(),
+      reason: 'Approved extra practice sitting',
+    });
+    expect(result).toMatchObject({ status: 'granted', remaining: 1 });
+    expect(await getPracticePage(practiceDeps(db), step.expertId, step.input)).toMatchObject({
+      status: { status: 'ready', remaining: 1 },
+    });
+  });
+
+  it('reconciles a saved wait for the system and then ops without duplicating events', async () => {
+    const step = await withPracticeStep();
+    const id = await begin(step);
+    const submittedAt = new Date();
+    await db
+      .update(assessmentAttempts)
+      .set({
+        status: 'submitted',
+        awaiting: 'system',
+        submittedAt,
+        endedAt: submittedAt,
+        endReason: 'handed_in',
+      })
+      .where(eq(assessmentAttempts.id, id));
+    await deliver('pipeline.reconcile_attempt', { attemptId: id });
+    const submitted = await stepRow(step.stepId);
+    expect(submitted).toMatchObject({ status: 'in_progress', submittedAt, score: null });
+    await db
+      .update(assessmentAttempts)
+      .set({ awaiting: 'ops', failureCode: 'marking_failed' })
+      .where(eq(assessmentAttempts.id, id));
+    for (let replay = 0; replay < 2; replay++)
+      await deliver('pipeline.reconcile_attempt', { attemptId: id });
+    expect(await stepRow(step.stepId)).toEqual(submitted);
+    const activity = await db
+      .select()
+      .from(events)
+      .where(and(eq(events.subjectId, step.stepId), eq(events.type, 'step.submitted')));
+    expect(activity.map(({ payload }) => payload)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ attemptId: id, awaiting: 'system' }),
+        expect.objectContaining({ attemptId: id, awaiting: 'ops' }),
+      ]),
+    );
+    expect(activity).toHaveLength(2);
+    expect(await completions(step.stepId)).toEqual([]);
+  });
+
+  it('serializes save and hand-in before a void, then removes the invalid result', async () => {
+    const step = await withPracticeStep();
+    const id = await begin(step);
+    const [, saved] = await lockRace(database, {
+      first: (connection) => save(step, id, connection),
+      pauseAfter: userForNoKeyUpdate,
+      userId: step.expertId,
+      second: (connection) => handIn(step, id, connection),
+      waitsOn: userForNoKeyUpdate,
+    });
+    expect(saved.attempt.state).toBe('passed');
+    await deliver('pipeline.reconcile_attempt', { attemptId: id });
+    const [voided, later] = await lockRace(database, {
+      first: (connection) => connection.transaction((tx) => voidAndQueueAttempt(tx, id)),
+      pauseAfter: userForUpdate,
+      userId: step.expertId,
+      second: (connection) => handIn(step, id, connection),
+      waitsOn: userForNoKeyUpdate,
+    });
+    expect(voided).toBe('voided');
+    expect(later.attempt.state).toBe('voided');
+    await deliver('pipeline.reconcile_attempt', { attemptId: id });
+    expect(await stepRow(step.stepId)).toMatchObject({
+      status: 'available',
+      resultAttemptId: null,
+    });
+    expect(
+      await db
+        .select()
+        .from(expertStepResults)
+        .where(eq(expertStepResults.expertId, step.expertId)),
+    ).toEqual([]);
   });
 });
 
@@ -728,4 +1157,153 @@ describe('with ElasticMQ', () => {
       await client.send(new DeleteQueueCommand({ QueueUrl }));
     }
   });
+});
+
+it('reconciles a saved hand-in through the real worker process and ElasticMQ', async () => {
+  const step = await withPracticeStep();
+  const attemptId = await begin(step);
+  await save(step, attemptId);
+  await handIn(step, attemptId);
+  expect(await stepRow(step.stepId)).toMatchObject({ status: 'available', resultAttemptId: null });
+
+  const env = target.deps.env;
+  const sqs = new SQSClient({
+    region: 'us-east-1',
+    endpoint: env.SQS_ENDPOINT,
+    credentials: { accessKeyId: 'local', secretAccessKey: 'local' },
+  });
+  const { QueueUrl } = await sqs.send(
+    new CreateQueueCommand({
+      QueueName: `aptura-practice-worker-${newId()}`,
+    }),
+  );
+  if (QueueUrl === undefined) throw new Error('Missing practice queue');
+  const worker = spawn(process.execPath, ['--import', 'tsx', 'src/main.ts'], {
+    cwd: fileURLToPath(new URL('../../../worker', import.meta.url)),
+    env: {
+      ...Object.fromEntries(
+        Object.entries(env).flatMap(([key, value]) =>
+          value == null ? [] : [[key, String(value)]],
+        ),
+      ),
+      PATH: dirname(process.execPath),
+      DATABASE_URL: database.url,
+      SQS_QUEUE_URL: QueueUrl,
+      NODE_ENV: 'test',
+    },
+    stdio: 'ignore',
+  });
+  const exit = new Promise<number | null>((resolve) => {
+    worker.once('error', () => resolve(-1));
+    worker.once('close', resolve);
+  });
+  try {
+    await vi.waitFor(
+      async () => {
+        expect(worker.exitCode).toBeNull();
+        expect(await stepRow(step.stepId)).toMatchObject({
+          status: 'passed',
+          resultAttemptId: attemptId,
+        });
+      },
+      { timeout: 15_000, interval: 100 },
+    );
+    expect(await completions(step.stepId)).toHaveLength(1);
+  } finally {
+    worker.kill('SIGTERM');
+    const watchdog = setTimeout(() => worker.kill('SIGKILL'), 6_000);
+    try {
+      expect(await exit).toBe(0);
+    } finally {
+      clearTimeout(watchdog);
+      await sqs.send(new DeleteQueueCommand({ QueueUrl }));
+      sqs.destroy();
+    }
+  }
+});
+
+it('enforces database prerequisites even when the target step is marked available', async () => {
+  const step = await withPracticeStep();
+  const saved = await stepRow(step.stepId);
+  if (!saved) throw new Error('Missing practice step');
+  await db.update(jobSteps).set({ position: 2 }).where(eq(jobSteps.id, saved.jobStepId));
+  const requirementId = newId();
+  const prerequisiteId = newId();
+  await db
+    .insert(jobSteps)
+    .values({ id: requirementId, jobId: saved.jobId, position: 1, kind: 'details' });
+  await db.insert(applicationSteps).values({
+    id: prerequisiteId,
+    applicationId: step.applicationId,
+    jobId: saved.jobId,
+    jobStepId: requirementId,
+    status: 'available',
+  });
+  expect(await start(step)).toMatchObject({
+    status: { status: 'blocked', reason: 'step_locked' },
+    attempt: null,
+  });
+  await db
+    .update(applicationSteps)
+    .set({ status: 'waived' })
+    .where(eq(applicationSteps.id, prerequisiteId));
+  expect(await start(step)).toMatchObject({ attempt: { id: expect.any(String) } });
+});
+
+it('ends an inaccessible sitting and starts the replacement atomically', async () => {
+  const prior = await withPracticeStep();
+  const replacement = await withPracticeStep('available', {
+    id: prior.expertId,
+    email: prior.email,
+  });
+  const priorId = await begin(prior);
+  await db
+    .update(applications)
+    .set({ status: 'withdrawn', withdrawnAt: new Date() })
+    .where(eq(applications.id, prior.applicationId));
+  const attempts = () =>
+    db.select().from(assessmentAttempts).where(eq(assessmentAttempts.expertId, prior.expertId));
+  const queued = () =>
+    db
+      .select()
+      .from(outboxMessages)
+      .where(sql`${outboxMessages.payload}->>'attemptId' = ${priorId}`);
+  const before = await queued();
+  const broken = {
+    ...practiceDeps(db),
+    seams: {
+      ...target.deps.seams,
+      attemptProgress: {
+        ...target.deps.seams.attemptProgress,
+        getStartStatus: vi
+          .fn(target.deps.seams.attemptProgress.getStartStatus)
+          .mockImplementationOnce(target.deps.seams.attemptProgress.getStartStatus)
+          .mockRejectedValueOnce(new Error('rollback final response')),
+      },
+    },
+  };
+  await expect(startPractice(broken, prior.expertId, replacement.input)).rejects.toThrow(
+    'rollback final response',
+  );
+  expect(await attempts()).toMatchObject([{ id: priorId, status: 'in_progress', endedAt: null }]);
+  expect(await queued()).toEqual(before);
+
+  const newId = await begin(replacement);
+  expect(await attempts()).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        id: priorId,
+        status: 'expired',
+        endReason: 'access_ended',
+        endedAt: expect.any(Date),
+      }),
+      expect.objectContaining({
+        id: newId,
+        status: 'in_progress',
+        applicationStepId: replacement.stepId,
+      }),
+    ]),
+  );
+  expect(await attempts()).toHaveLength(2);
+  expect(await queued()).toHaveLength(before.length + 1);
 });

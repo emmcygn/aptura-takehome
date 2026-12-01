@@ -49,5 +49,8 @@ USER node
 # Fails the build if this user cannot run Node or read the certificates.
 RUN node -e "new (require('node:crypto').X509Certificate)(require('node:fs').readFileSync('/etc/ssl/certs/rds-global-bundle.pem'))"
 EXPOSE 4000
+# The PDF font and its licence ship together in dist.
+RUN test -s /app/signed-pdf-font/DejaVuSans.ttf && test -r /app/signed-pdf-font/DejaVuSans.ttf \
+  && test -s /app/signed-pdf-font/LICENSE && test -r /app/signed-pdf-font/LICENSE
 # Node runs as PID 1 without a shell, so it gets SIGTERM itself.
 CMD ["node", "--enable-source-maps", "main.js"]

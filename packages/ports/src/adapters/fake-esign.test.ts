@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { PDFDocument } from 'pdf-lib';
 import { describe, expect, it, vi } from 'vitest';
 import { FakeESign, htmlToText } from './fake-esign.js';
 import { MemoryFakeStateStore } from './fake-state.js';
 import { MemoryBlobStore } from './memory-blob.js';
+import { normaliseSpaces, readPdfPages } from './signed-pdf-test-text.js';
 
 function make(): { esign: FakeESign; blob: MemoryBlobStore } {
   const blob = new MemoryBlobStore();
@@ -49,16 +51,121 @@ describe('FakeESign', () => {
     expect(parsed.getPageCount()).toBeGreaterThanOrEqual(1);
   });
 
-  it('paginates long contracts and tolerates non-Latin text', async () => {
+  async function sign(input: typeof envelope & { contractText?: string }) {
     const { esign, blob } = make();
-    const long = Array.from({ length: 120 }, (_, i) => `<p>Clause ${i}: 同意 the terms.</p>`).join(
-      '',
+    const { providerRef } = await esign.createEnvelope(input);
+    const result = await esign.resolve(providerRef, 'signed');
+    if (!result.signedPdfKey) throw new Error('Missing signed PDF');
+    return blob.get(result.signedPdfKey);
+  }
+
+  it.each([
+    '£52.50 (GBP) per hour.',
+    '€100 (EUR) per task. This rate does not guarantee any volume of work.',
+    '$95 (USD) per case. This rate does not guarantee any volume of work.',
+    '₹2,500 (INR) fixed fee.',
+    '¥5,000 (JPY) per task. This rate does not guarantee any volume of work.',
+  ])('renders exactly the saved pay terms %s', async (pay) => {
+    const contractText = `Fees for this engagement: ${pay}\nAddress: 23 <East> Avenue & Lane`;
+    const [page] = await readPdfPages(await sign({ ...envelope, contractText }));
+    if (!page) throw new Error('Missing signed PDF page');
+    const lines = page.drawn.map(({ text }) => text);
+    const signature = lines.indexOf('Electronically signed (fake e-sign provider)');
+    expect(signature).toBeGreaterThan(1);
+    expect(normaliseSpaces(lines.slice(1, signature).join(' '))).toBe(
+      normaliseSpaces(contractText),
     );
-    const { providerRef } = await esign.createEnvelope({ ...envelope, html: long });
-    await esign.resolve(providerRef, 'signed');
-    const { signedPdfKey } = await esign.getStatus(providerRef);
-    const parsed = await PDFDocument.load(await blob.get(signedPdfKey as string));
-    expect(parsed.getPageCount()).toBeGreaterThan(1);
+    expect(page.subsetSize).toBeLessThan(100);
+  });
+
+  it('draws mixed scripts, combining marks and visible code points for unsupported text', async () => {
+    const signer = { ...envelope.signer, name: 'Jose\u0301 Ελληνικά Илья q\u0301' };
+    const html = '<p>Οδός Μουσών, улица Мира &#x20B9; &#163;</p><p>同意 عربي 😀</p>';
+    const [page] = await readPdfPages(await sign({ ...envelope, html, signer }));
+    const text = page?.drawn.map(({ text }) => text).join('') ?? '';
+    expect(text).toContain('Οδός Μουσών, улица Мира ₹ £');
+    expect(text).toContain('[U+540C][U+610F] [U+0639][U+0631][U+0628][U+064A] [U+1F600]');
+    expect(text).toContain(signer.name);
+  });
+
+  it('wraps long words and names within margins and preserves text across pages', async () => {
+    const word = 'W'.repeat(220);
+    const html = Array.from(
+      { length: 120 },
+      (_, i) => `<p>Clause ${i} begins and ends here.</p>`,
+    ).join('');
+    const pages = await readPdfPages(
+      await sign({
+        ...envelope,
+        html: `<p>${word}</p>${html}`,
+        signer: { ...envelope.signer, name: word },
+      }),
+    );
+    expect(pages.length).toBeGreaterThan(2);
+    const drawn = pages.flatMap((page) => page.drawn);
+    expect(drawn.map(({ text }) => text).join('')).toContain(`Clause 119 begins and ends here.`);
+    expect(
+      drawn
+        .map(({ text }) => text)
+        .join('')
+        .split(word),
+    ).toHaveLength(3);
+    for (const page of pages) {
+      for (const line of page.drawn) {
+        expect(line.x).toBeGreaterThanOrEqual(56);
+        expect(line.y).toBeGreaterThanOrEqual(56);
+        expect(line.y).toBeLessThanOrEqual(page.height - 56);
+        expect(line.x + 11 * (line.text.split('W').length - 1)).toBeLessThanOrEqual(
+          page.width - 56,
+        );
+      }
+    }
+  });
+
+  it('keeps invisible formatting visible and omits legacy HTML comments', async () => {
+    const html = '<!-- <b>private comment</b> --><p>Address: &lt;A&gt; &amp; &euro;</p>\uFEFF';
+    const [page] = await readPdfPages(await sign({ ...envelope, html }));
+    const text = page?.drawn.map(({ text }) => text).join(' ') ?? '';
+    expect(text).toContain('Address: <A> & € [U+FEFF]');
+    expect(text).not.toContain('private comment');
+  });
+
+  it('checks input and page limits before creating an envelope or uploading', async () => {
+    const { esign, blob } = make();
+    const put = vi.spyOn(blob, 'put');
+    const inputs = ['x'.repeat(200_000), 'paragraph\n'.repeat(2_000)];
+    for (const contractText of inputs) {
+      await expect(esign.createEnvelope({ ...envelope, contractText })).rejects.toThrow(
+        'Signed PDF exceeds the size limit',
+      );
+    }
+    expect(put).not.toHaveBeenCalled();
+    await expect(esign.createEnvelope(envelope)).resolves.toHaveProperty('providerRef');
+  });
+
+  it('includes the saved text snapshot in operation identity', async () => {
+    const { esign } = make();
+    await esign.createEnvelope({ ...envelope, contractText: 'Original text' });
+    await expect(
+      esign.createEnvelope({ ...envelope, contractText: 'Revised text' }),
+    ).rejects.toMatchObject({
+      name: 'ProviderRequestIdReusedError',
+    });
+  });
+
+  it('renders identical bytes and SHA-256 for the same signing inputs', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-01T12:00:00.000Z'));
+      const first = await sign(envelope);
+      const second = await sign(envelope);
+      expect(second).toEqual(first);
+      expect(createHash('sha256').update(second).digest('hex')).toBe(
+        createHash('sha256').update(first).digest('hex'),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('records a decline with no PDF', async () => {

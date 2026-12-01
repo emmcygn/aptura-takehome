@@ -102,7 +102,7 @@ const expectedListings = [
   },
   {
     title: 'Financial model auditor',
-    status: 'published',
+    status: 'draft',
     rateMinMinor: 32000,
     rateMaxMinor: 58000,
     currency: 'JPY',
@@ -179,6 +179,7 @@ async function readSeedPay() {
       id: jobs.id,
       title: jobs.title,
       status: jobs.status,
+      publishedAt: jobs.publishedAt,
       projectId: jobs.projectId,
       rateMinMinor: jobs.rateMinMinor,
       rateMaxMinor: jobs.rateMaxMinor,
@@ -187,7 +188,11 @@ async function readSeedPay() {
     })
     .from(jobs)
     .orderBy(sql`${jobs.title} COLLATE "C"`);
-  const listingPay = listings.map(({ id: _id, projectId: _projectId, ...terms }) => terms);
+  const listingPay = listings.map(({ id: _id, projectId: _projectId, publishedAt, ...terms }) => {
+    if (terms.status === 'published') expect(publishedAt).toBeInstanceOf(Date);
+    else expect(publishedAt).toBeNull();
+    return terms;
+  });
   expect(listingPay).toEqual(expectedListings);
 
   const offerRows = await db

@@ -256,9 +256,13 @@ Confirmation accepts up to 10 MiB for PDF, DOCX and UTF-8 CVs. Supporting docume
 use PDF. A separate worker thread checks the frozen byte snapshot. Each API process
 allows four concurrent checks and four queued checks. Waiting for a slot takes
 at most 500 ms, worker startup takes at most 8 seconds, and inspection takes at
-most 3 seconds after the worker signals readiness. The 11.5-second total fits
-within the 20-second request deadline, which also bounds storage and publication.
-Cancellation stops queued or running checks. Each worker has a 64 MiB old-generation
+most 3 seconds after the worker signals readiness. Source runs prepare an in-memory
+JavaScript bundle on first use with a separate 4-second deadline. Concurrent checks
+share the bundle, and a failed build can be retried. Production uses the built worker
+file. A cold source check takes at most 15.5 seconds and a production check takes
+at most 11.5 seconds. The 20-second request deadline also bounds storage and
+publication. Cancellation stops queued or running checks, including an upload's
+wait for the shared bundle. Each worker has a 64 MiB old-generation
 heap, a 16 MiB young-generation heap and a 2 MiB stack. Separate byte and work
 limits cover buffers and decoders.
 
@@ -286,10 +290,12 @@ packages under `word/embeddings/` count toward the expanded byte limit and stay
 opaque. Strand 2 owns bounded extraction. The checks never open links, render
 pages or execute content.
 
-To check local samples in place, run `pnpm --filter @aptura/api run build` and
-`node apps/api/dist/check-local-cvs.js DIRECTORY [DIRECTORY ...]` from the
-repository root. The command reads PDF and DOCX candidates, skips symlinks, and
-prints counts by fixed reason. It writes no copies and reports no filenames.
+To check local samples in place from the repository root, use
+`node --import tsx apps/api/src/core/files/check-local-cvs.ts DIRECTORY [DIRECTORY ...]`.
+After `pnpm --filter @aptura/api run build`, use
+`node apps/api/dist/check-local-cvs.js DIRECTORY [DIRECTORY ...]`.
+The command reads PDF and DOCX candidates, skips symlinks, and prints counts by
+fixed reason. It writes no copies and reports no filenames.
 
 Local `db:reset` pins seeded application links and writes checked synthetic text
 to fixed `cv/demo/reset-<slot>.txt` keys. A second reset overwrites the same slots.
@@ -682,6 +688,39 @@ One agreement sent to one expert.
 address, a statement of work needs rate and dates). Stored so the exact document can be
 re-rendered from `template_version.body + merge_data`. Contains PII.
 
+#### Signed PDF text and font
+
+The contract sender supplies `contractText` and the signing-page HTML from the
+same saved template version and merge data. The plain-text snapshot includes the
+signer's details, address and already-formatted pay terms where the template
+uses them. Format pay with the domain formatter when composing the snapshot and
+put the ISO code beside the amount, for example `£52.50 (GBP) per hour`. For
+per-task and per-case rates, include “This rate does not guarantee any volume of
+work.” in the saved pay terms. The PDF uses the saved wording as text. Older
+envelopes fall back to text extracted from their saved HTML, with support for
+numeric entities and common HTML escapes.
+
+The fake e-sign adapter checks the text and layout before creating an envelope.
+The HTML and combined PDF text each have a limit of 128,000 UTF-16 code units,
+and PDFs have a 20-page limit. The renderer wraps long words within A4 margins
+and produces identical bytes for the same text, signer and signing timestamp.
+
+PDFs use a DejaVu Sans subset for Latin, Greek, Cyrillic, and `£ € $ ₹ ¥`.
+Unsupported characters are printed as Unicode code points, for example
+`[U+540C]` or `[U+1F600]`. This applies to Chinese, Japanese, Korean, Arabic,
+Hebrew, Indic, Thai, Armenian, Georgian and Ethiopic scripts, and to emoji and
+invisible formatting characters.
+An unattached combining mark or a mark beyond the first three on one grapheme
+also uses its code-point label.
+
+In development the font and licence are read from the installed
+`dejavu-fonts-ttf` package (`ttf/DejaVuSans.ttf` and `LICENSE`). API and worker
+builds copy them to their respective `dist/signed-pdf-font/` directories. Both
+runtime images carry them at `/app/signed-pdf-font/DejaVuSans.ttf` and
+`/app/signed-pdf-font/LICENSE`. Asset resolution is relative to the module.
+Each signed PDF also contains the full licence as the `DejaVu-LICENSE.txt`
+attachment.
+
 ### `identity_verifications`
 
 One identity check with a vendor.
@@ -725,6 +764,30 @@ An expert staffed on a project.
 Partial UQ `(project_id, expert_id) WHERE status = 'active'`: an expert is on a project at
 most once at a time, and can return later as a new row, which keeps the history of each stint.
 "Past projects" search reads `(expert_id, assigned_at DESC)`.
+
+The foundation staffing seam checks active ops access and reads the project, experts,
+assignments and applications in one repeatable-read, read-only transaction. It returns up
+to 100 distinct experts in request order. An active assignment takes precedence over
+account, pool and project status. For experts who clear those checks, it prefers a `ready`
+application whose job belongs to this project, then falls back to another `ready`
+application. Within either group it sorts by `status_changed_at DESC, id DESC`.
+
+The next check requires live consent for the chosen project and application. The
+foundation has accepted offers but lacks the consent generation, its expiry and its
+withdrawal or consumption state. Candidates who reach this check get `needs_consent`.
+Every outcome links to the ops staffing route. The substitute actions check access in a
+read-only transaction and return `terms_unavailable` for Assign and
+`invitations_unavailable` for Invite.
+
+Strand 1 owns the consent lifecycle and exact accepted terms, including the pay unit
+and nullable hours, plus assignment terms history and invitation terms. After consent,
+staffing must check current identity and signed MSA evidence, then current and exact-source
+assessment results for the chosen application's project tests and active project test
+requirements. The foundation lacks the standalone requirements table. Availability must
+use saved assignment hours and preserve unknown hours. Headcount uses active assignments
+and the project target. The full-project confirmation also requires the selected
+application, exact consent and terms. Strand 1 owns the project job link and the A8
+replacement of the assignment action.
 
 ### `notes`
 
@@ -1112,7 +1175,7 @@ checks every function in `public`; add
    `expert_step_results` → `identity_verifications` → `integrity_signals` →
    `project_assignments` → `sessions` → `fake_operations` → `fake_provider_states` →
    `fake_pdf_artifacts` → `events` → `notifications`. Erasure locks shared integrity signals
-   by ID and records the event after the CV and fake-provider retirement writes.
+   by ID and records the event after the CV, fake-provider retirement and module erasure writes.
 
 Grant and limited Start serialize on the expert's `FOR NO KEY UPDATE` lock.
 Grant takes `FOR SHARE` on the active ops actor in ascending user-ID order so the
@@ -1211,14 +1274,16 @@ file, an event) blocks the delete with a foreign-key error. This is the document
 tested in `constraints.test.ts`.
 
 **Erasure request (GDPR Art. 17 and similar).** History rows are kept; personal data is
-removed. The procedure is code, not prose: `eraseExpertPersonalData(tx, expertId, options)`
-in `packages/db/src/erasure.ts`, exported from `@aptura/db`. Its test seeds the database,
+removed. Application code calls `eraseExpert(db, expertId, options)` in
+`apps/api/src/core/erasure-hooks.ts` with the eraser connection. It owns the READ COMMITTED transaction and calls
+the database primitive once inside it. The worker boundary test checks ownership of
+that primitive. The database test seeds the database,
 erases an expert and then searches **every column of every table** for the expert's name,
 email and phone. It finds nothing in the seeded data. That includes `events` only because
 the seed keeps to the payload rule; a second test shows that the database does not clean
 event payloads.
 
-It takes a transaction (`Tx`). A plain `Db` is a type error, and also throws at run time,
+The database primitive takes a transaction (`Tx`). A plain `Db` is a type error, and also throws at run time,
 because a failure half-way would leave a partial erasure with no list of files to delete.
 A `Tx` whose callback has already returned cannot be detected. The transaction must be READ
 COMMITTED: with an older snapshot, erasure would miss rows committed while it waited for the
@@ -1255,12 +1320,22 @@ lock, so it throws. The function performs these steps in one transaction.
 11. `sessions` deletes the expert's sessions.
 12. `fake_provider_states` deletes provider data and fences unfiled PDF reservations. Its
     operation records remain opaque, and filed PDFs follow the hold and tombstone rules.
-13. `events` appends one `user.erased` event on the first erasure. Retries and later hold
+13. Registered module hooks scrub module rows with the supplied transaction.
+14. `events` appends one `user.erased` event on the first erasure. Retries and later hold
     releases keep the original event.
-14. `notifications` deletes the expert's notifications.
+15. `notifications` deletes the expert's notifications. The erasure entry point flushes
+    the modules' ID-only cleanup requests into the outbox before committing.
 
-A feature team whose tables hold personal data erases it in the same transaction after
-calling the function. Plan any additional user locks as part of the initial ordered set.
+Declare extra user locks with the hook's read-only `discoverUsers` callback. Declare the
+strongest required mode for each user, including users reached by a guard or foreign key.
+The core merges those requirements with the expert and actor and locks them in UUID order.
+The hook rechecks mutable relationships with its parent rows locked before changing module
+data. Outside work runs in the job handler. Queue stable, lowercase UUIDs through
+`enqueueCleanup`; the handler rereads committed state and rechecks deletion eligibility.
+An exception aborts core changes, module changes, the event and outbox inserts. The
+entry point retries only deadlocks and serialization failures that rolled back, with the
+same approved signed-contract IDs. Hooks must be safe to repeat for later hold releases.
+
 Recordings and other large objects are covered by the file retirement step. Fake provider
 state is deleted in the same transaction, and unfiled PDFs retain key-only cleanup records.
 Erasure reports these separately as `fakePdfKeys`. The fake PDF worker owns those deletions
@@ -1381,10 +1456,10 @@ still-ambiguous final-prefix or legacy PUT that first becomes visible after the
 last check can remain current, as can keys from an unmanaged writer with unknown
 grant history. Existing noncurrent final versions use the 90-day lifecycle.
 
-One healthy worker can start up to 64 upload visits per 10-second cycle plus batch
-execution time, around 384/minute for short batches. Work is limited to eight
-concurrent keys. With both sequential batch budgets fully used, a 50-second cycle
-that completes all 64 visits still handles about 77/minute. The documented
+One healthy worker can start up to 64 upload visits per 10- to 12-second pause plus
+batch execution time, up to 384/minute for short batches. Work is limited to eight
+concurrent keys. With both sequential batch budgets fully used, a 50- to 52-second cycle
+that completes all 64 visits still handles about 74 to 77/minute. The documented
 per-actor limits are 30 grants and 60 confirmations per 15 minutes. Allowing
 five visits per grant and six per confirmation, including a concurrent definite reply,
 gives 34 visits/minute per continuously rate-limited actor, before retirement,
@@ -1967,6 +2042,8 @@ REVOKE UPDATE, DELETE, TRUNCATE ON events, expert_cv_attachments, fake_operation
 REVOKE TRUNCATE ON files, contracts, assessment_attempts FROM aptura_app, aptura_eraser;
 REVOKE DELETE ON assessment_attempts FROM aptura_app, aptura_eraser;
 REVOKE UPDATE, DELETE, TRUNCATE ON assessment_result_baselines FROM aptura_app, aptura_eraser;
+-- Reconcile explicitly prelocks baseline sources. The append-only trigger rejects updates.
+GRANT UPDATE (id) ON assessment_result_baselines TO aptura_app;
 REVOKE UPDATE, DELETE, TRUNCATE ON assessment_attempt_grants FROM aptura_app, aptura_eraser;
 GRANT UPDATE (reason, input_hash) ON assessment_attempt_grants TO aptura_eraser;
 
@@ -2051,9 +2128,10 @@ or DDL rights. The seed creates:
 
 - 2 ops users and 12 experts, with at least one expert at each of the ten application
   statuses;
-- 3 projects, 5 jobs (1 evergreen, 1 draft, 1 with a `project_test` step), including
-  published hourly, per-task and per-case listings. The financial listing pays in JPY
-  and the others use USD. Seed offers use the listing's minimum, currency and unit.
+- 3 projects, 5 jobs (1 evergreen, 2 draft, 1 with a `project_test` step), covering hourly,
+  per-task and per-case rates. Financial model auditor pays in JPY per task and stays in
+  draft until the written test is available. The other listings use USD. Seed offers use
+  the listing's minimum, currency and unit.
   The offer-sent event and the linked signed contract carry those same terms;
 - 3 assessments, one of each kind, each with a published version 1;
 - the MSA contract template with a published version 1;
@@ -2163,16 +2241,65 @@ envelopes before transport. Modules still need their schema export slots and sch
 contracts. Keep every new event definition with its subject and ownership check. Review the
 meaning of IDs, enum labels, dates and numeric fields before registering them.
 
+Reconcile share-locks requirement rows while reading their positions, and locks
+the attempts, pinned versions and baselines it can use before projecting any
+result. It reevaluates later steps in the same phase in position order, including
+saved decisions and carried passes.
+
 Switch writers to `pipeline.reconcile_attempt` and use current saved attempts. Deploy
 compatible workers before enabling that producer. This foundation has no deployed legacy
 step backlog. Use the outbox recovery command for saved jobs once the platform is deployed.
-The existing worker object-cleanup loop runs one fake-PDF batch and one upload batch on
-startup and then after each bounded cycle and a ten-second pause. The upload batch is also exposed as a recovery hook for the
-future Postgres lease. Fake PDF and upload claims already use durable per-key leases. Drain
-workers that still write placeholder profile facts before deploying this build. The
-compatibility `profile.parse` handler acknowledges deliveries without writing facts.
+The worker runs `objects.cleanup` through the Postgres recovery scheduler. A pass
+checks up to eight fake PDFs and then up to 64 uploads. The batched operations retain
+their cancellation and per-key fencing. The scheduled fake PDF path validates recovery
+ownership before committing each claim, extension and acknowledgement. Workers jitter startup
+and the ten-second pause between passes by up to two seconds. They sample each hook's last success
+(Unix milliseconds), failed pass count and stuck state using worker JSON log metrics.
+Drain workers that still write placeholder profile facts before deploying this build.
+The compatibility `profile.parse` handler acknowledges deliveries without writing facts.
 The erasure owner must persist exact approved signed contract IDs when granting release and
 reuse the saved list for any retry. A later approval needs a new decision and list.
+
+### Recovery hooks and reset
+
+A cancelled pass that remains active emits the stuck metric at cancellation
+and every five seconds. After ten seconds the worker stops taking work, drains
+in-flight jobs, and exits with a failure code for restart. The stuck pass
+retains its lease until it returns or the lease expires.
+
+Add a module's registration in its own `hooks.ts`. Startup validates names and schedules
+in the static module catalog. Each hook gets one `recovery_leases` row with a fresh token
+and a 15-second expiry based on `clock_timestamp()`. The worker renews every five seconds
+and releases only the matching live token. A crash leaves the row reclaimable at expiry.
+The runner holds no database transaction or connection across the hook. It signals
+cancellation on loss, timeout or shutdown and waits at most ten seconds for a hook to
+settle during shutdown, alongside job drain. It records success only for an uncancelled
+pass whose release confirms it still owned the lease.
+
+Recovery hooks persist progress in their own durable rows using keyset order. Write
+progress with the same short transaction as its database effects. Prepare expensive
+work outside that transaction. Use `recoveryPassFence` from
+`apps/api/src/core/recovery/fence.ts` with the original hook signal.
+
+```ts
+const fence = recoveryPassFence(signal);
+await fence.write(async (tx) => {
+  await lockExpertForPersonalData(tx, expertId);
+  await publishBatchAndAdvanceCursor(tx, batch);
+});
+```
+
+The final statement locks the lease row and checks the token and expiry against the
+database clock, after domain locks. A stale pass rolls back the entire write. Keep the
+callback database-only and take user locks before domain rows. External calls need their
+own durable operation IDs, resource claims and repeat-safe reconciliation, since a late
+response can arrive after cancellation. A lease only governs work in a pass, and its token
+must never be copied into a queue payload.
+
+Local reset gathers all module CV byte fixtures before publishing any final CV. It then
+runs module `afterCoreSeed` hooks in catalog order. Hooks own repeat-safe writes and use
+synthetic data. Any failed stage fails the reset. The command checks production before
+creating a database or blob connection.
 
 The notification module has an ordered writer for live recipients. T5b still owns
 recipient selection, connecting the dispatch job, and SMTP outcome handling. Treat an
@@ -2204,12 +2331,27 @@ table locks before changing schema or data and reports the table, row ID and col
 If the platform snapshot changes, regenerate the new migration. Keep the marked timestamp
 preflight before generated DDL and the marked backfill and trigger block before the generated
 source and progress checks. Reapply roles before restarting writers.
-The legacy assessment stub wrote instant step completions through a different path.
-Connect the saved-attempt reconcile job before enabling new live assessment writes.
-The reset seed records explicit result sources, and the API and worker expose the
-assessment results reader through their seams. Connect Start and grants to the shared
-quota queries when their actions land. The Stage B project requirements and
-consent tables own the requirements join and the exact saved consent foreign key.
+The local practice quiz saves a version-pinned attempt, a due time and revisioned
+answers. Start and extra-attempt grants use the same quota query as the insert
+guard. A timed sitting closes at the saved due time plus five seconds. The
+delayed outbox job uses that cutoff even when a worker receives it late.
+Start, answer changes, hand-in, cutoff and void enqueue
+`pipeline.reconcile_attempt { attemptId }` in their write transactions.
+Each change has a distinct outbox mutation key. The worker locks the expert,
+re-reads the saved facts and only changes a projection or step when its values
+differ. Closed and waived steps retain their recorded state. Start checks live
+result validity even while a saved projection is catching up.
+
+Deploy workers with `pipeline.reconcile_attempt` before enabling its producers.
+Keep the compatibility `step.completed` job registered through the replay
+window so queued jobs are acknowledged. The practice routes and automatic
+practice cutoff are disabled in production.
+
+Stage B needs project requirements and a foreign key to the exact consent
+generation on both forms of project-backed attempt. Durable Start replay needs
+a request ID and input fingerprint bound to the saved outcome. The ops end
+action needs storage for its private reason and replay identity. Historical
+terminal attempts with unknown end times continue to have a null `ended_at`.
 
 The generic file route opens checked supporting documents only, with
 `document_review` for ops and `self_service` for the expert owner. The CV original

@@ -18,7 +18,7 @@ import {
 } from '@aptura/db';
 import { FILE_KINDS } from '@aptura/db/enums';
 import { FakeESign, FakeIdentity } from '@aptura/ports';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, ne, sql } from 'drizzle-orm';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createTestApp,
@@ -1197,6 +1197,7 @@ it.each([true, false])(
       await cleanupTasks.cleanUpFakePdfs(db, blob, signal);
     };
 
+    await deferOtherPdfCleanup(db, key);
     const erased = await erase(db, owner.id);
     expect(erased.storageKeys).toEqual([]);
     expect(erased.fakePdfKeys).toEqual(linked ? [] : [key]);
@@ -1255,6 +1256,7 @@ it('shares the PDF deletion claim between explicit provider cleanup and the work
   const esign = adapters(db).esign;
   const { signedPdfKey: key } = await esign.resolve(ref, 'signed', newId());
   if (key === undefined) throw new Error('Missing signed PDF');
+  await deferOtherPdfCleanup(db, key);
   await erase(db, owner.id);
 
   const blob = target.deps.ports.blob;
@@ -1282,6 +1284,62 @@ it('shares the PDF deletion claim between explicit provider cleanup and the work
   expect(remove.mock.calls.filter(([deleted]) => deleted === key)).toEqual([[key]]);
   expect(await blob.head(key)).toBeUndefined();
 });
+
+function deferOtherPdfCleanup(db: Db, key: string) {
+  return db
+    .update(fakePdfArtifacts)
+    .set({
+      nextCleanupAt: sql`greatest(${fakePdfArtifacts.nextCleanupAt}, clock_timestamp() + interval '1 hour')`,
+    })
+    .where(
+      and(ne(fakePdfArtifacts.storageKey, key), sql`${fakePdfArtifacts.nextCleanupAt} IS NOT NULL`),
+    );
+}
+
+it.each([
+  { path: 'worker', offset: 60_000 },
+  { path: 'worker', offset: -60_000 },
+  { path: 'explicit', offset: 60_000 },
+  { path: 'explicit', offset: -60_000 },
+] as const)(
+  'cleans erased PDFs through $path when only Node is skewed by $offset ms',
+  async ({ path, offset }) => {
+    const { db } = database;
+    const owner = await insertUser(db, 'expert');
+    const ref = await startContract(owner.id);
+    const esign = adapters(db).esign;
+    const { signedPdfKey: key } = await esign.resolve(ref, 'signed', newId());
+    if (!key) throw new Error('Missing signed PDF');
+    const { blob } = target.deps.ports;
+    expect(await blob.head(key)).toBeDefined();
+    await deferOtherPdfCleanup(db, key);
+
+    vi.setSystemTime(Date.now() + offset);
+    try {
+      await erase(db, owner.id);
+      const [row] = await db
+        .select({
+          due: sql<boolean>`${fakePdfArtifacts.nextCleanupAt} <= clock_timestamp()`,
+          uploadSkew: sql<number>`abs(extract(epoch from (clock_timestamp() - ${fakePdfArtifacts.uploadUntil})))::float8`,
+          cleanupSkew: sql<number>`abs(extract(epoch from (clock_timestamp() - ${fakePdfArtifacts.nextCleanupAt})))::float8`,
+        })
+        .from(fakePdfArtifacts)
+        .where(eq(fakePdfArtifacts.storageKey, key));
+      expect(row?.due).toBe(true);
+      expect(row?.uploadSkew).toBeLessThan(30);
+      expect(row?.cleanupSkew).toBeLessThan(30);
+      if (path === 'worker')
+        await cleanupTasks.cleanUpFakePdfs(db, blob, new AbortController().signal);
+      else await esign.cleanup(ref.slice('fake-env-'.length), { retainPdfKey: null });
+      expect(await blob.head(key)).toBeUndefined();
+      expect(
+        await db.select().from(fakePdfArtifacts).where(eq(fakePdfArtifacts.storageKey, key)),
+      ).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
 
 it('retries cleanup after erasure and preserves filed evidence and its deleted-file policy', async () => {
   const owner = await insertUser(database.db, 'expert');

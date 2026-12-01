@@ -62,15 +62,14 @@ export async function eraseFakeProviderStates(tx: Tx, expertId: string): Promise
   const filedKeys = new Set(filed.map(({ storageKey }) => storageKey));
   const orphaned = [...signed].filter(([storageKey]) => !filedKeys.has(storageKey));
   if (orphaned.length > 0) {
-    const now = new Date();
     await tx
       .insert(fakePdfArtifacts)
       .values(
         orphaned.map(([storageKey, cleanupRef]) => ({
           storageKey,
           cleanupRef,
-          uploadUntil: now,
-          nextCleanupAt: now,
+          uploadUntil: sql`clock_timestamp()`,
+          nextCleanupAt: sql`clock_timestamp()`,
           canPromote: false,
           retryDelete: false,
         })),

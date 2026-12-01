@@ -116,8 +116,8 @@ export class PgFakeStateStore implements FakeStateStore {
               .values({
                 storageKey: signedKey,
                 cleanupRef: ref,
-                uploadUntil: sql`now()`,
-                nextCleanupAt: sql`now()`,
+                uploadUntil: sql`clock_timestamp()`,
+                nextCleanupAt: sql`clock_timestamp()`,
                 canPromote: false,
                 retryDelete: false,
               })
@@ -283,7 +283,7 @@ function holdsClaim({ key, token }: FakePdfClaim) {
   );
 }
 
-export async function extendPdfArtifactClaim(db: Db, claim: FakePdfClaim): Promise<boolean> {
+export async function extendPdfArtifactClaim(db: Db | Tx, claim: FakePdfClaim): Promise<boolean> {
   const [updated] = await db
     .update(fakePdfArtifacts)
     .set({ nextCleanupAt: pdfCleanupLease })
@@ -293,7 +293,7 @@ export async function extendPdfArtifactClaim(db: Db, claim: FakePdfClaim): Promi
 }
 
 export async function finishPdfArtifactClaim(
-  db: Db,
+  db: Db | Tx,
   claim: FakePdfClaim,
   deleted: boolean,
 ): Promise<void> {
