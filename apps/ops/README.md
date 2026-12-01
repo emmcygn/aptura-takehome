@@ -3,8 +3,8 @@
 Run `pnpm --filter @aptura/ops dev` with the API running on port 4000. Open
 http://localhost:5174. The proxy sets `x-aptura-app: ops` and forwards the
 browser's Origin unchanged. Match the browser origin in `OPS_APP_URL`.
-`pnpm --filter @aptura/ops test` exercises the real router and makes an
-in-memory production build.
+`pnpm --filter @aptura/ops test` exercises the real router and checks the files written by a
+production build.
 
 ## Adding pages
 
@@ -34,15 +34,18 @@ Adding or replacing a file requires no shared route edits.
 
 An optional sibling `.badge.tsx` can export a component that takes `BadgeProps`
 from `pages.ts`. Use an effect to call `report(count)` once you have a value,
-and call `report(undefined)` when there is no count to show. For query options,
-use `usePrivateApi().trpc` or pass the query's signal to
-`usePrivateApi().rpc`. The app creates a fresh cache per verified session.
+and call `report(undefined)` when there is no count to show. For a cached read, pass a key and a callback to
+`usePrivateApi().query(key, (rpc, signal) => rpc.…query(input, { signal }))`.
+Use `usePrivateApi().rpc` for one-off calls. The session guard cancels private
+requests on recheck and clears the cache when the session changes.
 
 The `assessments/notifications.slot.tsx` default export supplies notifications
 to the shell. Page owners can render `PageSlot`, passing their route parameters.
 The current slots are `applicants`, `projects` and `experts`. A contributor
 adds a matching `<name>.slot.tsx` default export in its own folder. For example,
 Talent can add ranking to Pipeline's projects via `talent/projects.slot.tsx`.
+
+For candidate ranking, Talent adds `talent/staffing-ranking.slot.tsx`. Pipeline owns the staffing route and renders the slot with the project ID.
 
 ## Browser smoke checks
 

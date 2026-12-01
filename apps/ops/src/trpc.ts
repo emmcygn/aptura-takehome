@@ -1,77 +1,115 @@
 import type { AppRouter } from '@aptura/api';
-import { QueryClient } from '@tanstack/react-query';
-import { createTRPCClient, httpLink } from '@trpc/client';
-import { createTRPCOptionsProxy } from '@trpc/tanstack-react-query';
-import { ConnectionError, describeProblem, readFailure } from './problems';
+import { QueryClient, queryOptions } from '@tanstack/react-query';
+import { createTRPCClient } from '@trpc/client';
+import { httpLink } from '@trpc/client/links/httpLink';
+import { ConnectionError, HttpFailure, describeProblem, hasResult } from './problems';
 
-export function createApi(
-  lifetime?: AbortSignal,
-  onExpired?: () => void,
-  assertCurrent?: () => void,
-) {
+export function combineSignals(first?: AbortSignal | null, second?: AbortSignal | null) {
+  if (!first || !second || first === second) {
+    return { signal: first ?? second ?? undefined, cleanup() {} };
+  }
+  const controller = new AbortController();
+  const abortFirst = () => controller.abort(first.reason);
+  const abortSecond = () => controller.abort(second.reason);
+  const cleanup = () => {
+    first.removeEventListener('abort', abortFirst);
+    second.removeEventListener('abort', abortSecond);
+  };
+  if (first.aborted) abortFirst();
+  else if (second.aborted) abortSecond();
+  else {
+    first.addEventListener('abort', abortFirst, { once: true });
+    second.addEventListener('abort', abortSecond, { once: true });
+    controller.signal.addEventListener('abort', cleanup, { once: true });
+  }
+  return { signal: controller.signal, cleanup };
+}
+
+type Authorize = () => { signal: AbortSignal; assertCurrent: () => void };
+
+export function createApi(authorize?: Authorize, onExpired?: () => void) {
   return createTRPCClient<AppRouter>({
     links: [
-      httpLink({
+      httpLink<AppRouter>({
         url: '/api/trpc',
         async fetch(url, init) {
-          const signals = [lifetime, init?.signal].filter((signal) => signal != null);
-          const signal = signals.length ? AbortSignal.any(signals) : undefined;
-          signal?.throwIfAborted();
-          assertCurrent?.();
-          let response: Response;
+          const request = authorize?.();
+          const { signal, cleanup } = combineSignals(request?.signal, init?.signal);
+          const assertCurrent = () => {
+            init?.signal?.throwIfAborted();
+            signal?.throwIfAborted();
+            request?.assertCurrent();
+          };
           try {
-            response = await fetch(url, {
-              ...init,
-              signal,
-              credentials: 'same-origin',
-              cache: 'no-store',
-              redirect: 'error',
-            });
-            // tRPC uses JSON responses. Check the session after the body arrives as well as headers.
-            if (lifetime) {
-              const body = await response.arrayBuffer();
-              response = new Response(body.byteLength ? body : null, response);
+            assertCurrent();
+            let response: Response;
+            try {
+              response = await fetch(url, {
+                ...init,
+                signal,
+                credentials: 'same-origin',
+                cache: 'no-store',
+                redirect: 'error',
+              });
+            } catch {
+              assertCurrent();
+              throw new ConnectionError();
             }
-          } catch {
-            signal?.throwIfAborted();
-            throw new ConnectionError();
+            const body: unknown = await response.json().catch(() => undefined);
+            assertCurrent();
+            if (!response.ok || !hasResult(body)) {
+              const failure = new HttpFailure(response, body);
+              if (failure.status === 401 && failure.reason === 'signed_out') onExpired?.();
+              throw failure;
+            }
+            return new (class extends Response {
+              override json() {
+                assertCurrent();
+                return Promise.resolve(body);
+              }
+            })();
+          } finally {
+            cleanup();
           }
-          signal?.throwIfAborted();
-          assertCurrent?.();
-          if (response.status === 401 && onExpired) {
-            const body: unknown = await response
-              .clone()
-              .json()
-              .catch(() => undefined);
-            signal?.throwIfAborted();
-            assertCurrent?.();
-            if (readFailure(body).reason === 'signed_out') onExpired();
-          }
-          return response;
         },
       }),
     ],
   });
 }
 
-export function createApiScope(onExpired: () => void, assertCurrent: () => void) {
-  const lifetime = new AbortController();
+export function createApiScope(authorize: Authorize, onExpired: () => void) {
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: {
-        retry: (count, error) => count < 1 && describeProblem(error).retryable,
+        retry: (count, error) => {
+          const problem = describeProblem(error);
+          return count < 1 && problem.retryable && problem.status !== 503;
+        },
         refetchOnWindowFocus: false,
       },
       mutations: { retry: false },
     },
   });
-  const rpc = createApi(lifetime.signal, onExpired, assertCurrent);
+  const rpc = createApi(authorize, onExpired);
   return {
     rpc,
     queryClient,
-    trpc: createTRPCOptionsProxy<AppRouter>({ client: rpc, queryClient }),
+    query<T>(
+      key: readonly unknown[],
+      read: (client: typeof rpc, signal: AbortSignal) => Promise<T>,
+    ) {
+      return queryOptions({
+        queryKey: key,
+        queryFn: async ({ signal }) => {
+          const request = authorize();
+          const data = await read(rpc, signal);
+          request.assertCurrent();
+          signal.throwIfAborted();
+          return data;
+        },
+      });
+    },
     dispose() {
-      lifetime.abort();
       void queryClient.cancelQueries();
       queryClient.clear();
     },

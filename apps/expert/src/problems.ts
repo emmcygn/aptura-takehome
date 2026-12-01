@@ -1,4 +1,3 @@
-import type { AppRouter } from '@aptura/api';
 import { TRPCClientError } from '@trpc/client';
 import { SITE } from './site';
 
@@ -10,15 +9,63 @@ function field(value: unknown, key: string): unknown {
     : undefined;
 }
 
-export function readFailure(body: unknown) {
-  const error = field(body, 'error');
-  const data = field(error, 'data') ?? error;
-  const reason = field(data, 'reason');
-  const requestId = field(data, 'requestId');
-  return {
-    reason: typeof reason === 'string' ? reason : undefined,
-    requestId: typeof requestId === 'string' ? requestId : undefined,
-  };
+export function hasResult(body: unknown) {
+  const result = field(body, 'result');
+  return (
+    field(body, 'error') === undefined &&
+    typeof result === 'object' &&
+    result !== null &&
+    Object.hasOwn(result, 'data')
+  );
+}
+
+function safeRequestId(value: unknown) {
+  return typeof value === 'string' && /^[a-z\d-]{1,80}$/i.test(value) ? value : undefined;
+}
+
+export class HttpFailure extends Error {
+  readonly status: number;
+  readonly reason: string | undefined;
+  readonly requestId: string | undefined;
+  readonly retryAfter: string | undefined;
+  readonly fields: Partial<Record<'email' | 'password' | 'fullName', true>> = {};
+
+  constructor(response: Response, body: unknown) {
+    super('API request failed');
+    this.status = response.status;
+    const error = field(body, 'error');
+    const details = field(error, 'data');
+    const data = response.ok
+      ? undefined
+      : typeof field(error, 'code') === 'number' &&
+          typeof field(details, 'code') === 'string' &&
+          field(details, 'httpStatus') === response.status
+        ? details
+        : details === undefined &&
+            field(error, 'code') === undefined &&
+            typeof field(error, 'message') === 'string' &&
+            safeRequestId(field(error, 'requestId'))
+          ? error
+          : undefined;
+    const reason = field(data, 'reason');
+    this.reason =
+      typeof reason === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : undefined;
+    this.requestId =
+      safeRequestId(response.headers.get('x-request-id')) ??
+      safeRequestId(field(data, 'requestId'));
+    const retryAfter = response.headers.get('retry-after');
+    if (
+      retryAfter &&
+      (/^\d{1,8}$/.test(retryAfter) ||
+        /^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(retryAfter))
+    )
+      this.retryAfter = retryAfter;
+    if (this.reason === 'invalid_input') {
+      for (const name of ['email', 'password', 'fullName'] as const) {
+        if (Array.isArray(field(field(data, 'fieldErrors'), name))) this.fields[name] = true;
+      }
+    }
+  }
 }
 
 const messages: Readonly<Partial<Record<string, string>>> = {
@@ -41,47 +88,41 @@ const messages: Readonly<Partial<Record<string, string>>> = {
   request_too_large: 'This request is too large.',
 };
 
-function rateLimitMessage(header: string | null | undefined) {
-  if (header) {
-    const seconds = /^\d{1,8}$/.test(header)
-      ? Number(header)
-      : Math.ceil((Date.parse(header) - Date.now()) / 1000);
-    if (Number.isSafeInteger(seconds) && seconds > 0) {
-      if (seconds < 60)
-        return `Too many attempts. Try again in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}.`;
-      const minutes = Math.ceil(seconds / 60);
-      return `Too many attempts. Try again in about ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`;
-    }
-  }
-  return 'Too many attempts. Please wait a few minutes and try again.';
+function retryTiming(header: string | undefined) {
+  if (!header) return undefined;
+  const seconds = /^\d{1,8}$/.test(header)
+    ? Number(header)
+    : Math.ceil((Date.parse(header) - Date.now()) / 1000);
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) return undefined;
+  if (seconds < 60) return `${seconds} ${seconds === 1 ? 'second' : 'seconds'}`;
+  const minutes = Math.ceil(seconds / 60);
+  return `about ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
 }
 
 export type ProblemContext = 'sign-in' | 'sign-up' | 'fake' | 'page';
 
 export function describeProblem(error: unknown, context: ProblemContext = 'page') {
-  const rpc = error instanceof TRPCClientError ? (error as TRPCClientError<AppRouter>) : undefined;
-  const response: unknown = rpc?.meta?.response;
-  const headers = response instanceof Response ? response.headers : undefined;
-  const raw = readFailure(rpc?.meta?.responseJSON);
-  const reason = rpc?.data?.reason ?? raw.reason;
-  const rawRequestId = rpc?.data?.requestId ?? raw.requestId ?? headers?.get('x-request-id');
-  const requestId =
-    typeof rawRequestId === 'string' && /^[a-z\d-]{1,80}$/i.test(rawRequestId)
-      ? rawRequestId
-      : undefined;
-  const fields = rpc?.data?.fieldErrors;
-  const offline = error instanceof ConnectionError || rpc?.cause instanceof ConnectionError;
-  const status = response instanceof Response ? response.status : rpc?.data?.httpStatus;
+  const cause = error instanceof TRPCClientError ? error.cause : error;
+  const failure = cause instanceof HttpFailure ? cause : undefined;
+  const { reason, requestId, fields, status } = failure ?? {};
+  const offline = cause instanceof ConnectionError;
+  const timing = retryTiming(failure?.retryAfter);
   let message = 'Something went wrong. Please try again.';
   if (offline) {
     message = 'We could not connect. Check your connection and try again.';
+  } else if (status === 503) {
+    message = timing
+      ? `The service is temporarily unavailable. Try again in ${timing}.`
+      : 'The service is temporarily unavailable. Please try again.';
   } else if (reason === 'wrong_site') {
     if (context === 'sign-up') message = 'Account creation is available in the expert portal.';
     else if (context === 'sign-in') {
       message = `This sign-in page is for ${String(SITE) === 'expert' ? 'expert' : 'operations'} accounts.`;
     } else message = 'This action is unavailable in this app.';
   } else if (reason === 'rate_limited' || status === 429) {
-    message = rateLimitMessage(headers?.get('retry-after'));
+    message = timing
+      ? `Too many attempts. Try again in ${timing}.`
+      : 'Too many attempts. Please wait a few minutes and try again.';
   } else if (context === 'fake' && (status === 404 || status === 410 || reason === 'expired')) {
     message = 'This link is unavailable or has expired.';
   } else if (
@@ -93,11 +134,12 @@ export function describeProblem(error: unknown, context: ProblemContext = 'page'
   }
   return {
     message,
+    status,
     reason,
     requestId,
     fields,
     retryable: offline || (typeof status === 'number' && status >= 500),
-    uncertain: offline || status === undefined || status >= 500,
+    uncertain: offline || status === undefined || status < 400 || status >= 500,
     unavailable: status === 404 || status === 410 || reason === 'expired',
   };
 }

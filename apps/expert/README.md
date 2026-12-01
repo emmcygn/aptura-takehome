@@ -3,8 +3,8 @@
 Run `pnpm --filter @aptura/expert dev` with the API running on port 4000. Open
 http://localhost:5173. The proxy sets `x-aptura-app: expert` and forwards the
 browser's Origin unchanged. Match the browser origin in `EXPERT_APP_URL`.
-`pnpm --filter @aptura/expert test` exercises the real router and makes an
-in-memory production build.
+`pnpm --filter @aptura/expert test` exercises the real router and checks the files written by a
+production build.
 
 ## Adding pages
 
@@ -34,9 +34,10 @@ item. Adding or replacing a file requires no shared route edits.
 
 An optional sibling `.badge.tsx` can export a component that takes `BadgeProps`
 from `pages.ts`. Use an effect to call `report(count)` once you have a value,
-and call `report(undefined)` when there is no count to show. For query options,
-use `usePrivateApi().trpc` or pass the query's signal to
-`usePrivateApi().rpc`. The app creates a fresh cache per verified session.
+and call `report(undefined)` when there is no count to show. For a cached read, pass a key and a callback to
+`usePrivateApi().query(key, (rpc, signal) => rpc.…query(input, { signal }))`.
+Use `usePrivateApi().rpc` for one-off calls. The session guard cancels private
+requests on recheck and clears the cache when the session changes.
 
 The `assessments/notifications.slot.tsx` default export supplies notifications
 to the shell. Page owners can render `PageSlot`, passing their route parameters.

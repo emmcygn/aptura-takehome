@@ -5,6 +5,7 @@ import { createMemoryHistory } from '@tanstack/react-router';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useEffect } from 'react';
+import { Dialog, useToast } from '@aptura/ui';
 import { describe, expect, it, vi } from 'vitest';
 import { App, createAppRouter } from './router';
 import { safeReturnPath } from './return-path';
@@ -63,14 +64,18 @@ describe('session and navigation', () => {
       }
       return { data: { user: signedIn ? account : null } };
     });
-    const router = open('/projects?view=current');
+    const target = '/projects?filter=a%20b&filter=current#details';
+    const router = open(target);
     await screen.findByLabelText(/^Email\*$/);
-    expect(new URLSearchParams(router.state.location.searchStr).get('returnTo')).toBe(
-      '/projects?view=current',
-    );
+    expect(new URLSearchParams(router.state.location.searchStr).get('returnTo')).toBe(target);
     submitSignIn();
     await screen.findByRole('heading', { name: 'Projects', level: 1 });
-    expect(router.state.location.href).toBe('/projects?view=current');
+    expect(router.state.location.pathname).toBe('/projects');
+    expect(new URLSearchParams(router.state.location.searchStr).getAll('filter')).toEqual([
+      'a b',
+      'current',
+    ]);
+    expect(router.state.location.hash).toBe('details');
     expect(
       router.options.context.session.getSnapshot().scope.queryClient.getMutationCache().getAll(),
     ).toEqual([]);
@@ -431,4 +436,266 @@ it('keeps the sign-out failure visible while it cannot verify the session', asyn
   connected = true;
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
   expect(await screen.findByRole('heading', { name: homeTitle, level: 1 })).toBeVisible();
+});
+
+it.each(['/projects/project-1/staffing'])(
+  'opens the discovered contracted page %s after signing in',
+  async (target) => {
+    let user: typeof account | null = null;
+    const fetch = network((path) => {
+      if (path === 'auth.signIn') user = account;
+      return { data: { user } };
+    });
+    const router = open(target);
+    await screen.findByLabelText(/^Email\*$/);
+    submitSignIn();
+    await screen.findByText(/staffing is unavailable/i);
+    expect(router.state.location.href).toBe(target);
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+  },
+);
+
+it.each(['signed-out', 'same', 'different', 'offline'] as const)(
+  'verifies a truncated sign-in reply with cookie outcome %s',
+  async (outcome) => {
+    const other = {
+      ...account,
+      id: 'alternate-1',
+      fullName: 'Taylor Example',
+      email: 'taylor@example.test',
+    };
+    let cookie: typeof account | typeof other | null = null;
+    let offline = false;
+    const fetch = vi.fn(async (url: string) => {
+      if (url.endsWith('/auth.signIn')) {
+        if (outcome === 'same' || outcome === 'offline') cookie = account;
+        else if (outcome === 'different') cookie = other;
+        offline = outcome === 'offline';
+        return new Response('{"result":', { status: 200 });
+      }
+      if (offline) throw new TypeError('offline');
+      return Response.json({ result: { data: { user: cookie } } });
+    });
+    vi.stubGlobal('fetch', fetch);
+    open('/sign-in');
+    await screen.findByRole('button', { name: 'Sign in' });
+    submitSignIn();
+    if (outcome === 'signed-out') {
+      await screen.findByText('Something went wrong. Please try again.');
+      expect(screen.getByRole('button', { name: 'Sign in' })).toBeVisible();
+    } else if (outcome === 'different') {
+      expect(await screen.findByText(/a different account is signed in/i)).toBeVisible();
+      expect(screen.getByRole('button', { name: other.fullName })).toBeVisible();
+      expect(screen.queryByRole('button', { name: account.fullName })).toBeNull();
+    } else {
+      if (outcome === 'offline') {
+        expect(await screen.findByText('Could not check your session')).toBeVisible();
+        expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
+        offline = false;
+        fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+      }
+      expect(await screen.findByRole('button', { name: account.fullName })).toBeVisible();
+    }
+    expect(fetch.mock.calls.filter(([url]) => url.endsWith('/auth.signIn'))).toHaveLength(1);
+  },
+);
+
+it('shows a 503 sign-in failure after checking the cookie and sends one write', async () => {
+  const fetch = vi.fn(async (url: string) =>
+    url.endsWith('/auth.signIn')
+      ? new Response('Edge diagnostics', { status: 503, headers: { 'retry-after': '45' } })
+      : Response.json({ result: { data: { user: null } } }),
+  );
+  vi.stubGlobal('fetch', fetch);
+  open('/sign-in');
+  await screen.findByRole('button', { name: 'Sign in' });
+  submitSignIn();
+  expect(await screen.findByText(/temporarily unavailable.*45 seconds/i)).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Sign in' })).toBeEnabled();
+  expect(fetch.mock.calls.filter(([url]) => url.endsWith('/auth.signIn'))).toHaveLength(1);
+  expect(fetch.mock.calls.filter(([url]) => url.endsWith('/auth.me'))).toHaveLength(2);
+});
+
+it('starts and cancels requests without AbortSignal.any', async () => {
+  const { createApi } = await import('./trpc');
+  const original = Object.getOwnPropertyDescriptor(AbortSignal, 'any');
+  Object.defineProperty(AbortSignal, 'any', { configurable: true, value: undefined });
+  try {
+    const fetch = network(() => ({ data: { user: account } }));
+    open('/projects');
+    expect(await screen.findByRole('button', { name: account.fullName })).toBeVisible();
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      createApi().auth.me.query(undefined, { signal: controller.signal }),
+    ).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  } finally {
+    if (original) Object.defineProperty(AbortSignal, 'any', original);
+    else Reflect.deleteProperty(AbortSignal, 'any');
+  }
+});
+
+it.each(['edge', 'json'])('offers a session retry with safe 503 metadata (%s)', async (wire) => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(
+      async () =>
+        new Response(
+          wire === 'edge'
+            ? '<html>Edge diagnostics</html>'
+            : JSON.stringify({
+                error: {
+                  code: -32603,
+                  message: 'Edge diagnostics',
+                  data: { code: 'SERVICE_UNAVAILABLE', httpStatus: 503 },
+                },
+              }),
+          { status: 503, headers: { 'x-request-id': 'outage-123', 'retry-after': '30' } },
+        ),
+    ),
+  );
+  open('/projects');
+  expect(await screen.findByText(/temporarily unavailable.*30 seconds/i)).toBeVisible();
+  expect(screen.getByText(/Request ID: outage-123/)).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Try again' })).toBeVisible();
+  expect(screen.queryByText(/Edge diagnostics/)).toBeNull();
+});
+
+it('covers a cached page synchronously and preserves a draft through offline and recovery', async () => {
+  let offline = false;
+  network(() => {
+    if (offline) throw new TypeError('offline');
+    return { data: { user: account } };
+  });
+  const draft = {
+    path: '/draft' as const,
+    title: 'Draft',
+    load: async () => ({ default: () => <textarea aria-label="Draft text" /> }),
+  };
+  const router = createAppRouter(createMemoryHistory({ initialEntries: ['/draft'] }), [draft]);
+  render(<App router={router} />);
+  const input = await screen.findByRole('textbox', { name: 'Draft text' });
+  fireEvent.change(input, { target: { value: 'Unsaved text' } });
+  window.dispatchEvent(new Event('pagehide'));
+  expect(input).not.toBeVisible();
+  offline = true;
+  act(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+  await screen.findByRole('button', { name: 'Try again' });
+  expect(input).toBeInTheDocument();
+  expect(input).not.toBeVisible();
+  offline = false;
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  expect(await screen.findByRole('textbox', { name: 'Draft text' })).toBe(input);
+  expect(input).toHaveValue('Unsaved text');
+});
+
+it('closes the draft while a focus check is pending and removes the previous user’s draft', async () => {
+  let current: { id: string; role: typeof account.role; fullName: string; email: string } = account;
+  let release: (() => void) | undefined;
+  const fetch = network(() => {
+    if (current.fullName === account.fullName) return { data: { user: current } };
+    return new Promise<Reply>((resolve) => {
+      release = () => resolve({ data: { user: current } });
+    });
+  });
+  const draft = {
+    path: '/draft' as const,
+    title: 'Draft',
+    load: async () => ({ default: () => <textarea aria-label="Draft text" /> }),
+  };
+  const router = createAppRouter(createMemoryHistory({ initialEntries: ['/draft'] }), [draft]);
+  render(<App router={router} />);
+  const input = await screen.findByRole('textbox', { name: 'Draft text' });
+  fireEvent.change(input, { target: { value: 'Previous account’s note' } });
+  act(() => window.dispatchEvent(new Event('focus')));
+  expect(await screen.findByRole('textbox', { name: 'Draft text' })).toBe(input);
+  expect(input).toHaveValue('Previous account’s note');
+
+  current = { ...current, id: 'second', fullName: 'Taylor Example' };
+  act(() => window.dispatchEvent(new Event('focus')));
+  expect(input).not.toBeVisible();
+  expect(input.closest('[inert]')).not.toBeNull();
+  await waitFor(() => expect(release).toBeDefined());
+  expect(fetch).toHaveBeenCalledTimes(3);
+  await act(async () => release?.());
+  expect(await screen.findByRole('button', { name: 'Taylor Example' })).toBeVisible();
+  expect(input).not.toBeInTheDocument();
+  expect(await screen.findByRole('textbox', { name: 'Draft text' })).toHaveValue('');
+});
+
+it('keeps private inputs out of return links', () => {
+  expect(
+    safeReturnPath('/projects?password=private&view=current&email=a%40example.test#details'),
+  ).toBe('/projects?view=current#details');
+  expect(safeReturnPath('/projects?filter=hello%0aworld')).toBeUndefined();
+  expect(safeReturnPath('/fake/sign/private-reference')).toBeUndefined();
+});
+
+it('uses safe headers only when a service error body is malformed', async () => {
+  vi.stubGlobal('fetch', () =>
+    Promise.resolve(
+      Response.json(
+        { error: { data: { reason: 'wrong_site', requestId: 'private-identifier' } } },
+        { status: 503, headers: { 'x-request-id': 'edge-123', 'retry-after': '10' } },
+      ),
+    ),
+  );
+  open('/projects');
+  expect(await screen.findByText(/temporarily unavailable.*10 seconds/i)).toBeVisible();
+  expect(screen.getByText(/Request ID: edge-123/)).toBeVisible();
+  expect(screen.queryByText(/private-identifier/)).toBeNull();
+});
+
+it('clears private notifications when a different account takes over', async () => {
+  let current: { id: string; role: typeof account.role; fullName: string; email: string } = account;
+  network(() => ({ data: { user: current } }));
+  function Draft() {
+    const show = useToast();
+    return (
+      <button onClick={() => show({ title: 'Private draft notice', tone: 'danger' })}>
+        Show notice
+      </button>
+    );
+  }
+  const router = createAppRouter(createMemoryHistory({ initialEntries: ['/draft'] }), [
+    { path: '/draft', title: 'Draft', load: async () => ({ default: Draft }) },
+  ]);
+  render(<App router={router} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Show notice' }));
+  expect(await screen.findByText('Private draft notice')).toBeVisible();
+  current = { ...current, id: 'another', fullName: 'Taylor Example' };
+  act(() => window.dispatchEvent(new Event('focus')));
+  expect(await screen.findByRole('button', { name: 'Taylor Example' })).toBeVisible();
+  expect(screen.queryByText('Private draft notice')).toBeNull();
+});
+
+it('allows retry while a private modal draft is covered and restores its text', async () => {
+  let connected = true;
+  network(() => {
+    if (!connected) throw new TypeError('offline');
+    return { data: { user: account } };
+  });
+  function Draft() {
+    return (
+      <Dialog open onOpenChange={() => undefined} title="Private dialog">
+        <textarea aria-label="Dialog draft" />
+      </Dialog>
+    );
+  }
+  const router = createAppRouter(createMemoryHistory({ initialEntries: ['/draft'] }), [
+    { path: '/draft', title: 'Draft', load: async () => ({ default: Draft }) },
+  ]);
+  render(<App router={router} />);
+  const field = await screen.findByRole('textbox', { name: 'Dialog draft' });
+  fireEvent.change(field, { target: { value: 'Draft in a dialog' } });
+  connected = false;
+  act(() => window.dispatchEvent(new Event('focus')));
+  const retry = await screen.findByRole('button', { name: 'Try again' });
+  expect(screen.queryByRole('dialog')).toBeNull();
+  connected = true;
+  await userEvent.click(retry);
+  expect(await screen.findByRole('textbox', { name: 'Dialog draft' })).toHaveValue(
+    'Draft in a dialog',
+  );
 });

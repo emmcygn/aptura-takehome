@@ -3,159 +3,254 @@ import { SITE } from './site';
 import { createApi, createApiScope, type ApiScope } from './trpc';
 
 const channelName = `aptura:${SITE}:session-change`;
+const pendingPrefix = `${channelName}:`;
 type Api = ReturnType<typeof createApi>;
 type User = NonNullable<Awaited<ReturnType<Api['auth']['me']['query']>>['user']>;
+type Account = { user: User; sessionVersion?: string };
 type Status =
-  | { state: 'checking' }
-  | { state: 'signed-out' }
-  | { state: 'ready'; user: User }
+  | { state: 'checking' | 'changing' | 'suspended' | 'signed-out' }
+  | { state: 'ready' }
   | { state: 'error'; error: unknown };
-type Snapshot = Status & { scope: ApiScope; revision: number };
+type Snapshot = Status & {
+  account?: Account;
+  scope: ApiScope;
+  revision: number;
+  notice?: string;
+};
+type AuthIntent = { kind: 'sign-in' | 'sign-up'; email: string } | { kind: 'sign-out' };
 
-function readEpoch() {
+function storedChanges() {
   try {
-    return localStorage.getItem(channelName);
+    const pending = Object.keys(localStorage)
+      .filter((key) => key.startsWith(pendingPrefix))
+      .map((key) => key.slice(pendingPrefix.length));
+    return { stamp: localStorage.getItem(channelName), pending };
   } catch {
-    return null;
+    return { stamp: null, pending: [] };
   }
+}
+
+function abort() {
+  return new DOMException('Session verification required', 'AbortError');
+}
+
+function verified(reply: Awaited<ReturnType<Api['auth']['me']['query']>>): Account | undefined {
+  const { user } = reply;
+  if (user === null) return undefined;
+  if (
+    typeof user !== 'object' ||
+    (user.role !== 'expert' && user.role !== 'ops') ||
+    typeof user.id !== 'string' ||
+    typeof user.fullName !== 'string' ||
+    typeof user.email !== 'string'
+  ) {
+    throw new Error('Invalid account response');
+  }
+  if (user.role !== SITE) return undefined;
+  const sessionVersion = 'sessionVersion' in reply ? reply.sessionVersion : undefined;
+  if (sessionVersion !== undefined && (typeof sessionVersion !== 'string' || !sessionVersion)) {
+    throw new Error('Invalid session version');
+  }
+  return { user, sessionVersion };
 }
 
 export function createSession() {
   const api = createApi();
   const listeners = new Set<() => void>();
+  const announced = new Set<string>();
   let channel: BroadcastChannel | undefined;
+  let broadcastStamp: string | undefined;
   let checking: AbortController | undefined;
-  let changing = false;
+  let changing: string | undefined;
+  let suspended = false;
+  let intent: AuthIntent | undefined;
+  let version = 0;
+  let lifetime = new AbortController();
+  let observed = changes().stamp;
   let snapshot: Snapshot = { state: 'checking', scope: newScope(), revision: 0 };
 
+  function changes() {
+    const stored = storedChanges();
+    const pending = new Set([...stored.pending, ...announced]);
+    return {
+      pending: pending.size > 0,
+      stamp: JSON.stringify([stored.stamp, broadcastStamp ?? null, [...pending].sort()]),
+    };
+  }
+
   function newScope() {
-    const epoch = readEpoch();
     const scope: ApiScope = createApiScope(
       () => {
-        if (snapshot.scope === scope && snapshot.state === 'ready')
-          replace({ state: 'signed-out' });
+        const started = version;
+        function assertCurrent() {
+          if (observe()) void check();
+          if (started !== version || snapshot.scope !== scope || snapshot.state !== 'ready') {
+            throw abort();
+          }
+        }
+        assertCurrent();
+        return { signal: lifetime.signal, assertCurrent };
       },
       () => {
-        if (epoch === readEpoch()) return;
-        if (snapshot.scope === scope) void check(true);
-        throw new DOMException('Session changed', 'AbortError');
+        if (snapshot.scope === scope) discard({ state: 'signed-out' });
       },
     );
     return scope;
   }
 
-  function update(status: Status) {
-    snapshot = { ...status, scope: snapshot.scope, revision: snapshot.revision };
-    listeners.forEach((notify) => notify());
+  function notify() {
+    listeners.forEach((listener) => listener());
   }
 
-  function replace(status: Status) {
+  function pauseRequests() {
+    version++;
+    lifetime.abort();
+    lifetime = new AbortController();
+    void snapshot.scope.queryClient.cancelQueries();
+  }
+
+  function pause(status: Status) {
+    if (snapshot.state === 'ready') pauseRequests();
+    snapshot = {
+      ...status,
+      scope: snapshot.scope,
+      account: snapshot.account,
+      revision: snapshot.revision,
+    };
+    notify();
+  }
+
+  function discard(status: Status, account?: Account, notice?: string) {
+    pauseRequests();
+    snapshot.scope.dispose();
+    snapshot = { ...status, account, notice, scope: newScope(), revision: version };
+    notify();
+  }
+
+  function cancelCheck() {
     checking?.abort();
     checking = undefined;
-    snapshot.scope.dispose();
-    snapshot = { ...status, scope: newScope(), revision: snapshot.revision + 1 };
-    listeners.forEach((notify) => notify());
   }
 
-  function accepted(user: User | null): Status {
-    if (user === null) return { state: 'signed-out' };
-    if (
-      typeof user !== 'object' ||
-      (user.role !== 'expert' && user.role !== 'ops') ||
-      typeof user.id !== 'string' ||
-      typeof user.fullName !== 'string' ||
-      typeof user.email !== 'string'
-    ) {
-      throw new Error('Invalid account response');
-    }
-    return user.role === SITE ? { state: 'ready', user } : { state: 'signed-out' };
+  function observe() {
+    const { stamp, pending } = changes();
+    if (stamp === observed) return false;
+    observed = stamp;
+    cancelCheck();
+    discard({ state: pending ? 'changing' : 'checking' });
+    return true;
   }
 
-  async function check(force = false, background = false) {
-    if (changing || (checking && !force)) return;
-    if (force || (!background && snapshot.state !== 'checking')) replace({ state: 'checking' });
-    const startedEpoch = readEpoch();
+  async function check() {
+    observe();
+    if (changing || suspended || changes().pending || checking) return;
     const operation = new AbortController();
     checking = operation;
+    pause({ state: 'checking' });
     try {
-      const verify = () => api.auth.me.query(undefined, { signal: operation.signal });
-      // A tab notified at the start of an auth write waits until that write finishes.
-      const { user } = navigator.locks
+      const read = () => api.auth.me.query(undefined, { signal: operation.signal });
+      const reply = navigator.locks
         ? await navigator.locks.request(
             channelName,
             { mode: 'shared', signal: operation.signal },
-            verify,
+            read,
           )
-        : await verify();
+        : await read();
+      const account = verified(reply);
       if (checking !== operation) return;
-      if (startedEpoch !== readEpoch()) {
-        void check(true);
+      if (observe()) {
+        void check();
         return;
       }
-      const next = accepted(user);
-      if (
-        background &&
-        snapshot.state === 'ready' &&
-        next.state === 'ready' &&
-        next.user.id === snapshot.user.id
+      const previous = snapshot.account;
+      const notice =
+        account && intent && intent.kind !== 'sign-out' && !matchesIntent(intent, account)
+          ? 'A different account is signed in. Check the account name before continuing.'
+          : undefined;
+      intent = undefined;
+      if (!account) discard({ state: 'signed-out' });
+      else if (
+        previous?.user.id === account.user.id &&
+        previous.sessionVersion === account.sessionVersion
       ) {
-        update(next);
+        snapshot = { ...snapshot, state: 'ready', account, notice };
+        notify();
       } else {
-        replace(next);
+        discard({ state: 'ready' }, account, notice);
       }
     } catch (error) {
-      if (checking === operation) replace({ state: 'error', error });
+      if (checking === operation) {
+        if (observe()) void check();
+        else pause({ state: 'error', error });
+      }
     } finally {
       if (checking === operation) checking = undefined;
     }
   }
 
-  function broadcast() {
+  function publish(phase: 'start' | 'finish', id: string) {
     try {
-      // Only a signal. Checking it in the transport also covers a queued storage event.
-      localStorage.setItem(channelName, crypto.randomUUID());
+      if (phase === 'start') localStorage.setItem(pendingPrefix + id, 'pending');
+      else {
+        try {
+          localStorage.setItem(channelName, id);
+        } finally {
+          localStorage.removeItem(pendingPrefix + id);
+        }
+      }
     } catch {
-      channel?.postMessage('changed');
+      // Channel delivery covers browsers that deny storage access.
     }
+    if (phase === 'start') announced.add(id);
+    else {
+      announced.delete(id);
+      broadcastStamp = id;
+    }
+    channel?.postMessage({ phase, id });
+    observe();
   }
 
-  async function change<T>(action: () => Promise<T>, result: (value: T) => Status) {
-    if (changing) return;
-    changing = true;
-    const before = snapshot;
-    // Cancel private work at the start of the change. Auth itself uses its own transport.
-    replace(before.state === 'ready' ? { state: 'checking' } : { state: 'signed-out' });
+  function matchesIntent(expected: AuthIntent, account?: Account) {
+    return expected.kind === 'sign-out'
+      ? !account
+      : account?.user.email.toLowerCase() === expected.email.toLowerCase();
+  }
+
+  async function change(expected: AuthIntent, action: () => Promise<boolean>) {
+    observe();
+    if (changing || checking || suspended || changes().pending) return;
+    const id = crypto.randomUUID();
+    changing = id;
+    intent = expected;
+    publish('start', id);
+
+    let failure: { error: unknown } | undefined;
     const perform = async () => {
-      broadcast();
-      let next: Status = { state: 'signed-out' };
-      try {
-        next = result(await action());
-      } catch (error) {
-        if (before.state === 'ready') {
-          // A lost sign-out reply may have cleared the cookie. Verify before restoring the shell.
-          try {
-            const { user } = await api.auth.me.query();
-            next = accepted(user);
-          } catch (checkError) {
-            next = { state: 'error', error: checkError };
-          }
-        }
-        throw error;
-      } finally {
-        broadcast();
-        replace(next);
-      }
+      if (!(await action())) throw new Error('Invalid authentication response');
     };
     try {
       if (navigator.locks) await navigator.locks.request(channelName, perform);
       else await perform();
+    } catch (error) {
+      failure = { error };
     } finally {
-      changing = false;
+      changing = undefined;
+      publish('finish', id);
+      await check();
     }
+
+    const verified = snapshot.state === 'ready' || snapshot.state === 'signed-out';
+    if (verified && matchesIntent(expected, snapshot.account)) return;
+    if (failure) throw failure.error;
+    if (verified) throw new Error('Authentication result did not match the verified session');
   }
 
   return {
     getSnapshot: () => snapshot,
+    canReveal(revision: number) {
+      if (observe()) queueMicrotask(() => void check());
+      return snapshot.state === 'ready' && snapshot.revision === revision;
+    },
     subscribe(notify: () => void) {
       listeners.add(notify);
       return () => {
@@ -164,61 +259,103 @@ export function createSession() {
     },
     check,
     connect() {
-      const onFocus = () => {
-        if (document.visibilityState !== 'hidden') void check();
+      const onReturn = () => {
+        if (document.visibilityState === 'hidden') return;
+        suspended = false;
+        void check();
+      };
+      const onHide = () => {
+        suspended = true;
+        cancelCheck();
+        pause({ state: 'suspended' });
+      };
+      const onVisibility = () => {
+        if (document.visibilityState === 'hidden') onHide();
+        else onReturn();
       };
       const onStorage = (event: StorageEvent) => {
-        if (event.key === channelName) void check(true);
+        if (
+          event.key === null ||
+          event.key === channelName ||
+          event.key.startsWith(pendingPrefix)
+        ) {
+          if (observe()) void check();
+        }
       };
       const onRestore = (event: PageTransitionEvent) => {
-        if (event.persisted) void check(true);
+        if (event.persisted || suspended) {
+          cancelCheck();
+          onReturn();
+        }
       };
       if (typeof window.BroadcastChannel === 'function') {
         channel = new window.BroadcastChannel(channelName);
-        channel.addEventListener('message', () => {
-          void check(true);
+        channel.addEventListener('message', (event: MessageEvent<unknown>) => {
+          const message = event.data;
+          if (message === 'probe') {
+            if (changing) channel?.postMessage({ phase: 'start', id: changing });
+            return;
+          }
+          if (
+            typeof message !== 'object' ||
+            message === null ||
+            !('phase' in message) ||
+            !('id' in message) ||
+            typeof message.id !== 'string' ||
+            !/^[a-f0-9-]{36}$/.test(message.id)
+          ) {
+            return;
+          }
+          if (message.phase === 'start') announced.add(message.id);
+          else if (message.phase === 'finish') {
+            announced.delete(message.id);
+            broadcastStamp = message.id;
+          } else return;
+          if (observe()) void check();
         });
+        if (changing) channel.postMessage({ phase: 'start', id: changing });
+        else channel.postMessage('probe');
       }
-      window.addEventListener('focus', onFocus);
+      window.addEventListener('focus', onReturn);
       window.addEventListener('storage', onStorage);
+      window.addEventListener('pagehide', onHide);
       window.addEventListener('pageshow', onRestore);
-      document.addEventListener('visibilitychange', onFocus);
+      window.addEventListener('popstate', onReturn);
+      document.addEventListener('visibilitychange', onVisibility);
       const poll = window.setInterval(() => {
-        if (document.visibilityState !== 'hidden' && snapshot.state === 'ready')
-          void check(false, true);
+        if (document.visibilityState !== 'hidden' && snapshot.state === 'ready') void check();
       }, 60_000);
-      void check();
+      if (document.visibilityState === 'hidden') onHide();
+      else onReturn();
       return () => {
         window.clearInterval(poll);
         channel?.close();
         channel = undefined;
-        window.removeEventListener('focus', onFocus);
+        window.removeEventListener('focus', onReturn);
         window.removeEventListener('storage', onStorage);
+        window.removeEventListener('pagehide', onHide);
         window.removeEventListener('pageshow', onRestore);
-        document.removeEventListener('visibilitychange', onFocus);
-        checking?.abort();
-        checking = undefined;
+        window.removeEventListener('popstate', onReturn);
+        document.removeEventListener('visibilitychange', onVisibility);
+        onHide();
       };
     },
     signIn(input: Parameters<Api['auth']['signIn']['mutate']>[0]) {
       return change(
-        () => api.auth.signIn.mutate(input),
-        ({ user }) => accepted(user),
+        { kind: 'sign-in', email: input.email },
+        async () => (await api.auth.signIn.mutate(input)).user?.role === SITE,
       );
     },
     signUp(input: Parameters<Api['auth']['signUp']['mutate']>[0]) {
       return change(
-        () => api.auth.signUp.mutate(input),
-        ({ user }) => accepted(user),
+        { kind: 'sign-up', email: input.email },
+        async () => (await api.auth.signUp.mutate(input)).user?.role === SITE,
       );
     },
     signOut() {
       return change(
-        () => api.auth.signOut.mutate(),
-        ({ ok }) => {
-          if (ok !== true) throw new Error('Sign-out was not confirmed');
-          return { state: 'signed-out' };
-        },
+        { kind: 'sign-out' },
+        async () => (await api.auth.signOut.mutate()).ok === true,
       );
     },
   };

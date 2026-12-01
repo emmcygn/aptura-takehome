@@ -23,9 +23,11 @@ import {
   type RouterHistory,
 } from '@tanstack/react-router';
 import {
+  Activity,
   createContext,
   useContext,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useCallback,
@@ -33,24 +35,42 @@ import {
 } from 'react';
 import { AuthForm, ProblemText } from './auth';
 import { PageFocus, PageFrame, PageLoading, RouteContent } from './page-view';
-import { strandPages, type Page } from './pages';
+import { pageRegistry, strandPages, type Page } from './pages';
 import { describeProblem } from './problems';
-import { safeReturnPath } from './return-path';
+import { contractedSearch, safeReturnPath } from './return-path';
 import { createSession, useSession, type Session } from './session';
 import { DENSITY, HOME, PRODUCT } from './site';
 import { BadgeSource, NotificationsSlot } from './slots';
 import type { ApiScope } from './trpc';
 
+function parseSearch(search: string) {
+  const params = new URLSearchParams(search);
+  return Object.fromEntries(
+    [...new Set(params.keys())].map((key) => {
+      const values = params.getAll(key);
+      return [key, values.length === 1 ? values[0] : values];
+    }),
+  );
+}
+
+function stringifySearch(search: Record<string, unknown>) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(search)) {
+    for (const item of Array.isArray(value) ? value : [value]) {
+      if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+        params.append(key, String(item));
+      }
+    }
+  }
+  const query = params.toString().replaceAll('+', '%20');
+  return query ? `?${query}` : '';
+}
+
 const AppLink: LinkComponent = ({ href, ...props }) => {
   if (!href.startsWith('/') || href.startsWith('//')) return <Link {...props} to={href} />;
   const url = new URL(href, location.origin);
   return (
-    <Link
-      {...props}
-      to={url.pathname}
-      search={Object.fromEntries(url.searchParams)}
-      hash={url.hash.slice(1)}
-    />
+    <Link {...props} to={url.pathname} search={parseSearch(url.search)} hash={url.hash.slice(1)} />
   );
 };
 const PrivateApi = createContext<ApiScope | undefined>(undefined);
@@ -71,7 +91,7 @@ function Replace({ to, returnTo }: { to: string; returnTo?: string }) {
   const navigate = useNavigate();
   useEffect(() => {
     const url = new URL(to, location.origin);
-    const search = returnTo ? { returnTo } : Object.fromEntries(url.searchParams);
+    const search = returnTo ? { returnTo } : parseSearch(url.search);
     void navigate({ to: url.pathname, search, hash: url.hash.slice(1), replace: true });
   }, [navigate, to, returnTo]);
   return null;
@@ -106,11 +126,9 @@ function Root() {
   const { session } = useAppContext();
   useEffect(() => session.connect(), [session]);
   return (
-    <UiProvider density={DENSITY} linkComponent={AppLink}>
-      <PageFocus.Provider value={focus.current}>
-        <Outlet />
-      </PageFocus.Provider>
-    </UiProvider>
+    <PageFocus.Provider value={focus.current}>
+      <Outlet />
+    </PageFocus.Provider>
   );
 }
 
@@ -123,81 +141,120 @@ function AuthPage({ mode }: { mode: 'sign-in' | 'sign-up' }) {
   );
   if (status.state === 'ready') return <Replace to={returnTo ?? HOME} />;
   return (
-    <main className="mx-auto flex w-full max-w-md flex-col gap-stack px-4 py-10">
-      <PageFrame
-        pathname={pathname}
-        title={mode === 'sign-up' ? 'Create an expert account' : 'Sign in'}
-      >
-        {status.state === 'signed-out' ? (
-          <AuthForm key={mode} session={session} mode={mode} returnTo={returnTo} />
-        ) : (
-          loadingOrError(status, () => session.check())
-        )}
-      </PageFrame>
-    </main>
+    <UiProvider density={DENSITY} linkComponent={AppLink}>
+      <main className="mx-auto flex w-full max-w-md flex-col gap-stack px-4 py-10">
+        <PageFrame
+          pathname={pathname}
+          title={mode === 'sign-up' ? 'Create an expert account' : 'Sign in'}
+        >
+          <div hidden={status.state !== 'signed-out'} inert={status.state !== 'signed-out'}>
+            <AuthForm key={mode} session={session} mode={mode} returnTo={returnTo} />
+          </div>
+          {status.state !== 'signed-out' && loadingOrError(status, () => session.check())}
+        </PageFrame>
+      </main>
+    </UiProvider>
   );
 }
 
 function SignedInLayout() {
   const { session, pages } = useAppContext();
   const status = useSession(session);
-  const { pathname, href } = useLocation();
+  const { pathname } = useLocation();
+  const { href } = useRouter().history.location;
+  const gate = useRef<HTMLDivElement>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [signOutFailure, setSignOutFailure] = useState<{
     accountId: string;
     problem: ReturnType<typeof describeProblem>;
   }>();
+  useLayoutEffect(() => {
+    // Apply the cover during pagehide, before the browser can freeze this DOM.
+    // React will reveal a verified account on its next commit.
+    return session.subscribe(() => {
+      if (gate.current) {
+        gate.current.hidden = true;
+        gate.current.setAttribute('inert', '');
+      }
+    });
+  }, [session]);
+
+  const canonical = contractedSearch(href);
+  if (canonical !== href) return <Replace to={canonical} />;
   if (status.state === 'signed-out') {
-    if (pathname === '/sign-in') return null;
-    const returnTo = safeReturnPath(href) ?? safeReturnPath(pathname);
+    if (pathname === '/sign-in' || pathname === '/sign-up') return null;
+    const returnTo = safeReturnPath(href) ?? safeReturnPath(href.split(/[?#]/, 1)[0]);
     return <Replace to="/sign-in" returnTo={returnTo} />;
   }
-  if (status.state !== 'ready') {
-    return (
-      <main className="mx-auto max-w-md px-4 py-10">
-        {signOutFailure && <ProblemText problem={signOutFailure.problem} />}
-        {signingOut ? (
-          <p role="status">Signing out…</p>
-        ) : (
-          loadingOrError(status, () => session.check())
-        )}
-      </main>
-    );
-  }
-  const { scope, revision, user } = status;
+
+  const { scope, revision, account } = status;
+  const covered = status.state !== 'ready';
   return (
-    <PrivateApi.Provider key={revision} value={scope}>
-      <QueryClientProvider client={scope.queryClient}>
-        <PrivateShell
-          pathname={pathname}
-          pages={pages}
-          name={user.fullName}
-          email={user.email}
-          onSignOut={() => {
-            setSignOutFailure(undefined);
-            setSigningOut(true);
-            void session
-              .signOut()
-              .catch((error: unknown) => {
-                const problem = describeProblem(error);
-                setSignOutFailure({
-                  accountId: user.id,
-                  problem: {
-                    ...problem,
-                    message: `We could not confirm you signed out. ${problem.message}`,
-                  },
-                });
-              })
-              .finally(() => setSigningOut(false));
-          }}
-        >
-          {signOutFailure?.accountId === user.id && (
-            <ProblemText problem={signOutFailure.problem} />
+    <>
+      {covered && (
+        <main className="mx-auto max-w-md px-4 py-10">
+          {signOutFailure && <ProblemText problem={signOutFailure.problem} />}
+          {signingOut ? (
+            <p role="status">Signing out…</p>
+          ) : (
+            loadingOrError(status, () => session.check())
           )}
-          <Outlet />
-        </PrivateShell>
-      </QueryClientProvider>
-    </PrivateApi.Provider>
+        </main>
+      )}
+      {account && (
+        <div
+          ref={(element) => {
+            gate.current = element;
+            if (element) {
+              const hidden = covered || !session.canReveal(revision);
+              element.hidden = hidden;
+              element.toggleAttribute('inert', hidden);
+            }
+          }}
+          data-private-page
+          hidden={covered}
+          inert={covered}
+        >
+          <Activity key={revision} mode={covered ? 'hidden' : 'visible'}>
+            <PrivateApi.Provider value={scope}>
+              <QueryClientProvider client={scope.queryClient}>
+                <UiProvider density={DENSITY} linkComponent={AppLink}>
+                  <PrivateShell
+                    pathname={pathname}
+                    pages={pages}
+                    name={account.user.fullName}
+                    email={account.user.email}
+                    onSignOut={() => {
+                      setSignOutFailure(undefined);
+                      setSigningOut(true);
+                      void session
+                        .signOut()
+                        .catch((error: unknown) => {
+                          const problem = describeProblem(error);
+                          setSignOutFailure({
+                            accountId: account.user.id,
+                            problem: {
+                              ...problem,
+                              message: `We could not confirm you signed out. ${problem.message}`,
+                            },
+                          });
+                        })
+                        .finally(() => setSigningOut(false));
+                    }}
+                  >
+                    {status.notice && <p role="status">{status.notice}</p>}
+                    {signOutFailure?.accountId === account.user.id && (
+                      <ProblemText problem={signOutFailure.problem} />
+                    )}
+                    <Outlet />
+                  </PrivateShell>
+                </UiProvider>
+              </QueryClientProvider>
+            </PrivateApi.Provider>
+          </Activity>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -345,6 +402,8 @@ export function createAppRouter(history?: RouterHistory, pages: readonly Page[] 
   return createRouter({
     routeTree,
     history,
+    parseSearch,
+    stringifySearch,
     trailingSlash: 'never',
     defaultErrorComponent: ({ reset }) => (
       <ErrorState message="We could not load this page." onRetry={reset} />
@@ -354,5 +413,17 @@ export function createAppRouter(history?: RouterHistory, pages: readonly Page[] 
 }
 
 export function App({ router }: { router: ReturnType<typeof createAppRouter> }) {
+  if (pageRegistry.error) {
+    return (
+      <main className="mx-auto max-w-lg px-4 py-10">
+        <ErrorState
+          title="Could not start the app"
+          message={
+            import.meta.env.DEV ? pageRegistry.error : 'Please reload the app and try again.'
+          }
+        />
+      </main>
+    );
+  }
   return <RouterProvider router={router} />;
 }

@@ -25,6 +25,12 @@ export function collectPages(
   components: Record<string, LoadPage>,
   badges: Record<string, LoadBadge> = {},
 ): Page[] {
+  for (const component of Object.keys(components)) {
+    const definition = component.replace(/\.page\.tsx$/, '.route.ts');
+    if (!Object.hasOwn(definitions, definition)) {
+      throw new Error(`Missing route definition ${definition} for ${component}`);
+    }
+  }
   const seen = new Map<string, string>();
   return Object.entries(definitions).map(([file, definition]) => {
     const { path } = definition;
@@ -45,8 +51,21 @@ export function collectPages(
   });
 }
 
-export const strandPages = collectPages(
-  import.meta.glob<Definition>('./strands/*/*.route.ts', { eager: true, import: 'default' }),
-  import.meta.glob<PageModule>('./strands/*/*.page.tsx'),
-  import.meta.glob<Awaited<ReturnType<LoadBadge>>>('./strands/*/*.badge.tsx'),
-);
+export function discoverPages(): Page[] {
+  return collectPages(
+    import.meta.glob<Definition>('./strands/*/*.route.ts', { eager: true, import: 'default' }),
+    import.meta.glob<PageModule>('./strands/*/*.page.tsx'),
+    import.meta.glob<Awaited<ReturnType<LoadBadge>>>('./strands/*/*.badge.tsx'),
+  );
+}
+
+function loadRegistry() {
+  try {
+    return { pages: discoverPages() };
+  } catch (error) {
+    return { pages: [], error: error instanceof Error ? error.message : 'Invalid page registry' };
+  }
+}
+
+export const pageRegistry = loadRegistry();
+export const strandPages = pageRegistry.pages;

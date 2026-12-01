@@ -1,3 +1,9 @@
+import { execFile } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { promisify } from 'node:util';
+import { cp, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, resolve } from 'node:path';
 import { build } from 'vite';
 import { expect, it } from 'vitest';
 import { isAllowedOrigin, siteOf } from '../api/src/core/http/site';
@@ -31,25 +37,87 @@ it('fixes the dev port and app identity while preserving Origin', () => {
   expect(isAllowedOrigin(undefined, site, env)).toBe(false);
 });
 
-it('builds production assets without server modules, credentials or public source maps', async () => {
-  const result = await build({ build: { write: false } });
-  if (!result || (!Array.isArray(result) && !('output' in result)))
-    throw new Error('Expected build output');
-  const assets = (Array.isArray(result) ? result : [result]).flatMap((bundle) => bundle.output);
-  expect(assets.some((asset) => asset.fileName === 'index.html')).toBe(true);
-  expect(assets.some((asset) => asset.fileName.endsWith('.css'))).toBe(true);
-  expect(assets.filter((asset) => asset.type === 'chunk').length).toBeGreaterThan(1);
-  for (const asset of assets) {
-    expect(asset.fileName).not.toMatch(/\.map$/);
-    if (asset.type === 'chunk') {
-      expect(asset.code).not.toMatch(
-        /sourceMappingURL|DATABASE_URL|AWS_SECRET_ACCESS_KEY|-----BEGIN [A-Z ]*PRIVATE KEY-----|node:crypto|aptura_session_/,
-      );
-      for (const id of Object.keys(asset.modules)) {
-        expect(id.split('/node_modules/').at(-1)).not.toMatch(
-          /(?:apps[/\\]api|packages[/\\](?:db|config|ports)|node:(?!modules)|fastify|drizzle-orm|@trpc[/\\]server[/\\](?:dist[/\\](?:node|adapters)|adapters)|@aws-sdk|@node-rs|browser-external)/,
-        );
-      }
-    }
+it('writes a release with a same-origin tRPC endpoint and zero source maps', async () => {
+  await fixture(async (root) => {
+    const outDir = resolve(root, 'dist');
+    const require = createRequire(import.meta.url);
+    const cli = resolve(dirname(require.resolve('vite/package.json')), 'bin/vite.js');
+    await promisify(execFile)(process.execPath, [cli, 'build', '--outDir', outDir], { env: {} });
+    const html = await readFile(resolve(outDir, 'index.html'), 'utf8');
+    const entry = /<script[^>]+src="\/(assets\/[^"]+\.js)"/.exec(html)?.[1];
+    if (!entry) throw new Error('Missing app entry');
+    const js = await readFile(resolve(outDir, entry), 'utf8');
+    expect(/["'\x60]\/api\/trpc["'\x60]/.test(js)).toBe(true);
+    const assets = await readdir(resolve(outDir, 'assets'));
+    expect(assets.some((file) => file.endsWith('.css'))).toBe(true);
+    expect(assets.filter((file) => file.endsWith('.js')).length).toBeGreaterThan(1);
+    expect(assets.some((file) => file.endsWith('.map'))).toBe(false);
+  });
+});
+
+async function fixture(run: (root: string) => Promise<void>) {
+  const root = await mkdtemp(resolve(tmpdir(), 'aptura-build-'));
+  try {
+    await run(root);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
+}
+
+it.each([
+  ['unexpected.map', '{}', /unexpected.*unexpected\.map/i],
+  ['unexpected.txt', 'Synthetic release fixture', /unexpected.*unexpected\.txt/i],
+  ['secret.txt', '-----BEGIN PRIVATE KEY-----', /secret.*secret\.txt/i],
+])('rejects unsafe files in the release directory (%s)', async (name, contents, message) => {
+  await fixture(async (root) => {
+    const publicDir = resolve(root, 'public');
+    await mkdir(publicDir);
+    await writeFile(resolve(publicDir, name), contents);
+    await expect(
+      build({ publicDir, build: { outDir: resolve(root, 'dist'), emptyOutDir: true } }),
+    ).rejects.toThrow(message);
+  });
+});
+
+it('rejects a reachable tRPC server dispatch buried in an options proxy', async () => {
+  await expect(
+    build({
+      plugins: [
+        {
+          name: 'test-server-import',
+          enforce: 'pre',
+          transform(code, id) {
+            if (!id.endsWith('/src/main.tsx')) return;
+            return (
+              code +
+              "\nimport { createTRPCOptionsProxy } from '@trpc/tanstack-react-query';\nObject.assign(window, { testServerImport: createTRPCOptionsProxy });"
+            );
+          },
+        },
+      ],
+      build: { write: false },
+    }),
+  ).rejects.toThrow(/server module in browser bundle|server code in browser bundle/i);
+});
+
+it.each([
+  ['duplicate', "export { default } from './first.route';", /duplicate page path/i],
+  ['missing', "export default { path: '/missing', title: 'Missing' };", /missing page file/i],
+])('fails production builds for a %s discovered page', async (_kind, source, message) => {
+  await fixture(async (root) => {
+    await cp('src/pages.ts', resolve(root, 'src/pages.ts'), { recursive: true });
+    const directory = resolve(root, 'src/strands/fixture');
+    await mkdir(directory, { recursive: true });
+    await writeFile(
+      resolve(directory, 'first.route.ts'),
+      "export default { path: '/first', title: 'First' };",
+    );
+    await writeFile(
+      resolve(directory, 'first.page.tsx'),
+      'export default function Page() { return null; }',
+    );
+    await writeFile(resolve(directory, 'second.route.ts'), source);
+    const configFile = resolve('vite.config.ts');
+    await expect(build({ root, configFile, build: { write: false } })).rejects.toThrow(message);
+  });
 });

@@ -2,6 +2,8 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig, type ProxyOptions } from 'vite';
 
+import { releaseCheck } from './release-check.ts';
+
 export const appPort = 5173;
 export const appProxy: ProxyOptions = {
   target: 'http://localhost:4000',
@@ -13,7 +15,7 @@ export const appProxy: ProxyOptions = {
 export default defineConfig({
   envDir: false,
   envPrefix: [],
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), releaseCheck()],
   resolve: { dedupe: ['react', 'react-dom'] },
   build: { sourcemap: false },
   server: {

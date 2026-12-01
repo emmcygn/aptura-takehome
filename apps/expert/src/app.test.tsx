@@ -5,6 +5,7 @@ import { createMemoryHistory } from '@tanstack/react-router';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useEffect } from 'react';
+import { Dialog, useToast } from '@aptura/ui';
 import { describe, expect, it, vi } from 'vitest';
 import { App, createAppRouter } from './router';
 import { safeReturnPath } from './return-path';
@@ -63,14 +64,18 @@ describe('session and navigation', () => {
       }
       return { data: { user: signedIn ? account : null } };
     });
-    const router = open('/projects?view=current');
+    const target = '/projects?filter=a%20b&filter=current#details';
+    const router = open(target);
     await screen.findByLabelText(/^Email\*$/);
-    expect(new URLSearchParams(router.state.location.searchStr).get('returnTo')).toBe(
-      '/projects?view=current',
-    );
+    expect(new URLSearchParams(router.state.location.searchStr).get('returnTo')).toBe(target);
     submitSignIn();
     await screen.findByRole('heading', { name: 'Projects', level: 1 });
-    expect(router.state.location.href).toBe('/projects?view=current');
+    expect(router.state.location.pathname).toBe('/projects');
+    expect(new URLSearchParams(router.state.location.searchStr).getAll('filter')).toEqual([
+      'a b',
+      'current',
+    ]);
+    expect(router.state.location.hash).toBe('details');
     expect(
       router.options.context.session.getSnapshot().scope.queryClient.getMutationCache().getAll(),
     ).toEqual([]);
@@ -99,6 +104,7 @@ describe('session and navigation', () => {
       ['/onboarding', 'Onboarding'],
       ['/profile', 'Profile'],
       ['/opportunities', 'Opportunities'],
+      ['/assessments', 'My assessments'],
       ['/projects', 'Projects'],
     ] as const) {
       await act(() => router.navigate({ to: path }));
@@ -335,6 +341,23 @@ describe('sign-up', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
   }
 
+  it('verifies a truncated sign-up reply without creating the account again', async () => {
+    let signedIn = false;
+    const fetch = vi.fn(async (url: string) => {
+      if (url.endsWith('/auth.signUp')) {
+        signedIn = true;
+        return new Response('{"result":', { status: 200 });
+      }
+      return Response.json({ result: { data: { user: signedIn ? account : null } } });
+    });
+    vi.stubGlobal('fetch', fetch);
+    open('/sign-up');
+    await screen.findByRole('button', { name: 'Create account' });
+    submitSignUp();
+    expect(await screen.findByRole('button', { name: account.fullName })).toBeVisible();
+    expect(fetch.mock.calls.filter(([url]) => url.endsWith('/auth.signUp'))).toHaveLength(1);
+  });
+
   it('checks password length, trims email and name, and opens the portal', async () => {
     let signedIn = false;
     const fetch = network((path, input) => {
@@ -497,10 +520,10 @@ describe('fake providers', () => {
     });
     open('/fake/identity/lost');
     fireEvent.click(await screen.findByRole('button', { name: 'Approve identity check' }));
-    await screen.findByText(/could not check the saved result/i);
+    await screen.findByRole('button', { name: 'Check status again' });
     expect(screen.queryByRole('button', { name: 'Approve identity check' })).toBeNull();
     checked = true;
-    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Check status again' }));
     expect(await screen.findByText('Identity check approved.')).toBeVisible();
     expect(fetch.mock.calls.filter(([url]) => String(url).endsWith('.resolve'))).toHaveLength(1);
   });
@@ -595,22 +618,25 @@ it('handles the server’s signature mismatch on the field and leaves the contra
   expect(screen.getByText('Request ID: request-123')).toBeVisible();
 });
 
-it('offers another submission only after verifying no answer was saved', async () => {
+it('keeps answers blocked after pending status reads until the held write commits', async () => {
   let writes = 0;
+  let committed = false;
   network((path) => {
     if (path === 'auth.me') return { data: { user: account } };
-    if (path.endsWith('.get')) return { data: { status: 'pending', returnUrl: '/onboarding' } };
+    if (path.endsWith('.get'))
+      return { data: { status: committed ? 'approved' : 'pending', returnUrl: '/onboarding' } };
     writes++;
     if (writes === 1) return { status: 500, reason: 'internal_error' };
     return { data: { status: 'approved', returnUrl: '/onboarding' } };
   });
   open('/fake/identity/try-again');
   fireEvent.click(await screen.findByRole('button', { name: 'Approve identity check' }));
-  expect(await screen.findByText('No answer was saved. You can try again.')).toBeVisible();
-  expect(writes).toBe(1);
-  fireEvent.click(screen.getByRole('button', { name: 'Approve identity check' }));
+  expect(await screen.findByText("We don't know yet if your answer was saved")).toBeVisible();
+  expect(screen.queryByRole('button', { name: 'Approve identity check' })).toBeNull();
+  committed = true;
+  fireEvent.click(await screen.findByRole('button', { name: 'Check status again' }));
   expect(await screen.findByText('Identity check approved.')).toBeVisible();
-  expect(writes).toBe(2);
+  expect(writes).toBe(1);
 });
 
 it('keeps the menu and offers manual reload when a page chunk is unavailable', async () => {
@@ -704,4 +730,318 @@ it('keeps the sign-out failure visible while it cannot verify the session', asyn
   connected = true;
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
   expect(await screen.findByRole('heading', { name: homeTitle, level: 1 })).toBeVisible();
+});
+
+it.each([
+  '/assessments/start/step/step-1',
+  '/assessments/start/project/project-1/test-1?consentKind=offer&consentId=ba8a4ae0-ab77-45ae-81a0-c238c5fb11af',
+])('opens the discovered contracted page %s after signing in', async (target) => {
+  let user: typeof account | null = null;
+  const fetch = network((path) => {
+    if (path === 'auth.signIn') user = account;
+    return { data: { user } };
+  });
+  const router = open(target);
+  await screen.findByLabelText(/^Email\*$/);
+  submitSignIn();
+  await screen.findByText(/assessments? (is|are) unavailable/i);
+  expect(router.state.location.href).toBe(target);
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+});
+
+it.each(['signed-out', 'same', 'different', 'offline'] as const)(
+  'verifies a truncated sign-in reply with cookie outcome %s',
+  async (outcome) => {
+    const other = {
+      ...account,
+      id: 'alternate-1',
+      fullName: 'Taylor Example',
+      email: 'taylor@example.test',
+    };
+    let cookie: typeof account | typeof other | null = null;
+    let offline = false;
+    const fetch = vi.fn(async (url: string) => {
+      if (url.endsWith('/auth.signIn')) {
+        if (outcome === 'same' || outcome === 'offline') cookie = account;
+        else if (outcome === 'different') cookie = other;
+        offline = outcome === 'offline';
+        return new Response('{"result":', { status: 200 });
+      }
+      if (offline) throw new TypeError('offline');
+      return Response.json({ result: { data: { user: cookie } } });
+    });
+    vi.stubGlobal('fetch', fetch);
+    open('/sign-in');
+    await screen.findByRole('button', { name: 'Sign in' });
+    submitSignIn();
+    if (outcome === 'signed-out') {
+      await screen.findByText('Something went wrong. Please try again.');
+      expect(screen.getByRole('button', { name: 'Sign in' })).toBeVisible();
+    } else if (outcome === 'different') {
+      expect(await screen.findByText(/a different account is signed in/i)).toBeVisible();
+      expect(screen.getByRole('button', { name: other.fullName })).toBeVisible();
+      expect(screen.queryByRole('button', { name: account.fullName })).toBeNull();
+    } else {
+      if (outcome === 'offline') {
+        expect(await screen.findByText('Could not check your session')).toBeVisible();
+        expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
+        offline = false;
+        fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+      }
+      expect(await screen.findByRole('button', { name: account.fullName })).toBeVisible();
+    }
+    expect(fetch.mock.calls.filter(([url]) => url.endsWith('/auth.signIn'))).toHaveLength(1);
+  },
+);
+
+it('shows a 503 sign-in failure after checking the cookie and sends one write', async () => {
+  const fetch = vi.fn(async (url: string) =>
+    url.endsWith('/auth.signIn')
+      ? new Response('Edge diagnostics', { status: 503, headers: { 'retry-after': '45' } })
+      : Response.json({ result: { data: { user: null } } }),
+  );
+  vi.stubGlobal('fetch', fetch);
+  open('/sign-in');
+  await screen.findByRole('button', { name: 'Sign in' });
+  submitSignIn();
+  expect(await screen.findByText(/temporarily unavailable.*45 seconds/i)).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Sign in' })).toBeEnabled();
+  expect(fetch.mock.calls.filter(([url]) => url.endsWith('/auth.signIn'))).toHaveLength(1);
+  expect(fetch.mock.calls.filter(([url]) => url.endsWith('/auth.me'))).toHaveLength(2);
+});
+
+it('starts and cancels requests without AbortSignal.any', async () => {
+  const { createApi } = await import('./trpc');
+  const original = Object.getOwnPropertyDescriptor(AbortSignal, 'any');
+  Object.defineProperty(AbortSignal, 'any', { configurable: true, value: undefined });
+  try {
+    const fetch = network(() => ({ data: { user: account } }));
+    open('/projects');
+    expect(await screen.findByRole('button', { name: account.fullName })).toBeVisible();
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      createApi().auth.me.query(undefined, { signal: controller.signal }),
+    ).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  } finally {
+    if (original) Object.defineProperty(AbortSignal, 'any', original);
+    else Reflect.deleteProperty(AbortSignal, 'any');
+  }
+});
+
+it.each(['edge', 'json'])('offers a session retry with safe 503 metadata (%s)', async (wire) => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(
+      async () =>
+        new Response(
+          wire === 'edge'
+            ? '<html>Edge diagnostics</html>'
+            : JSON.stringify({
+                error: {
+                  code: -32603,
+                  message: 'Edge diagnostics',
+                  data: { code: 'SERVICE_UNAVAILABLE', httpStatus: 503 },
+                },
+              }),
+          { status: 503, headers: { 'x-request-id': 'outage-123', 'retry-after': '30' } },
+        ),
+    ),
+  );
+  open('/projects');
+  expect(await screen.findByText(/temporarily unavailable.*30 seconds/i)).toBeVisible();
+  expect(screen.getByText(/Request ID: outage-123/)).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Try again' })).toBeVisible();
+  expect(screen.queryByText(/Edge diagnostics/)).toBeNull();
+});
+
+it('covers a cached page synchronously and preserves a draft through offline and recovery', async () => {
+  let offline = false;
+  network(() => {
+    if (offline) throw new TypeError('offline');
+    return { data: { user: account } };
+  });
+  const draft = {
+    path: '/draft' as const,
+    title: 'Draft',
+    load: async () => ({ default: () => <textarea aria-label="Draft text" /> }),
+  };
+  const router = createAppRouter(createMemoryHistory({ initialEntries: ['/draft'] }), [draft]);
+  render(<App router={router} />);
+  const input = await screen.findByRole('textbox', { name: 'Draft text' });
+  fireEvent.change(input, { target: { value: 'Unsaved text' } });
+  window.dispatchEvent(new Event('pagehide'));
+  expect(input).not.toBeVisible();
+  offline = true;
+  act(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+  await screen.findByRole('button', { name: 'Try again' });
+  expect(input).toBeInTheDocument();
+  expect(input).not.toBeVisible();
+  offline = false;
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  expect(await screen.findByRole('textbox', { name: 'Draft text' })).toBe(input);
+  expect(input).toHaveValue('Unsaved text');
+});
+
+it('closes the draft while a focus check is pending and removes the previous user’s draft', async () => {
+  let current: { id: string; role: typeof account.role; fullName: string; email: string } = account;
+  let release: (() => void) | undefined;
+  const fetch = network(() => {
+    if (current.fullName === account.fullName) return { data: { user: current } };
+    return new Promise<Reply>((resolve) => {
+      release = () => resolve({ data: { user: current } });
+    });
+  });
+  const draft = {
+    path: '/draft' as const,
+    title: 'Draft',
+    load: async () => ({ default: () => <textarea aria-label="Draft text" /> }),
+  };
+  const router = createAppRouter(createMemoryHistory({ initialEntries: ['/draft'] }), [draft]);
+  render(<App router={router} />);
+  const input = await screen.findByRole('textbox', { name: 'Draft text' });
+  fireEvent.change(input, { target: { value: 'Previous account’s note' } });
+  act(() => window.dispatchEvent(new Event('focus')));
+  expect(await screen.findByRole('textbox', { name: 'Draft text' })).toBe(input);
+  expect(input).toHaveValue('Previous account’s note');
+
+  current = { ...current, id: 'second', fullName: 'Taylor Example' };
+  act(() => window.dispatchEvent(new Event('focus')));
+  expect(input).not.toBeVisible();
+  expect(input.closest('[inert]')).not.toBeNull();
+  await waitFor(() => expect(release).toBeDefined());
+  expect(fetch).toHaveBeenCalledTimes(3);
+  await act(async () => release?.());
+  expect(await screen.findByRole('button', { name: 'Taylor Example' })).toBeVisible();
+  expect(input).not.toBeInTheDocument();
+  expect(await screen.findByRole('textbox', { name: 'Draft text' })).toHaveValue('');
+});
+
+it('keeps private inputs out of return links', () => {
+  expect(
+    safeReturnPath('/projects?password=private&view=current&email=a%40example.test#details'),
+  ).toBe('/projects?view=current#details');
+  expect(safeReturnPath('/projects?filter=hello%0aworld')).toBeUndefined();
+  expect(safeReturnPath('/fake/sign/private-reference')).toBeUndefined();
+});
+
+it.each([
+  [
+    '?consentKind=invitation&consentId=ba8a4ae0-ab77-45ae-81a0-c238c5fb11af&debug=private',
+    '?consentKind=invitation&consentId=ba8a4ae0-ab77-45ae-81a0-c238c5fb11af',
+  ],
+  ['?consentKind=offer&consentKind=offer&consentId=ba8a4ae0-ab77-45ae-81a0-c238c5fb11af', ''],
+  ['?consentKind=invalid&consentId=bad', ''],
+])('keeps only valid project assessment consent (%s)', async (search, expected) => {
+  const fetch = network(() => ({ data: { user: account } }));
+  const router = open('/assessments/start/project/project-1/test-1' + search);
+  await screen.findByText(
+    expected ? /assessment is unavailable/i : /assessment link is incomplete/i,
+  );
+  expect(router.state.location.searchStr).toBe(expected);
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+});
+
+it('keeps the typed signature while status is unresolved and refreshes without resending', async () => {
+  let status = 'sent';
+  let writes = 0;
+  let reads = 0;
+  network((path) => {
+    if (path === 'auth.me') return { data: { user: account } };
+    if (path.endsWith('.get')) {
+      reads++;
+      return {
+        data: {
+          status,
+          returnUrl: '/onboarding',
+          html: '<p>Demo agreement</p>',
+          signerName: account.fullName,
+        },
+      };
+    }
+    writes++;
+    throw new TypeError('lost reply');
+  });
+  open('/fake/sign/held');
+  fireEvent.change(await screen.findByLabelText(/^Your name\*$/), {
+    target: { value: account.fullName },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Sign demo contract' }));
+  const check = await screen.findByRole('button', { name: 'Check status again' });
+  expect(screen.getByLabelText('Name you entered')).toHaveValue(account.fullName);
+  expect(screen.queryByRole('button', { name: 'Sign demo contract' })).toBeNull();
+  expect(reads).toBe(3);
+  status = 'signed';
+  fireEvent.click(check);
+  expect(await screen.findByText('Demo contract signed.')).toBeVisible();
+  expect(writes).toBe(1);
+});
+
+it('uses safe headers only when a service error body is malformed', async () => {
+  vi.stubGlobal('fetch', () =>
+    Promise.resolve(
+      Response.json(
+        { error: { data: { reason: 'wrong_site', requestId: 'private-identifier' } } },
+        { status: 503, headers: { 'x-request-id': 'edge-123', 'retry-after': '10' } },
+      ),
+    ),
+  );
+  open('/projects');
+  expect(await screen.findByText(/temporarily unavailable.*10 seconds/i)).toBeVisible();
+  expect(screen.getByText(/Request ID: edge-123/)).toBeVisible();
+  expect(screen.queryByText(/private-identifier/)).toBeNull();
+});
+
+it('clears private notifications when a different account takes over', async () => {
+  let current: { id: string; role: typeof account.role; fullName: string; email: string } = account;
+  network(() => ({ data: { user: current } }));
+  function Draft() {
+    const show = useToast();
+    return (
+      <button onClick={() => show({ title: 'Private draft notice', tone: 'danger' })}>
+        Show notice
+      </button>
+    );
+  }
+  const router = createAppRouter(createMemoryHistory({ initialEntries: ['/draft'] }), [
+    { path: '/draft', title: 'Draft', load: async () => ({ default: Draft }) },
+  ]);
+  render(<App router={router} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Show notice' }));
+  expect(await screen.findByText('Private draft notice')).toBeVisible();
+  current = { ...current, id: 'another', fullName: 'Taylor Example' };
+  act(() => window.dispatchEvent(new Event('focus')));
+  expect(await screen.findByRole('button', { name: 'Taylor Example' })).toBeVisible();
+  expect(screen.queryByText('Private draft notice')).toBeNull();
+});
+
+it('allows retry while a private modal draft is covered and restores its text', async () => {
+  let connected = true;
+  network(() => {
+    if (!connected) throw new TypeError('offline');
+    return { data: { user: account } };
+  });
+  function Draft() {
+    return (
+      <Dialog open onOpenChange={() => undefined} title="Private dialog">
+        <textarea aria-label="Dialog draft" />
+      </Dialog>
+    );
+  }
+  const router = createAppRouter(createMemoryHistory({ initialEntries: ['/draft'] }), [
+    { path: '/draft', title: 'Draft', load: async () => ({ default: Draft }) },
+  ]);
+  render(<App router={router} />);
+  const field = await screen.findByRole('textbox', { name: 'Dialog draft' });
+  fireEvent.change(field, { target: { value: 'Draft in a dialog' } });
+  connected = false;
+  act(() => window.dispatchEvent(new Event('focus')));
+  const retry = await screen.findByRole('button', { name: 'Try again' });
+  expect(screen.queryByRole('dialog')).toBeNull();
+  connected = true;
+  await userEvent.click(retry);
+  expect(await screen.findByRole('textbox', { name: 'Dialog draft' })).toHaveValue(
+    'Draft in a dialog',
+  );
 });

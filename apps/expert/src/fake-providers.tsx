@@ -15,6 +15,9 @@ type View = Identity | Contract;
 type Answer = Pick<View, 'status' | 'returnUrl'>;
 type Problem = ReturnType<typeof describeProblem>;
 
+const uncertainMessage = "We don't know yet if your answer was saved";
+const uncertainWrites = new WeakMap<ApiScope, Set<string>>();
+
 const fallback = '/onboarding';
 
 function returnLink(value: unknown) {
@@ -51,45 +54,55 @@ function contractText(html: string) {
 
 type State<T> =
   | { phase: 'loading' }
-  | { phase: 'reading-result'; original: Problem }
-  | { phase: 'error'; problem: Problem; original?: Problem }
+  | { phase: 'reading-result' }
+  | { phase: 'uncertain'; problem?: Problem }
+  | { phase: 'error'; problem: Problem }
   | { phase: 'open'; view: T; problem?: Problem }
   | { phase: 'finished'; answer: Answer; details: T };
 
-function useFakePage<T extends View>(read: (signal: AbortSignal) => Promise<T>) {
+function useFakePage<T extends View>(
+  scope: ApiScope,
+  key: string,
+  read: (signal: AbortSignal) => Promise<T>,
+) {
   const [state, setState] = useState<State<T>>({ phase: 'loading' });
   const [saving, setSaving] = useState(false);
   const active = useRef<AbortController | null>(null);
   const locked = useRef(false);
 
   const check = useCallback(
-    async (original?: Problem) => {
+    async (attempts = 1, original?: Problem) => {
       active.current?.abort();
       const operation = new AbortController();
       active.current = operation;
-      setState(original ? { phase: 'reading-result', original } : { phase: 'loading' });
+      const uncertain = uncertainWrites.get(scope)?.has(key) ?? false;
+      setState({ phase: uncertain ? 'reading-result' : 'loading' });
       try {
-        const view = await read(operation.signal);
-        if (operation.signal.aborted) return;
-        if (typeof view.returnUrl !== 'string') throw new Error('Invalid provider response');
-        if (isResult(view.status)) setState({ phase: 'finished', answer: view, details: view });
-        else if (view.status === 'pending' || view.status === 'sent') {
-          setState({
-            phase: 'open',
-            view,
-            problem: original && {
-              ...original,
-              message: 'No answer was saved. You can try again.',
-            },
-          });
-        } else throw new Error('Invalid provider status');
+        for (let attempt = 0; attempt < attempts; attempt++) {
+          const view = await read(operation.signal);
+          if (operation.signal.aborted) return;
+          if (typeof view.returnUrl !== 'string') throw new Error('Invalid provider response');
+          if (isResult(view.status)) {
+            uncertainWrites.get(scope)?.delete(key);
+            setState({ phase: 'finished', answer: view, details: view });
+            return;
+          }
+          if (view.status !== 'pending' && view.status !== 'sent')
+            throw new Error('Invalid provider status');
+          if (!uncertain) {
+            setState({ phase: 'open', view });
+            return;
+          }
+        }
+        setState({ phase: 'uncertain', problem: original });
       } catch (error) {
         if (!operation.signal.aborted) {
-          setState({ phase: 'error', problem: describeProblem(error, 'fake'), original });
+          const problem = describeProblem(error, 'fake');
+          setState({ phase: uncertain ? 'uncertain' : 'error', problem });
         }
       }
     },
-    [read],
+    [key, read, scope],
   );
 
   useEffect(() => {
@@ -103,12 +116,16 @@ function useFakePage<T extends View>(read: (signal: AbortSignal) => Promise<T>) 
     setSaving(true);
     const operation = new AbortController();
     active.current = operation;
+    const records = uncertainWrites.get(scope) ?? new Set<string>();
+    uncertainWrites.set(scope, records);
+    records.add(key);
     try {
       const saved = await send(operation.signal);
       if (!operation.signal.aborted) {
         if (!isResult(saved.status) || typeof saved.returnUrl !== 'string') {
           throw new Error('Unknown saved result');
         }
+        records.delete(key);
         setState({ phase: 'finished', answer: saved, details: state.view });
       }
     } catch (error) {
@@ -120,8 +137,9 @@ function useFakePage<T extends View>(read: (signal: AbortSignal) => Promise<T>) 
         problem.reason === 'try_again' ||
         problem.reason === 'conflict'
       ) {
-        await check(problem);
+        await check(2, problem.retryable ? problem : undefined);
       } else {
+        records.delete(key);
         setState({ phase: 'open', view: state.view, problem });
       }
     } finally {
@@ -142,10 +160,27 @@ function Status({
   check,
 }: {
   state: Exclude<State<View>, { phase: 'open' }>;
-  check: (original?: Problem) => Promise<void>;
+  check: () => Promise<void>;
 }) {
   if (state.phase === 'loading') return <PageLoading title="demo details" />;
-  if (state.phase === 'reading-result') return <PageLoading title="the saved result" />;
+  if (state.phase === 'reading-result') {
+    return (
+      <>
+        <p>{uncertainMessage}</p>
+        <PageLoading title="the saved result" />
+      </>
+    );
+  }
+  if (state.phase === 'uncertain') {
+    return (
+      <Card>
+        <p role="status">{uncertainMessage}</p>
+        {state.problem && <ProblemText problem={state.problem} />}
+        <Button onClick={() => check()}>Check status again</Button>
+        <BackLink href={fallback} />
+      </Card>
+    );
+  }
   if (state.phase === 'finished' && isResult(state.answer.status)) {
     return (
       <Card>
@@ -155,17 +190,13 @@ function Status({
     );
   }
   if (state.phase !== 'error') return null;
-  const { problem, original } = state;
-  const message =
-    original && !problem.unavailable
-      ? `We could not check the saved result. ${problem.message}`
-      : problem.message;
+  const { problem } = state;
   return (
     <>
       <ErrorState
         message={
           <>
-            <span>{message}</span>
+            <span>{problem.message}</span>
             {problem.requestId && (
               <>
                 <br />
@@ -174,7 +205,7 @@ function Status({
             )}
           </>
         }
-        onRetry={problem.unavailable ? undefined : () => check(original)}
+        onRetry={problem.unavailable ? undefined : check}
       />
       <BackLink href={fallback} />
     </>
@@ -210,13 +241,14 @@ export function FakeIdentity({ params }: PageProps) {
 }
 
 function IdentityPage({ providerRef: ref }: { providerRef: string }) {
-  const { rpc } = usePrivateApi();
+  const scope = usePrivateApi();
+  const { rpc } = scope;
   const provider = rpc.fakeProviders.identity;
   const read = useCallback(
     (signal: AbortSignal) => rpc.fakeProviders.identity.get.query({ ref }, { signal }),
     [rpc, ref],
   );
-  const { state, saving, answer, check } = useFakePage(read);
+  const { state, saving, answer, check } = useFakePage(scope, `identity:${ref}`, read);
   if (state.phase !== 'open') return <Status state={state} check={check} />;
   return (
     <Card>
@@ -257,7 +289,8 @@ export function FakeSign({ params }: PageProps) {
 }
 
 function SignPage({ providerRef: ref }: { providerRef: string }) {
-  const { rpc } = usePrivateApi();
+  const scope = usePrivateApi();
+  const { rpc } = scope;
   const provider = rpc.fakeProviders.esign;
   const read = useCallback(
     async (signal: AbortSignal) => {
@@ -268,7 +301,8 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
     },
     [rpc, ref],
   );
-  const { state, saving, answer, check } = useFakePage(read);
+  const { state, saving, answer, check } = useFakePage(scope, `sign:${ref}`, read);
+  const [signatureDraft, setSignatureDraft] = useState('');
   const [invalidSignature, setInvalidSignature] = useState<string>();
   if (state.phase === 'finished') {
     return (
@@ -278,7 +312,18 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
       </>
     );
   }
-  if (state.phase !== 'open') return <Status state={state} check={check} />;
+  if (state.phase !== 'open') {
+    return (
+      <>
+        <Status state={state} check={check} />
+        {signatureDraft && (state.phase === 'reading-result' || state.phase === 'uncertain') && (
+          <Field label="Name you entered">
+            <Input value={signatureDraft} readOnly />
+          </Field>
+        )}
+      </>
+    );
+  }
   const { view, problem } = state;
 
   return (
@@ -309,7 +354,12 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
               (problem?.reason === 'signature_mismatch' ? problem.message : undefined)
             }
           >
-            <Input name="signature" autoComplete="off" />
+            <Input
+              name="signature"
+              autoComplete="off"
+              value={signatureDraft}
+              onChange={(event) => setSignatureDraft(event.currentTarget.value)}
+            />
           </Field>
           <div className="flex flex-wrap gap-3">
             <Button type="submit" variant="primary" aria-disabled={saving}>

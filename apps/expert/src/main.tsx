@@ -1,4 +1,5 @@
 import '@aptura/ui/styles.css';
+import './session.css';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App, createAppRouter } from './router';
