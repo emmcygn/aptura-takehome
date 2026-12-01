@@ -30,6 +30,7 @@ export async function openTransaction(
   let finished: Promise<void> = Promise.resolve();
   const opened = await new Promise<{ tx: Tx; pid: number }>((resolve, reject) => {
     finished = db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL statement_timeout = '12s'`);
       const [row] = await tx.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
       if (!row) throw new Error('no backend pid');
       resolve({ tx, pid: row.pid });

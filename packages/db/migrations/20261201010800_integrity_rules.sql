@@ -204,10 +204,10 @@ WHEN (
 EXECUTE FUNCTION public.freeze_application_step_identity();
 --> statement-breakpoint
 
--- 5. Signed contracts. The evidence is frozen, the only status change is
---    signed -> voided, and void details are written once, in that change.
+-- 5. Contracts with a signed timestamp have frozen evidence. Voiding is
+--    one-way, and its details are written once, in that change.
 --
---    Personal columns can only be cleared, never replaced, and only by
+--    The application clears personal columns through
 --    clear_signed_contract_personal_data(). A clear must pass all of:
 --      a. the new value is empty;
 --      b. the expert has been erased (users.anonymized_at is set);
@@ -222,12 +222,12 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
-  voiding boolean := OLD.status = 'signed' AND NEW.status = 'voided';
+  voiding boolean := OLD.status <> 'voided' AND NEW.status = 'voided';
   clears_only boolean;
   erasing boolean;
 BEGIN
-  IF (NEW.expert_id, NEW.template_id, NEW.template_version_id)
-       IS DISTINCT FROM (OLD.expert_id, OLD.template_id, OLD.template_version_id)
+  IF (NEW.id, NEW.expert_id, NEW.template_id, NEW.template_version_id)
+       IS DISTINCT FROM (OLD.id, OLD.expert_id, OLD.template_id, OLD.template_version_id)
      OR NEW.signed_at IS DISTINCT FROM OLD.signed_at
      OR NEW.signed_sha256 IS DISTINCT FROM OLD.signed_sha256
      OR NEW.signed_file_id IS DISTINCT FROM OLD.signed_file_id
@@ -274,20 +274,29 @@ END
 $$;
 --> statement-breakpoint
 
+DROP TRIGGER contracts_freeze_signed ON public.contracts;
+--> statement-breakpoint
+CREATE TRIGGER contracts_freeze_signed
+BEFORE UPDATE ON public.contracts
+FOR EACH ROW
+WHEN (OLD.signed_at IS NOT NULL)
+EXECUTE FUNCTION public.freeze_signed_contract();
+--> statement-breakpoint
+
 -- Called by eraseExpertPersonalData once the legal hold is lifted. SECURITY
 -- DEFINER, so condition (d) above holds whoever calls it; who may call it is
 -- decided by EXECUTE, which nobody but the owner has until it is granted.
-CREATE FUNCTION public.clear_signed_contract_personal_data(erased_expert_id uuid) RETURNS integer
+CREATE FUNCTION public.clear_signed_contract_personal_data(
+  erased_expert_id uuid, approved_contract_ids uuid[]
+) RETURNS SETOF uuid
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 AS $$
-DECLARE
-  cleared integer;
 BEGIN
-  IF NOT EXISTS (
-    SELECT 1 FROM public.users WHERE id = erased_expert_id AND anonymized_at IS NOT NULL
-  ) THEN
+  PERFORM 1 FROM public.users
+  WHERE id = erased_expert_id AND anonymized_at IS NOT NULL FOR UPDATE;
+  IF NOT FOUND THEN
     RAISE EXCEPTION 'expert % has not been erased', erased_expert_id
       USING ERRCODE = 'object_not_in_prerequisite_state',
             CONSTRAINT = 'contracts_signed_erasure_only',
@@ -296,16 +305,20 @@ BEGIN
   END IF;
 
   PERFORM set_config('aptura.erasing_expert', erased_expert_id::text, true);
-  UPDATE public.contracts
-  SET merge_data = '{}'::jsonb, signer_name = NULL, signer_ip = NULL, void_reason = NULL
-  WHERE expert_id = erased_expert_id AND signed_at IS NOT NULL;
-  GET DIAGNOSTICS cleared = ROW_COUNT;
+  RETURN QUERY
+  WITH cleared AS (
+    UPDATE public.contracts AS c
+    SET merge_data = '{}'::jsonb, signer_name = NULL, signer_ip = NULL, void_reason = NULL
+    WHERE c.expert_id = erased_expert_id AND c.signed_at IS NOT NULL
+      AND c.id = ANY (approved_contract_ids)
+    RETURNING c.id
+  )
+  SELECT cleared.id FROM cleared;
   PERFORM set_config('aptura.erasing_expert', '', true);
-  RETURN cleared;
 END
 $$;
 --> statement-breakpoint
-REVOKE ALL ON FUNCTION public.clear_signed_contract_personal_data(uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.clear_signed_contract_personal_data(uuid, uuid[]) FROM PUBLIC;
 --> statement-breakpoint
 
 -- 6. Erasure of the users row itself.
@@ -318,6 +331,13 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
 AS $$
 BEGIN
+  IF TG_OP = 'INSERT' THEN
+    RAISE EXCEPTION 'new users must have a null erasure marker'
+      USING ERRCODE = 'restrict_violation',
+            CONSTRAINT = 'users_anonymized_at_on_insert',
+            TABLE = 'users';
+  END IF;
+
   IF OLD.anonymized_at IS NULL THEN
     IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
       RAISE EXCEPTION 'erasure needs READ COMMITTED: an older snapshot would miss rows it must clear'
@@ -352,6 +372,13 @@ WHEN (OLD.anonymized_at IS NOT NULL OR NEW.anonymized_at IS NOT NULL)
 EXECUTE FUNCTION public.guard_user_erasure();
 --> statement-breakpoint
 
+CREATE TRIGGER users_guard_erasure_insert
+BEFORE INSERT ON public.users
+FOR EACH ROW
+WHEN (NEW.anonymized_at IS NOT NULL)
+EXECUTE FUNCTION public.guard_user_erasure();
+--> statement-breakpoint
+
 -- 7. No personal data comes back after erasure.
 --    Each trigger's WHEN clause decides whether the row would gain personal
 --    data; the function only asks whether the person has been erased. It takes
@@ -372,6 +399,10 @@ DECLARE
   people uuid[];
   person uuid;
   erased_at timestamptz;
+  new_app_expert uuid;
+  old_app_expert uuid;
+  application_row record;
+  found_new_app boolean := false;
   missing_key text := TG_ARGV[0];
 BEGIN
   -- OLD is null on INSERT. On UPDATE, moving a row involves both people.
@@ -387,19 +418,23 @@ BEGIN
     WHEN 'integrity_signals' THEN
       people := ARRAY[NEW.expert_id, NEW.related_expert_id, OLD.expert_id, OLD.related_expert_id];
     WHEN 'offers' THEN
-      -- The row lock keeps the application with this expert until we commit.
-      SELECT expert_id INTO person
-      FROM public.applications WHERE id = NEW.application_id FOR KEY SHARE;
+      -- Discover both experts before taking any row locks. After locking
+      -- users, verify the application owners under ordered parent locks.
+      SELECT expert_id INTO new_app_expert
+      FROM public.applications WHERE id = NEW.application_id;
       IF NOT FOUND THEN
-        RAISE EXCEPTION 'application % does not exist', NEW.application_id
+        RAISE EXCEPTION 'application does not exist'
           USING ERRCODE = 'foreign_key_violation',
                 CONSTRAINT = missing_key,
                 TABLE = TG_TABLE_NAME;
       END IF;
-      people := ARRAY[
-        person,
-        (SELECT expert_id FROM public.applications WHERE id = OLD.application_id)
-      ];
+      IF OLD.application_id = NEW.application_id THEN
+        old_app_expert := new_app_expert;
+      ELSIF OLD.application_id IS NOT NULL THEN
+        SELECT expert_id INTO old_app_expert
+        FROM public.applications WHERE id = OLD.application_id;
+      END IF;
+      people := ARRAY[new_app_expert, old_app_expert];
     ELSE
       people := ARRAY[NEW.expert_id, OLD.expert_id];
   END CASE;
@@ -431,6 +466,30 @@ BEGIN
               HINT = 'Drop this write. Retrying cannot succeed.';
     END IF;
   END LOOP;
+
+  IF TG_TABLE_NAME = 'offers' THEN
+    FOR application_row IN
+      SELECT id, expert_id FROM public.applications
+      WHERE id IN (NEW.application_id, OLD.application_id)
+      ORDER BY id FOR KEY SHARE
+    LOOP
+      IF application_row.expert_id IS DISTINCT FROM
+           (CASE WHEN application_row.id = NEW.application_id THEN new_app_expert ELSE old_app_expert END)
+      THEN
+        RAISE EXCEPTION 'application ownership changed while locking users'
+          USING ERRCODE = 'serialization_failure';
+      END IF;
+      IF application_row.id = NEW.application_id THEN
+        found_new_app := true;
+      END IF;
+    END LOOP;
+    IF NOT found_new_app THEN
+      RAISE EXCEPTION 'application does not exist'
+        USING ERRCODE = 'foreign_key_violation',
+              CONSTRAINT = missing_key,
+              TABLE = TG_TABLE_NAME;
+    END IF;
+  END IF;
 
   RETURN NEW;
 END
@@ -487,12 +546,144 @@ WHEN (
 EXECUTE FUNCTION public.refuse_personal_data_after_erasure('files_owner_user_id_users_id_fk');
 --> statement-breakpoint
 
--- Held contracts keep their data, so here too an update must change it.
+-- File rows reserve their object keys permanently after retirement. The
+-- deletion job only needs to acknowledge the purge, once, on the same row.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM public.files
+    WHERE deleted_at IS NOT NULL AND (original_filename IS NOT NULL OR sha256 IS NOT NULL)
+  ) THEN
+    RAISE EXCEPTION 'retired files still contain filename or hash metadata'
+      USING ERRCODE = 'check_violation',
+            CONSTRAINT = 'files_deleted_metadata',
+            HINT = 'See the upgrade audit in docs/data-model.md before retrying.';
+  END IF;
+END
+$$;
+--> statement-breakpoint
+CREATE FUNCTION public.preserve_file_tombstone() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  IF TG_OP = 'TRUNCATE' THEN
+    RAISE EXCEPTION 'files cannot be truncated'
+      USING ERRCODE = 'restrict_violation', CONSTRAINT = 'files_no_truncate', TABLE = 'files';
+  ELSIF TG_OP = 'INSERT' THEN
+    IF NEW.deleted_at IS NOT NULL OR NEW.purged_at IS NOT NULL THEN
+      RAISE EXCEPTION 'a new file cannot already be retired or purged'
+        USING ERRCODE = 'restrict_violation', CONSTRAINT = 'files_deleted_on_insert', TABLE = 'files';
+    END IF;
+    RETURN NEW;
+  ELSIF TG_OP = 'DELETE' THEN
+    IF OLD.deleted_at IS NOT NULL THEN
+      RAISE EXCEPTION 'a retired file permanently reserves its object key'
+        USING ERRCODE = 'restrict_violation', CONSTRAINT = 'files_deleted_immutable', TABLE = 'files';
+    END IF;
+    RETURN OLD;
+  END IF;
+
+  IF OLD.deleted_at IS NULL AND NEW.purged_at IS NOT NULL THEN
+    RAISE EXCEPTION 'a file must be retired before its purge is acknowledged'
+      USING ERRCODE = 'restrict_violation', CONSTRAINT = 'files_purge_order', TABLE = 'files';
+  END IF;
+  IF OLD.deleted_at IS NULL AND NEW.deleted_at IS NULL THEN
+    RETURN NEW;
+  END IF;
+
+  -- Retirement itself must also leave the object address and identity intact.
+  IF (NEW.id, NEW.owner_user_id, NEW.kind, NEW.storage_key, NEW.content_type,
+      NEW.size_bytes, NEW.uploaded_at, NEW.created_at)
+       IS DISTINCT FROM
+     (OLD.id, OLD.owner_user_id, OLD.kind, OLD.storage_key, OLD.content_type,
+      OLD.size_bytes, OLD.uploaded_at, OLD.created_at)
+     OR (OLD.deleted_at IS NOT NULL AND (
+       (NEW.deleted_at, NEW.original_filename, NEW.sha256) IS DISTINCT FROM
+       (OLD.deleted_at, OLD.original_filename, OLD.sha256)
+       OR (OLD.purged_at IS NOT NULL AND NEW.purged_at IS DISTINCT FROM OLD.purged_at)
+     ))
+  THEN
+    RAISE EXCEPTION 'a retired file cannot be changed'
+      USING ERRCODE = 'restrict_violation', CONSTRAINT = 'files_deleted_immutable', TABLE = 'files';
+  END IF;
+
+  IF NEW.purged_at IS NOT NULL AND NEW.purged_at IS DISTINCT FROM OLD.purged_at
+     AND NEW.purged_at < OLD.deleted_at
+  THEN
+    RAISE EXCEPTION 'a file must be retired before its purge is acknowledged'
+      USING ERRCODE = 'restrict_violation', CONSTRAINT = 'files_purge_order', TABLE = 'files';
+  END IF;
+
+  IF OLD.deleted_at IS NULL THEN
+    NEW.original_filename := NULL;
+    NEW.sha256 := NULL;
+  END IF;
+  RETURN NEW;
+END
+$$;
+--> statement-breakpoint
+CREATE TRIGGER files_preserve_tombstone
+BEFORE INSERT OR UPDATE OR DELETE ON public.files
+FOR EACH ROW EXECUTE FUNCTION public.preserve_file_tombstone();
+--> statement-breakpoint
+CREATE TRIGGER files_no_truncate
+BEFORE TRUNCATE ON public.files
+FOR EACH STATEMENT EXECUTE FUNCTION public.preserve_file_tombstone();
+--> statement-breakpoint
+ALTER TABLE public.files ENABLE ALWAYS TRIGGER files_preserve_tombstone;
+--> statement-breakpoint
+ALTER TABLE public.files ENABLE ALWAYS TRIGGER files_no_truncate;
+--> statement-breakpoint
+
+-- The profile's users guard runs first. A new link then shares the file lock
+-- with other readers and takes precedence over the later FK's key-share lock.
+-- Clear operations, including ON DELETE SET NULL, have no file to lock.
+CREATE FUNCTION public.require_available_cv() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  retired_at timestamptz;
+BEGIN
+  IF NEW.cv_file_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+  IF TG_OP = 'UPDATE' THEN
+    IF (NEW.cv_file_id, NEW.user_id) IS NOT DISTINCT FROM (OLD.cv_file_id, OLD.user_id) THEN
+      RETURN NEW;
+    END IF;
+  END IF;
+  SELECT f.deleted_at INTO retired_at
+  FROM public.files AS f WHERE f.id = NEW.cv_file_id FOR SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'a CV link must use an existing file'
+      USING ERRCODE = 'foreign_key_violation',
+            CONSTRAINT = 'expert_profiles_cv_file_fk', TABLE = 'expert_profiles';
+  END IF;
+  IF retired_at IS NOT NULL THEN
+    RAISE EXCEPTION 'a CV link cannot use a retired file'
+      USING ERRCODE = 'restrict_violation',
+            CONSTRAINT = 'expert_profiles_cv_file_available', TABLE = 'expert_profiles';
+  END IF;
+  RETURN NEW;
+END
+$$;
+--> statement-breakpoint
+CREATE TRIGGER expert_profiles_require_available_cv
+BEFORE INSERT OR UPDATE OF cv_file_id, user_id ON public.expert_profiles
+FOR EACH ROW EXECUTE FUNCTION public.require_available_cv();
+--> statement-breakpoint
+
+-- A signing write must take the users lock even with empty personal fields.
+-- Reasonless voiding does not change the signature or lift a hold.
 CREATE TRIGGER contracts_refuse_after_erasure_insert
 BEFORE INSERT ON public.contracts
 FOR EACH ROW
 WHEN (
-  NEW.merge_data <> '{}'::jsonb OR NEW.signer_name IS NOT NULL
+  NEW.status = 'signed' OR NEW.signed_at IS NOT NULL OR NEW.signed_file_id IS NOT NULL
+  OR NEW.signed_sha256 IS NOT NULL OR NEW.esign_reference IS NOT NULL
+  OR NEW.merge_data <> '{}'::jsonb OR NEW.signer_name IS NOT NULL
   OR NEW.signer_ip IS NOT NULL OR NEW.void_reason IS NOT NULL
 )
 EXECUTE FUNCTION public.refuse_personal_data_after_erasure(
@@ -500,10 +691,18 @@ EXECUTE FUNCTION public.refuse_personal_data_after_erasure(
 );
 --> statement-breakpoint
 CREATE TRIGGER contracts_refuse_after_erasure_update
-BEFORE UPDATE OF expert_id, merge_data, signer_name, signer_ip, void_reason ON public.contracts
+BEFORE UPDATE OF expert_id, status, signed_at, signed_file_id, signed_sha256, esign_provider,
+  esign_reference, merge_data, signer_name, signer_ip, void_reason
+ON public.contracts
 FOR EACH ROW
 WHEN (
   NEW.expert_id <> OLD.expert_id
+  OR (NEW.status = 'signed' AND NEW.status <> OLD.status)
+  OR (NEW.signed_at IS NOT NULL AND NEW.signed_at IS DISTINCT FROM OLD.signed_at)
+  OR (NEW.signed_file_id IS NOT NULL AND NEW.signed_file_id IS DISTINCT FROM OLD.signed_file_id)
+  OR (NEW.signed_sha256 IS NOT NULL AND NEW.signed_sha256 IS DISTINCT FROM OLD.signed_sha256)
+  OR (NEW.esign_reference IS NOT NULL AND
+      (NEW.esign_provider, NEW.esign_reference) IS DISTINCT FROM (OLD.esign_provider, OLD.esign_reference))
   OR (NEW.merge_data <> '{}'::jsonb AND NEW.merge_data <> OLD.merge_data)
   OR (NEW.signer_name IS NOT NULL AND NEW.signer_name IS DISTINCT FROM OLD.signer_name)
   OR (NEW.signer_ip IS NOT NULL AND NEW.signer_ip IS DISTINCT FROM OLD.signer_ip)
@@ -512,6 +711,53 @@ WHEN (
 EXECUTE FUNCTION public.refuse_personal_data_after_erasure(
   'contracts_expert_id_expert_profiles_user_id_fk'
 );
+--> statement-breakpoint
+
+-- The users guard sorts first. Lock the PDF against tombstone updates. This
+-- also protects an attachment if the users guard is missing: a writer that
+-- waits for a pending erasure sees the committed tombstone and must stop.
+CREATE FUNCTION public.require_available_contract_pdf() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  deleted timestamptz;
+BEGIN
+  IF NEW.signed_file_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+  IF TG_OP = 'UPDATE'
+     AND (NEW.signed_file_id, NEW.expert_id, NEW.signed_at)
+       IS NOT DISTINCT FROM (OLD.signed_file_id, OLD.expert_id, OLD.signed_at)
+     AND NOT (NEW.status = 'signed' AND NEW.status <> OLD.status)
+  THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT deleted_at INTO deleted
+  FROM public.files WHERE id = NEW.signed_file_id FOR SHARE;
+  -- The FK checks ownership. Reject an invisible file here so the FK cannot
+  -- accept a tombstone that was committed after we checked for it.
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'contract evidence must use an existing file'
+      USING ERRCODE = 'foreign_key_violation',
+            CONSTRAINT = 'contracts_signed_file_fk',
+            TABLE = 'contracts';
+  END IF;
+  IF deleted IS NOT NULL THEN
+    RAISE EXCEPTION 'contract evidence cannot use a file queued for deletion or already purged'
+      USING ERRCODE = 'restrict_violation',
+            CONSTRAINT = 'contracts_signed_file_available',
+            TABLE = 'contracts';
+  END IF;
+  RETURN NEW;
+END
+$$;
+--> statement-breakpoint
+CREATE TRIGGER contracts_require_available_pdf
+BEFORE INSERT OR UPDATE OF signed_file_id, expert_id, status, signed_at ON public.contracts
+FOR EACH ROW
+EXECUTE FUNCTION public.require_available_contract_pdf();
 --> statement-breakpoint
 
 CREATE TRIGGER notes_refuse_after_erasure
@@ -634,19 +880,7 @@ BEGIN
   FROM (
     SELECT rule, count(*) AS total, array_to_string((array_agg(id ORDER BY id))[1:5], ', ') AS examples
     FROM (
-      SELECT 'contracts.signed_file_id points at a file of another user' AS rule, c.id
-      FROM public.contracts c
-      JOIN public.files f ON f.id = c.signed_file_id
-      WHERE f.owner_user_id <> c.expert_id
-
-      UNION ALL
-      SELECT 'expert_profiles.cv_file_id points at a file of another user', p.user_id
-      FROM public.expert_profiles p
-      JOIN public.files f ON f.id = p.cv_file_id
-      WHERE f.owner_user_id <> p.user_id
-
-      UNION ALL
-      SELECT 'assessment_attempts on a draft version', a.id
+      SELECT 'assessment_attempts on a draft version' AS rule, a.id
       FROM public.assessment_attempts a
       JOIN public.assessment_versions v ON v.id = a.assessment_version_id
       WHERE v.published_at IS NULL

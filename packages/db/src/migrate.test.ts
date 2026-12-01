@@ -1,15 +1,29 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sql } from 'drizzle-orm';
 import { generateDrizzleJson, generateMigration } from 'drizzle-kit/api';
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest';
 import { createDb, type Db } from './client.js';
+import { eraseExpertPersonalData } from './erasure.js';
 import { newId } from './ids.js';
 import { MIGRATIONS_FOLDER, NO_TRANSACTION_MARKER, runMigrations } from './migrate.js';
 import * as schema from './schema/index.js';
+import { CA6DF7F_ROW_COUNTS, populateCa6df7f } from './testing/ca6df7f-fixture.js';
 import { makeUser } from './testing/fixtures.js';
 import { createTestDatabase, loadTestEnv, type TestDatabase } from './testing/index.js';
+import {
+  assertContentsPreserved,
+  readTableContents,
+  tableRowCounts,
+} from './testing/migration-contents.js';
 import { createScratchDatabase, migrationsUpTo } from './testing/scratch.js';
 
 interface FakeMigration {
@@ -146,19 +160,7 @@ describe('runMigrations', () => {
 });
 
 describe('upgrading listing and offer pay', () => {
-  const previousMigration = '20261201010821_drop_replaced_file_keys';
-
-  async function jobRows(db: Db) {
-    return db.execute<{ job: Record<string, unknown> }>(sql`
-      SELECT to_jsonb(j) AS job FROM public.jobs j ORDER BY id
-    `);
-  }
-
-  async function offerRows(db: Db) {
-    return db.execute<{ offer: Record<string, unknown> }>(sql`
-      SELECT to_jsonb(o) AS offer FROM public.offers o ORDER BY id
-    `);
-  }
+  const payMigration = '20261201024636_pay_units';
 
   // Compare application table DDL independently of data and migration bookkeeping.
   async function tableSchema(db: Db) {
@@ -189,12 +191,19 @@ describe('upgrading listing and offer pay', () => {
     `);
   }
 
-  it('preserves existing rows and ends with the same pay schema as a fresh database', async () => {
+  it.each([
+    { name: 'preserves existing rows and matches the fresh pay schema', corruptEvent: false },
+    { name: 'detects an invented unit in a historical offer.sent event', corruptEvent: true },
+  ])('$name', async ({ corruptEvent }) => {
     const scratch = await createScratchDatabase(loadTestEnv().DATABASE_URL);
     const upgraded = createDb(scratch.url, { max: 1 });
     const fresh = createDb(inject('databaseUrl'), { max: 1 });
     try {
-      await runMigrations(upgraded, { migrationsFolder: migrationsUpTo(previousMigration) });
+      const applied = await runMigrations(upgraded, {
+        migrationsFolder: migrationsUpTo(payMigration, { inclusive: false }),
+      });
+      expect(applied).toHaveLength(9);
+      await populateCa6df7f(upgraded);
       const ops = await makeUser(upgraded, 'ops');
       const expert = await makeUser(upgraded, 'expert');
       const bounds = [
@@ -227,19 +236,73 @@ describe('upgrading listing and offer pay', () => {
         `);
       }
 
-      const jobsBefore = await jobRows(upgraded);
-      const offersBefore = await offerRows(upgraded);
-      expect(jobsBefore).toHaveLength(4);
-      expect(offersBefore).toHaveLength(3);
-
-      expect(await runMigrations(upgraded)).toHaveLength(1);
-
-      expect(await jobRows(upgraded)).toEqual(
-        jobsBefore.map(({ job }) => ({
-          job: { ...job, rate_unit: job.rate_currency === null ? null : 'hour' },
-        })),
+      // Keep the historical signature held and add a separate, already released contract.
+      const releasedSigner = await makeUser(upgraded, 'expert');
+      const releasedContractId = newId();
+      await upgraded.execute(sql`
+        INSERT INTO public.contracts (id, expert_id, template_id, template_version_id, status, signed_at)
+        SELECT ${releasedContractId}, ${releasedSigner.id}, template_id, template_version_id,
+               'signed', signed_at
+        FROM public.contracts
+      `);
+      await upgraded.transaction((tx) =>
+        eraseExpertPersonalData(tx, releasedSigner.id, {
+          actorUserId: null,
+          keepSignedContracts: false,
+          approvedSignedContractIds: [releasedContractId],
+        }),
       );
-      expect(await offerRows(upgraded)).toEqual(offersBefore);
+
+      const expected = await readTableContents(upgraded);
+      expect(tableRowCounts(expected)).toMatchObject({
+        ...CA6DF7F_ROW_COUNTS,
+        users: 6,
+        expert_profiles: 4,
+        applications: 4,
+        contracts: 2,
+        events: 2,
+        jobs: 5,
+        offers: 4,
+      });
+      const releaseTimes = [...(expected.get('contracts')?.rows.values() ?? [])].map(
+        (row) => row.hold_released_at,
+      );
+      expect(releaseTimes).toEqual(expect.arrayContaining([null, expect.any(String)]));
+      const jobs = expected.get('jobs');
+      if (!jobs) throw new Error('Missing historical jobs');
+      expect(jobs.columns).not.toContain('rate_unit');
+      jobs.columns.push('rate_unit');
+      for (const job of jobs.rows.values()) {
+        job.rate_unit = job.rate_min_minor !== null || job.rate_max_minor !== null ? 'hour' : null;
+      }
+
+      const folder = migrationsUpTo(payMigration);
+      if (corruptEvent) {
+        // Column rewrites can change append-only events without firing row triggers.
+        appendFileSync(
+          join(folder, `${payMigration}.sql`),
+          `
+--> statement-breakpoint
+ALTER TABLE public.events ALTER COLUMN payload TYPE jsonb
+USING CASE WHEN type = 'offer.sent' THEN payload || '{"rateUnit":"task"}'::jsonb ELSE payload END;
+`,
+        );
+      }
+      expect(await runMigrations(upgraded, { migrationsFolder: folder })).toHaveLength(1);
+
+      const after = await readTableContents(upgraded);
+      if (corruptEvent) {
+        const event = [...(expected.get('events')?.rows ?? [])].find(
+          ([, row]) => row.type === 'offer.sent',
+        );
+        const key = event?.[0];
+        if (!key) throw new Error('Missing historical offer event');
+        expect(() => assertContentsPreserved(expected, after)).toThrow(
+          new Error(`events row ${key} field payload changed`),
+        );
+        return;
+      }
+      assertContentsPreserved(expected, after);
       const freshSchema = await tableSchema(fresh);
       expect(await tableSchema(upgraded)).toEqual(freshSchema);
       expect(freshSchema).toEqual(

@@ -68,20 +68,23 @@ await db.$client.end();
 - The database enforces the attempt limit. Catch SQLSTATE `23514` with constraint
   `assessment_attempts_max_attempts`; do not count attempts yourself. Write attempts at
   READ COMMITTED (the default): at higher levels the limit check fails with `25000`.
-- Before writing personal data, call `lockExpertForPersonalData(tx, expertId)` as the first
-  statement that touches the expert. For several experts, make one
-  `lockExpertsForPersonalData(tx, ids)` call. It throws `ExpertErasedError` once the
-  expert's data has been erased; drop the write. If you forget the lock, the database still
-  refuses the write with `23001`, constraint `expert_personal_data_erased`.
-- Lock order: experts first (ascending id), then everything else, then events. Retry the
-  whole transaction on `40P01` or `40001`. See "Lock order" in the data model doc.
+- Before locking or writing other rows, lock every user the transaction needs in
+  ascending ID order at the strongest mode it will need. Call
+  `lockExpertsForPersonalData(tx, expertIds, referenceOnlyUserIds)` once for personal-data
+  writes. It takes `FOR UPDATE` for experts and `FOR KEY SHARE` for reference-only users.
+  Use the singular helper when there is just one user. Drop writes that fail with
+  `ExpertErasedError` or `23001` / `expert_personal_data_erased`.
+- Follow the existing-row order in the data model and insert parents before children,
+  including events before notifications. Retry the whole transaction on `40P01` or `40001`.
 - Write events only through the API's `recordEvent`. The database does not keep personal
   data out of payloads, and erasure cannot remove it.
 - Page `events` by `(occurred_at DESC, id DESC)`; events from one transaction share a
   timestamp.
 - To erase a person, call `eraseExpertPersonalData(tx, expertId, { actorUserId })` first in
-  a READ COMMITTED transaction of its own (a plain `Db` is refused). After it commits,
-  delete the S3 objects it returns.
+  a READ COMMITTED transaction of its own. Returned keys are deletion candidates.
+  Revalidate the committed tombstones, wait until all upload links for each file
+  expire, and acknowledge successful purges only where `purged_at IS NULL`.
+  Follow the [object deletion procedure](../../docs/data-model.md#object-deletion).
 
 ## Tests
 
@@ -114,7 +117,7 @@ key; do not alter them. Every foreign key needs an index and an explicit `onDele
 - Functions need `SET search_path = pg_catalog, pg_temp` and schema-qualified table names
   (a test fails otherwise).
 - A table with personal data must be erased alongside `eraseExpertPersonalData`, and its
-  writers must call `lockExpertForPersonalData` first. A link to a file needs a composite
+  writers must acquire the ordered user locks first. A link to a file needs a composite
   foreign key to `files(id, owner_user_id)`.
 - After rebasing onto someone else's migration, delete your generated migration and
   snapshot, restore `migrations/meta/_journal.json` from the base branch and generate again.

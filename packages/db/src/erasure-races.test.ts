@@ -1,4 +1,4 @@
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDb, type Db, type Tx } from './client.js';
 import { eraseExpertPersonalData } from './erasure.js';
@@ -23,7 +23,7 @@ import {
   sessions,
   users,
 } from './schema/index.js';
-import { openTransaction, untilBlocked } from './testing/concurrency.js';
+import { openTransaction, settledOrBlocked, untilBlocked } from './testing/concurrency.js';
 import {
   SQLSTATE,
   makeApplication,
@@ -33,6 +33,7 @@ import {
   makeProject,
   makeUser,
   rejectionOf,
+  rejectionOrSuccess,
   type Rejection,
 } from './testing/fixtures.js';
 import { createTestDatabase, loadTestEnv, type TestDatabase } from './testing/index.js';
@@ -538,7 +539,7 @@ describe('every table that holds personal data', () => {
     },
   };
 
-  it('refuses to take personal data back after erasure', async () => {
+  it('characterizes rejection of personal data writes after erasure', async () => {
     const context = await setUp();
     const results: Record<string, Rejection> = {};
 
@@ -546,7 +547,10 @@ describe('every table that holds personal data', () => {
       results[name] = await rejectionOf(write(context));
     }
 
-    expect(results).toEqual(Object.fromEntries(Object.keys(refused).map((name) => [name, ERASED])));
+    expect(results).toEqual({
+      ...Object.fromEntries(Object.keys(refused).map((name) => [name, ERASED])),
+      'files (update)': { code: '23001', constraint: 'files_deleted_immutable' },
+    });
   });
 
   it('still accepts non-personal updates, empty values and a second erasure', async () => {
@@ -568,7 +572,7 @@ describe('every table that holds personal data', () => {
     await observer
       .update(files)
       .set({ purgedAt: new Date() })
-      .where(eq(files.ownerUserId, expertId));
+      .where(and(eq(files.ownerUserId, expertId), isNull(files.purgedAt)));
     await observer
       .update(contracts)
       .set({ status: 'voided', voidedAt: new Date() })
@@ -588,12 +592,58 @@ describe('every table that holds personal data', () => {
       .where(eq(integritySignals.relatedExpertId, expertId));
     const [before] = await observer.select().from(users).where(eq(users.id, expertId));
     await db.transaction((tx) =>
-      eraseExpertPersonalData(tx, expertId, { actorUserId: null, keepSignedContracts: false }),
+      eraseExpertPersonalData(tx, expertId, {
+        actorUserId: null,
+        keepSignedContracts: false,
+        approvedSignedContractIds: [],
+      }),
     );
     const [after] = await observer.select().from(users).where(eq(users.id, expertId));
 
     expect(after?.anonymizedAt).toEqual(before?.anonymizedAt);
   });
+});
+
+describe('indirect user locks', () => {
+  it('retries an offer if its application changes expert while its original user is locked', async () => {
+    const from = await makeUser(observer, 'expert');
+    const to = await makeUser(observer, 'expert');
+    const ops = await makeUser(observer, 'ops');
+    const project = await makeProject(observer, ops.id);
+    const job = await makeJob(observer, ops.id, project.id);
+    const application = await makeApplication(observer, from.id, job.id);
+    const offer = {
+      id: newId(),
+      applicationId: application.id,
+      rateMinor: 1,
+      currency: 'GBP',
+      createdBy: ops.id,
+      message: 'Test offer',
+    };
+    const moving = await openTransaction(db);
+    const writing = await openTransaction(db);
+    try {
+      await lockExpertsForPersonalData(moving.tx, [from.id, to.id]);
+      await moving.tx
+        .update(applications)
+        .set({ expertId: to.id })
+        .where(eq(applications.id, application.id));
+      const write = rejectionOf(writing.tx.insert(offers).values(offer).execute());
+      write.catch(() => {});
+      await untilBlocked(observer, writing.pid, moving.pid);
+      await moving.commit();
+      expect(await write).toEqual({ code: '40001', constraint: null });
+      expect(await observer.$count(offers, eq(offers.id, offer.id))).toBe(0);
+      await observer.transaction(async (tx) => {
+        await lockExpertsForPersonalData(tx, [to.id], [ops.id]);
+        await tx.insert(offers).values(offer);
+      });
+      expect(await observer.$count(offers, eq(offers.id, offer.id))).toBe(1);
+    } finally {
+      await moving.rollback();
+      await writing.rollback();
+    }
+  }, 25_000);
 });
 
 describe('two erasures that share integrity signals', () => {
@@ -737,5 +787,633 @@ describe('lockExpertForPersonalData', () => {
     ).rejects.toThrow('feature table erasure failed');
 
     expect(await secretsLeft(expertId)).toBe(1);
+  });
+});
+
+describe('signing and erasure', () => {
+  async function signingFixture() {
+    const { id: opsId } = await makeUser(observer, 'ops');
+    const { id: expertId } = await makeUser(observer, 'expert');
+    const { template, version } = await makeContractTemplate(observer, opsId);
+    const contract = {
+      id: newId(),
+      expertId,
+      templateId: template.id,
+      templateVersionId: version.id,
+    };
+    const file = {
+      id: newId(),
+      ownerUserId: expertId,
+      kind: 'contract' as const,
+      storageKey: newId(),
+      contentType: 'application/pdf',
+      sizeBytes: 1,
+    };
+    await observer.insert(files).values(file);
+    const evidence = {
+      status: 'signed' as const,
+      signedAt: new Date(),
+      signedFileId: file.id,
+    };
+    const read = async () => ({
+      contract: (await observer.select().from(contracts).where(eq(contracts.id, contract.id)))[0],
+      file: (await observer.select().from(files).where(eq(files.id, file.id)))[0],
+    });
+    return { contract, file, evidence, read, opsId };
+  }
+
+  for (const mode of ['insert', 'update'] as const) {
+    for (const stage of [
+      'commits before erasure can proceed',
+      'before contract scrub',
+      'after contract scrub',
+      'after file selection',
+    ] as const) {
+      it(`${mode} signing ${stage}`, async () => {
+        const { contract, file, evidence, read, opsId } = await signingFixture();
+        const noteId = newId();
+        if (stage === 'after file selection') {
+          await observer.insert(notes).values({
+            id: noteId,
+            expertId: contract.expertId,
+            authorUserId: opsId,
+            body: 'Test note',
+          });
+        }
+        if (mode === 'update') await observer.insert(contracts).values(contract);
+        if (stage === 'after contract scrub') {
+          // A statement trigger runs after the scrub even if the fixture has no
+          // contract rows yet. A file lock would gate at a different stage on older code.
+          await observer.execute(sql`
+            CREATE FUNCTION public.pause_after_contract_scrub() RETURNS trigger
+            LANGUAGE plpgsql AS $$
+            BEGIN
+              IF current_setting('aptura.test_pause_contract_scrub', true) = 'on' THEN
+                PERFORM pg_advisory_xact_lock(82020);
+              END IF;
+              RETURN NULL;
+            END
+            $$
+          `);
+          await observer.execute(sql`
+            CREATE TRIGGER pause_after_contract_scrub AFTER UPDATE ON public.contracts
+            FOR EACH STATEMENT EXECUTE FUNCTION public.pause_after_contract_scrub()
+          `);
+        }
+        const sign = (tx: Tx) =>
+          mode === 'insert'
+            ? tx
+                .insert(contracts)
+                .values({ ...contract, ...evidence })
+                .execute()
+            : tx.update(contracts).set(evidence).where(eq(contracts.id, contract.id)).execute();
+        const signing = await openTransaction(db);
+        const erasing = await openTransaction(db);
+        const gate = await openTransaction(db);
+        try {
+          if (stage === 'commits before erasure can proceed') {
+            await sign(signing.tx);
+            const removal = erase(erasing.tx, contract.expertId);
+            removal.catch(() => {});
+            await settledOrBlocked(removal, observer, erasing.pid, signing.pid);
+            await signing.commit();
+            const result = await removal;
+            await erasing.commit();
+            expect.soft(result.storageKeys).toEqual([]);
+            expect(await read()).toMatchObject({
+              contract: evidence,
+              file: { deletedAt: null, purgedAt: null },
+            });
+            return;
+          }
+
+          if (stage === 'before contract scrub') {
+            await gate.tx.execute(sql`
+              SELECT 1 FROM expert_profiles WHERE user_id = ${contract.expertId} FOR NO KEY UPDATE
+            `);
+          } else if (stage === 'after contract scrub') {
+            await gate.tx.execute(sql`SELECT pg_advisory_xact_lock(82020)`);
+            await erasing.tx.execute(sql`SET LOCAL aptura.test_pause_contract_scrub = 'on'`);
+          } else {
+            await gate.tx.execute(sql`SELECT 1 FROM notes WHERE id = ${noteId} FOR UPDATE`);
+          }
+          const removal = erase(erasing.tx, contract.expertId);
+          removal.catch(() => {});
+          await settledOrBlocked(removal, observer, erasing.pid, gate.pid);
+          const attempt = rejectionOrSuccess(
+            (async () => {
+              if (mode === 'update' && stage === 'before contract scrub') {
+                // Take the user lock before the UPDATE can lock its contract row.
+                await signing.tx.execute(sql`
+                  SELECT 1 FROM users WHERE id = ${contract.expertId} FOR KEY SHARE
+                `);
+              }
+              await sign(signing.tx);
+            })(),
+          );
+          attempt.catch(() => {});
+          await settledOrBlocked(attempt, observer, signing.pid, erasing.pid);
+          await gate.commit();
+          const result = await removal;
+          await erasing.commit();
+          const outcome = await attempt;
+          if (outcome === 'succeeded') await signing.commit();
+          else await signing.rollback();
+          const final = await read();
+          expect.soft(outcome).toEqual(ERASED);
+          expect.soft(result.storageKeys).toEqual([file.storageKey]);
+          if (mode === 'insert') expect.soft(final.contract).toBeUndefined();
+          else expect.soft(final.contract).toMatchObject({ status: 'draft', signedFileId: null });
+          expect(final.file).toMatchObject({ deletedAt: expect.any(Date), purgedAt: null });
+        } finally {
+          await gate.rollback();
+          await signing.rollback();
+          await erasing.rollback();
+          if (stage === 'after contract scrub') {
+            await observer.execute(
+              sql`DROP TRIGGER pause_after_contract_scrub ON public.contracts`,
+            );
+            await observer.execute(sql`DROP FUNCTION public.pause_after_contract_scrub()`);
+          }
+        }
+      }, 25_000);
+    }
+  }
+
+  it.each([
+    { mode: 'insert', guard: 'enabled', release: false },
+    { mode: 'insert', guard: 'enabled', release: true },
+    { mode: 'insert', guard: 'disabled', release: false },
+    { mode: 'insert', guard: 'disabled', release: true },
+    { mode: 'update', guard: 'enabled', release: false },
+    { mode: 'update', guard: 'enabled', release: true },
+    { mode: 'update', guard: 'disabled', release: false },
+    { mode: 'update', guard: 'disabled', release: true },
+  ] as const)(
+    'protects a shared PDF from a late $mode (guard $guard, release $release)',
+    async ({ mode, guard, release }) => {
+      const { contract, file, evidence, read } = await signingFixture();
+      const approved = { ...contract, id: newId(), ...evidence, signerName: 'Approved signer' };
+      await observer.insert(contracts).values(approved);
+
+      const guardTrigger = sql.identifier(`contracts_refuse_after_erasure_${mode}`);
+      if (guard === 'disabled') {
+        await observer.execute(sql`ALTER TABLE contracts DISABLE TRIGGER ${guardTrigger}`);
+      }
+      const gate = await openTransaction(db);
+      const signing = guard === 'disabled' ? gate : await openTransaction(db);
+      const erasing = await openTransaction(db);
+      const remove = (tx: Tx) =>
+        eraseExpertPersonalData(
+          tx,
+          contract.expertId,
+          release
+            ? {
+                actorUserId: null,
+                keepSignedContracts: false as const,
+                approvedSignedContractIds: [approved.id],
+              }
+            : { actorUserId: null },
+        );
+      try {
+        await gate.tx.execute(sql`SELECT 1 FROM files WHERE id = ${file.id} FOR UPDATE`);
+        const removal = remove(erasing.tx);
+        await settledOrBlocked(removal, observer, erasing.pid, gate.pid);
+
+        // An unsigned draft can be created after the contract scrub. The
+        // update variant signs that new draft, whose row erasure never locked.
+        if (mode === 'update') await signing.tx.insert(contracts).values(contract);
+        const signed = { ...evidence, signerName: 'Late signer' };
+        const attempt = rejectionOrSuccess(
+          mode === 'insert'
+            ? signing.tx
+                .insert(contracts)
+                .values({ ...contract, ...signed })
+                .execute()
+            : signing.tx
+                .update(contracts)
+                .set(signed)
+                .where(eq(contracts.id, contract.id))
+                .execute(),
+        );
+        if (guard === 'enabled') {
+          await settledOrBlocked(attempt, observer, signing.pid, erasing.pid);
+          await gate.commit();
+        } else {
+          expect(await attempt).toBe('succeeded');
+          await signing.commit();
+        }
+
+        const result = await removal;
+        await erasing.commit();
+        expect(await attempt).toEqual(guard === 'enabled' ? ERASED : 'succeeded');
+        await signing.rollback();
+
+        const [cleared] = await observer
+          .select()
+          .from(contracts)
+          .where(eq(contracts.id, approved.id));
+        expect(cleared?.signerName).toBe(release ? null : approved.signerName);
+        const queued = guard === 'enabled' && release;
+        expect(result.storageKeys).toEqual(queued ? [file.storageKey] : []);
+        expect(await read()).toMatchObject({
+          contract: guard === 'enabled' ? undefined : signed,
+          file: { deletedAt: queued ? expect.any(Date) : null, purgedAt: null },
+        });
+        // Re-running the job with the original approval must preserve the late hold.
+        expect((await db.transaction(remove)).storageKeys).toEqual(result.storageKeys);
+      } finally {
+        await gate.rollback();
+        await signing.rollback();
+        await erasing.rollback();
+        if (guard === 'disabled') {
+          await observer.execute(sql`ALTER TABLE contracts ENABLE TRIGGER ${guardTrigger}`);
+        }
+      }
+    },
+    30_000,
+  );
+
+  it.each([false, true])(
+    'retires a shared PDF after separate releases (reverse: %s)',
+    async (reverse) => {
+      const { contract, file, evidence, read } = await signingFixture();
+      const first = { ...contract, ...evidence, signerName: 'First signer' };
+      const second = { ...first, id: newId(), signerName: 'Second signer' };
+      await observer.insert(contracts).values([first, second]);
+      const [a, b] = reverse ? [second, first] : [first, second];
+      const release = (id: string) =>
+        db.transaction((tx) =>
+          eraseExpertPersonalData(tx, contract.expertId, {
+            actorUserId: null,
+            keepSignedContracts: false,
+            approvedSignedContractIds: [id],
+          }),
+        );
+      expect((await release(a.id)).storageKeys).toEqual([]);
+      expect((await read()).file?.deletedAt).toBeNull();
+      expect((await release(b.id)).storageKeys).toEqual([file.storageKey]);
+      expect((await read()).file).toMatchObject({ deletedAt: expect.any(Date), purgedAt: null });
+      const saved = () =>
+        observer.execute<{ id: string; released: string | null; signer: string | null }>(sql`
+      SELECT c.id, to_jsonb(c)->>'hold_released_at' AS released, c.signer_name AS signer
+      FROM contracts AS c WHERE c.expert_id = ${contract.expertId} ORDER BY c.id
+    `);
+      const released = await saved();
+      expect(released).toEqual(
+        [first.id, second.id].sort().map((id) => ({
+          id,
+          released: expect.any(String),
+          signer: null,
+        })),
+      );
+      expect((await db.transaction((tx) => erase(tx, contract.expertId))).storageKeys).toEqual([
+        file.storageKey,
+      ]);
+      expect((await release(b.id)).storageKeys).toEqual([file.storageKey]);
+      expect(await saved()).toEqual(released);
+    },
+  );
+
+  const HELD_FILE = { code: '23001', constraint: 'files_signed_pdf_held' };
+  for (const mode of ['insert', 'update'] as const) {
+    for (const guard of ['enabled', 'disabled'] as const) {
+      it.each(['signing', 'retirement'] as const)(
+        `serializes direct retirement with ${mode} signing (guard ${guard}, %s first)`,
+        async (first) => {
+          const { contract, file, evidence, read } = await signingFixture();
+          if (mode === 'update') await observer.insert(contracts).values(contract);
+          const trigger = sql.identifier(`contracts_refuse_after_erasure_${mode}`);
+          if (guard === 'disabled') {
+            await observer.execute(sql`ALTER TABLE contracts DISABLE TRIGGER ${trigger}`);
+          }
+          const signing = await openTransaction(db);
+          const retiring = await openTransaction(db);
+          const sign = () =>
+            mode === 'insert'
+              ? signing.tx
+                  .insert(contracts)
+                  .values({ ...contract, ...evidence })
+                  .execute()
+              : signing.tx
+                  .update(contracts)
+                  .set(evidence)
+                  .where(eq(contracts.id, contract.id))
+                  .execute();
+          const retire = () =>
+            retiring.tx
+              .update(files)
+              .set({ deletedAt: new Date() })
+              .where(eq(files.id, file.id))
+              .execute();
+          try {
+            if (first === 'signing') {
+              await sign();
+              const attempt = rejectionOrSuccess(retire());
+              await settledOrBlocked(attempt, observer, retiring.pid, signing.pid);
+              await signing.commit();
+              const outcome = await attempt;
+              if (outcome === 'succeeded') await retiring.commit();
+              else await retiring.rollback();
+              expect(await read()).toMatchObject({
+                contract: evidence,
+                file: { deletedAt: null, purgedAt: null },
+              });
+              expect(outcome).toEqual(HELD_FILE);
+              expect(
+                (await db.transaction((tx) => erase(tx, contract.expertId))).storageKeys,
+              ).toEqual([]);
+            } else {
+              await retire();
+              const attempt = rejectionOrSuccess(sign());
+              await settledOrBlocked(attempt, observer, signing.pid, retiring.pid);
+              await retiring.commit();
+              const outcome = await attempt;
+              if (outcome === 'succeeded') await signing.commit();
+              else await signing.rollback();
+              const final = await read();
+              if (mode === 'insert') expect(final.contract).toBeUndefined();
+              else expect(final.contract).toMatchObject({ signedAt: null, signedFileId: null });
+              expect(final.file).toMatchObject({ deletedAt: expect.any(Date), purgedAt: null });
+              expect(outcome).toEqual({
+                code: '23001',
+                constraint: 'contracts_signed_file_available',
+              });
+              expect(
+                (await db.transaction((tx) => erase(tx, contract.expertId))).storageKeys,
+              ).toEqual([file.storageKey]);
+            }
+          } finally {
+            await signing.rollback();
+            await retiring.rollback();
+            if (guard === 'disabled') {
+              await observer.execute(sql`ALTER TABLE contracts ENABLE TRIGGER ${trigger}`);
+            }
+          }
+        },
+        25_000,
+      );
+    }
+  }
+
+  it('refuses retirement with an older snapshot taken before the signature', async () => {
+    const { contract, file, evidence, read } = await signingFixture();
+    const retiring = await openTransaction(db, { isolationLevel: 'repeatable read' });
+    try {
+      await observer.insert(contracts).values({ ...contract, ...evidence });
+      const outcome = await rejectionOrSuccess(
+        retiring.tx
+          .update(files)
+          .set({ deletedAt: new Date() })
+          .where(eq(files.id, file.id))
+          .execute(),
+      );
+      if (outcome === 'succeeded') await retiring.commit();
+      else await retiring.rollback();
+      expect(await read()).toMatchObject({
+        contract: evidence,
+        file: { deletedAt: null, purgedAt: null },
+      });
+      expect(outcome).toEqual({ code: '25000', constraint: 'files_hold_read_committed' });
+    } finally {
+      await retiring.rollback();
+    }
+  });
+
+  it('keeps a hold added after rollback when the whole release transaction is retried', async () => {
+    const { contract, file, evidence, read } = await signingFixture();
+    const approved = { ...contract, id: newId(), ...evidence };
+    await observer.insert(contracts).values(approved);
+    const release = (tx: Tx) =>
+      eraseExpertPersonalData(tx, contract.expertId, {
+        actorUserId: null,
+        keepSignedContracts: false,
+        approvedSignedContractIds: [approved.id],
+      });
+    const rollback = new Error('retry whole transaction');
+    await expect(
+      db.transaction(async (tx) => {
+        expect((await release(tx)).storageKeys).toEqual([file.storageKey]);
+        throw rollback;
+      }),
+    ).rejects.toBe(rollback);
+    const [restored] = await observer.select().from(contracts).where(eq(contracts.id, approved.id));
+    expect(restored?.holdReleasedAt ?? null).toBeNull();
+    expect((await read()).file?.deletedAt).toBeNull();
+    await observer
+      .insert(contracts)
+      .values({ ...contract, ...evidence, signerName: 'Late signer' });
+    expect((await db.transaction(release)).storageKeys).toEqual([]);
+    expect(await read()).toMatchObject({
+      contract: { ...evidence, signerName: 'Late signer' },
+      file: { deletedAt: null, purgedAt: null },
+    });
+  });
+
+  it('checks the tombstone after waiting for file retirement with the signing guard disabled', async () => {
+    const { contract, file, evidence, read } = await signingFixture();
+    await observer.execute(sql`
+      ALTER TABLE contracts DISABLE TRIGGER contracts_refuse_after_erasure_insert
+    `);
+    const erasing = await openTransaction(db);
+    const signing = await openTransaction(db);
+    try {
+      expect((await erase(erasing.tx, contract.expertId)).storageKeys).toEqual([file.storageKey]);
+      const attempt = rejectionOrSuccess(
+        signing.tx
+          .insert(contracts)
+          .values({ ...contract, ...evidence })
+          .execute(),
+      );
+      attempt.catch(() => {});
+      await settledOrBlocked(attempt, observer, signing.pid, erasing.pid);
+      await erasing.commit();
+      expect(await attempt).toEqual({
+        code: '23001',
+        constraint: 'contracts_signed_file_available',
+      });
+      const final = await read();
+      expect(final.contract).toBeUndefined();
+      expect(final.file).toMatchObject({ deletedAt: expect.any(Date), purgedAt: null });
+    } finally {
+      await erasing.rollback();
+      await signing.rollback();
+      await observer.execute(sql`
+        ALTER TABLE contracts ENABLE TRIGGER contracts_refuse_after_erasure_insert
+      `);
+    }
+  }, 25_000);
+
+  it('rejects a new PDF link to a tombstone and retries pending deletions after hold release', async () => {
+    const { contract, file, evidence, read } = await signingFixture();
+    const tombstone = { ...file, id: newId(), storageKey: newId() };
+    await observer.insert(files).values(tombstone);
+    await observer.update(files).set({ deletedAt: new Date() }).where(eq(files.id, tombstone.id));
+    expect(
+      await rejectionOf(
+        observer.insert(contracts).values({ ...contract, ...evidence, signedFileId: tombstone.id }),
+      ),
+    ).toEqual({ code: '23001', constraint: 'contracts_signed_file_available' });
+    await observer
+      .insert(contracts)
+      .values({ ...contract, ...evidence, signerName: 'Test signer' });
+
+    const remove = (keepSignedContracts: boolean) =>
+      db.transaction((tx) =>
+        eraseExpertPersonalData(
+          tx,
+          contract.expertId,
+          keepSignedContracts
+            ? { actorUserId: null }
+            : {
+                actorUserId: null,
+                keepSignedContracts: false as const,
+                approvedSignedContractIds: [contract.id],
+              },
+        ),
+      );
+    expect((await remove(true)).storageKeys).toEqual([tombstone.storageKey]);
+    await observer
+      .update(contracts)
+      .set({ status: 'voided', voidedAt: new Date() })
+      .where(eq(contracts.id, contract.id));
+    for (let i = 0; i < 2; i++) {
+      expect((await remove(false)).storageKeys.sort()).toEqual(
+        [file.storageKey, tombstone.storageKey].sort(),
+      );
+    }
+    await observer
+      .update(files)
+      .set({ purgedAt: new Date() })
+      .where(and(eq(files.id, file.id), isNull(files.purgedAt)));
+    expect((await remove(false)).storageKeys).toEqual([tombstone.storageKey]);
+    expect(await read()).toMatchObject({
+      contract: { status: 'voided', signedFileId: file.id, signerName: null, voidReason: null },
+      file: { deletedAt: expect.any(Date), purgedAt: expect.any(Date) },
+    });
+  });
+
+  it('rejects evidence fields individually and refuses a reason when voiding after erasure', async () => {
+    const { contract, file, evidence } = await signingFixture();
+    const held = { ...contract, ...evidence };
+    await observer.insert(contracts).values(held);
+    // Only one contract per expert, template and application may be open.
+    const draft = { ...contract, id: newId() };
+    await observer.insert(contracts).values(draft);
+    await db.transaction((tx) => erase(tx, contract.expertId));
+    const fieldsToCheck = [
+      { signedAt: new Date() },
+      { signedFileId: file.id },
+      { signedSha256: 'a'.repeat(64) },
+      { esignProvider: 'fake', esignReference: newId() },
+    ];
+    for (const fields of fieldsToCheck) {
+      expect
+        .soft(
+          await rejectionOrSuccess(
+            observer.update(contracts).set(fields).where(eq(contracts.id, draft.id)).execute(),
+          ),
+        )
+        .toEqual(ERASED);
+    }
+    const voiding = { status: 'voided' as const, voidedAt: new Date() };
+    const updateHeld = (values: Partial<typeof contracts.$inferInsert>) =>
+      observer.update(contracts).set(values).where(eq(contracts.id, held.id));
+    const reason = await rejectionOrSuccess(
+      updateHeld({ ...voiding, voidReason: 'Test reason' }).execute(),
+    );
+    expect.soft(reason).toEqual(ERASED);
+    if (reason !== 'succeeded') await updateHeld(voiding);
+    const [row] = await observer.select().from(contracts).where(eq(contracts.id, held.id));
+    expect(row).toMatchObject({ status: 'voided', signedFileId: file.id, voidReason: null });
+  });
+
+  it('uses the locked UUID spelling for initial and repeated erasure', async () => {
+    // A fixed letter guarantees the two UUID spellings differ.
+    const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    await observer.insert(users).values({
+      id,
+      role: 'expert',
+      fullName: 'Test Person',
+      email: 'uuid-case@example.test',
+      passwordHash: 'test-hash',
+    });
+    for (const input of [id.toUpperCase(), id, id.toUpperCase()]) {
+      expect((await db.transaction((tx) => erase(tx, input))).storageKeys).toEqual([]);
+      const [row] = await observer.select().from(users).where(eq(users.id, id));
+      expect(row?.email).toBe(`erased-${id}@erased.invalid`);
+    }
+  });
+});
+
+describe('CV availability', () => {
+  async function cvFixture() {
+    const { id: expertId } = await makeUser(observer, 'expert');
+    const file = {
+      id: newId(),
+      ownerUserId: expertId,
+      kind: 'cv' as const,
+      storageKey: newId(),
+      contentType: 'application/pdf',
+      sizeBytes: 1,
+    };
+    await observer.insert(files).values(file);
+    return { expertId, file, profile: eq(expertProfiles.userId, expertId) };
+  }
+
+  it('rejects a new CV link after waiting for file retirement', async () => {
+    const { file, profile } = await cvFixture();
+    const retiring = await openTransaction(db);
+    const attaching = await openTransaction(db);
+    try {
+      await retiring.tx.update(files).set({ deletedAt: new Date() }).where(eq(files.id, file.id));
+      const attempt = rejectionOrSuccess(
+        attaching.tx.update(expertProfiles).set({ cvFileId: file.id }).where(profile).execute(),
+      );
+      await settledOrBlocked(attempt, observer, attaching.pid, retiring.pid);
+      await retiring.commit();
+      const outcome = await attempt;
+      if (outcome === 'succeeded') await attaching.commit();
+      else await attaching.rollback();
+      const [final] = await observer.select().from(expertProfiles).where(profile);
+      expect(final?.cvFileId).toBeNull();
+      expect(outcome).toEqual({ code: '23001', constraint: 'expert_profiles_cv_file_available' });
+    } finally {
+      await retiring.rollback();
+      await attaching.rollback();
+    }
+  }, 25_000);
+
+  it('allows an unchanged CV or a clear, and rejects a purged file on profile insert', async () => {
+    const { expertId, file, profile } = await cvFixture();
+    await observer.update(expertProfiles).set({ cvFileId: file.id }).where(profile);
+    const where = eq(files.id, file.id);
+    const deletedAt = new Date();
+    await observer.update(files).set({ deletedAt }).where(where);
+    await observer.update(files).set({ purgedAt: new Date() }).where(where);
+    await observer
+      .update(expertProfiles)
+      .set({ cvFileId: file.id, headline: 'Updated' })
+      .where(profile);
+    const replacement = { ...file, id: newId(), storageKey: newId() };
+    await observer.insert(files).values(replacement);
+    await observer.update(expertProfiles).set({ cvFileId: replacement.id }).where(profile);
+    expect
+      .soft(
+        await rejectionOrSuccess(
+          observer.update(expertProfiles).set({ cvFileId: file.id }).where(profile).execute(),
+        ),
+      )
+      .toEqual({ code: '23001', constraint: 'expert_profiles_cv_file_available' });
+    const [retained] = await observer.select().from(expertProfiles).where(profile);
+    expect.soft(retained?.cvFileId).toBe(replacement.id);
+    await observer.update(expertProfiles).set({ cvFileId: null }).where(profile);
+    await observer.delete(expertProfiles).where(profile);
+    expect(
+      await rejectionOrSuccess(
+        observer.insert(expertProfiles).values({ userId: expertId, cvFileId: file.id }).execute(),
+      ),
+    ).toEqual({ code: '23001', constraint: 'expert_profiles_cv_file_available' });
+    expect(await observer.$count(expertProfiles, profile)).toBe(0);
   });
 });

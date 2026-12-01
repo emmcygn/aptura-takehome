@@ -250,7 +250,11 @@ describe('a signed contract', () => {
     await db.transaction((tx) => eraseExpertPersonalData(tx, expertId, { actorUserId: null }));
     const held = await readContract(id);
     await db.transaction((tx) =>
-      eraseExpertPersonalData(tx, expertId, { actorUserId: null, keepSignedContracts: false }),
+      eraseExpertPersonalData(tx, expertId, {
+        actorUserId: null,
+        keepSignedContracts: false,
+        approvedSignedContractIds: [id],
+      }),
     );
     const cleared = await readContract(id);
 
@@ -275,11 +279,13 @@ describe('a signed contract', () => {
     expect(clear).toEqual(ERASURE_ONLY);
   });
 
-  it('does not let the erasure function run for someone who has not been erased', async () => {
+  it('characterizes the prerequisite that the signer must already be erased', async () => {
     const { id, expertId } = await addContract();
 
     const rejection = await rejectionOf(
-      observer.execute(sql`SELECT public.clear_signed_contract_personal_data(${expertId})`),
+      observer.execute(
+        sql`SELECT public.clear_signed_contract_personal_data(${expertId}::uuid, ARRAY[${id}::uuid])`,
+      ),
     );
 
     expect(rejection).toEqual({
@@ -289,9 +295,7 @@ describe('a signed contract', () => {
     expect((await readContract(id))?.signerName).toBe('Test Person');
   });
 
-  it('never accepts a replacement value, even from a table owner who fakes the marker', async () => {
-    // While the app connects as the owner it can set this marker itself. What
-    // still holds then: only for an expert who really is erased, and only to clear.
+  it('refuses a forged erasure marker from the table owner even for an erased signer', async () => {
     const erased = await addContract();
     const active = await addContract();
     await db.transaction((tx) =>
@@ -309,18 +313,23 @@ describe('a signed contract', () => {
 
     expect(await forge(active, { signerName: null })).toEqual(ERASURE_ONLY);
     expect(await forge(active, { signerName: 'Forged' })).toEqual(ERASURE_ONLY);
+    const direct = await forge(erased, { signerName: null });
+    expect((await readContract(erased.id))?.signerName).toBe('Test Person');
+    expect(direct).toEqual(ERASURE_ONLY);
     expect(await forge(erased, { signerName: 'Forged' })).toEqual(ERASURE_ONLY);
     expect(await forge(erased, { mergeData: { legal_name: 'Forged' } })).toEqual(ERASURE_ONLY);
     expect(await forge(erased, { signedSha256: 'b'.repeat(64) })).toEqual(FROZEN);
   });
 
-  it('does not leave the erasure marker behind in the transaction', async () => {
-    const { expertId } = await addContract();
+  it('persists the release without changing the caller’s session marker', async () => {
+    const { id, expertId } = await addContract();
 
     const marker = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT set_config('aptura.erasing_expert', 'unrelated', true)`);
       await eraseExpertPersonalData(tx, expertId, {
         actorUserId: null,
         keepSignedContracts: false,
+        approvedSignedContractIds: [id],
       });
       const [row] = await tx.execute<{ value: string | null }>(
         sql`SELECT current_setting('aptura.erasing_expert', true) AS value`,
@@ -328,8 +337,11 @@ describe('a signed contract', () => {
       return row?.value;
     });
 
-    // '' (set and cleared), not null (never set): the erasure did use it.
-    expect(marker).toBe('');
+    expect(await readContract(id)).toMatchObject({
+      holdReleasedAt: expect.any(Date),
+      signerName: null,
+    });
+    expect(marker).toBe('unrelated');
   });
 });
 
@@ -355,6 +367,24 @@ describe('a linked file belongs to the same expert', () => {
       code: SQLSTATE.foreignKeyViolation,
       constraint: 'contracts_signed_file_fk',
     });
+  });
+
+  it('characterizes the ownership rule for a PDF shared across signed contracts', async () => {
+    const a = await addContract({ status: 'draft', signedAt: null });
+    const b = await addContract({ status: 'draft', signedAt: null });
+    const fileId = await addFile(a.expertId, 'contract');
+    const sign = (id: string) =>
+      observer
+        .update(contracts)
+        .set({ status: 'signed', signedAt: new Date(), signedFileId: fileId })
+        .where(eq(contracts.id, id));
+    await sign(a.id);
+    expect(await rejectionOf(sign(b.id))).toEqual({
+      code: SQLSTATE.foreignKeyViolation,
+      constraint: 'contracts_signed_file_fk',
+    });
+    expect(await readContract(a.id)).toMatchObject({ signedFileId: fileId });
+    expect(await readContract(b.id)).toMatchObject({ signedAt: null, signedFileId: null });
   });
 
   it('refuses a CV that another user owns, and deleting a CV only clears the link', async () => {
@@ -387,7 +417,17 @@ describe('a linked file belongs to the same expert', () => {
 
     const erase = (keepSignedContracts: boolean) =>
       db.transaction((tx) =>
-        eraseExpertPersonalData(tx, expertId, { actorUserId: null, keepSignedContracts }),
+        eraseExpertPersonalData(
+          tx,
+          expertId,
+          keepSignedContracts
+            ? { actorUserId: null }
+            : {
+                actorUserId: null,
+                keepSignedContracts: false as const,
+                approvedSignedContractIds: [id],
+              },
+        ),
       );
     const held = await erase(true);
     const lifted = await erase(false);
