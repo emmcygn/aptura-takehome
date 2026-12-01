@@ -1152,7 +1152,7 @@ residual risk is described in
 | `enforce_attempt_rules()`                                     | `assessment_attempts`                                                                     | Every insert, and every update that un-voids an attempt or changes its expert, assessment or version. The version must exist and be published (`23514`, `assessment_attempts_published_version`); then the limit, under the shared per-expert lock (`23514`, `assessment_attempts_max_attempts`), at READ COMMITTED only (`25000`, `assessment_attempts_read_committed`). | The limit must hold under concurrency and for every writer.                                 |
 | `require_published_template_version()`                        | `contracts`                                                                               | `BEFORE INSERT OR UPDATE OF template_version_id`: raises `23514` (`contracts_published_template_version`) for a version that is a draft or does not exist. Leaving a missing version to the FK would let a draft be committed between the two checks; the same holds for attempts.                                                                                        | A contract must be rendered from text that can no longer change.                            |
 | `freeze_signed_contract()`, `forbid_signed_contract_delete()` | `contracts`                                                                               | `ENABLE ALWAYS` protects signed evidence and prevents deletion of signed rows, truncation, and ordinary writes to `hold_released_at`.                                                                                                                                                                                                                                     | Signed evidence and release records survive normal DML.                                     |
-| `clear_signed_contract_personal_data(uuid, uuid[])`           | called by `eraseExpertPersonalData`                                                       | `SECURITY DEFINER`, no `EXECUTE` for `PUBLIC`. Through the private `drizzle.contract_hold_release` command view, clears personal data and records the release of the given erased expert’s exact approved signed contracts. Returns newly released IDs. Raises `55000` (`contracts_signed_erasure_only`) if the expert is still active.                                   | The supported path for the eraser role.                                                     |
+| `clear_signed_contract_personal_data(uuid, uuid[])`           | called by `eraseExpertPersonalData`                                                       | `SECURITY DEFINER`, no `EXECUTE` for `PUBLIC`. Through the private `drizzle.contract_hold_release` command view, clears personal data and records the release of the given erased expert’s exact approved signed contracts. Returns newly released IDs. Raises `55000` (`contracts_signed_erasure_only`) if the expert is still active.                                   | Never call it by hand in this version.                                                      |
 | `require_available_contract_pdf()`                            | `contracts`                                                                               | `ENABLE ALWAYS` locks a newly attached or newly signed PDF `FOR SHARE`. Rejects a missing file (`23503`, `contracts_signed_file_fk`) or a deletion tombstone (`23001`, `contracts_signed_file_available`).                                                                                                                                                                | Linking and retirement serialize on the file, including when the signing guard is disabled. |
 | `guard_held_contract_pdf()`                                   | `files`                                                                                   | `ENABLE ALWAYS` checks for unreleased signed contracts after acquiring the file lock for retirement, first purge acknowledgement, hard deletion of a live file or a live file identity change.                                                                                                                                                                            | Every writer gets `23001` (`files_signed_pdf_held`) for a held PDF.                         |
 | `require_available_cv()`                                      | `expert_profiles`                                                                         | New or changed non-null CV links lock the file `FOR SHARE`. Rejects a missing file (`23503`, `expert_profiles_cv_file_fk`) or a retired file (`23001`, `expert_profiles_cv_file_available`).                                                                                                                                                                              | Clearing the link, including FK `SET NULL`, still works.                                    |
@@ -1730,7 +1730,7 @@ Notes for whoever builds search and runs the database:
 | `23505`, `files_storage_key_unique`                                                                                                             | Allocate a fresh opaque key for a new file. Keep the old row and key reserved.                                                                                                                                                                                                                                           |
 | Other `23001`                                                                                                                                   | Respect the frozen-record protections, including `contracts_signed_frozen`, `contracts_signed_erasure_only` and `application_steps_identity_frozen`.                                                                                                                                                                     |
 | `25000`, `assessment_attempts_read_committed`, `users_erasure_read_committed` or `files_hold_read_committed`                                    | Correct the caller to use READ COMMITTED.                                                                                                                                                                                                                                                                                |
-| `55000`, `contracts_signed_erasure_only`                                                                                                        | The expert must be erased before the clear function can run. This version can't release a hold. Escalate.                                                                                                                                                                                                                |
+| `55000`, `contracts_signed_erasure_only`                                                                                                        | The expert must be erased before the clear function can run. This version can't release a hold. Ignore the error's hint to call `eraseExpertPersonalData`, and escalate.                                                                                                                                                 |
 | `40P01` or `40001`                                                                                                                              | Retry from the start of the transaction. Hand off external side effects after commit.                                                                                                                                                                                                                                    |
 
 ## Migrations
@@ -1748,9 +1748,9 @@ Notes for whoever builds search and runs the database:
   back. It blocks writes to the tables it adds triggers to while it checks, so run it
   off-peak on a large database. The attempt-limit check only reports attempts that no
   version's limit could have allowed. If it lists erased experts, stop the upgrade and
-  escalate. This version has no supported way to erase them again, so don't run
-  `eraseExpertPersonalData`, which clears only the core data. Fix any other rows by hand,
-  then run it again.
+  escalate. This version has no supported way to erase them again. The database error can
+  tell you to run `eraseExpertPersonalData`. Ignore that hint, because it clears only the
+  core data. Otherwise, fix the rows by hand, then run the migration again.
 - `20261201022857_contract_pdf_holds` follows the five integrity and file-ownership
   migrations. Existing releases have no durable proof, so the new column starts null on
   every contract. This version can't record a historical release. If one needs to be
@@ -2016,8 +2016,8 @@ app update. If any step fails, keep the pause in place through recovery and depl
    remains. Treat an absent or unverifiable object as a legal and data integrity incident.
    Check authorized versions or backups with the incident owner before considering any
    recovery. Keep tombstone markers and evidence intact. Resume cleanup only with the
-   deployed eligibility check and any unresolved files quarantined. Resolve misqueued
-   evidence with legal before recording any release.
+   deployed eligibility check and any unresolved files quarantined. Escalate misqueued
+   evidence to legal. This version can't record a release. Don't record one by hand.
 
 6. Deploy the unit-aware ops and expert apps, API and workers together with their
    intended roles. Once migration, grants, reconciliation and app deployment are
@@ -2086,6 +2086,9 @@ can mislabel a new unit. Once migration succeeds, follow the cutover above befor
 consumers and other database work.
 
 ## Roles and grants
+
+**Don't connect as `aptura_eraser` in this version.** It's only for full erasure, which
+isn't available yet. Never call `clear_signed_contract_personal_data` by hand.
 
 The schema does not create roles (they are cluster-wide and belong to the infrastructure
 code), but its guarantees assume this split. Until it exists, the application is the table
@@ -2322,8 +2325,9 @@ and the ten-second pause between passes by up to two seconds. They sample each h
 (Unix milliseconds), failed pass count and stuck state using worker JSON log metrics.
 Drain workers that still write placeholder profile facts before deploying this build.
 The compatibility `profile.parse` handler acknowledges deliveries without writing facts.
-The erasure owner must persist exact approved signed contract IDs when granting release and
-reuse the saved list for any retry. A later approval needs a new decision and list.
+No one can grant a signed-evidence release in this version. Once full erasure is ready, the
+erasure owner must save the exact approved contract IDs when granting a release. Any retry
+must reuse that list. A later approval needs a new decision and list.
 
 ### Recovery hooks and reset
 
