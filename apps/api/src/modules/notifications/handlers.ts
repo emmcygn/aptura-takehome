@@ -1,7 +1,7 @@
 import { defineHandlers } from '../../core/jobs/handler.js';
+import { dispatchAssessmentTimeout } from './assessment-timeout.js';
 
-/** One handler for every job in `jobs.ts`. Runs in the worker: no HTTP or tRPC imports. */
+/** Assessment timeouts use the saved submission. Other rules are composed by their owner. */
 export const handlers = defineHandlers({
-  /** STUB(strand-3): sends nothing. Every event gets one of these jobs. */
-  'notification.dispatch': () => Promise.resolve(),
+  'notification.dispatch': dispatchAssessmentTimeout,
 });

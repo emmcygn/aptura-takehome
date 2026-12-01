@@ -1,24 +1,27 @@
 import type { StepRunner } from '@aptura/ports';
-import { completeStubStep } from '../../core/steps.js';
-import { retryableTransaction } from '../../core/transaction.js';
+import { AppError } from '../../core/errors/app-error.js';
 import type { SeamDeps } from '../../seams.js';
 
 const KINDS = ['assessment', 'project_test'] as const;
 
-/** The runners for `assessment` and `project_test` steps. */
-export function createAssessmentRunners(deps: SeamDeps): StepRunner[] {
-  return KINDS.map((kind) => ({ kind, start: (step) => passInstantly(deps, kind, step) }));
-}
-
-/**
- * STUB(strand-3): reports a pass with a score of 100 as soon as the step is
- * started. Starting a step that is already done reports nothing.
- */
-async function passInstantly(
-  { db, env }: SeamDeps,
-  kind: (typeof KINDS)[number],
-  step: { applicationStepId: string; expertId: string },
-): Promise<{ url: string }> {
-  await retryableTransaction(db, (tx) => completeStubStep(tx, { ...step, kind }));
-  return { url: `${env.EXPERT_APP_URL.replace(/\/+$/, '')}/applications` };
+/** Open the existing Start route. Following the link does not create an attempt. */
+export function createAssessmentRunners({ env }: SeamDeps): StepRunner[] {
+  if (env.NODE_ENV === 'production') return [];
+  return KINDS.map((kind) => ({
+    kind,
+    start({ applicationStepId }) {
+      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(applicationStepId)) {
+        return Promise.reject(
+          new AppError({
+            code: 'NOT_FOUND',
+            reason: 'step_not_found',
+            message: 'This step does not exist.',
+          }),
+        );
+      }
+      return Promise.resolve({
+        url: new URL(`/assessments/start/step/${applicationStepId}`, env.EXPERT_APP_URL).href,
+      });
+    },
+  }));
 }

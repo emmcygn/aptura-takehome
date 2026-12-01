@@ -212,6 +212,7 @@ it('rejects an invalid job before delivery tracking or handler execution, with a
       'notification.dispatch': dispatch,
       'profile.parse': () => Promise.resolve(),
       'step.completed': () => Promise.resolve(),
+      'pipeline.reconcile_attempt': () => Promise.resolve(),
     }),
   ]);
   const handle = handlers['notification.dispatch'];
@@ -292,6 +293,7 @@ it('does not start a handler or write delivery completion after the delivery dea
         'notification.dispatch': dispatch,
         'profile.parse': () => Promise.resolve(),
         'step.completed': () => Promise.resolve(),
+        'pipeline.reconcile_attempt': () => Promise.resolve(),
       }),
     ],
     stalled,

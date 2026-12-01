@@ -11,6 +11,7 @@ import { DOTTED_NAME } from './merge.js';
 export interface VerifiedEventSubject {
   type: string;
   subjectId: string;
+  subjectType: string;
   expertId?: string;
   actor: { id: string; role: UserRole } | null;
 }
@@ -23,12 +24,15 @@ export type EventSubjectCheck<Payload = Record<string, unknown>> = (
 
 export interface EventSpec {
   /** What the event is about, e.g. `application`. */
-  subjectType: string;
+  subjectType: string | readonly [string, ...string[]];
   payload: PayloadFields;
 }
 
+type SubjectOf<T> = T extends readonly string[] ? T[number] : T;
+
 export interface EventDefinition<Spec extends EventSpec = EventSpec> {
-  readonly subjectType: Spec['subjectType'];
+  readonly subjectType: SubjectOf<Spec['subjectType']>;
+  readonly subjectTypes: readonly SubjectOf<Spec['subjectType']>[];
   readonly schema: PayloadSchema;
   readonly check?: EventSubjectCheck;
   /** Type-only: carries the payload's type to `recordEvent`. */
@@ -52,11 +56,19 @@ export function defineEvents<const Specs extends Record<string, EventSpec>>(
     if (!DOTTED_NAME.test(type)) {
       throw new Error(`event type "${type}" must look like entity.past_tense_verb`);
     }
-    if (!/^[a-z][a-z0-9_]*$/.test(spec.subjectType)) {
-      throw new Error(`${type}: subjectType must be a lower-case identifier`);
+    const subjectTypes =
+      typeof spec.subjectType === 'string' ? [spec.subjectType] : [...spec.subjectType];
+    const [subjectType] = subjectTypes;
+    if (
+      subjectType === undefined ||
+      subjectTypes.some((subject) => !/^[a-z][a-z0-9_]*$/.test(subject)) ||
+      new Set(subjectTypes).size !== subjectTypes.length
+    ) {
+      throw new Error(`${type}: subjectType must contain distinct lower-case identifiers`);
     }
     definitions[type] = {
-      subjectType: spec.subjectType,
+      subjectType,
+      subjectTypes: Object.freeze(subjectTypes),
       schema: payloadSchema(type, spec.payload),
     };
   }
