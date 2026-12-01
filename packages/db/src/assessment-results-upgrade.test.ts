@@ -44,6 +44,7 @@ it('upgrades real pre-results rows and rolls the entire migration back on failur
   const previous = migrationsUpTo(tag, { inclusive: false });
   const invalid = migrationsUpTo(tag);
   const upgrade = migrationsUpTo(tag);
+  const cvAndFakeOperations = migrationsUpTo('20261201060107_fake_operations');
   const scratch = await createScratchDatabase(inject('databaseUrl'));
   const db = createDb(scratch.url);
   try {
@@ -478,7 +479,7 @@ it('upgrades real pre-results rows and rolls the entire migration back on failur
     await db.execute(sql`INSERT INTO public.fake_provider_states (ref, expert_id, value)
       VALUES (${legacyRef}, ${unknownExpert.id}, '{"status":"pending"}')`);
 
-    expect(await runMigrations(db)).toHaveLength(2);
+    expect(await runMigrations(db, { migrationsFolder: cvAndFakeOperations })).toHaveLength(2);
     expect(
       await db.execute(sql`SELECT f.checked_at, o.kind, o.next_cleanup_at IS NOT NULL AS scheduled
       FROM public.files f JOIN public.upload_objects o ON o.file_id = f.id
@@ -560,7 +561,7 @@ it('upgrades real pre-results rows and rolls the entire migration back on failur
   } finally {
     await db.$client.end();
     await scratch.drop();
-    for (const folder of [previous, invalid, upgrade])
+    for (const folder of [previous, invalid, upgrade, cvAndFakeOperations])
       rmSync(folder, { recursive: true, force: true });
   }
 }, 45_000);
@@ -572,12 +573,13 @@ it('locks tables in the same order as the rest of the upgrade, so it cannot dead
   if (file === undefined) throw new Error('Missing assessment results migration');
   const lock = /^LOCK TABLE [^;]+;/m.exec(readFileSync(join(MIGRATIONS_FOLDER, file), 'utf8'))?.[0];
   if (lock === undefined) throw new Error('Missing upgrade lock');
+  const previous = migrationsUpTo(file.slice(0, -4), { inclusive: false });
   const scratch = await createScratchDatabase(inject('databaseUrl'));
   const observer = createDb(scratch.url, { max: 1 });
   const reader = createDb(scratch.url, { max: 1 });
   const upgrade = createDb(scratch.url, { max: 1 });
   try {
-    await runMigrations(observer);
+    await runMigrations(observer, { migrationsFolder: previous });
     const [readerPid, upgradePid] = await Promise.all(
       [reader, upgrade].map(async (db) => {
         const [row] = await db.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
@@ -602,5 +604,6 @@ it('locks tables in the same order as the rest of the upgrade, so it cannot dead
   } finally {
     await Promise.all([observer, reader, upgrade].map((db) => db.$client.end({ timeout: 1 })));
     await scratch.drop();
+    rmSync(previous, { recursive: true, force: true });
   }
 });

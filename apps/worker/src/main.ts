@@ -1,5 +1,9 @@
+import { randomInt } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import {
+  bindRecoveryHooks,
+  checkReadiness,
+  createRecoveryRunner,
   createDeps,
   createProcessDeps,
   createRuntimeDb,
@@ -9,11 +13,18 @@ import {
   monitorOutbox,
   replayJob,
   runCleanup,
-  runObjectCleanup,
+  postgresRecoveryLeases,
   runRelay,
+  validateModuleHooks,
 } from '@aptura/api/worker';
 import { buildJobHandlers } from './handlers.js';
 
+try {
+  validateModuleHooks();
+} catch {
+  console.error('worker startup failed: invalid module hook configuration');
+  process.exit(1);
+}
 const env = loadEnvOrExit();
 const deps = createProcessDeps('worker', () => createDeps('worker', env));
 const args = process.argv.slice(2);
@@ -43,6 +54,11 @@ if (args.length > 0) {
     }
   }
 } else {
+  if (!(await checkReadiness(deps)).ready) {
+    deps.log.fatal('database readiness failed');
+    await deps.db.$client.end({ timeout: 1 });
+    process.exit(1);
+  }
   const monitorDb = createProcessDeps('worker', () => createRuntimeDb(env.DATABASE_URL, 1));
   const stop = new AbortController();
   const closeConnections = async (timeout: number) => {
@@ -58,6 +74,7 @@ if (args.length > 0) {
     if (failed) return;
     failed = true;
     stop.abort();
+    void recovery.stop();
     deps.log.fatal('worker crashed');
     const forceExit = setTimeout(() => process.exit(1), 5_000);
     try {
@@ -72,11 +89,21 @@ if (args.length > 0) {
       void fail();
     }),
   );
+  const recovery = createProcessDeps('worker', () =>
+    createRecoveryRunner({
+      db: deps.db,
+      hooks: bindRecoveryHooks(deps),
+      leases: postgresRecoveryLeases(deps.db),
+      log: deps.log,
+      passTimeoutMs: 40_000,
+      jitter: (intervalMs) => randomInt(0, Math.min(2_000, Math.floor(intervalMs / 4)) + 1),
+    }),
+  );
+  recovery.start();
   const running = [
     Promise.resolve().then(() => deps.ports.queue.consume(handlers, stop.signal)),
     runRelay({ db: deps.db, queue: deps.ports.queue, log: deps.log }, stop.signal),
     runCleanup(deps, stop.signal),
-    runObjectCleanup({ ...deps, blob: deps.ports.blob }, stop.signal),
     monitorOutbox({ db: monitorDb, log: deps.log }, stop.signal),
   ];
   // Independent of database availability. ECS also detects a frozen event loop.
@@ -84,7 +111,7 @@ if (args.length > 0) {
   const heartbeatTimer = setInterval(heartbeat, 15_000).unref();
   handleProcessEvents(deps.log, async () => {
     stop.abort();
-    await Promise.all(running);
+    await Promise.all([recovery.stop(), ...running]);
     clearInterval(heartbeatTimer);
     if (failed) throw new Error('worker crashed during shutdown');
     await closeConnections(1);

@@ -9,11 +9,13 @@ import {
   type Tx,
 } from '@aptura/db';
 import { UPLOAD_TTL_SECONDS, type BlobStore } from '@aptura/ports';
+import type { RecoveryFence } from './recovery/fence.js';
 import { and, eq, isNotNull, isNull, ne, notExists, or, sql } from 'drizzle-orm';
 
 type CleanupOptions = {
   limit: number;
   signal: AbortSignal;
+  fence?: RecoveryFence;
 };
 
 const now = sql`clock_timestamp()`;
@@ -62,7 +64,7 @@ function unmanagedTombstone() {
 export async function cleanUpUploads(
   db: Db,
   blob: Pick<BlobStore, 'delete' | 'head'>,
-  { limit, signal }: CleanupOptions,
+  { limit, signal, fence }: CleanupOptions,
 ): Promise<void> {
   if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('Invalid cleanup limit');
   signal.throwIfAborted();
@@ -88,13 +90,16 @@ export async function cleanUpUploads(
     ) AS due ORDER BY due_at, "storageKey" LIMIT ${batchSize}
   `);
 
+  const write: RecoveryFence['write'] =
+    fence === undefined
+      ? (work) => db.transaction(work, { isolationLevel: 'read committed' })
+      : fence.write;
+
   let failed = false;
   const handle = async (target: Target) => {
     signal.throwIfAborted();
     try {
-      const leased = await db.transaction((tx) => claimUploadCleanup(tx, target), {
-        isolationLevel: 'read committed',
-      });
+      const leased = await write((tx) => claimUploadCleanup(tx, target));
       if (leased === null) return;
       signal.throwIfAborted();
       if (leased.deleteObject && (await blob.head(target.storageKey, signal)) !== undefined) {
@@ -102,9 +107,7 @@ export async function cleanUpUploads(
         await blob.delete(target.storageKey, signal);
       }
       signal.throwIfAborted();
-      await db.transaction((tx) => acknowledgeUploadCleanup(tx, target, leased), {
-        isolationLevel: 'read committed',
-      });
+      await write((tx) => acknowledgeUploadCleanup(tx, target, leased));
     } catch {
       // Keep the lease for retry. Never log object addresses or SDK errors.
       failed = true;

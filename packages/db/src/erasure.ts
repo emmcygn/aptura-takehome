@@ -3,7 +3,7 @@ import { ERASED_EMAIL_DOMAIN } from './account-email.js';
 import { appendEventRow } from './append-event.js';
 import { eraseFakeProviderStates } from './erasure-fake-providers.js';
 import type { Tx } from './client.js';
-import { lockUserRows } from './expert-lock.js';
+import { assertTransaction, lockUserRows } from './expert-lock.js';
 import { newId } from './ids.js';
 import {
   applications,
@@ -35,6 +35,17 @@ export type EraseExpertOptions = {
       approvedSignedContractIds: readonly string[];
     }
 );
+
+export interface ErasureCoordination {
+  /** Read-only discovery, before any user is locked. */
+  discoverUsers?(tx: Pick<Tx, 'select' | 'selectDistinct'>): Promise<{
+    update?: readonly string[];
+    share?: readonly string[];
+    keyShare?: readonly string[];
+  }>;
+  /** Inside the erasure transaction, after core data changes and before the audit event. */
+  eraseModuleData?(tx: Tx): Promise<void>;
+}
 
 export interface EraseExpertResult {
   /** Caller-owned pending tombstone keys. Delete after commit and upload expiry, then acknowledge the purge. */
@@ -68,21 +79,28 @@ export async function eraseExpertPersonalData(
   tx: Tx,
   requestedExpertId: string,
   options: EraseExpertOptions,
+  coordination?: ErasureCoordination,
 ): Promise<EraseExpertResult> {
-  return eraseCoreExpertPersonalData(tx, requestedExpertId, options, {
-    eraseProviderStates: eraseFakeProviderStates,
-    async eraseGrantDetails(tx, expertId) {
-      await tx
-        .update(assessmentAttemptGrants)
-        .set({ reason: null, inputHash: null })
-        .where(
-          and(
-            eq(assessmentAttemptGrants.expertId, expertId),
-            isNotNull(assessmentAttemptGrants.reason),
-          ),
-        );
+  return eraseCoreExpertPersonalData(
+    tx,
+    requestedExpertId,
+    options,
+    {
+      eraseProviderStates: eraseFakeProviderStates,
+      async eraseGrantDetails(tx, expertId) {
+        await tx
+          .update(assessmentAttemptGrants)
+          .set({ reason: null, inputHash: null })
+          .where(
+            and(
+              eq(assessmentAttemptGrants.expertId, expertId),
+              isNotNull(assessmentAttemptGrants.reason),
+            ),
+          );
+      },
     },
-  });
+    coordination,
+  );
 }
 
 /** Historical upgrade fixtures use the core path before platform tables exist. */
@@ -94,7 +112,9 @@ export async function eraseCoreExpertPersonalData(
     eraseProviderStates: typeof eraseFakeProviderStates;
     eraseGrantDetails(tx: Tx, expertId: string): Promise<void>;
   },
+  coordination?: ErasureCoordination,
 ): Promise<EraseExpertResult> {
+  assertTransaction(tx);
   const approvedIds =
     options.keepSignedContracts === false ? options.approvedSignedContractIds : [];
   if (!Array.isArray(approvedIds)) throw new Error('Invalid approved signed contract IDs');
@@ -106,7 +126,20 @@ export async function eraseCoreExpertPersonalData(
     approved.add(id.toLowerCase());
   }
   const actorIds = options.actorUserId === null ? [] : [options.actorUserId];
-  const usersById = await lockUserRows(tx, [requestedExpertId], actorIds);
+  const planned = await coordination?.discoverUsers?.(tx);
+  const usersById = await lockUserRows(
+    tx,
+    [requestedExpertId, ...(planned?.update ?? [])],
+    [...actorIds, ...(planned?.keyShare ?? [])],
+    planned?.share,
+  );
+  for (const id of [
+    ...(planned?.update ?? []),
+    ...(planned?.share ?? []),
+    ...(planned?.keyShare ?? []),
+  ]) {
+    if (!usersById.has(id.toLowerCase())) throw new Error('A referenced user does not exist');
+  }
   const expert = usersById.get(requestedExpertId.toLowerCase());
   if (expert?.role !== 'expert') throw new Error('No expert with the requested ID');
   for (const actorId of actorIds) {
@@ -281,6 +314,8 @@ export async function eraseCoreExpertPersonalData(
   await tx.delete(sessions).where(eq(sessions.userId, expertId));
 
   const fakePdfKeys = (await additionalErasure?.eraseProviderStates(tx, expertId)) ?? [];
+
+  await coordination?.eraseModuleData?.(tx);
 
   const [held] = await tx.execute<{ kept: boolean }>(sql`SELECT EXISTS (
     SELECT 1 FROM ${contracts}
