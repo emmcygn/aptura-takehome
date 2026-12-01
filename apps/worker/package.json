@@ -10,6 +10,17 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
-    "dev": "echo \"worker dev: not implemented yet (lands in a later task)\""
+    "test": "vitest run",
+    "dev": "tsx watch --clear-screen=false src/main.ts",
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  },
+  "dependencies": {
+    "@aptura/api": "workspace:*",
+    "@aptura/config": "workspace:*",
+    "@aptura/db": "workspace:*",
+    "@aptura/ports": "workspace:*"
   }
 }

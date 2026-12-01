@@ -6,10 +6,30 @@
   "main": "./src/index.ts",
   "types": "./src/index.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./worker": "./src/worker.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
-    "dev": "echo \"api dev: not implemented yet (lands in a later task)\""
+    "test": "vitest run",
+    "dev": "tsx watch --clear-screen=false src/main.ts",
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-sqs": "3.1181.0",
+    "@trpc/client": "11.35.1",
+    "esbuild": "0.28.2"
+  },
+  "dependencies": {
+    "@aptura/config": "workspace:*",
+    "@aptura/db": "workspace:*",
+    "@aptura/ports": "workspace:*",
+    "@fastify/cookie": "11.1.5",
+    "@node-rs/argon2": "^2.2.2",
+    "@trpc/server": "11.35.1",
+    "drizzle-orm": "^0.45.4",
+    "fastify": "5.12.8",
+    "pino": "10.4.0",
+    "zod": "^4.6.7"
   }
 }
