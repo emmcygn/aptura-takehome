@@ -50,6 +50,20 @@ export class MemoryBlobStore implements BlobStore {
     return Promise.resolve();
   }
 
+  head(key: string): Promise<{ sizeBytes: number; contentType: string } | undefined> {
+    const found = this.objects.get(key);
+    return Promise.resolve(
+      found === undefined
+        ? undefined
+        : { sizeBytes: found.body.byteLength, contentType: found.contentType },
+    );
+  }
+
+  delete(key: string): Promise<void> {
+    this.objects.delete(key);
+    return Promise.resolve();
+  }
+
   /**
    * Stand-in for the client's HTTP PUT to a presigned URL. Applies the same
    * check S3 does: content type and length must match what was signed.

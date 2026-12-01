@@ -1,5 +1,6 @@
 import {
   DeleteMessageCommand,
+  GetQueueAttributesCommand,
   ReceiveMessageCommand,
   SQSClient,
   SendMessageCommand,
@@ -15,6 +16,7 @@ import {
   encodeJob,
   findHandler,
   type DedupeStore,
+  type EnqueueOptions,
   type JobHandlers,
   type JobPayloads,
   type Queue,
@@ -64,7 +66,7 @@ export class SqsQueue implements Queue {
   async enqueue<K extends keyof JobPayloads>(
     name: K,
     payload: JobPayloads[K],
-    opts: { delaySeconds?: number; dedupeKey?: string } = {},
+    opts: EnqueueOptions = {},
   ): Promise<void> {
     assertValidDelay(opts.delaySeconds);
     if (opts.dedupeKey !== undefined) {
@@ -75,7 +77,7 @@ export class SqsQueue implements Queue {
       await this.client.send(
         new SendMessageCommand({
           QueueUrl: this.queueUrl,
-          MessageBody: encodeJob(name, payload),
+          MessageBody: encodeJob(name, payload, opts.jobId),
           ...(opts.delaySeconds !== undefined ? { DelaySeconds: opts.delaySeconds } : {}),
         }),
       );
@@ -114,6 +116,12 @@ export class SqsQueue implements Queue {
     }
   }
 
+  async ping(): Promise<void> {
+    await this.client.send(
+      new GetQueueAttributesCommand({ QueueUrl: this.queueUrl, AttributeNames: ['QueueArn'] }),
+    );
+  }
+
   private async handle(message: Message, handlers: JobHandlers): Promise<void> {
     const messageId = message.MessageId ?? '';
     const job = decodeJob(message.Body ?? '');
@@ -127,7 +135,7 @@ export class SqsQueue implements Queue {
     }
     const attempt = Number(message.Attributes?.ApproximateReceiveCount ?? '1');
     try {
-      await handler(job.payload, { messageId, attempt });
+      await handler(job.payload, { jobId: job.jobId ?? messageId, messageId, attempt });
     } catch (error) {
       this.logger.error('queue: handler failed; message will be redelivered', {
         messageId,

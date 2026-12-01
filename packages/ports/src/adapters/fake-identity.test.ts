@@ -40,6 +40,27 @@ describe('FakeIdentity', () => {
     expect(await idv.getResult(providerRef)).toEqual({ status: 'rejected', reason: 'first' });
   });
 
+  it('keeps exactly one result when two arrive together', async () => {
+    const idv = make();
+    const { providerRef } = await idv.createSession({ expertId: 'e1', returnUrl: 'http://x' });
+
+    const [a, b] = await Promise.all([
+      idv.resolve(providerRef, { status: 'approved' }),
+      idv.resolve(providerRef, { status: 'rejected' }),
+    ]);
+
+    expect(a.result).toEqual(b.result);
+    expect(await idv.getResult(providerRef)).toEqual(a.result);
+  });
+
+  it('getSession returns the session, or undefined when there is none', async () => {
+    const idv = make();
+    const { providerRef } = await idv.createSession({ expertId: 'e1', returnUrl: 'http://x' });
+
+    expect(await idv.getSession(providerRef)).toMatchObject({ expertId: 'e1' });
+    expect(await idv.getSession('nope')).toBeUndefined();
+  });
+
   it('gives each session its own ref and errors on unknown refs', async () => {
     const idv = make();
     const a = await idv.createSession({ expertId: 'e1', returnUrl: 'http://x' });

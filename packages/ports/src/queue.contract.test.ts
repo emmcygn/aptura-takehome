@@ -194,6 +194,46 @@ describe.each(harnesses)('Queue contract: %s', (_name, make) => {
     expect(seen[0]?.id).toBeTruthy();
   });
 
+  it('gives every send of one jobId the same job id, whatever the message id', async () => {
+    const { queue } = await setup();
+    const seen: { jobId: string; messageId: string }[] = [];
+    const consumer = await runConsumer(queue, {
+      'test.ping': (_p, meta) => {
+        seen.push({ jobId: meta.jobId, messageId: meta.messageId });
+        return Promise.resolve();
+      },
+    });
+    const jobId = randomUUID();
+    await queue.enqueue('test.ping', { n: 1 }, { jobId });
+    await queue.enqueue('test.ping', { n: 1 }, { jobId });
+    await waitFor(() => seen.length === 2);
+    await consumer.stop();
+
+    expect(seen.map((s) => s.jobId)).toEqual([jobId, jobId]);
+    expect(seen[0]?.messageId).not.toBe(seen[1]?.messageId);
+  });
+
+  it('falls back to the message id for a job sent without a jobId', async () => {
+    const { queue } = await setup();
+    const seen: { jobId: string; messageId: string }[] = [];
+    const consumer = await runConsumer(queue, {
+      'test.ping': (_p, meta) => {
+        seen.push({ jobId: meta.jobId, messageId: meta.messageId });
+        return Promise.resolve();
+      },
+    });
+    await queue.enqueue('test.ping', { n: 1 });
+    await waitFor(() => seen.length === 1);
+    await consumer.stop();
+
+    expect(seen[0]?.jobId).toBe(seen[0]?.messageId);
+  });
+
+  it('answers a ping', async () => {
+    const { queue } = await setup();
+    await expect(queue.ping()).resolves.toBeUndefined();
+  });
+
   it('redelivers when the handler throws, with an increasing attempt number', async () => {
     const { queue } = await setup();
     const attempts: number[] = [];
@@ -353,6 +393,26 @@ class RecordingDedupeStore extends MemoryDedupeStore {
     return super.release(key);
   }
 }
+
+describe('SqsQueue.ping', () => {
+  it('rejects when the queue does not exist', async () => {
+    const h = await sqsHarness();
+    try {
+      const missing = new SqsQueue({
+        env: targetEnv({
+          SQS_QUEUE_URL: (h.queueUrl as string).replace(
+            /[^/]+$/,
+            `${QUEUE_PREFIX}missing-${randomUUID().slice(0, 8)}`,
+          ),
+        }),
+        logger: quiet,
+      });
+      await expect(missing.ping()).rejects.toThrow();
+    } finally {
+      await h.cleanup();
+    }
+  });
+});
 
 describe('dedupe claim lifecycle', () => {
   it('claims for 300 seconds by default and honours dedupeTtlSeconds', async () => {

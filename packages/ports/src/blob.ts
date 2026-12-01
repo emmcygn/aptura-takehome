@@ -13,6 +13,10 @@ export interface BlobStore {
   presignDownload(key: string, ttlSeconds?: number): Promise<string>;
   get(key: string): Promise<Uint8Array>;
   put(key: string, body: Uint8Array, contentType: string): Promise<void>;
+  /** Size and type without downloading the object; undefined when it is missing. */
+  head(key: string): Promise<{ sizeBytes: number; contentType: string } | undefined>;
+  /** Deletes the object. Succeeds when there is nothing to delete. */
+  delete(key: string): Promise<void>;
 }
 
 const MB = 1024 * 1024;

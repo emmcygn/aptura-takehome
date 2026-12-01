@@ -1,6 +1,7 @@
 import { PDFDocument } from 'pdf-lib';
 import { describe, expect, it } from 'vitest';
 import { FakeESign, htmlToText } from './fake-esign.js';
+import { MemoryFakeStateStore } from './fake-state.js';
 import { MemoryBlobStore } from './memory-blob.js';
 
 function make(): { esign: FakeESign; blob: MemoryBlobStore } {
@@ -65,6 +66,98 @@ describe('FakeESign', () => {
     await esign.resolve(providerRef, 'declined');
     await esign.resolve(providerRef, 'signed');
     expect((await esign.getStatus(providerRef)).status).toBe('declined');
+  });
+
+  it('getEnvelope returns the envelope, or undefined when there is none', async () => {
+    const { esign } = make();
+    const { providerRef } = await esign.createEnvelope(envelope);
+
+    expect(await esign.getEnvelope(providerRef)).toMatchObject({ contractId: 'contract-1' });
+    expect(await esign.getEnvelope('nope')).toBeUndefined();
+  });
+
+  describe('when the signature cannot be recorded', () => {
+    /** Records every PDF written, and calls `onPut` after each one. */
+    class RecordingBlobStore extends MemoryBlobStore {
+      readonly written: string[] = [];
+      onPut: () => Promise<void> = () => Promise.resolve();
+
+      override async put(key: string, body: Uint8Array, contentType: string): Promise<void> {
+        this.written.push(key);
+        await super.put(key, body, contentType);
+        await this.onPut();
+      }
+    }
+
+    function makeRecording(store = new MemoryFakeStateStore()) {
+      const blob = new RecordingBlobStore();
+      const esign = new FakeESign({ expertAppUrl: 'http://localhost:5173', blob, store });
+      return { blob, store, esign };
+    }
+
+    async function storedPdfs(blob: RecordingBlobStore): Promise<string[]> {
+      const heads = await Promise.all(blob.written.map((key) => blob.head(key)));
+      return blob.written.filter((_, i) => heads[i] !== undefined);
+    }
+
+    it('keeps only the PDF of the signature that won', async () => {
+      const { esign, blob } = makeRecording();
+      const { providerRef } = await esign.createEnvelope(envelope);
+
+      const results = await Promise.all([
+        esign.resolve(providerRef, 'signed'),
+        esign.resolve(providerRef, 'signed'),
+      ]);
+
+      const { signedPdfKey } = await esign.getStatus(providerRef);
+      expect(results.map((r) => r.signedPdfKey)).toEqual([signedPdfKey, signedPdfKey]);
+      expect(blob.written).toHaveLength(2);
+      expect(await storedPdfs(blob)).toEqual([signedPdfKey]);
+    });
+
+    it('deletes the PDF and does not bring the envelope back if it was erased meanwhile', async () => {
+      const { esign, blob, store } = makeRecording();
+      const { providerRef } = await esign.createEnvelope(envelope);
+      blob.onPut = () => {
+        store.delete(providerRef);
+        return Promise.resolve();
+      };
+
+      await expect(esign.resolve(providerRef, 'signed')).rejects.toThrow(/unknown e-sign envelope/);
+
+      expect(await storedPdfs(blob)).toEqual([]);
+      expect(await esign.getEnvelope(providerRef)).toBeUndefined();
+    });
+
+    it('deletes the PDF when the write fails', async () => {
+      class FailingStore extends MemoryFakeStateStore {
+        override replace(): Promise<boolean> {
+          return Promise.reject(new Error('database down'));
+        }
+      }
+      const { esign, blob } = makeRecording(new FailingStore());
+      const { providerRef } = await esign.createEnvelope(envelope);
+
+      await expect(esign.resolve(providerRef, 'signed')).rejects.toThrow('database down');
+
+      expect(await storedPdfs(blob)).toEqual([]);
+    });
+
+    it('keeps the PDF when the write landed but its answer was lost', async () => {
+      class LostAnswerStore extends MemoryFakeStateStore {
+        override async replace(ref: string, expected: unknown, next: unknown): Promise<boolean> {
+          await super.replace(ref, expected, next);
+          throw new Error('connection lost');
+        }
+      }
+      const { esign, blob } = makeRecording(new LostAnswerStore());
+      const { providerRef } = await esign.createEnvelope(envelope);
+
+      await expect(esign.resolve(providerRef, 'signed')).rejects.toThrow('connection lost');
+
+      const { signedPdfKey } = await esign.getStatus(providerRef);
+      expect(await storedPdfs(blob)).toEqual([signedPdfKey]);
+    });
   });
 
   it('errors on an unknown envelope', async () => {

@@ -58,22 +58,49 @@ export class FakeESign implements ESignPort {
     if (envelope.status !== 'sent') return envelope; // already final; keep the first answer
     if (outcome === 'declined') {
       const declined: Envelope = { ...envelope, status: 'declined' };
-      await this.store.set(providerRef, declined);
-      return declined;
+      const recorded = await this.store.replace(providerRef, envelope, declined);
+      return recorded ? declined : this.require(providerRef);
     }
-    const signedAt = new Date();
-    const key = `document/contracts/${safeSegment(envelope.contractId)}/${providerRef}-signed.pdf`;
-    const pdf = await renderSignedPdf(envelope, signedAt);
+    // A key of its own for every try, so cleaning up a failed one can never
+    // delete the PDF of one that succeeded.
+    const key = `document/contracts/${safeSegment(envelope.contractId)}/${providerRef}-${randomUUID()}-signed.pdf`;
+    const pdf = await renderSignedPdf(envelope, new Date());
     await this.blob.put(key, pdf, 'application/pdf');
     const signed: Envelope = { ...envelope, status: 'signed', signedPdfKey: key };
-    await this.store.set(providerRef, signed);
-    return signed;
+    let recorded: boolean;
+    try {
+      recorded = await this.store.replace(providerRef, envelope, signed);
+    } catch (error) {
+      await this.deleteUnlessRecorded(providerRef, key);
+      throw error;
+    }
+    if (recorded) return signed;
+    // Someone else answered first, or the expert was erased.
+    await this.blob.delete(key);
+    return this.require(providerRef);
+  }
+
+  /** What the fake signing page shows; undefined for an unknown ref. */
+  async getEnvelope(providerRef: string): Promise<Envelope | undefined> {
+    const envelope = await this.store.get(providerRef);
+    if (envelope === undefined) return undefined;
+    if (!isEnvelope(envelope)) throw new Error(`corrupt e-sign envelope: ${providerRef}`);
+    return envelope;
+  }
+
+  /**
+   * After a write that failed: it may still have landed, so look before
+   * deleting. If the store cannot be read either, this throws and the PDF
+   * stays, because deleting the only signed copy would be worse.
+   */
+  private async deleteUnlessRecorded(providerRef: string, key: string): Promise<void> {
+    const current = await this.getEnvelope(providerRef);
+    if (current?.signedPdfKey !== key) await this.blob.delete(key);
   }
 
   private async require(providerRef: string): Promise<Envelope> {
-    const envelope = await this.store.get(providerRef);
+    const envelope = await this.getEnvelope(providerRef);
     if (envelope === undefined) throw new Error(`unknown e-sign envelope: ${providerRef}`);
-    if (!isEnvelope(envelope)) throw new Error(`corrupt e-sign envelope: ${providerRef}`);
     return envelope;
   }
 }

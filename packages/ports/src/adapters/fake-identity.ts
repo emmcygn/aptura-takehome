@@ -55,14 +55,21 @@ export class FakeIdentity implements IdentityPort {
         ? { status: 'rejected', reason: outcome.reason }
         : { status: outcome.status };
     const updated = { ...session, result };
-    await this.store.set(providerRef, updated);
-    return updated;
+    const recorded = await this.store.replace(providerRef, session, updated);
+    return recorded ? updated : this.require(providerRef);
+  }
+
+  /** What the fake identity page shows; undefined for an unknown ref. */
+  async getSession(providerRef: string): Promise<IdentitySession | undefined> {
+    const session = await this.store.get(providerRef);
+    if (session === undefined) return undefined;
+    if (!isIdentitySession(session)) throw new Error(`corrupt identity session: ${providerRef}`);
+    return session;
   }
 
   private async require(providerRef: string): Promise<IdentitySession> {
-    const session = await this.store.get(providerRef);
+    const session = await this.getSession(providerRef);
     if (session === undefined) throw new Error(`unknown identity session: ${providerRef}`);
-    if (!isIdentitySession(session)) throw new Error(`corrupt identity session: ${providerRef}`);
     return session;
   }
 }

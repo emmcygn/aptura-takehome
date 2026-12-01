@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+
 /**
  * Where the fake providers keep what they know about each session or
  * envelope, keyed by provider ref (`fake-idv-...`, `fake-env-...`; the
@@ -8,7 +10,15 @@
  */
 export interface FakeStateStore {
   get(ref: string): Promise<unknown>;
+  /** Creates the entry. */
   set(ref: string, value: unknown): Promise<void>;
+  /**
+   * Atomically changes the entry from `expected` to `next`. False, with
+   * nothing written, if it holds anything else or no longer exists. So of two
+   * answers the first one wins, and a late one cannot bring back an entry that
+   * erasure deleted.
+   */
+  replace(ref: string, expected: unknown, next: unknown): Promise<boolean>;
 }
 
 export class MemoryFakeStateStore implements FakeStateStore {
@@ -21,6 +31,18 @@ export class MemoryFakeStateStore implements FakeStateStore {
   set(ref: string, value: unknown): Promise<void> {
     this.values.set(ref, value);
     return Promise.resolve();
+  }
+
+  replace(ref: string, expected: unknown, next: unknown): Promise<boolean> {
+    if (!this.values.has(ref) || !isDeepStrictEqual(this.values.get(ref), expected)) {
+      return Promise.resolve(false);
+    }
+    this.values.set(ref, next);
+    return Promise.resolve(true);
+  }
+
+  delete(ref: string): void {
+    this.values.delete(ref);
   }
 }
 

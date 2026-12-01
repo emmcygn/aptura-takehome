@@ -10,12 +10,23 @@ export interface JobPayloads {
 
 export type JobName = keyof JobPayloads;
 
+export interface JobMeta {
+  /** Identifies the job. The same for every send and delivery of one `jobId`. */
+  jobId: string;
+  /** Identifies the queue message. A job that was sent twice has two. */
+  messageId: string;
+  attempt: number;
+}
+
 export type JobHandlers = {
-  [K in keyof JobPayloads]?: (
-    p: JobPayloads[K],
-    meta: { messageId: string; attempt: number },
-  ) => Promise<void>;
+  [K in keyof JobPayloads]?: (p: JobPayloads[K], meta: JobMeta) => Promise<void>;
 };
+
+export interface EnqueueOptions {
+  delaySeconds?: number;
+  dedupeKey?: string;
+  jobId?: string;
+}
 
 export interface Queue {
   /**
@@ -23,11 +34,15 @@ export interface Queue {
    * window is a silent no-op. Delivery is still at-least-once (SQS standard
    * queues), so HANDLERS MUST BE IDEMPOTENT: dedupe only cuts duplicate
    * enqueues, it cannot stop a redelivery of one message.
+   *
+   * `jobId` travels with the message and comes back as `meta.jobId`, so a
+   * sender that may send one job twice (the outbox relay) lets handlers tell.
+   * It defaults to the message id.
    */
   enqueue<K extends keyof JobPayloads>(
     name: K,
     payload: JobPayloads[K],
-    opts?: { delaySeconds?: number; dedupeKey?: string },
+    opts?: EnqueueOptions,
   ): Promise<void>;
   /**
    * Long-polls and runs the matching handler for each message. A handler that
@@ -37,6 +52,8 @@ export interface Queue {
    * in-flight handlers finish.
    */
   consume(handlers: JobHandlers, signal: AbortSignal): Promise<void>;
+  /** Resolves if the queue exists and can be reached. Sends and receives nothing. */
+  ping(): Promise<void>;
 }
 
 /**
@@ -105,12 +122,14 @@ export class MemoryDedupeStore implements DedupeStore {
 
 /** The wire format of a queue message body. */
 export interface JobEnvelope {
+  /** Absent when the sender gave no `jobId`. */
+  jobId?: string;
   name: string;
   payload: unknown;
 }
 
-export function encodeJob(name: string, payload: unknown): string {
-  return JSON.stringify({ name, payload } satisfies JobEnvelope);
+export function encodeJob(name: string, payload: unknown, jobId?: string): string {
+  return JSON.stringify({ jobId, name, payload } satisfies JobEnvelope);
 }
 
 export function decodeJob(body: string): JobEnvelope | undefined {
@@ -123,7 +142,9 @@ export function decodeJob(body: string): JobEnvelope | undefined {
       typeof parsed.name === 'string' &&
       'payload' in parsed
     ) {
-      return { name: parsed.name, payload: parsed.payload };
+      const jobId =
+        'jobId' in parsed && typeof parsed.jobId === 'string' ? parsed.jobId : undefined;
+      return { jobId, name: parsed.name, payload: parsed.payload };
     }
   } catch {
     // fall through
@@ -135,13 +156,10 @@ export function decodeJob(body: string): JobEnvelope | undefined {
 export function findHandler(
   handlers: JobHandlers,
   name: string,
-): ((payload: unknown, meta: { messageId: string; attempt: number }) => Promise<void>) | undefined {
+): ((payload: unknown, meta: JobMeta) => Promise<void>) | undefined {
   if (!Object.prototype.hasOwnProperty.call(handlers, name)) return undefined;
   const handler: unknown = handlers[name as JobName];
   if (typeof handler !== 'function') return undefined;
   // Payload shape was fixed by the typed `enqueue`; the wire format is untyped.
-  return handler as (
-    payload: unknown,
-    meta: { messageId: string; attempt: number },
-  ) => Promise<void>;
+  return handler as (payload: unknown, meta: JobMeta) => Promise<void>;
 }

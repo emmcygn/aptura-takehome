@@ -8,6 +8,7 @@ import {
   encodeJob,
   findHandler,
   type DedupeStore,
+  type EnqueueOptions,
   type JobHandlers,
   type JobPayloads,
   type Queue,
@@ -55,7 +56,7 @@ export class MemoryQueue implements Queue {
   async enqueue<K extends keyof JobPayloads>(
     name: K,
     payload: JobPayloads[K],
-    opts: { delaySeconds?: number; dedupeKey?: string } = {},
+    opts: EnqueueOptions = {},
   ): Promise<void> {
     assertValidDelay(opts.delaySeconds);
     if (opts.dedupeKey !== undefined) {
@@ -64,7 +65,7 @@ export class MemoryQueue implements Queue {
     }
     this.messages.push({
       id: randomUUID(),
-      body: encodeJob(name, payload),
+      body: encodeJob(name, payload, opts.jobId),
       visibleAt: Date.now() + (opts.delaySeconds ?? 0) * 1000,
       receiveCount: 0,
     });
@@ -82,6 +83,10 @@ export class MemoryQueue implements Queue {
       inFlight.add(task);
     }
     await Promise.all(inFlight);
+  }
+
+  ping(): Promise<void> {
+    return Promise.resolve();
   }
 
   /** Messages that exhausted their receive count. */
@@ -119,7 +124,11 @@ export class MemoryQueue implements Queue {
       return;
     }
     try {
-      await handler(job.payload, { messageId: message.id, attempt: message.receiveCount });
+      await handler(job.payload, {
+        jobId: job.jobId ?? message.id,
+        messageId: message.id,
+        attempt: message.receiveCount,
+      });
     } catch (error) {
       this.logger.error('queue: handler failed; message will be redelivered', {
         messageId: message.id,
