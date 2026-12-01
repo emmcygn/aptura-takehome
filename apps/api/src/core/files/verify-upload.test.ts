@@ -1,8 +1,21 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { verifyUploadInWorker } from './verify-upload.js';
+import type { verifyUploadInWorker as verifyUpload } from './verify-upload.js';
 
-const { workers } = vi.hoisted(() => ({ workers: [] as TestWorker[] }));
+let verifyUploadInWorker: typeof verifyUpload;
+
+const { workers, context, rebuild, cancel, dispose, logError, start } = vi.hoisted(() => ({
+  workers: [] as TestWorker[],
+  context: vi.fn(),
+  rebuild: vi.fn(),
+  cancel: vi.fn(),
+  dispose: vi.fn(),
+  logError: vi.fn(),
+  start: vi.fn(),
+}));
+
+vi.mock('esbuild', () => ({ context }));
+vi.mock('../logger.js', () => ({ createLogger: () => ({ error: logError }) }));
 
 class TestWorker extends EventEmitter {
   postMessage = vi.fn();
@@ -13,7 +26,8 @@ class TestWorker extends EventEmitter {
 }
 
 vi.mock('node:worker_threads', () => ({
-  Worker: function () {
+  Worker: function (entry: string | URL, options: unknown) {
+    start(entry, options);
     const worker = new TestWorker();
     workers.push(worker);
     return worker;
@@ -27,13 +41,131 @@ const check = (signal = new AbortController().signal) =>
   );
 const unavailable = 'Document check unavailable';
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.useFakeTimers();
   workers.length = 0;
+  start.mockReset();
+  logError.mockClear();
+  rebuild.mockReset().mockResolvedValue({ outputFiles: [{ text: '// worker bundle' }] });
+  context.mockReset().mockResolvedValue({ rebuild, cancel, dispose });
+  cancel.mockReset().mockResolvedValue(undefined);
+  dispose.mockReset().mockResolvedValue(undefined);
+  vi.resetModules();
+  ({ verifyUploadInWorker } = await import('./verify-upload.js'));
 });
 afterEach(() => {
   for (const worker of workers) worker.emit('exit', 1);
   vi.useRealTimers();
+});
+
+function finishWorkers(): void {
+  for (const worker of workers) {
+    worker.emit('message', 'ready');
+    worker.emit('message', 'valid');
+  }
+}
+
+it('shares the first bundle across concurrent checks and reuses it for later uploads', async () => {
+  let finishBundle: (() => void) | undefined;
+  rebuild.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finishBundle = () => resolve({ outputFiles: [{ text: '// worker bundle' }] });
+      }),
+  );
+  const results = Array.from({ length: 4 }, () => check());
+  await vi.advanceTimersByTimeAsync(0);
+  expect(rebuild).toHaveBeenCalledOnce();
+  expect(start).not.toHaveBeenCalled();
+  finishBundle?.();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(start).toHaveBeenCalledTimes(4);
+  expect(start).toHaveBeenCalledWith(
+    '// worker bundle',
+    expect.objectContaining({ eval: true, env: {}, execArgv: [] }),
+  );
+  finishWorkers();
+  expect(await Promise.all(results)).toEqual(['valid', 'valid', 'valid', 'valid']);
+  const later = check();
+  await vi.advanceTimersByTimeAsync(0);
+  finishWorkers();
+  expect(await later).toBe('valid');
+  expect(rebuild).toHaveBeenCalledOnce();
+});
+
+it('retries a failed source bundle on the next upload', async () => {
+  rebuild.mockRejectedValueOnce(new Error('private build path'));
+  const first = check();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(start).not.toHaveBeenCalled();
+  expect(await first).toBe(unavailable);
+  expect(logError).toHaveBeenCalledExactlyOnceWith(
+    { code: 'SOURCE_BUNDLE_FAILED' },
+    'document check worker failed',
+  );
+
+  const retry = check();
+  await vi.advanceTimersByTimeAsync(0);
+  finishWorkers();
+  expect(await retry).toBe('valid');
+  expect(rebuild).toHaveBeenCalledTimes(2);
+});
+
+it('bounds a stalled bundle separately, and lets each upload cancel its wait', async () => {
+  rebuild.mockImplementationOnce(
+    () =>
+      new Promise((_, reject) => {
+        cancel.mockImplementationOnce(async () => reject(new Error('Build cancelled')));
+      }),
+  );
+  const request = new AbortController();
+  const aborted = check(request.signal);
+  const waiting = check();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(rebuild).toHaveBeenCalledOnce();
+  request.abort();
+  expect(await aborted).toBe(unavailable);
+  expect(cancel).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(3_998);
+  expect(cancel).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await waiting).toBe(unavailable);
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(dispose).toHaveBeenCalledOnce();
+  expect(start).not.toHaveBeenCalled();
+  expect(logError).toHaveBeenCalledExactlyOnceWith(
+    { code: 'SOURCE_BUNDLE_TIMEOUT' },
+    'document check worker failed',
+  );
+  const retry = check();
+  await vi.advanceTimersByTimeAsync(0);
+  finishWorkers();
+  expect(await retry).toBe('valid');
+});
+
+it.each([
+  ['constructor', 'WORKER_START_FAILED'],
+  ['error', 'ERR_WORKER_OUT_OF_MEMORY'],
+  ['exit', 'WORKER_EXITED'],
+] as const)('logs only a safe code when the worker fails via %s', async (phase, code) => {
+  if (phase === 'constructor') {
+    start.mockImplementationOnce(() => {
+      throw new Error('private filename and path');
+    });
+  }
+  const result = check();
+  await vi.advanceTimersByTimeAsync(0);
+  if (phase === 'error') {
+    workers[0]?.emit(
+      'error',
+      Object.assign(new Error('private file contents and path'), {
+        code: 'ERR_WORKER_OUT_OF_MEMORY',
+      }),
+    );
+  }
+  if (phase === 'exit') workers[0]?.emit('exit', 1);
+  expect(await result).toBe(unavailable);
+  expect(logError).toHaveBeenCalledExactlyOnceWith({ code }, 'document check worker failed');
 });
 
 it('starts checking only after a slow worker is ready', async () => {
@@ -57,6 +189,10 @@ it('closes a worker that never loads after its separate startup deadline', async
   await vi.advanceTimersByTimeAsync(1);
   expect(await result).toBe(unavailable);
   expect(workers[0]?.terminate).toHaveBeenCalledOnce();
+  expect(logError).toHaveBeenCalledExactlyOnceWith(
+    { code: 'WORKER_START_TIMEOUT' },
+    'document check worker failed',
+  );
 });
 
 it('closes a ready worker that takes three seconds to check', async () => {
