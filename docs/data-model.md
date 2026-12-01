@@ -433,7 +433,9 @@ One sitting of one assessment version by one expert.
 - **These writes need READ COMMITTED** (the default). At REPEATABLE READ or SERIALIZABLE the
   count would use a snapshot older than the lock, so a write the limit applies to fails with
   SQLSTATE `25000`, constraint `assessment_attempts_read_committed`. Retrying at the same
-  level never works. A version with no limit is not affected.
+  level never works. A version with no limit is not affected. SERIALIZABLE is refused too,
+  because Postgres only detects the conflict when every transaction involved is
+  SERIALIZABLE, and the database cannot require that of the others.
 - An attempt for an expert who is still being created in another transaction fails at once
   with `23503`: there is no row to lock yet, so two such attempts could pass the limit.
 - `assessment_id` is carried on the attempt (kept honest by the composite FK) so that
@@ -1266,7 +1268,7 @@ already in use. Tests: `attempt-limit.test.ts`, `frozen-records.test.ts`,
 | What was wrong | What it is now |
 |---|---|
 | Updating an attempt (un-voiding or moving it) skipped the attempt limit | Checked on every write that adds to an expert's count |
-| At REPEATABLE READ and SERIALIZABLE, two attempts could both pass a limit of one; so could two attempts for an expert who was not committed yet (found while fixing this) | Refused outside READ COMMITTED, and while the expert cannot be locked |
+| At REPEATABLE READ, two attempts could both pass a limit of one (two SERIALIZABLE transactions could not: the second failed with `40001`); so could two attempts for an expert who was not committed yet (found while fixing this) | Refused outside READ COMMITTED, and while the expert cannot be locked |
 | An attempt followed by its event could deadlock with erasure | One lock, the `users` row, with a documented [order](#lock-order) |
 | A draft version committed between the trigger and the FK check was accepted | A missing version is refused as well as a draft |
 | A passed application step could move to another requirement | Its identity is frozen |
