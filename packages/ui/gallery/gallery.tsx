@@ -34,6 +34,7 @@ import {
   useToast,
   type DataTableColumn,
   type Density,
+  type Pay,
   type SortState,
   type StatusBadgeProps,
 } from '@aptura/ui';
@@ -60,6 +61,19 @@ const statuses = Object.keys(STATUSES) as Status[];
 
 const NOW = '2026-12-01T12:00:00Z';
 const TIME_ZONE = 'Europe/London';
+
+const PAY_EXAMPLES: { label: string; pay: Pay }[] = [
+  { label: 'Spreadsheet task', pay: { currency: 'GBP', minMinor: 12_050, unit: 'task' } },
+  {
+    label: 'Finance case',
+    pay: { currency: 'USD', minMinor: 150_000, maxMinor: 200_000, unit: 'case' },
+  },
+  { label: 'Guideline review', pay: { currency: 'GBP', minMinor: 500_000, unit: 'fixed' } },
+  {
+    label: 'Long fixed-fee range',
+    pay: { currency: 'KWD', minMinor: 12_500_500, maxMinor: 20_000_000, unit: 'fixed' },
+  },
+];
 
 type Applicant = {
   id: string;
@@ -500,6 +514,16 @@ export function Gallery() {
           actions={<Button onClick={() => setDensity(other)}>Switch to {other}</Button>}
         />
         <TableSection />
+        <Card title="Pay">
+          <dl id="pay-examples" className="flex flex-col gap-2">
+            {PAY_EXAMPLES.map(({ label, pay }) => (
+              <div key={label} className="flex flex-wrap justify-between gap-x-4">
+                <dt className="text-ink-muted">{label}</dt>
+                <dd className="tabular-nums">{formatPay(pay)}</dd>
+              </div>
+            ))}
+          </dl>
+        </Card>
         <Card title="Badges">
           <div className="flex flex-col gap-4">
             {(['expert', 'ops'] as const).map((audience) => (

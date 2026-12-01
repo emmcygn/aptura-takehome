@@ -52,7 +52,16 @@ export function formatMoney(
   return money(amountMinor, currency, locale, true);
 }
 
-export type PayUnit = 'hour' | 'task' | 'case';
+/** Job listings use `hour`, `task` or `case`. Offers can also use `day` or `fixed`. */
+export type PayUnit = 'hour' | 'day' | 'task' | 'case' | 'fixed';
+
+const PAY_UNIT_WORDS: Readonly<Record<PayUnit, string>> = {
+  hour: 'per hour',
+  day: 'per day',
+  task: 'per task',
+  case: 'per case',
+  fixed: 'fixed fee',
+};
 
 export type Pay = {
   currency: string;
@@ -62,15 +71,22 @@ export type Pay = {
   unit: PayUnit;
 };
 
-/** `£45 per hour`, or `US$1,500–US$2,000 per case`. Decimals show only if an amount needs them. */
+/**
+ * `£45 per hour`, `US$1,500–US$2,000 per case` or `£5,000 fixed fee`. Decimals show only if an
+ * amount needs them. Throws `RangeError` for an unknown unit, because guessing could misstate pay.
+ */
 export function formatPay(
   { currency, minMinor, maxMinor, unit }: Pay,
   { locale = DEFAULT_LOCALE }: LocaleOption = {},
 ): string {
+  // API data can be newer than these types. `hasOwn` also rejects names like "toString".
+  if (!Object.hasOwn(PAY_UNIT_WORDS, unit)) {
+    throw new RangeError(`Unknown pay unit: "${String(unit)}"`);
+  }
   const amounts = [...new Set([minMinor, maxMinor ?? minMinor])].sort((a, b) => a - b);
   const decimals = !amounts.every((amount) => isWhole(amount, currency));
   const text = amounts.map((amount) => money(amount, currency, locale, decimals)).join('–');
-  return `${text} per ${unit}`;
+  return `${text} ${PAY_UNIT_WORDS[unit]}`;
 }
 
 // --- Dates -----------------------------------------------------------------

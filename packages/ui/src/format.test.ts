@@ -6,6 +6,7 @@ import {
   formatMoney,
   formatPay,
   formatRelativeTime,
+  type Pay,
 } from './format.js';
 
 describe('formatMoney', () => {
@@ -48,13 +49,44 @@ describe('formatMoney', () => {
 });
 
 describe('formatPay', () => {
-  it.each([
-    ['hour', '£45 per hour'],
-    ['task', '£45 per task'],
-    ['case', '£45 per case'],
-  ] as const)('formats a single rate per %s', (unit, expected) => {
-    expect(formatPay({ currency: 'GBP', minMinor: 4_500, unit })).toBe(expected);
+  const units = [
+    ['hour', 'per hour'],
+    ['day', 'per day'],
+    ['task', 'per task'],
+    ['case', 'per case'],
+    ['fixed', 'fixed fee'],
+  ] as const;
+
+  it.each(units)('formats a single amount and a range for %s', (unit, words) => {
+    const single = { currency: 'GBP', minMinor: 4_500, unit };
+    expect(formatPay(single)).toBe(`£45 ${words}`);
+    expect(formatPay({ ...single, maxMinor: 6_000 })).toBe(`£45–£60 ${words}`);
+    expect(formatPay({ ...single, maxMinor: 6_050 })).toBe(`£45.00–£60.50 ${words}`);
   });
+
+  it.each(units)('formats currencies without two decimals for %s', (unit, words) => {
+    const yen = { currency: 'JPY', minMinor: 5_000, unit };
+    expect(formatPay(yen)).toBe(`JP¥5,000 ${words}`);
+    expect(formatPay({ ...yen, maxMinor: 7_500 })).toBe(`JP¥5,000–JP¥7,500 ${words}`);
+
+    // Intl puts a no-break space after "KWD".
+    const NBSP = String.fromCharCode(160);
+    const dinar = { currency: 'KWD', minMinor: 12_500, unit };
+    expect(formatPay(dinar)).toBe(`KWD${NBSP}12.500 ${words}`);
+    expect(formatPay({ ...dinar, maxMinor: 20_000 })).toBe(
+      `KWD${NBSP}12.500–KWD${NBSP}20.000 ${words}`,
+    );
+  });
+
+  it.each(['week', '', 'Hour', 'toString', '__proto__', undefined, null])(
+    'rejects the unknown unit %j instead of guessing',
+    (unit) => {
+      // Stands in for a value from the API that the types do not know about yet.
+      const pay = { currency: 'GBP', minMinor: 4_500, unit } as unknown as Pay;
+      expect(() => formatPay(pay)).toThrow(RangeError);
+      expect(() => formatPay(pay)).toThrow(`Unknown pay unit: "${String(unit)}"`);
+    },
+  );
 
   it('formats a range, dropping the decimals when both ends are whole', () => {
     expect(formatPay({ currency: 'USD', minMinor: 150_000, maxMinor: 200_000, unit: 'case' })).toBe(
