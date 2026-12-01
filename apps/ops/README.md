@@ -6,6 +6,12 @@ browser's Origin unchanged. Match the browser origin in `OPS_APP_URL`.
 `pnpm --filter @aptura/ops test` exercises the real router and checks the files written by a
 production build.
 
+## Production build
+
+Run `pnpm --filter @aptura/ops run build` and publish the resulting
+`apps/ops/dist` only after it succeeds. CI's root `pnpm build` runs the same
+package script. It audits the written files after all Vite build hooks finish.
+
 ## Adding pages
 
 Place the route and its view in the owning folder under `src/strands/`. For
@@ -36,9 +42,10 @@ An optional sibling `.badge.tsx` can export a component that takes `BadgeProps`
 from `pages.ts`. Use an effect to call `report(count)` once you have a value,
 and call `report(undefined)` when there is no count to show. For a cached read, pass a key and a callback to
 `usePrivateApi().query(key, (rpc, signal) => rpc.…query(input, { signal }))`.
-Use `usePrivateApi().rpc` for one-off calls. A routine recheck cancels cached
-queries and waits to accept in-flight RPC replies until the same account is verified.
-A session change cancels private requests and clears the cache.
+Use `usePrivateApi().rpc` for one-off calls. During a routine check the signed-in
+page stays usable. Private requests wait for any pending session verification
+before dispatch and reply acceptance. A session change cancels private requests
+and clears the cache.
 
 The `assessments/notifications.slot.tsx` default export supplies notifications
 to the shell. Page owners can render `PageSlot`, passing their route parameters.
