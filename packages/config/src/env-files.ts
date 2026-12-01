@@ -18,16 +18,21 @@ const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
  * ends up with no `NODE_ENV`, which `loadEnv` rejects.
  */
 export function resolveEnvSource(environment: EnvSource, root: string = REPO_ROOT): EnvSource {
-  const nodeEnv = environment.NODE_ENV || undefined;
+  const nodeEnv = environment.NODE_ENV;
   if (nodeEnv !== undefined && nodeEnv !== 'development') return { ...environment };
 
   const path = ['.env', '.env.example'].map((name) => join(root, name)).find(existsSync);
   if (path === undefined) return { ...environment };
 
-  const fromFile = parseEnv(readFileSync(path, 'utf8'));
+  let fromFile: EnvSource;
+  try {
+    fromFile = parseEnv(readFileSync(path, 'utf8'));
+  } catch {
+    throw new Error('Could not read the development environment file.');
+  }
   if (fromFile.NODE_ENV === 'production') {
     throw new Error(
-      `${path} sets NODE_ENV=production. Production reads no env file: ` +
+      'The development environment file sets NODE_ENV=production. Production reads no env file: ' +
         'set NODE_ENV=production in the real environment instead.',
     );
   }

@@ -1,4 +1,4 @@
-import { APPLICATION_STATUSES } from '@aptura/db';
+import { APPLICATION_STATUSES } from '@aptura/db/enums';
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { BADGE_TONES, Badge } from './badge.js';

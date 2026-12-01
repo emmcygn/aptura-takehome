@@ -1,5 +1,12 @@
 import { AlertDialog } from 'radix-ui';
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import { Button } from './button.js';
 import { useDensity } from './density.js';
 import { dialogStyles, overlayStyles } from './dialog.js';
@@ -48,6 +55,18 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
   const { open, onOpenChange, title, description, reason } = props;
   const density = useDensity();
   const focus = useReturnFocus();
+  const [opening, setOpening] = useState({ open, id: 0 });
+  if (opening.open !== open) {
+    setOpening({ open, id: opening.id + (open ? 1 : 0) });
+  }
+
+  const committedOpening = useRef(opening.id);
+  useLayoutEffect(() => {
+    committedOpening.current = opening.id;
+  }, [opening.id]);
+
+  const contentRef = useRef<HTMLDivElement>(null);
+  const returnFocusPending = useRef(false);
   const reasonRef = useRef<HTMLTextAreaElement>(null);
   const busyRef = useRef(false);
 
@@ -55,23 +74,36 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
     <AlertDialog.Root
       open={open}
       onOpenChange={(next) => {
-        if (!busyRef.current) onOpenChange(next);
+        if (open && !busyRef.current) onOpenChange(next);
       }}
     >
-      <AlertDialog.Portal>
-        <AlertDialog.Overlay className={overlayStyles} />
+      {/* Radix can retain this portal for an exit animation. A reopen needs a fresh focus scope. */}
+      <AlertDialog.Portal key={opening.id}>
+        <AlertDialog.Overlay className={overlayStyles} inert={!open} />
         <AlertDialog.Content
+          ref={contentRef}
+          aria-hidden={!open || undefined}
+          inert={!open}
           data-density={density}
           className={dialogStyles}
           onOpenAutoFocus={(event) => {
-            focus.remember();
+            // During a rapid reopen, the old dialog may have left focus on body.
+            if (!returnFocusPending.current || document.activeElement !== document.body) {
+              focus.remember();
+            }
+            returnFocusPending.current = true;
             // Without a reason box, Radix focuses Cancel, which is the safe choice.
             if (reason) {
               event.preventDefault();
               reasonRef.current?.focus();
             }
           }}
-          onCloseAutoFocus={focus.restore}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            if (committedOpening.current !== opening.id || contentRef.current) return;
+            returnFocusPending.current = false;
+            focus.restore(event);
+          }}
         >
           <div className="flex min-h-0 flex-col gap-stack overflow-y-auto p-card">
             <div className="flex flex-col gap-2">
@@ -84,7 +116,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
             </div>
             {/* Removed when the dialog closes, so each opening has its own reason, error and
                 busy state. */}
-            <ConfirmBody {...props} reasonRef={reasonRef} busyRef={busyRef} />
+            {open && <ConfirmBody {...props} reasonRef={reasonRef} busyRef={busyRef} />}
           </div>
         </AlertDialog.Content>
       </AlertDialog.Portal>
@@ -113,7 +145,7 @@ function ConfirmBody({
   const isCurrent = useRef(false);
 
   // This component lasts for one opening. Once that ends, a late result must change nothing.
-  useEffect(() => {
+  useLayoutEffect(() => {
     isCurrent.current = true;
     busyRef.current = false;
     return () => {

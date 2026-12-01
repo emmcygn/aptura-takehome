@@ -21,7 +21,7 @@ export function isTemporaryConflict(error: unknown): boolean {
 export async function retryableTransaction<T>(db: Db, work: (tx: Tx) => Promise<T>): Promise<T> {
   for (let attempt = 1; ; attempt += 1) {
     try {
-      return await db.transaction(work);
+      return await db.transaction(work, { isolationLevel: 'read committed' });
     } catch (error) {
       if (attempt >= MAX_ATTEMPTS || !isTemporaryConflict(error)) throw error;
       // Wait a random time, so two transactions do not collide again in step.

@@ -10,7 +10,7 @@
     "./worker": "./src/worker.ts"
   },
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.frontend.json",
     "test": "vitest run",
     "dev": "tsx watch --clear-screen=false src/main.ts",
     "build": "node build.mjs"

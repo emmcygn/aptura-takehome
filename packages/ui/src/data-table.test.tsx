@@ -1,7 +1,9 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { renderToString } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DataTable, type DataTableColumn, type DataTableProps } from './data-table.js';
+import { DropdownMenu } from './dropdown-menu.js';
 import { expectAccessible } from './test/axe.js';
 import { stubMatchMedia } from './test/match-media.js';
 import { UiProvider } from './ui-provider.js';
@@ -112,7 +114,332 @@ describe('DataTable on narrow screens', () => {
     expect(screen.getByRole('link', { name: 'Grace Hopper' })).toHaveFocus();
   });
 
-  it('does not take focus when the layout changes if focus was elsewhere', async () => {
+  it.each([false, true])(
+    'keeps the exact cell link while rows and links reorder (starts wide: %s)',
+    (wide) => {
+      const setWide = stubMatchMedia(wide);
+      const view = (reverse: boolean) =>
+        table({
+          rows: reverse ? [...rows].reverse() : rows,
+          getRowHref: (row) => `/applicants/${row.id}`,
+          columns: [
+            ...columns,
+            {
+              id: reverse ? 'updated-links' : 'links',
+              header: 'Links',
+              cell: (row) =>
+                (reverse ? ['review', 'profile'] : ['profile', 'review']).map((kind) => (
+                  <a key={kind} data-focus-id={kind} href={`/${kind}/${row.id}`}>
+                    {kind === 'review' ? (reverse ? 'Review application' : 'Review') : 'Profile'}
+                  </a>
+                )),
+            },
+          ],
+        });
+      const { rerender } = render(view(false));
+      const reviewGrace = () =>
+        screen
+          .getAllByRole('link', { name: /^Review/ })
+          .find((link) => link.getAttribute('href') === '/review/g');
+      reviewGrace()?.focus();
+      act(() => {
+        setWide(!wide);
+        rerender(view(true));
+      });
+      expect(screen.getByRole(wide ? 'list' : 'table', { name: 'Applicants' })).toBeVisible();
+      expect(reviewGrace()).toHaveFocus();
+    },
+  );
+
+  it('uses explicit control IDs to distinguish otherwise identical buttons', () => {
+    const setWide = stubMatchMedia(true);
+    const props = {
+      columns: [
+        ...columns,
+        {
+          id: 'reviews',
+          header: 'Reviews',
+          cell: (row: Applicant) =>
+            ['written', 'video'].map((kind) => (
+              <button key={kind} type="button" data-focus-id={kind}>
+                Review {row.name}
+              </button>
+            )),
+        },
+      ],
+    };
+    render(table(props));
+    const video = () =>
+      screen
+        .getAllByRole('button', { name: 'Review Grace Hopper' })
+        .find((button) => button.dataset.focusId === 'video');
+    video()?.focus();
+    act(() => setWide(false));
+    expect(video()).toHaveFocus();
+  });
+
+  it.each([false, true])(
+    'restores a custom menu with an explicit ID despite its new Radix ID (starts wide: %s)',
+    async (wide) => {
+      const setWide = stubMatchMedia(wide);
+      const view = (reverse: boolean) =>
+        table({
+          rows: reverse ? [...rows].reverse() : rows,
+          columns: [
+            ...columns,
+            {
+              id: 'review',
+              header: 'Review',
+              cell: (row) => (
+                <DropdownMenu
+                  trigger={
+                    <button type="button" data-focus-id="review-options">
+                      Review options for {row.name}
+                    </button>
+                  }
+                  items={[{ label: 'Review', href: '#review' }]}
+                />
+              ),
+            },
+          ],
+        });
+      const { rerender } = render(view(false));
+      const trigger = () => screen.getByRole('button', { name: 'Review options for Grace Hopper' });
+      const originalId = trigger().id;
+      trigger().focus();
+      act(() => {
+        setWide(!wide);
+        rerender(view(true));
+      });
+      expect(trigger().id).not.toBe(originalId);
+      expect(trigger()).toHaveFocus();
+
+      await userEvent.keyboard('{Enter}');
+      expect(screen.getByRole('menuitem', { name: 'Review' })).toHaveFocus();
+      act(() => {
+        setWide(wide);
+        rerender(view(false));
+      });
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+      expect(trigger()).toHaveFocus();
+    },
+  );
+
+  // "menu" is the table's internal name for its own menu, and "row-menu" was its old shared ID.
+  it.each([
+    ['menu', false, undefined],
+    ['menu', true, undefined],
+    ['row-menu', false, undefined],
+    ['row-menu', true, undefined],
+    ['review', false, 'menu'],
+    ['review', true, 'menu'],
+  ])(
+    'never moves focus between a custom control and the built-in menu (ID: %s, starts wide: %s, internal: %s)',
+    (id, wide, internal) => {
+      const setWide = stubMatchMedia(wide);
+      const builtIn = () => [
+        { label: 'Pass', onSelect: () => {} },
+        { label: 'Decline', onSelect: () => {} },
+      ];
+      const view = (custom: boolean) =>
+        table({
+          columns: custom
+            ? [
+                ...columns,
+                {
+                  id: 'review',
+                  header: 'Review',
+                  cell: (row) => (
+                    <button type="button" data-focus-id={id} data-table-control={internal}>
+                      Review options for {row.name}
+                    </button>
+                  ),
+                },
+              ]
+            : columns,
+          rowActions: custom ? undefined : builtIn,
+        });
+      const graceRow = () => screen.getByText('Grace Hopper').closest<HTMLElement>('[data-row-id]');
+
+      const { rerender } = render(view(true));
+      screen.getByRole('button', { name: 'Review options for Grace Hopper' }).focus();
+      act(() => {
+        setWide(!wide);
+        rerender(view(false));
+      });
+      expect(graceRow()).toHaveFocus();
+
+      screen.getByRole('button', { name: /Actions for Grace Hopper/ }).focus();
+      act(() => {
+        setWide(wide);
+        rerender(view(true));
+      });
+      expect(graceRow()).toHaveFocus();
+    },
+  );
+
+  it.each(['before', 'after'] as const)(
+    'falls back to the row when a focus ID is duplicated %s the resize',
+    (duplicate) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const setWide = stubMatchMedia(true);
+        const review = (kind: string, row: Applicant) => (
+          <button key={kind} type="button" data-focus-id="review">
+            Review {kind} for {row.name}
+          </button>
+        );
+        const view = (afterResize: boolean) =>
+          table({
+            columns: [
+              ...columns,
+              {
+                id: 'reviews',
+                header: 'Reviews',
+                cell: (row) =>
+                  duplicate === 'after'
+                    ? review('interview', row)
+                    : (afterResize ? ['written'] : ['interview', 'written']).map((kind) =>
+                        review(kind, row),
+                      ),
+              },
+              ...(duplicate === 'after' && afterResize
+                ? [
+                    {
+                      id: 'written',
+                      header: 'Written',
+                      cell: (row: Applicant) => review('written', row),
+                    },
+                  ]
+                : []),
+            ],
+          });
+
+        const { rerender } = render(view(false));
+        screen.getByRole('button', { name: 'Review interview for Grace Hopper' }).focus();
+        act(() => {
+          setWide(false);
+          rerender(view(true));
+        });
+        expect(screen.getByText('Grace Hopper').closest('li')).toHaveFocus();
+        expect(warn).toHaveBeenCalledWith(
+          'DataTable found duplicate data-focus-id values. Give each control a unique data-focus-id within its row.',
+        );
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    ['id', { id: 'review-grace' }],
+    ['text', {}],
+    ['name', { name: 'review' }],
+    ['label', { 'aria-label': 'Review application' }],
+    ['href', { href: '#review' }],
+  ] as const)(
+    'falls back to the same row for an unmarked control identified by %s',
+    (kind, attrs) => {
+      const setWide = stubMatchMedia(false);
+      render(
+        table({
+          columns: [
+            ...columns,
+            {
+              id: 'reviews',
+              header: 'Reviews',
+              cell: (row) =>
+                row.id === 'g' &&
+                (kind === 'href' ? (
+                  <a {...attrs}>Review application</a>
+                ) : (
+                  <button type="button" {...attrs}>
+                    Review application
+                  </button>
+                )),
+            },
+          ],
+        }),
+      );
+      screen.getByText('Review application').focus();
+      act(() => setWide(true));
+      expect(screen.getByRole('rowheader', { name: 'Grace Hopper' }).closest('tr')).toHaveFocus();
+    },
+  );
+
+  it.each([false, true])('uses a stable ID for a single row action link (link: %s)', (link) => {
+    const setWide = stubMatchMedia(true);
+    render(
+      table({
+        rowActions: (row) => [
+          link
+            ? { label: 'Review', href: `/review/${row.id}` }
+            : { label: 'Review', onSelect: () => {} },
+        ],
+      }),
+    );
+    const action = () =>
+      screen.getByRole(link ? 'link' : 'button', { name: 'Review Grace Hopper' });
+    action().focus();
+    act(() => setWide(false));
+    expect(link ? action() : action().closest('li')).toHaveFocus();
+  });
+
+  it.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])(
+    'restores the right Actions trigger (starts wide: %s, menu open: %s)',
+    async (wide, menuOpen) => {
+      const setWide = stubMatchMedia(wide);
+      const view = (ordered: Applicant[]) =>
+        table({
+          rows: ordered,
+          getRowHref: (row) => `/applicants/${row.id}`,
+          rowActions: () => [
+            { label: 'Review', href: '#review' },
+            { label: 'Edit', onSelect: () => {} },
+          ],
+        });
+      const { rerender } = render(view(rows));
+      const actions = () => screen.getByRole('button', { name: 'Actions for Grace Hopper' });
+      actions().focus();
+      if (menuOpen) {
+        await userEvent.keyboard('{Enter}');
+        const item = screen.getByRole('menuitem', { name: 'Review' });
+        expect(item).toHaveFocus();
+        expect(actions().closest('[data-row-id]')).not.toContainElement(item);
+      }
+      act(() => {
+        setWide(!wide);
+        rerender(view([...rows].reverse()));
+      });
+      expect(screen.getByRole(wide ? 'list' : 'table', { name: 'Applicants' })).toBeVisible();
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+      expect(actions()).toHaveFocus();
+    },
+  );
+
+  it.each([false, true])(
+    'focuses the same row or the table group if the old control is gone (row removed: %s)',
+    (removeRow) => {
+      const setWide = stubMatchMedia(true);
+      const { rerender } = render(table({ getRowHref: (row) => `/applicants/${row.id}` }));
+      screen.getByRole('link', { name: 'Grace Hopper' }).focus();
+      act(() => {
+        setWide(false);
+        rerender(table({ rows: removeRow ? rows.slice(0, 1) : rows }));
+      });
+      const target = removeRow
+        ? screen.getByRole('group', { name: 'Applicants' })
+        : screen.getByText('Grace Hopper').closest('li');
+      expect(target).toHaveFocus();
+    },
+  );
+
+  it('leaves focus on a control outside the table across a layout change', () => {
     const setWide = stubMatchMedia(false);
     render(
       <>
@@ -121,10 +448,195 @@ describe('DataTable on narrow screens', () => {
       </>,
     );
     screen.getByRole('link', { name: 'Grace Hopper' }).focus();
-    await userEvent.click(screen.getByRole('button', { name: 'Other' }));
-    act(() => screen.getByRole('button', { name: 'Other' }).blur());
+    const other = screen.getByRole('button', { name: 'Other' });
+    other.focus();
     act(() => setWide(true));
+    expect(other).toHaveFocus();
+  });
+
+  it('leaves focus alone if it moves outside the table during the layout change', () => {
+    const setWide = stubMatchMedia(true);
+    const view = (moveFocus: boolean) => (
+      <>
+        <button type="button">Other</button>
+        {table({
+          getRowHref: (row) => `/applicants/${row.id}`,
+          columns: [
+            ...columns,
+            {
+              id: 'extra',
+              header: 'Extra',
+              cell: () => (
+                <span
+                  ref={
+                    moveFocus
+                      ? (node) => {
+                          if (node) screen.getByRole('button', { name: 'Other' }).focus();
+                        }
+                      : undefined
+                  }
+                />
+              ),
+            },
+          ],
+        })}
+      </>
+    );
+    const { rerender } = render(view(false));
+    screen.getByRole('link', { name: 'Grace Hopper' }).focus();
+    act(() => {
+      setWide(false);
+      rerender(view(true));
+    });
+    expect(screen.getByRole('button', { name: 'Other' })).toHaveFocus();
+  });
+
+  it('does not restore stale table focus when a focused control in another table disappears', () => {
+    const setWide = stubMatchMedia(false);
+    const view = (showOther: boolean) => (
+      <>
+        {table({ getRowHref: (row) => `/applicants/${row.id}` })}
+        {showOther && table({ label: 'Other applicants', getRowHref: (row) => `/other/${row.id}` })}
+      </>
+    );
+    const { rerender } = render(view(true));
+    const applicants = screen.getByRole('list', { name: 'Applicants' });
+    within(applicants).getByRole('link', { name: 'Grace Hopper' }).focus();
+    const other = screen.getByRole('list', { name: 'Other applicants' });
+    within(other).getByRole('link', { name: 'Grace Hopper' }).focus();
+    act(() => {
+      setWide(true);
+      rerender(view(false));
+    });
     expect(document.body).toHaveFocus();
+  });
+});
+
+describe('DataTable focus when a page response replaces rows', () => {
+  it.each(['before', 'during', 'after'] as const)(
+    'focuses the named group when the page arrives %s the resize',
+    async (arrival) => {
+      const user = userEvent.setup();
+      const setWide = stubMatchMedia(true);
+      const onPageChange = vi.fn();
+      const view = (requested: boolean, received = false) =>
+        table({
+          rows: received ? [{ id: 'k', name: 'Katherine Johnson', score: 95 }] : rows,
+          status: requested && !received ? 'loading' : 'ready',
+          columns: [
+            columns[0]!,
+            {
+              id: 'review',
+              header: 'Review',
+              cell: (row) => (
+                <a href={`/review/${row.id}`} data-focus-id="review">
+                  Review {row.name}
+                </a>
+              ),
+            },
+          ],
+          pagination: { page: received ? 2 : 1, pageSize: 2, totalRows: 3, onPageChange },
+        });
+
+      const { rerender } = render(view(false));
+      await user.click(screen.getByRole('button', { name: 'Next' }));
+      expect(onPageChange).toHaveBeenCalledExactlyOnceWith(2);
+      rerender(view(true));
+      await user.tab({ shift: true });
+      await user.tab({ shift: true });
+      const review = () => screen.getByRole('link', { name: 'Review Grace Hopper' });
+      expect(review()).toHaveFocus();
+
+      const group = screen.getByRole('group', { name: 'Applicants' });
+      if (arrival === 'before') {
+        rerender(view(true, true));
+        expect(group).toHaveFocus();
+        act(() => setWide(false));
+      } else if (arrival === 'during') {
+        act(() => {
+          setWide(false);
+          rerender(view(true, true));
+        });
+      } else {
+        act(() => setWide(false));
+        expect(review()).toHaveFocus();
+        rerender(view(true, true));
+      }
+
+      expect(screen.getByRole('list', { name: 'Applicants' })).toBeVisible();
+      expect(screen.getByText('Page 2 of 2')).toBeVisible();
+      expect(group).toHaveFocus();
+    },
+  );
+
+  it.each(['before', 'during', 'during then blur'] as const)(
+    'leaves focus outside when it moves %s the row replacement',
+    (when) => {
+      const view = (replace: boolean) => (
+        <>
+          <button type="button">Other</button>
+          {table({
+            rows: replace ? rows.slice(0, 1) : rows,
+            getRowHref: (row) => `/applicants/${row.id}`,
+            columns: [
+              ...columns,
+              {
+                id: 'extra',
+                header: 'Extra',
+                cell: () => (
+                  <span
+                    ref={
+                      replace && when !== 'before'
+                        ? (node) => {
+                            if (!node) return;
+                            const other = screen.getByRole('button', { name: 'Other' });
+                            other.focus();
+                            if (when === 'during then blur') other.blur();
+                          }
+                        : undefined
+                    }
+                  />
+                ),
+              },
+            ],
+          })}
+        </>
+      );
+      const { rerender } = render(view(false));
+      screen.getByRole('link', { name: 'Grace Hopper' }).focus();
+      const other = screen.getByRole('button', { name: 'Other' });
+      if (when === 'before') other.focus();
+      rerender(view(true));
+      expect(when === 'during then blur' ? document.body : other).toHaveFocus();
+    },
+  );
+});
+
+describe('DataTable server rendering and hydration', () => {
+  it.each([false, true])('hydrates without warnings with matchMedia set to %s', (wide) => {
+    stubMatchMedia(wide);
+    const media = vi.spyOn(window, 'matchMedia');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const onRecoverableError = vi.fn();
+    const container = document.body.appendChild(document.createElement('div'));
+    try {
+      container.innerHTML = renderToString(table());
+      expect(media).not.toHaveBeenCalled();
+      expect(within(container).getByRole('table', { name: 'Applicants' })).toBeInTheDocument();
+      render(table(), { container, hydrate: true, onRecoverableError });
+      const content = within(container);
+      expect(content.getByRole(wide ? 'table' : 'list', { name: 'Applicants' })).toBeVisible();
+      expect(content.queryByRole(wide ? 'list' : 'table', { name: 'Applicants' })).toBeNull();
+      expect(onRecoverableError).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      container.remove();
+      media.mockRestore();
+      error.mockRestore();
+      warn.mockRestore();
+    }
   });
 });
 

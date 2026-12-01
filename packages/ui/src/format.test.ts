@@ -1,12 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import * as domain from '@aptura/domain';
+import * as ui from '@aptura/ui';
+import { describe, expect, expectTypeOf, it } from 'vitest';
 import {
   formatDate,
   formatDateTime,
   formatFileSize,
   formatMoney,
-  formatPay,
   formatRelativeTime,
-  type Pay,
 } from './format.js';
 
 describe('formatMoney', () => {
@@ -48,75 +48,12 @@ describe('formatMoney', () => {
   });
 });
 
-describe('formatPay', () => {
-  const units = [
-    ['hour', 'per hour'],
-    ['day', 'per day'],
-    ['task', 'per task'],
-    ['case', 'per case'],
-    ['fixed', 'fixed fee'],
-  ] as const;
-
-  it.each(units)('formats a single amount and a range for %s', (unit, words) => {
-    const single = { currency: 'GBP', minMinor: 4_500, unit };
-    expect(formatPay(single)).toBe(`£45 ${words}`);
-    expect(formatPay({ ...single, maxMinor: 6_000 })).toBe(`£45–£60 ${words}`);
-    expect(formatPay({ ...single, maxMinor: 6_050 })).toBe(`£45.00–£60.50 ${words}`);
-  });
-
-  it.each(units)('formats currencies without two decimals for %s', (unit, words) => {
-    const yen = { currency: 'JPY', minMinor: 5_000, unit };
-    expect(formatPay(yen)).toBe(`JP¥5,000 ${words}`);
-    expect(formatPay({ ...yen, maxMinor: 7_500 })).toBe(`JP¥5,000–JP¥7,500 ${words}`);
-
-    // Intl puts a no-break space after "KWD".
-    const NBSP = String.fromCharCode(160);
-    const dinar = { currency: 'KWD', minMinor: 12_500, unit };
-    expect(formatPay(dinar)).toBe(`KWD${NBSP}12.500 ${words}`);
-    expect(formatPay({ ...dinar, maxMinor: 20_000 })).toBe(
-      `KWD${NBSP}12.500–KWD${NBSP}20.000 ${words}`,
-    );
-  });
-
-  it.each(['week', '', 'Hour', 'toString', '__proto__', undefined, null])(
-    'rejects the unknown unit %j instead of guessing',
-    (unit) => {
-      // Stands in for a value from the API that the types do not know about yet.
-      const pay = { currency: 'GBP', minMinor: 4_500, unit } as unknown as Pay;
-      expect(() => formatPay(pay)).toThrow(RangeError);
-      expect(() => formatPay(pay)).toThrow(`Unknown pay unit: "${String(unit)}"`);
-    },
-  );
-
-  it('formats a range, dropping the decimals when both ends are whole', () => {
-    expect(formatPay({ currency: 'USD', minMinor: 150_000, maxMinor: 200_000, unit: 'case' })).toBe(
-      'US$1,500–US$2,000 per case',
-    );
-  });
-
-  it('keeps decimals on both ends when either needs them', () => {
-    expect(formatPay({ currency: 'GBP', minMinor: 4_500, maxMinor: 6_050, unit: 'hour' })).toBe(
-      '£45.00–£60.50 per hour',
-    );
-  });
-
-  it('shows one amount when the two ends match or there is no maximum', () => {
-    const base = { currency: 'GBP', minMinor: 4_500, unit: 'hour' } as const;
-    expect(formatPay({ ...base, maxMinor: 4_500 })).toBe('£45 per hour');
-    expect(formatPay({ ...base, maxMinor: null })).toBe('£45 per hour');
-  });
-
-  it('puts the lower amount first', () => {
-    expect(formatPay({ currency: 'GBP', minMinor: 6_000, maxMinor: 4_500, unit: 'task' })).toBe(
-      '£45–£60 per task',
-    );
-  });
-
-  it('handles currencies without decimals', () => {
-    expect(formatPay({ currency: 'JPY', minMinor: 5_000, maxMinor: 7_500, unit: 'hour' })).toBe(
-      'JP¥5,000–JP¥7,500 per hour',
-    );
-  });
+it('re-exports the domain pay formatter and offer defaults', () => {
+  expect(ui.formatPay).toBe(domain.formatPay);
+  expect(ui.payDefaultFromListing).toBe(domain.payDefaultFromListing);
+  expectTypeOf<ui.JobPay>().toEqualTypeOf<domain.JobPay>();
+  expectTypeOf<ui.OfferPay>().toEqualTypeOf<domain.OfferPay>();
+  expectTypeOf<ui.PayDefault>().toEqualTypeOf<domain.PayDefault>();
 });
 
 describe('formatDate and formatDateTime', () => {
@@ -161,6 +98,7 @@ describe('formatDate and formatDateTime', () => {
     '2026-12-01T25:00:00Z',
     '2026-12-01T12:60:00Z',
     '2026-12-01T12:00:00+99:99',
+    '2026-12-01T12:00:00+05:',
   ])('rejects the impossible time %s instead of moving it to another date', (value) => {
     const options = { timeZone: 'UTC' };
     expect(() => formatDate(value, options)).toThrow(RangeError);

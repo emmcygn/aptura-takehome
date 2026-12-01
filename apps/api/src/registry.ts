@@ -1,4 +1,4 @@
-import { coreEvents } from './core/core-events.js';
+import { checkedCoreEvents } from './core/events/foundation-checks.js';
 import type { EventDefinition } from './core/registry/define-events.js';
 import type { JobDefinition } from './core/registry/define-jobs.js';
 import { mergeUnique } from './core/registry/merge.js';
@@ -33,7 +33,7 @@ import { jobs as staffingJobs } from './modules/staffing/jobs.js';
  */
 
 const eventParts = [
-  coreEvents,
+  checkedCoreEvents,
   applicationsEvents,
   assessmentsEvents,
   expertsEvents,
@@ -48,20 +48,20 @@ const eventParts = [
   staffingEvents,
 ] as const;
 
-const jobParts = [
-  applicationsJobs,
-  assessmentsJobs,
-  expertsJobs,
-  integrityJobs,
-  jobsJobs,
-  matchingJobs,
-  notificationsJobs,
-  onboardingJobs,
-  profilesJobs,
-  projectsJobs,
-  searchJobs,
-  staffingJobs,
-] as const;
+export const moduleJobs = {
+  applications: applicationsJobs,
+  assessments: assessmentsJobs,
+  experts: expertsJobs,
+  integrity: integrityJobs,
+  jobs: jobsJobs,
+  matching: matchingJobs,
+  notifications: notificationsJobs,
+  onboarding: onboardingJobs,
+  profiles: profilesJobs,
+  projects: projectsJobs,
+  search: searchJobs,
+  staffing: staffingJobs,
+} as const;
 
 type Intersect<Union> = (Union extends unknown ? (part: Union) => void : never) extends (
   all: infer All,
@@ -70,13 +70,17 @@ type Intersect<Union> = (Union extends unknown ? (part: Union) => void : never) 
   : never;
 
 export type EventDefinitions = Intersect<(typeof eventParts)[number]>;
-export type JobDefinitions = Intersect<(typeof jobParts)[number]>;
+export type JobDefinitions = Intersect<(typeof moduleJobs)[keyof typeof moduleJobs]>;
 
 export const eventRegistry: ReadonlyMap<string, EventDefinition> = mergeUnique<EventDefinition>(
   'event type',
   [...eventParts],
 );
 
+for (const definition of eventRegistry.values()) {
+  if (definition.check === undefined) throw new Error('registered event has no subject check');
+}
+
 export const jobRegistry: ReadonlyMap<string, JobDefinition> = mergeUnique<JobDefinition>('job', [
-  ...jobParts,
+  ...Object.values(moduleJobs),
 ]);

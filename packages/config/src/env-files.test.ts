@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -59,6 +59,13 @@ describe('resolveEnvSource', () => {
     expect(() => resolveEnvSource({}, root)).toThrow(/NODE_ENV=production.*real environment/);
   });
 
+  it('reports an unreadable development config without exposing its filesystem path', () => {
+    mkdirSync(join(root, '.env'));
+    expect(() => resolveEnvSource({}, root)).toThrow(
+      /^Could not read the development environment file\.$/,
+    );
+  });
+
   it('does not change the environment it is given', () => {
     write('.env', 'NODE_ENV=development\nS3_BUCKET=from-env\n');
     const environment = {};
@@ -74,4 +81,11 @@ describe('resolveEnvSource', () => {
     expect(source.NODE_ENV).toBeUndefined();
     expect(() => loadEnv(source)).toThrow(/NODE_ENV/);
   });
+});
+
+it('preserves an explicitly empty NODE_ENV so validation rejects it', () => {
+  write('.env', 'NODE_ENV=development\nS3_BUCKET=from-file\n');
+  const source = resolveEnvSource({ NODE_ENV: '' }, root);
+  expect(source).toEqual({ NODE_ENV: '' });
+  expect(() => loadEnv(source)).toThrow(/NODE_ENV/);
 });

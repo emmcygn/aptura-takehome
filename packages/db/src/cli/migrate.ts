@@ -1,12 +1,7 @@
-import { loadEnv } from '@aptura/config';
-import { createDb } from '../client.js';
 import { runMigrations } from '../migrate.js';
+import { runDbCommand } from './run-command.js';
 
-const env = loadEnv();
-const db = createDb(env.DATABASE_URL, { max: 1 });
-try {
+await runDbCommand('migrate', async (db) => {
   await runMigrations(db);
-  console.log('db:migrate: database is up to date');
-} finally {
-  await db.$client.end();
-}
+  return 'db:migrate: database is up to date';
+});

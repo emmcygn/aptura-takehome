@@ -1,5 +1,5 @@
 import { PDFDocument } from 'pdf-lib';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { FakeESign, htmlToText } from './fake-esign.js';
 import { MemoryFakeStateStore } from './fake-state.js';
 import { MemoryBlobStore } from './memory-blob.js';
@@ -32,7 +32,7 @@ describe('FakeESign', () => {
     await esign.resolve(providerRef, 'signed');
     const status = await esign.getStatus(providerRef);
     expect(status.status).toBe('signed');
-    expect(status.signedPdfKey).toMatch(/^document\/contracts\/contract-1\/.+\.pdf$/);
+    expect(status.signedPdfKey).toMatch(/^document\/contracts\/.+\.pdf$/);
 
     const bytes = await blob.get(status.signedPdfKey as string);
     expect(new TextDecoder().decode(bytes.slice(0, 5))).toBe('%PDF-');
@@ -169,4 +169,150 @@ describe('htmlToText', () => {
   it('strips tags, decodes entities and breaks lines at block ends', () => {
     expect(htmlToText('<style>p{}</style><p>A &amp; B</p><p>C<br>D</p>')).toBe('A & B\nC\nD');
   });
+});
+
+it('records an artifact key before writing even when the PUT response is lost', async () => {
+  const store = new MemoryFakeStateStore();
+  const blob = new MemoryBlobStore();
+  const esign = new FakeESign({ expertAppUrl: 'http://localhost:5173', blob, store });
+  const { providerRef } = await esign.createEnvelope(envelope);
+  const put = blob.put.bind(blob);
+  const failure = new Error('PUT answer lost');
+  let recorded: unknown;
+  let key = '';
+  blob.put = async (objectKey, body, type) => {
+    key = objectKey;
+    recorded = await store.get(`fake-artifact-${key}`);
+    await put(objectKey, body, type);
+    throw failure;
+  };
+  blob.delete = () => Promise.reject(new Error('storage unavailable'));
+
+  await expect(esign.resolve(providerRef, 'signed')).rejects.toBe(failure);
+  expect(recorded).toEqual({ kind: 'esign-artifact', envelopeRef: providerRef, signedPdfKey: key });
+  expect(await store.get(`fake-artifact-${key}`)).toMatchObject({
+    ...(recorded as object),
+    discarded: true,
+  });
+  expect(await store.get(providerRef)).toMatchObject({ status: 'sent' });
+  expect(await blob.head(key)).toBeDefined();
+});
+
+it('leaves a promoted PDF alone when the signing reply and envelope are both lost', async () => {
+  let key: string | undefined;
+  class LostAndErasedStore extends MemoryFakeStateStore {
+    override async replace(ref: string, expected: unknown, next: unknown): Promise<boolean> {
+      const committed = await super.replace(ref, expected, next);
+      if (
+        committed &&
+        typeof next === 'object' &&
+        next !== null &&
+        'signedPdfKey' in next &&
+        typeof next.signedPdfKey === 'string'
+      ) {
+        key = next.signedPdfKey;
+        // Erasure can remove the envelope while retaining a filed contract.
+        this.delete(ref);
+      }
+      throw new Error('signature reply lost');
+    }
+  }
+  const blob = new MemoryBlobStore();
+  const esign = new FakeESign({
+    expertAppUrl: 'http://localhost:5173',
+    blob,
+    store: new LostAndErasedStore(),
+  });
+  const { providerRef } = await esign.createEnvelope(envelope);
+  await expect(esign.resolve(providerRef, 'signed')).rejects.toThrow('signature reply lost');
+  expect(key).toBeDefined();
+  expect(await blob.head(key ?? '')).toBeDefined();
+});
+
+it('keeps an ambiguous PUT discoverable even when immediate deletion would succeed', async () => {
+  const store = new MemoryFakeStateStore();
+  const blob = new MemoryBlobStore();
+  const esign = new FakeESign({ expertAppUrl: 'http://localhost:5173', blob, store });
+  const { providerRef } = await esign.createEnvelope(envelope);
+  const put = blob.put.bind(blob);
+  let key = '';
+  blob.put = async (objectKey, body, type) => {
+    key = objectKey;
+    await put(objectKey, body, type);
+    throw new Error('PUT outcome unknown');
+  };
+
+  await expect(esign.resolve(providerRef, 'signed')).rejects.toThrow('PUT outcome unknown');
+  expect(await store.get(`fake-artifact-${key}`)).toMatchObject({
+    signedPdfKey: key,
+    discarded: true,
+  });
+});
+
+it('can sign after a storage outage fills every active reservation', async () => {
+  const { esign, blob } = make();
+  const { providerRef } = await esign.createEnvelope(envelope);
+  const put = vi.spyOn(blob, 'put').mockRejectedValue(new Error('storage unavailable'));
+  for (let attempt = 0; attempt < 16; attempt++) {
+    await expect(esign.resolve(providerRef, 'signed')).rejects.toThrow('storage unavailable');
+  }
+  put.mockRestore();
+  const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+  try {
+    await expect(esign.resolve(providerRef, 'signed')).resolves.toMatchObject({ status: 'signed' });
+  } finally {
+    now.mockRestore();
+  }
+});
+
+it('cancels a PUT that stops replying and leaves its key when storage lands it late', async () => {
+  vi.useFakeTimers();
+  const store = new MemoryFakeStateStore();
+  const blob = new MemoryBlobStore();
+  const esign = new FakeESign({ expertAppUrl: 'http://localhost:5173', blob, store });
+  const put = blob.put.bind(blob);
+  let entered!: (entry: { key: string; stop: AbortSignal | undefined }) => void;
+  let resume!: () => void;
+  let landed!: () => void;
+  const start = new Promise<{ key: string; stop: AbortSignal | undefined }>((resolve) => {
+    entered = resolve;
+  });
+  const release = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  const written = new Promise<void>((resolve) => {
+    landed = resolve;
+  });
+  blob.put = async (key, bytes, type, stop) => {
+    entered({ key, stop });
+    await release;
+    await put(key, bytes, type);
+    landed();
+  };
+  const { providerRef } = await esign.createEnvelope(envelope);
+  const failed = vi.fn();
+  const signing = esign.resolve(providerRef, 'signed').catch(failed);
+  try {
+    const { key, stop } = await start;
+    await vi.advanceTimersByTimeAsync(10_001);
+    expect(stop?.aborted).toBe(true);
+    expect(failed).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: 'signed PDF upload timed out',
+      }),
+    );
+    await blob.delete(key);
+    resume();
+    await written;
+    expect(await blob.head(key)).toBeDefined();
+    expect(await store.get(`fake-artifact-${key}`)).toMatchObject({
+      signedPdfKey: key,
+      discarded: true,
+    });
+    expect(await esign.getStatus(providerRef)).toEqual({ status: 'sent' });
+  } finally {
+    resume();
+    await signing;
+    vi.useRealTimers();
+  }
 });

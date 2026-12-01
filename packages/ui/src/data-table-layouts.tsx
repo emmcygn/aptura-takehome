@@ -60,6 +60,7 @@ export function WideTable<Row>({
             <tr
               key={getRowId(row)}
               data-row-id={getRowId(row)}
+              tabIndex={-1}
               className="border-b border-line last:border-b-0 hover:bg-subtle"
             >
               {columns.map((column, index) =>
@@ -150,6 +151,7 @@ export function NarrowList<Row>({
           <li
             key={getRowId(row)}
             data-row-id={getRowId(row)}
+            tabIndex={-1}
             className="flex flex-col gap-3 border-b border-line px-cell-x py-4 last:border-b-0"
           >
             <dl className="flex flex-col gap-2">
@@ -198,6 +200,7 @@ function RowName<Row>({
   return (
     <BaseLink
       href={getRowHref(row)}
+      data-table-control="name"
       className="rounded-sm text-ink underline decoration-brand-grey underline-offset-4 hover:decoration-ink"
     >
       {column.cell(row)}
@@ -295,7 +298,12 @@ function RowActions({ actions, rowLabel }: { actions: readonly MenuItem[]; rowLa
       <DropdownMenu
         items={actions}
         trigger={
-          <Button size="sm" aria-label={`Actions for ${rowLabel}`} className="w-fit">
+          <Button
+            size="sm"
+            data-table-control="menu"
+            aria-label={`Actions for ${rowLabel}`}
+            className="w-fit"
+          >
             Actions
             <ChevronDown aria-hidden="true" />
           </Button>
@@ -312,7 +320,7 @@ function RowActions({ actions, rowLabel }: { actions: readonly MenuItem[]; rowLa
   } as const;
   if (first.href !== undefined && !first.disabled) {
     return (
-      <ButtonLink {...shared} href={first.href}>
+      <ButtonLink {...shared} href={first.href} data-table-control={`action:${first.href}`}>
         {first.label}
       </ButtonLink>
     );

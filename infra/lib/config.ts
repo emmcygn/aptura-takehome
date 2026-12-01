@@ -82,8 +82,8 @@ export function loadConfig(read: ContextReader): InfraConfig {
     imageTag: str(read, 'imageTag', 'unset'),
     llmProvider,
     embeddingProvider: str(read, 'embeddingProvider', 'fake'),
-    identityProvider: str(read, 'identityProvider', 'fake'),
-    esignProvider: str(read, 'esignProvider', 'fake'),
+    identityProvider: str(read, 'identityProvider', 'unconfigured'),
+    esignProvider: str(read, 'esignProvider', 'unconfigured'),
     transcriptionProvider: str(read, 'transcriptionProvider', 'fake'),
   };
   assertDeployable(config);

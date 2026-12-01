@@ -40,6 +40,7 @@ export function FilePicker({
 }: FilePickerProps) {
   const chooserRef = useRef<HTMLInputElement>(null);
   const submittedRef = useRef<HTMLInputElement>(null);
+  const resetTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const [, copyFilesAgain] = useReducer((count: number) => count + 1, 0);
   const generatedId = useId();
   const { required, ...control } = useFieldControl({ id: generatedId, ...props });
@@ -55,14 +56,17 @@ export function FilePicker({
     input.files = transfer.files;
   });
 
-  // A reset empties the hidden input, so empty the list too. Listening on the window means the
-  // app's own handlers have already run, and may have cancelled the reset.
+  useLayoutEffect(() => () => clearTimeout(resetTimer.current), []);
+
+  // A reset empties the hidden input, so empty the list too. Listening on the window handles
+  // document forms after the app's own handlers have had a chance to cancel the reset.
   useEffect(() => {
     const onReset = (event: Event): void => {
       if (event.defaultPrevented || event.target !== chooserRef.current?.form) return;
-      if (files.length > 0) onFilesChange([]);
       // The browser resets inputs after this event. If the app kept its files, put them back.
-      setTimeout(copyFilesAgain, 0);
+      clearTimeout(resetTimer.current);
+      resetTimer.current = setTimeout(copyFilesAgain, 0);
+      if (files.length > 0) onFilesChange([]);
     };
     window.addEventListener('reset', onReset);
     return () => window.removeEventListener('reset', onReset);

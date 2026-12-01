@@ -1,3 +1,5 @@
+import { InvalidPayloadError } from '../registry/fields.js';
+
 /** The parts of a database error that are safe to log and to act on. */
 export interface DatabaseErrorInfo {
   sqlState: string;
@@ -25,26 +27,64 @@ function textField(error: object, name: string): string | undefined {
 export function findDatabaseError(error: unknown): DatabaseErrorInfo | undefined {
   for (const candidate of causes(error)) {
     const code = textField(candidate, 'code');
-    if (candidate.name === 'PostgresError' && code !== undefined) {
+    if (candidate.name === 'PostgresError' && code !== undefined && /^[0-9A-Z]{5}$/.test(code)) {
       return { sqlState: code, constraint: textField(candidate, 'constraint_name') };
     }
   }
   return undefined;
 }
 
-/** Codes such as ECONNREFUSED or 23505; anything longer could be data. */
+const SYSTEM_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'EPIPE',
+  'EAI_AGAIN',
+  'CONNECT_TIMEOUT',
+  'QUEUE_TIMEOUT',
+  'QUERY_TIMEOUT',
+  'CONNECTION_CLOSED',
+  'CONNECTION_ENDED',
+  'CONNECTION_DESTROYED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+]);
+const ERROR_NAMES = new Set([
+  'Error',
+  'SyntaxError',
+  'TypeError',
+  'RangeError',
+  'URIError',
+  'PostgresError',
+  'DrizzleQueryError',
+  'TRPCError',
+  'AppError',
+  'AbortError',
+  'TimeoutError',
+  'DATABASE_URL',
+  'IDENTITY_PROVIDER',
+  'ESIGN_PROVIDER',
+  'EMBEDDING_PROVIDER',
+  'LLM_PROVIDER',
+  'TRANSCRIPTION_PROVIDER',
+]);
+
 function safeCode(error: Error): string | undefined {
   const code = textField(error, 'code');
-  return code !== undefined && /^[A-Za-z0-9_.-]{1,64}$/.test(code) ? code : undefined;
+  return code !== undefined && SYSTEM_CODES.has(code) ? code : undefined;
 }
 
-/** Error class and code only, e.g. `PostgresError 40P01`. */
+function safeName(error: Error): string {
+  if (error instanceof InvalidPayloadError) return 'InvalidPayloadError';
+  return ERROR_NAMES.has(error.name) ? error.name : 'Error';
+}
+
 export function errorLabel(error: unknown): string {
-  const chain = causes(error);
-  const top = chain[0];
+  const top = causes(error)[0];
   if (top === undefined) return 'UnknownError';
-  const code = chain.map(safeCode).find((value) => value !== undefined);
-  return code === undefined ? top.name : `${top.name} ${code}`;
+  const code = findDatabaseError(error)?.sqlState ?? causes(error).map(safeCode).find(Boolean);
+  return code === undefined ? safeName(top) : `${safeName(top)} ${code}`;
 }
 
 export interface ErrorDescription {
@@ -52,8 +92,6 @@ export interface ErrorDescription {
   code?: string;
   sqlState?: string;
   constraint?: string;
-  /** Where it was thrown: the stack without its first line, which is the message. */
-  stack: string[];
   cause?: ErrorDescription;
 }
 
@@ -61,29 +99,26 @@ export interface ErrorDescription {
  * An error as it may be logged. Messages are left out on purpose, because they
  * quote data: Drizzle's list every query parameter (password hashes, CV text),
  * Postgres quotes the row, `JSON.parse` quotes its input, and HTTP clients
- * quote URLs. Name, code and stack frames are enough to find the line.
+ * quote URLs. Stack strings can contain multiline messages and forged frames.
  */
 export function describeError(error: unknown): ErrorDescription {
   const description = causes(error).reduceRight<ErrorDescription | undefined>(
     (cause, current) => describeOne(current, cause),
     undefined,
   );
-  return description ?? { name: 'UnknownError', stack: [] };
+  return description ?? { name: 'UnknownError' };
 }
 
 function describeOne(error: Error, cause: ErrorDescription | undefined): ErrorDescription {
   const database = error.name === 'PostgresError' ? findDatabaseError(error) : undefined;
   const code = database === undefined ? safeCode(error) : undefined;
   return {
-    name: error.name,
+    name: safeName(error),
     ...(code === undefined ? {} : { code }),
     ...(database === undefined ? {} : { sqlState: database.sqlState }),
-    ...(database?.constraint === undefined ? {} : { constraint: database.constraint }),
-    stack: (error.stack ?? '')
-      .split('\n')
-      .filter((line) => /^\s+at .*(:\d+:\d+\)?|<anonymous>\)?|native\)?)$/.test(line))
-      .map((line) => line.trim())
-      .slice(0, 12),
+    ...(database?.constraint === undefined || !/^[a-z_][a-z0-9_]{0,62}$/.test(database.constraint)
+      ? {}
+      : { constraint: database.constraint }),
     ...(cause === undefined ? {} : { cause }),
   };
 }

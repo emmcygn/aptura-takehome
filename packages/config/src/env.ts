@@ -6,6 +6,24 @@ const emptyToUndefined = (value: unknown): unknown => (value === '' ? undefined 
 
 const optionalString = z.preprocess(emptyToUndefined, z.string().min(1).optional());
 
+const appUrl = z.url().refine((value) => {
+  const url = URL.parse(value);
+  return (
+    url !== null &&
+    ['http:', 'https:'].includes(url.protocol) &&
+    url.username === '' &&
+    url.password === ''
+  );
+}, 'must be an HTTP or HTTPS URL without credentials');
+
+const providerSettings = [
+  'LLM_PROVIDER',
+  'EMBEDDING_PROVIDER',
+  'IDENTITY_PROVIDER',
+  'ESIGN_PROVIDER',
+  'TRANSCRIPTION_PROVIDER',
+] as const;
+
 const envSchema = z
   .object({
     NODE_ENV: z.enum(['development', 'test', 'production']),
@@ -25,19 +43,19 @@ const envSchema = z
     SMTP_URL: z.string().min(1),
     EMAIL_FROM: z.string().min(1),
 
-    API_URL: z.url(),
-    EXPERT_APP_URL: z.url(),
-    OPS_APP_URL: z.url(),
+    API_URL: appUrl,
+    EXPERT_APP_URL: appUrl,
+    OPS_APP_URL: appUrl,
 
     SESSION_SECRET: z.string().min(32, 'must be at least 32 characters'),
     SEED_PASSWORD: z.string().min(1),
 
-    LLM_PROVIDER: z.string().min(1).default('fake'),
+    LLM_PROVIDER: z.string().min(1),
     ANTHROPIC_API_KEY: optionalString,
-    EMBEDDING_PROVIDER: z.string().min(1).default('fake'),
-    IDENTITY_PROVIDER: z.string().min(1).default('fake'),
-    ESIGN_PROVIDER: z.string().min(1).default('fake'),
-    TRANSCRIPTION_PROVIDER: z.string().min(1).default('fake'),
+    EMBEDDING_PROVIDER: z.string().min(1),
+    IDENTITY_PROVIDER: z.string().min(1),
+    ESIGN_PROVIDER: z.string().min(1),
+    TRANSCRIPTION_PROVIDER: z.string().min(1),
   })
   .superRefine((env, ctx) => {
     if (env.LLM_PROVIDER === 'anthropic' && env.ANTHROPIC_API_KEY === undefined) {
@@ -58,7 +76,11 @@ export type Env = z.infer<typeof envSchema>;
  * `resolveEnvSource`). Error messages name variables, never their values.
  */
 export function loadEnv(source: EnvSource = resolveEnvSource(process.env)): Env {
-  const result = envSchema.safeParse(source);
+  const configured = { ...source };
+  if (configured.NODE_ENV !== 'production') {
+    for (const setting of providerSettings) configured[setting] ??= 'fake';
+  }
+  const result = envSchema.safeParse(configured);
   if (!result.success) {
     const details = result.error.issues
       .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)

@@ -21,9 +21,11 @@ it('deletes exactly what is past its retention, and never an unsent job', async 
   const hash = (char: string) => char.repeat(64);
   const job = { jobName: 'notification.dispatch', payload: {} };
   const sentRecently = randomUUID();
+  const lost = randomUUID();
   const neverSent = randomUUID();
   await db.insert(outboxMessages).values([
-    { ...job, id: randomUUID(), sentAt: daysAgo(31) },
+    { ...job, id: randomUUID(), sentAt: daysAgo(31), completedAt: daysAgo(31) },
+    { ...job, id: lost, sentAt: daysAgo(60) },
     { ...job, id: sentRecently, sentAt: daysAgo(29) },
     { ...job, id: neverSent, createdAt: daysAgo(400), nextAttemptAt: daysAgo(400) },
   ]);
@@ -64,7 +66,7 @@ it('deletes exactly what is past its retention, and never an unsent job', async 
   expect(await cleanUp(db)).toEqual({});
 
   const outbox = await db.select({ id: outboxMessages.id }).from(outboxMessages);
-  expect(outbox.map((row) => row.id).sort()).toEqual([neverSent, sentRecently].sort());
+  expect(outbox.map((row) => row.id).sort()).toEqual([neverSent, sentRecently, lost].sort());
   const processed = await db.select({ jobId: processedJobs.jobId }).from(processedJobs);
   expect(processed.map((row) => row.jobId).sort()).toEqual(
     ['recent', neverSent, sentRecently].sort(),

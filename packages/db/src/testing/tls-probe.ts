@@ -2,7 +2,10 @@ import { createDb } from '../client.js';
 
 // Run by tls.test.ts in its own process. Prints the code of the error that
 // connecting to the URL in argv ends with, or CONNECTED.
-const db = createDb(process.argv[2] ?? '', { max: 1 });
+const db = createDb(process.argv[2] ?? '', {
+  max: 1,
+  ...(process.argv[3] === 'watched' ? { wireTimeoutMs: 7_000 } : {}),
+});
 try {
   await db.$client`SELECT 1`;
   console.log('CONNECTED');

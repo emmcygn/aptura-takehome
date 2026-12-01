@@ -23,8 +23,15 @@ export const filesRouter = router({
     return { fileId: input.fileId };
   }),
 
-  /** A mutation, because it records an event when ops opens a file. Do not cache the link. */
+  /** A mutation, because it records every authorized file view. Do not cache the link. */
   createViewUrl: signedInProcedure
     .input(fileInput)
-    .mutation(({ ctx, input }) => createViewUrl(ctx, ctx.user, input.fileId)),
+    .mutation(({ ctx, input }) =>
+      createViewUrl(
+        ctx,
+        ctx.user,
+        input.fileId,
+        ctx.user.role === 'expert' ? 'self_service' : 'document_review',
+      ),
+    ),
 });

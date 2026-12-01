@@ -1,5 +1,6 @@
 import type { Logger as PortsLogger } from '@aptura/ports';
 import { pino, type DestinationStream, type Logger } from 'pino';
+import { jobRegistry } from '../registry.js';
 import { describeError } from './errors/describe-error.js';
 import { currentRequestId } from './request-context.js';
 
@@ -25,7 +26,7 @@ const SECRET_FIELDS = [
 
 /**
  * Structured JSON logs. Log ids, names, codes and counts. Errors go in as
- * `{ err }`, which keeps their class, code and stack but not their message
+ * `{ err }`, which keeps their class and code while omitting messages and stack strings
  * (see `describeError`).
  */
 export function createLogger(
@@ -56,9 +57,16 @@ export function createLogger(
  */
 export function portsLogger(log: AppLogger): PortsLogger {
   const safe = (fields: Record<string, unknown> = {}) => ({
-    messageId: fields.messageId,
-    job: fields.name,
-    attempt: fields.attempt,
+    messageId:
+      typeof fields.messageId === 'string' &&
+      /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(fields.messageId)
+        ? fields.messageId
+        : undefined,
+    job: typeof fields.name === 'string' && jobRegistry.has(fields.name) ? fields.name : undefined,
+    attempt:
+      typeof fields.attempt === 'number' && Number.isSafeInteger(fields.attempt)
+        ? fields.attempt
+        : undefined,
   });
   return {
     warn: (message, fields) => log.warn(safe(fields), message),

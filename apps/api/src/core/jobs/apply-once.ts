@@ -17,8 +17,10 @@ export function applyOnce(
   db: Db,
   job: { jobId: string; effect: string },
   change: (tx: Tx) => Promise<void>,
+  prepare?: (tx: Tx) => Promise<boolean>,
 ): Promise<boolean> {
   return retryableTransaction(db, async (tx) => {
+    if (prepare !== undefined && !(await prepare(tx))) return false;
     const recorded = await tx
       .insert(processedJobs)
       .values(job)

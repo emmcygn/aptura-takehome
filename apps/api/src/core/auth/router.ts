@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { publicProcedure, requireSite, router } from '../../trpc.js';
-import { AppError } from '../errors/app-error.js';
 import { findAccount, signIn, signOut, signUp } from './service.js';
 
 const email = z.string().trim().max(254).pipe(z.email());
@@ -25,16 +24,7 @@ export const authRouter = router({
   /** Signs in to the site the request came through; only that site's role can. */
   signIn: publicProcedure
     .input(z.strictObject({ email, password: z.string().min(1).max(MAX_PASSWORD) }))
-    .mutation(async ({ ctx, input }) => {
-      if (ctx.site === null) {
-        throw new AppError({
-          code: 'FORBIDDEN',
-          reason: 'wrong_site',
-          message: 'This is not available here.',
-        });
-      }
-      return { user: await signIn(ctx, ctx.site, input) };
-    }),
+    .mutation(async ({ ctx, input }) => ({ user: await signIn(ctx, input) })),
 
   /** Safe to call when already signed out. */
   signOut: publicProcedure.mutation(async ({ ctx }) => {

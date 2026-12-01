@@ -1,0 +1,68 @@
+import { loadEnv } from '@aptura/config';
+import { registerAdapter } from '@aptura/ports';
+import { expect, it, vi } from 'vitest';
+import { createDeps } from '../deps.js';
+import { createProcessDeps } from './run-process.js';
+
+it('allows registered production test adapters through API and worker startup validation', async () => {
+  const identity = {
+    createSession: () => Promise.reject(new Error('test only')),
+    getResult: () => Promise.resolve({ status: 'pending' as const }),
+  };
+  const esign = {
+    createEnvelope: () => Promise.reject(new Error('test only')),
+    getStatus: () => Promise.resolve({ status: 'sent' as const }),
+  };
+  registerAdapter('identity', 'process-test-identity', () => identity);
+  registerAdapter('esign', 'process-test-esign', () => esign);
+  const env = loadEnv({
+    NODE_ENV: 'production',
+    LLM_PROVIDER: 'fake',
+    EMBEDDING_PROVIDER: 'fake',
+    TRANSCRIPTION_PROVIDER: 'fake',
+    IDENTITY_PROVIDER: 'process-test-identity',
+    ESIGN_PROVIDER: 'process-test-esign',
+    DATABASE_URL: 'postgres://unit:test@localhost/unit',
+    S3_REGION: 'us-east-1',
+    S3_BUCKET: 'unit-test',
+    SQS_QUEUE_URL: 'https://queue.example.test',
+    SMTP_URL: 'smtp://mail.example.test',
+    EMAIL_FROM: 'test@example.test',
+    API_URL: 'https://api.example.test',
+    EXPERT_APP_URL: 'https://expert.example.test',
+    OPS_APP_URL: 'https://ops.example.test',
+    SESSION_SECRET: 'unit-test-only-value-000000000000000',
+    SEED_PASSWORD: 'unit-testing-only',
+  });
+  for (const service of ['api', 'worker'] as const) {
+    const deps = createProcessDeps(service, () => createDeps(service, env));
+    try {
+      expect(deps.ports).toMatchObject({ identity, esign });
+    } finally {
+      await deps.db.$client.end();
+    }
+  }
+});
+
+it('omits provider values from dependency startup errors', () => {
+  const report = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
+    throw new Error('exited');
+  });
+  try {
+    expect(() =>
+      createProcessDeps('worker', () => {
+        const error = new Error('private-canary');
+        error.name = 'IDENTITY_PROVIDER';
+        throw error;
+      }),
+    ).toThrow('exited');
+    expect(report.mock.calls).toEqual([
+      ['worker startup failed: Dependency initialization failed for IDENTITY_PROVIDER'],
+    ]);
+    expect(exit).toHaveBeenCalledWith(1);
+  } finally {
+    exit.mockRestore();
+    report.mockRestore();
+  }
+});

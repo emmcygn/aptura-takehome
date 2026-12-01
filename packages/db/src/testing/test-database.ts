@@ -31,16 +31,18 @@ export async function createTestDatabase(serverUrl: string): Promise<TestDatabas
   };
 
   await runOnServer(`CREATE DATABASE "${name}"`);
+  const drop = () => runOnServer(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
 
   const db = createDb(url.toString(), { max: 1 });
   try {
     await runMigrations(db);
-  } finally {
+  } catch (error) {
+    // The caller never gets a handle to drop it with.
     await db.$client.end();
+    await drop();
+    throw error;
   }
+  await db.$client.end();
 
-  return {
-    url: url.toString(),
-    drop: () => runOnServer(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`),
-  };
+  return { url: url.toString(), drop };
 }

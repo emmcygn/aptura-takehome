@@ -1,9 +1,15 @@
 import type { UserRole } from '@aptura/db';
+// Adds `cookies` and `setCookie` to Fastify's types. Front-ends load this file
+// for `AppRouter` without `server.ts`, so it has to bring them itself.
+import type {} from '@fastify/cookie';
+import { getTRPCErrorFromUnknown } from '@trpc/server';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { findSession, SESSION_SECONDS } from './core/auth/sessions.js';
+import { findSession, renewSession, SESSION_COOKIE_SECONDS } from './core/auth/sessions.js';
+import { checkRequestDeadline } from './core/http/deadline.js';
 import { storableIp } from './core/http/client-ip.js';
-import { sessionCookieName, siteOf, type Site } from './core/http/site.js';
+import { isAllowedOrigin, sessionCookieName, siteOf, type Site } from './core/http/site.js';
 import type { AppDeps } from './deps.js';
+import { toTrpcError } from './errors.js';
 
 /** The HTTP side of a request. Only the auth router needs it. */
 export interface HttpSession {
@@ -12,7 +18,6 @@ export interface HttpSession {
   /** The raw session cookie, if any. */
   token: string | null;
   setToken(token: string): void;
-  clearToken(): void;
 }
 
 export interface Context extends AppDeps {
@@ -27,19 +32,46 @@ export interface Context extends AppDeps {
   /** There is a live session, but its role does not belong on this site. */
   wrongSite: boolean;
   http: HttpSession;
+  renewSession?: () => Promise<void>;
+  deadline?: AbortSignal;
 }
 
 export async function createContext(
   deps: AppDeps,
   req: FastifyRequest,
   reply: FastifyReply,
+  trackActivity: boolean,
 ): Promise<Context> {
+  const disconnected = new AbortController();
+  reply.raw.once('close', () => {
+    if (!reply.raw.writableEnded) disconnected.abort();
+  });
+  const deadline = AbortSignal.any([AbortSignal.timeout(20_000), disconnected.signal]);
   const site = siteOf(req.headers, deps.env);
   const http = httpSession(deps, site, req, reply);
-  const session = http.token === null ? null : await findSession(deps.db, http.token);
+  const token = http.token;
+  const session =
+    token === null
+      ? null
+      : await findSession(deps.db, token).catch((error: unknown) => {
+          throw toTrpcError(getTRPCErrorFromUnknown(error));
+        });
   const wrongSite = session !== null && session.user.role !== site;
-  if (session?.renewed === true && !wrongSite && http.token !== null) http.setToken(http.token);
+  const origin = req.headers.origin;
+  const sameOrigin =
+    req.headers['sec-fetch-site'] !== 'cross-site' &&
+    (origin === undefined
+      ? req.headers['sec-fetch-site'] === 'same-origin'
+      : isAllowedOrigin(origin, site, deps.env));
+  const eligible =
+    trackActivity &&
+    (req.method === 'GET' || req.method === 'POST') &&
+    sameOrigin &&
+    !wrongSite &&
+    session !== null &&
+    token !== null;
 
+  let renewal: Promise<void> | undefined;
   return {
     ...deps,
     log: deps.log.child({ requestId: req.id }),
@@ -48,6 +80,16 @@ export async function createContext(
     site,
     wrongSite,
     http,
+    deadline,
+    ...(eligible
+      ? {
+          renewSession: () =>
+            (renewal ??= (async () => {
+              checkRequestDeadline(deadline);
+              await renewSession(deps.db, session, deadline);
+            })()),
+        }
+      : {}),
   };
 }
 
@@ -77,10 +119,10 @@ function httpSession(
     userAgent: req.headers['user-agent'] ?? null,
     token: (name === null ? undefined : req.cookies[name]) || null,
     setToken: (token) => {
-      void reply.setCookie(cookieToWrite(), token, { ...attributes, maxAge: SESSION_SECONDS });
-    },
-    clearToken: () => {
-      void reply.clearCookie(cookieToWrite(), attributes);
+      void reply.setCookie(cookieToWrite(), token, {
+        ...attributes,
+        maxAge: SESSION_COOKIE_SECONDS,
+      });
     },
   };
 }

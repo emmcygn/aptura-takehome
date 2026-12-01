@@ -1,3 +1,4 @@
+import { eventRegistry } from '../../registry.js';
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import { z } from 'zod';
 import { defineEvents } from './define-events.js';
@@ -127,4 +128,37 @@ describe('definitions', () => {
       mergeUnique('event type', [{ 'a.done': 1 }, { 'b.done': 2 }, { 'a.done': 3 }]),
     ).toThrow(/event type "a\.done" is defined twice/);
   });
+});
+
+it('distinguishes an omitted payload from explicit null', () => {
+  const schema = payloadSchema('test', {});
+  expect(parsePayload('test', schema, undefined)).toEqual({});
+  expect(() => parsePayload('test', schema, null)).toThrow(/invalid payload/);
+});
+
+it('rejects an oversized otherwise-valid flat payload', () => {
+  const fields = Object.fromEntries(
+    Array.from({ length: 300 }, (_, index) => [`row${index}`, f.id()]),
+  );
+  const payload = Object.fromEntries(Object.keys(fields).map((key) => [key, ID]));
+  expect(() => parsePayload('test', payloadSchema('test', fields), payload)).toThrow(
+    /exceeds 8192 bytes/,
+  );
+});
+
+it('accepts every route purpose in the file view audit contract', () => {
+  const schema = eventRegistry.get('file.viewed')?.schema;
+  for (const purpose of [
+    'self_service',
+    'document_review',
+    'application_review',
+    'cv_original',
+    'cv_text',
+    'assessment_review',
+    'identity_review',
+    'contract_review',
+  ]) {
+    expect(schema?.safeParse({ fileId: ID, purpose }).success, purpose).toBe(true);
+  }
+  expect(schema?.safeParse({ fileId: ID, purpose: 'cv' }).success).toBe(false);
 });

@@ -1,5 +1,6 @@
-import { check, index, jsonb, pgTable, text, uuid } from 'drizzle-orm/pg-core';
-import { createdAt, jsonObject } from './columns.js';
+import { sql } from 'drizzle-orm';
+import { boolean, check, index, jsonb, pgTable, text, uuid } from 'drizzle-orm/pg-core';
+import { createdAt, jsonObject, timestamptz } from './columns.js';
 import { expertProfiles } from './experts.js';
 
 /**
@@ -24,5 +25,27 @@ export const fakeProviderStates = pgTable(
     check('fake_provider_states_value_object_check', jsonObject('value')),
     index('fake_provider_states_expert_id_idx').on(t.expertId),
     index('fake_provider_states_created_at_idx').on(t.createdAt),
+  ],
+);
+
+/** Temporary signing keys, including key-only cleanup records that outlive erasure. */
+export const fakePdfArtifacts = pgTable(
+  'fake_pdf_artifacts',
+  {
+    storageKey: text('storage_key').primaryKey(),
+    // Cleared when promotion is fenced. No FK: crash recovery outlives its parent.
+    envelopeRef: text('envelope_ref'),
+    uploadUntil: timestamptz('upload_until').notNull(),
+    nextCleanupAt: timestamptz('next_cleanup_at').notNull(),
+    // An aborted client cannot prove that storage will never finish the PUT.
+    canPromote: boolean('can_promote').notNull(),
+    retryDelete: boolean('retry_delete').notNull(),
+  },
+  (t) => [
+    check('fake_pdf_artifacts_storage_key_check', sql`storage_key LIKE 'document/contracts/%'`),
+    index('fake_pdf_artifacts_envelope_idx')
+      .on(t.envelopeRef, t.uploadUntil)
+      .where(sql`envelope_ref IS NOT NULL`),
+    index('fake_pdf_artifacts_cleanup_idx').on(t.nextCleanupAt, t.storageKey),
   ],
 );

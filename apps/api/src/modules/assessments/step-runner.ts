@@ -1,8 +1,5 @@
-import { applications, applicationSteps, jobSteps } from '@aptura/db';
 import type { StepRunner } from '@aptura/ports';
-import { and, eq } from 'drizzle-orm';
-import { AppError } from '../../core/errors/app-error.js';
-import { reportStepCompleted } from '../../core/steps.js';
+import { completeStubStep } from '../../core/steps.js';
 import { retryableTransaction } from '../../core/transaction.js';
 import type { SeamDeps } from '../../seams.js';
 
@@ -22,43 +19,6 @@ async function passInstantly(
   kind: (typeof KINDS)[number],
   step: { applicationStepId: string; expertId: string },
 ): Promise<{ url: string }> {
-  await retryableTransaction(db, async (tx) => {
-    const [found] = await tx
-      .select({ applicationId: applicationSteps.applicationId, status: applicationSteps.status })
-      .from(applicationSteps)
-      .innerJoin(applications, eq(applications.id, applicationSteps.applicationId))
-      .innerJoin(jobSteps, eq(jobSteps.id, applicationSteps.jobStepId))
-      .where(
-        and(
-          eq(applicationSteps.id, step.applicationStepId),
-          eq(applications.expertId, step.expertId),
-          eq(jobSteps.kind, kind),
-        ),
-      );
-    if (found === undefined) {
-      throw new AppError({
-        code: 'NOT_FOUND',
-        reason: 'step_not_found',
-        message: 'This step does not exist.',
-      });
-    }
-    if (found.status === 'locked') {
-      throw new AppError({
-        code: 'PRECONDITION_FAILED',
-        reason: 'step_locked',
-        message: 'Finish the steps before this one first.',
-      });
-    }
-    if (found.status !== 'available' && found.status !== 'in_progress') return;
-    await reportStepCompleted(tx, {
-      actor: null,
-      applicationStepId: step.applicationStepId,
-      applicationId: found.applicationId,
-      expertId: step.expertId,
-      kind,
-      passed: true,
-      score: 100,
-    });
-  });
+  await retryableTransaction(db, (tx) => completeStubStep(tx, { ...step, kind }));
   return { url: `${env.EXPERT_APP_URL.replace(/\/+$/, '')}/applications` };
 }

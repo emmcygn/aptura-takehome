@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { Context } from '../../context.js';
 import { expertProcedure, router } from '../../trpc.js';
 import { AppError } from '../errors/app-error.js';
-import { ownsFakeState } from './store.js';
+import { ownsLiveFakeState } from './store.js';
 
 /*
  * What the fake provider pages in the expert app call. Each half only works
@@ -38,8 +38,22 @@ function fakeESign(ctx: Context): FakeESign {
   return esign;
 }
 
-async function requireOwner(ctx: Context, ref: string, expertId: string): Promise<void> {
-  if (!(await ownsFakeState(ctx.db, ref, expertId))) throw notFound();
+async function requireOwner(
+  ctx: Context,
+  ref: string,
+  expertId: string,
+  kind: 'identity' | 'esign',
+): Promise<void> {
+  if (!(await ownsLiveFakeState(ctx.db, ref, expertId, kind))) throw notFound();
+}
+
+async function answer<T>(work: Promise<T>): Promise<T> {
+  try {
+    return await work;
+  } catch (error) {
+    if (error instanceof Error && error.name === 'FakeStateUnavailable') throw notFound();
+    throw error;
+  }
 }
 
 const identityView = (session: IdentitySession) => ({
@@ -58,7 +72,7 @@ const identityRouter = router({
   /** For the page at `/fake/identity/:ref`. */
   get: expertProcedure.input(z.strictObject({ ref })).query(async ({ ctx, input }) => {
     const provider = fakeIdentity(ctx);
-    await requireOwner(ctx, input.ref, ctx.user.id);
+    await requireOwner(ctx, input.ref, ctx.user.id, 'identity');
     const session = await provider.getSession(input.ref);
     if (session === undefined) throw notFound();
     return identityView(session);
@@ -69,19 +83,19 @@ const identityRouter = router({
     .input(z.strictObject({ ref, outcome: z.enum(['approved', 'rejected']) }))
     .mutation(async ({ ctx, input }) => {
       const provider = fakeIdentity(ctx);
-      await requireOwner(ctx, input.ref, ctx.user.id);
-      return identityView(await provider.resolve(input.ref, { status: input.outcome }));
+      await requireOwner(ctx, input.ref, ctx.user.id, 'identity');
+      return identityView(await answer(provider.resolve(input.ref, { status: input.outcome })));
     }),
 });
 
 const esignRouter = router({
   /**
    * For the page at `/fake/sign/:ref`. `html` is the contract: show it in an
-   * `<iframe sandbox>`, never as part of the page.
+   * sandboxed iframe with a content security policy that blocks external fetches.
    */
   get: expertProcedure.input(z.strictObject({ ref })).query(async ({ ctx, input }) => {
     const provider = fakeESign(ctx);
-    await requireOwner(ctx, input.ref, ctx.user.id);
+    await requireOwner(ctx, input.ref, ctx.user.id, 'esign');
     const envelope = await provider.getEnvelope(input.ref);
     if (envelope === undefined) throw notFound();
     return {
@@ -96,7 +110,7 @@ const esignRouter = router({
     .input(z.strictObject({ ref, signature: z.string().trim().min(1).max(200) }))
     .mutation(async ({ ctx, input }) => {
       const provider = fakeESign(ctx);
-      await requireOwner(ctx, input.ref, ctx.user.id);
+      await requireOwner(ctx, input.ref, ctx.user.id, 'esign');
       const envelope = await provider.getEnvelope(input.ref);
       if (envelope === undefined) throw notFound();
       if (input.signature.toLowerCase() !== envelope.signer.name.trim().toLowerCase()) {
@@ -106,13 +120,13 @@ const esignRouter = router({
           message: 'Type your name exactly as it is shown.',
         });
       }
-      return envelopeView(await provider.resolve(input.ref, 'signed'));
+      return envelopeView(await answer(provider.resolve(input.ref, 'signed')));
     }),
 
   decline: expertProcedure.input(z.strictObject({ ref })).mutation(async ({ ctx, input }) => {
     const provider = fakeESign(ctx);
-    await requireOwner(ctx, input.ref, ctx.user.id);
-    return envelopeView(await provider.resolve(input.ref, 'declined'));
+    await requireOwner(ctx, input.ref, ctx.user.id, 'esign');
+    return envelopeView(await answer(provider.resolve(input.ref, 'declined')));
   }),
 });
 

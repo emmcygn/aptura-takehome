@@ -13,7 +13,6 @@ export default tseslint.config(
       '**/.turbo/**',
       '.claude/**',
       '.superpowers/**',
-      '.superpowers/**',
     ],
   },
   js.configs.recommended,

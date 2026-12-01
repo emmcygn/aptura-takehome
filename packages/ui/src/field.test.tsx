@@ -327,6 +327,20 @@ describe('FilePicker in a form', () => {
     expectFiles(['letter.pdf']);
   });
 
+  it('cancels the pending file resync when the picker unmounts', () => {
+    vi.useFakeTimers();
+    try {
+      const { unmount } = render(<Example files={[cv]} onFilesChange={() => {}} />);
+      const before = vi.getTimerCount();
+      act(() => getForm().reset());
+      expect(vi.getTimerCount()).toBe(before + 1);
+      unmount();
+      expect(vi.getTimerCount()).toBe(before);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('submits nothing while disabled', () => {
     render(<Example files={[cv]} disabled />);
     expect(new FormData(getForm()).getAll('cv')).toEqual([]);

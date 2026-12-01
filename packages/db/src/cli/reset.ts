@@ -1,24 +1,14 @@
-import { loadEnv } from '@aptura/config';
-import { createDb } from '../client.js';
 import { runMigrations } from '../migrate.js';
 import { seed } from '../seed.js';
 import { wipeDatabase } from '../wipe.js';
+import { runDbCommand } from './run-command.js';
 
-const env = loadEnv();
-if (env.NODE_ENV === 'production') {
-  throw new Error('db:reset refuses to run when NODE_ENV=production');
-}
-
-const db = createDb(env.DATABASE_URL, { max: 1 });
-try {
+await runDbCommand('reset', async (db, env) => {
   await wipeDatabase(db);
   await runMigrations(db);
   const summary = await seed(db, { password: env.SEED_PASSWORD });
-  console.log(
+  return (
     `db:reset: wiped, migrated and seeded (${summary.opsUsers} ops users, ${summary.experts} experts, ` +
-      `${summary.projects} projects, ${summary.jobs} jobs, ${summary.assessments} assessments, ` +
-      `${summary.applications} applications)`,
+    `${summary.projects} projects, ${summary.jobs} jobs, ${summary.applications} applications)`
   );
-} finally {
-  await db.$client.end();
-}
+});

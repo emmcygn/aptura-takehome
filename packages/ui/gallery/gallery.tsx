@@ -34,13 +34,14 @@ import {
   useToast,
   type DataTableColumn,
   type Density,
-  type Pay,
+  type JobPay,
+  type OfferPay,
   type SortState,
   type StatusBadgeProps,
 } from '@aptura/ui';
 import { Bell, Briefcase, FolderOpen, Inbox, Users } from 'lucide-react';
 import { useState } from 'react';
-import { DeclineDialog } from './decline-dialog.js';
+import { DeclineDialog, type SavedDecline } from './decline-dialog.js';
 
 // All names and numbers here are made up.
 type Status = StatusBadgeProps['status'];
@@ -62,17 +63,32 @@ const statuses = Object.keys(STATUSES) as Status[];
 const NOW = '2026-12-01T12:00:00Z';
 const TIME_ZONE = 'Europe/London';
 
-const PAY_EXAMPLES: { label: string; pay: Pay }[] = [
-  { label: 'Spreadsheet task', pay: { currency: 'GBP', minMinor: 12_050, unit: 'task' } },
+const LISTING_PAY_EXAMPLES: { label: string; pay: JobPay | null }[] = [
   {
-    label: 'Finance case',
-    pay: { currency: 'USD', minMinor: 150_000, maxMinor: 200_000, unit: 'case' },
+    label: 'Hourly rate',
+    pay: { currency: 'GBP', minMinor: 4_500, maxMinor: 4_500, rateUnit: 'hour' },
   },
-  { label: 'Guideline review', pay: { currency: 'GBP', minMinor: 500_000, unit: 'fixed' } },
   {
-    label: 'Long fixed-fee range',
-    pay: { currency: 'KWD', minMinor: 12_500_500, maxMinor: 20_000_000, unit: 'fixed' },
+    label: 'Case rate range',
+    pay: { currency: 'KWD', minMinor: 12_500_500, maxMinor: 20_000_000, rateUnit: 'case' },
   },
+  {
+    label: 'Minimum task rate',
+    pay: { currency: 'GBP', minMinor: 12_050, maxMinor: null, rateUnit: 'task' },
+  },
+  {
+    label: 'Maximum hourly rate',
+    pay: { currency: 'GBP', minMinor: null, maxMinor: 6_050, rateUnit: 'hour' },
+  },
+  { label: 'No advertised rate', pay: null },
+];
+
+const OFFER_PAY_EXAMPLES: { label: string; pay: OfferPay }[] = [
+  { label: 'Hourly', pay: { currency: 'GBP', rateMinor: 4_500, rateUnit: 'hour' } },
+  { label: 'Daily', pay: { currency: 'GBP', rateMinor: 36_000, rateUnit: 'day' } },
+  { label: 'Task', pay: { currency: 'JPY', rateMinor: 7_500, rateUnit: 'task' } },
+  { label: 'Case', pay: { currency: 'USD', rateMinor: 175_000, rateUnit: 'case' } },
+  { label: 'Fixed fee', pay: { currency: 'GBP', rateMinor: 500_000, rateUnit: 'fixed' } },
 ];
 
 type Applicant = {
@@ -148,6 +164,9 @@ function TableSection() {
   const [sort, setSort] = useState<SortState | null>({ columnId: 'name', direction: 'asc' });
   const [page, setPage] = useState(1);
   const [declining, setDeclining] = useState<Applicant | null>(null);
+  const [decline, setDecline] = useState<SavedDecline | null>(null);
+  const [showOpsDecline, setShowOpsDecline] = useState(false);
+  const declineView = showOpsDecline ? 'Ops view' : 'Expert view';
   const [removing, setRemoving] = useState<Applicant | null>(null);
   const [refreshing, setRefreshing] = useState(true);
   const shared = {
@@ -230,7 +249,42 @@ function TableSection() {
         ]}
       />
       {declining && (
-        <DeclineDialog key={declining.id} person={declining} onClose={() => setDeclining(null)} />
+        <DeclineDialog
+          key={declining.id}
+          person={declining}
+          onClose={() => setDeclining(null)}
+          onSaved={(saved) => {
+            setShowOpsDecline(false);
+            setDecline(saved);
+          }}
+        />
+      )}
+      {decline && (
+        <div className="flex flex-col items-start gap-2">
+          <Button onClick={() => setShowOpsDecline(!showOpsDecline)}>
+            {showOpsDecline ? 'Show expert view' : 'Show ops view'}
+          </Button>
+          <section
+            aria-label={declineView}
+            className="w-full rounded-lg border border-line bg-canvas p-card"
+          >
+            <h3 className="font-medium">{declineView}</h3>
+            <p>
+              {showOpsDecline
+                ? `${decline.person.name} was declined.`
+                : `${decline.person.name}, your application was declined.`}
+            </p>
+            <p className="wrap-anywhere whitespace-pre-wrap">{decline.reason}</p>
+            {showOpsDecline && (
+              <>
+                <p className="font-medium">Private note</p>
+                <p className="wrap-anywhere whitespace-pre-wrap">
+                  {decline.note || 'No note added.'}
+                </p>
+              </>
+            )}
+          </section>
+        </div>
       )}
       <ConfirmDialog
         open={removing !== null}
@@ -506,7 +560,7 @@ export function Gallery() {
                   currency: 'USD',
                   minMinor: 150_000,
                   maxMinor: 200_000,
-                  unit: 'case',
+                  rateUnit: 'case',
                 })}
               </span>
             </>
@@ -515,14 +569,24 @@ export function Gallery() {
         />
         <TableSection />
         <Card title="Pay">
-          <dl id="pay-examples" className="flex flex-col gap-2">
-            {PAY_EXAMPLES.map(({ label, pay }) => (
-              <div key={label} className="flex flex-wrap justify-between gap-x-4">
-                <dt className="text-ink-muted">{label}</dt>
-                <dd className="tabular-nums">{formatPay(pay)}</dd>
+          <div id="pay-examples" className="flex flex-col gap-4">
+            {[
+              { title: 'Listings', examples: LISTING_PAY_EXAMPLES },
+              { title: 'Offers', examples: OFFER_PAY_EXAMPLES },
+            ].map(({ title, examples }) => (
+              <div key={title}>
+                <h3 className="mb-2 font-semibold">{title}</h3>
+                <dl className="flex flex-col gap-2">
+                  {examples.map(({ label, pay }) => (
+                    <div key={label} className="flex flex-wrap justify-between gap-x-4 gap-y-1">
+                      <dt className="text-ink-muted">{label}</dt>
+                      <dd className="max-w-full tabular-nums wrap-anywhere">{formatPay(pay)}</dd>
+                    </div>
+                  ))}
+                </dl>
               </div>
             ))}
-          </dl>
+          </div>
         </Card>
         <Card title="Badges">
           <div className="flex flex-col gap-4">

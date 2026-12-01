@@ -5,6 +5,7 @@ import { build, type Rolldown } from 'vite';
 import { beforeAll, describe, expect, it } from 'vitest';
 
 const galleryConfig = fileURLToPath(new URL('../gallery/vite.config.ts', import.meta.url));
+const domainRoot = fileURLToPath(new URL('../../domain/', import.meta.url)).replaceAll('\\', '/');
 
 /**
  * Builds the gallery with Vite. The gallery folder is the Vite root, so Tailwind's automatic
@@ -48,9 +49,21 @@ describe('a real Vite build', () => {
     expect(css).not.toMatch(/(?:url\(|@import)\s*["']?(?:https?:)?\/\//);
   });
 
-  it('puts no database or domain code in the browser bundle', () => {
+  it('bundles UI and shared pay code without database or server modules', () => {
     expect(moduleIds.some((id) => id.includes('/packages/ui/src/status-badge.tsx'))).toBe(true);
-    expect(moduleIds.filter((id) => /\/packages\/(?!ui\/)/.test(id))).toEqual([]);
+    const domainModules = moduleIds
+      .filter((id) => id.startsWith(domainRoot))
+      .map((id) => id.slice(domainRoot.length))
+      .sort();
+    expect(domainModules, 'Gallery browser build domain modules').toEqual(['src/pay.ts']);
+    expect(moduleIds.filter((id) => /\/packages\/(?!ui\/|domain\/)/.test(id))).toEqual([]);
+    expect(
+      moduleIds.filter((id) =>
+        /\/apps\/(?:api|worker)\/|browser-external|\/node_modules\/(?:drizzle-orm|pg|@aws-sdk|fastify)\//.test(
+          id,
+        ),
+      ),
+    ).toEqual([]);
   });
 });
 
@@ -59,10 +72,10 @@ describe('source rules', () => {
   const files = readdirSync(src).filter((n) => /\.tsx?$/.test(n) && !/\.test\.tsx?$/.test(n));
 
   it.each(files)(
-    '%s imports workspace packages as types only, and never reads process.env',
+    '%s uses only domain workspace code at runtime and never reads process.env',
     (n) => {
       const code = readFileSync(`${src}/${n}`, 'utf8');
-      for (const line of code.split('\n').filter((l) => /from '@aptura\//.test(l))) {
+      for (const line of code.split('\n').filter((l) => /from '@aptura\/(?!domain')/.test(l))) {
         expect(line).toMatch(/^(?:import|export) type /);
       }
       expect(code).not.toContain('process.env');

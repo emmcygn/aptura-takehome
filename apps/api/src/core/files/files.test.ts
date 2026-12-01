@@ -1,9 +1,18 @@
-import { events, files, newId, rateLimits, type UserRole } from '@aptura/db';
+import {
+  appendEventRow,
+  events,
+  files,
+  newId,
+  outboxMessages,
+  rateLimits,
+  type UserRole,
+} from '@aptura/db';
 import { S3BlobStore, UPLOAD_LIMITS } from '@aptura/ports';
-import { and, eq, like } from 'drizzle-orm';
+import { and, eq, like, sql } from 'drizzle-orm';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestApp, insertAccount, TestBrowser, type TestApp } from '../../testing/app.js';
 import { useTestDatabase } from '../../testing/database.js';
+import { readEvent } from '../events/read-event.js';
 
 const database = useTestDatabase();
 const PDF = 'application/pdf';
@@ -234,7 +243,7 @@ describe('confirmUpload', () => {
 });
 
 describe('createViewUrl', () => {
-  it('gives an expert a short link to their own file only, and records nothing', async () => {
+  it('gives an expert a short link to their own file only and records their view', async () => {
     const owner = await signedIn('expert');
     const fileId = await uploaded(owner);
 
@@ -243,8 +252,22 @@ describe('createViewUrl', () => {
     expect(own.data?.expiresInSeconds).toBe(60);
     expect(own.data?.url).toContain('ttl=60');
     expect((await view(await signedIn('expert'), fileId)).status).toBe(404);
-    const types = (await fileEvents(fileId)).map((event) => event.type);
-    expect(types).not.toContain('file.viewed');
+    const views = (await fileEvents(fileId)).filter((event) => event.type === 'file.viewed');
+    expect(views).toHaveLength(1);
+    expect(views[0]).toMatchObject({ actorUserId: owner.id, expertId: owner.id });
+    expect(views[0]?.payload).toEqual({ fileId, purpose: 'self_service' });
+    const [audit] = views;
+    if (audit === undefined) throw new Error('missing view event');
+    const jobs = await database.db
+      .select()
+      .from(outboxMessages)
+      .where(
+        and(
+          eq(outboxMessages.jobName, 'notification.dispatch'),
+          sql`${outboxMessages.payload}->>'eventId' = ${audit.id}`,
+        ),
+      );
+    expect(jobs).toMatchObject([{ payload: { eventId: audit.id }, requestId: audit.requestId }]);
   });
 
   it('records every time ops opens an expert file, without the link', async () => {
@@ -257,23 +280,57 @@ describe('createViewUrl', () => {
 
     const views = (await fileEvents(fileId)).filter((event) => event.type === 'file.viewed');
     expect(views).toHaveLength(2);
-    expect(views[0]).toMatchObject({
-      actorUserId: ops.id,
-      actorRole: 'ops',
-      expertId: owner.id,
-      payload: { kind: 'cv' },
-    });
+    for (const event of views) {
+      expect(event).toMatchObject({
+        actorUserId: ops.id,
+        actorRole: 'ops',
+        expertId: owner.id,
+        payload: { fileId, purpose: 'document_review' },
+      });
+      const jobs = await database.db
+        .select()
+        .from(outboxMessages)
+        .where(
+          and(
+            eq(outboxMessages.jobName, 'notification.dispatch'),
+            sql`${outboxMessages.payload}->>'eventId' = ${event.id}`,
+          ),
+        );
+      expect(jobs).toMatchObject([{ payload: { eventId: event.id }, requestId: event.requestId }]);
+    }
+  });
+
+  it('returns no URL and leaves no event if storage cannot sign the link', async () => {
+    const owner = await signedIn('expert');
+    const fileId = await uploaded(owner);
+    vi.spyOn(target.deps.ports.blob, 'presignDownload').mockRejectedValueOnce(
+      new Error('private-signing-error-7a9c'),
+    );
+    const result = await view(owner, fileId);
+    expect(result.status).toBe(500);
+    expect(result.data).toBeUndefined();
+    expect(result.raw).not.toContain('private-signing-error-7a9c');
+    expect((await fileEvents(fileId)).map((event) => event.type)).not.toContain('file.viewed');
   });
 
   it('gives ops no link when the view cannot be recorded', async () => {
     const ops = await signedIn('ops');
     const fileId = await uploaded(await signedIn('expert'));
-    vi.spyOn(database.db, 'transaction').mockRejectedValueOnce(new Error('database down'));
-
-    const result = await view(ops, fileId);
-
-    expect(result.status).toBe(500);
-    expect(result.raw).not.toContain('memory://');
+    const transaction = database.db.transaction.bind(database.db);
+    const rollback = vi.spyOn(database.db, 'transaction').mockImplementationOnce((work, config) =>
+      transaction(async (tx) => {
+        await work(tx);
+        throw new Error('audit transaction cannot commit');
+      }, config),
+    );
+    try {
+      const result = await view(ops, fileId);
+      expect(result.status).toBe(500);
+      expect(result.raw).not.toContain('memory://');
+      expect((await fileEvents(fileId)).map((event) => event.type)).not.toContain('file.viewed');
+    } finally {
+      rollback.mockRestore();
+    }
   });
 
   it('hides files that are not uploaded yet or deleted, from both roles', async () => {
@@ -315,4 +372,103 @@ describe('with MinIO', () => {
       await blob.delete(storageKey);
     }
   });
+});
+
+it('does not record or return a view when deletion happened during signing', async () => {
+  const owner = await signedIn('expert');
+  const fileId = await uploaded(owner);
+  vi.spyOn(target.deps.ports.blob, 'presignDownload').mockImplementationOnce(async () => {
+    await database.db.update(files).set({ deletedAt: new Date() }).where(eq(files.id, fileId));
+    return 'https://example.test/stale-link';
+  });
+  const result = await view(owner, fileId);
+  expect(result.status).toBe(404);
+  expect(result.raw).not.toContain('stale-link');
+  expect((await fileEvents(fileId)).map((event) => event.type)).not.toContain('file.viewed');
+});
+
+it('charges each view in batches across replicas before signing or writing audit jobs', async () => {
+  const owner = await signedIn('expert');
+  const fileId = await uploaded(owner);
+  const replica = createTestApp(database.db);
+  const signing = [
+    vi.spyOn(target.deps.ports.blob, 'presignDownload'),
+    vi.spyOn(replica.deps.ports.blob, 'presignDownload'),
+  ];
+  const viewBatch = (app: TestApp) =>
+    app.app.inject({
+      method: 'POST',
+      url: '/api/trpc/files.createViewUrl,files.createViewUrl?batch=1',
+      headers: {
+        cookie: [...owner.browser.cookies].map(([name, value]) => `${name}=${value}`).join('; '),
+        'x-aptura-app': 'expert',
+        origin: app.deps.env.EXPERT_APP_URL,
+      },
+      payload: { 0: { fileId }, 1: { fileId } },
+    });
+  for (let i = 0; i < 15; i++)
+    expect((await viewBatch(i % 2 === 0 ? target : replica)).statusCode).toBe(200);
+  const refused = await viewBatch(replica);
+  expect(refused.statusCode).toBe(429);
+  expect(refused.body).not.toContain('ttl=60');
+  expect(signing.reduce((total, spy) => total + spy.mock.calls.length, 0)).toBe(30);
+  const [audit] = await database.db.execute<{ views: string; jobs: string }>(sql`
+    SELECT count(DISTINCT e.id) AS views, count(o.id) AS jobs
+    FROM events e JOIN outbox_messages o ON o.payload->>'eventId' = e.id::text
+    WHERE e.type = 'file.viewed' AND e.subject_id = ${fileId}::uuid
+  `);
+  expect(audit).toEqual({ views: '30', jobs: '30' });
+});
+
+it('normalizes historical file-kind payloads using the recorded actor role', async () => {
+  const owner = await signedIn('expert');
+  const ops = await signedIn('ops');
+  const fileId = await uploaded(owner);
+  for (const [person, payload, purpose] of [
+    [owner, { kind: 'cv' }, 'self_service'],
+    [ops, { fileId, purpose: 'cv' }, 'document_review'],
+  ] as const) {
+    const id = newId();
+    await database.db.transaction((tx) =>
+      appendEventRow(tx, {
+        id,
+        type: 'file.viewed',
+        subjectType: 'file',
+        subjectId: fileId,
+        actorUserId: person.id,
+        actorRole: person.role,
+        expertId: owner.id,
+        payload,
+      }),
+    );
+    expect((await readEvent(database.db, id, 'file.viewed')).payload).toEqual({ fileId, purpose });
+  }
+});
+
+it('limits total views by an ops actor even when the next file has no prior views', async () => {
+  const ops = await signedIn('ops');
+  const otherOps = await signedIn('ops');
+  const owner = await signedIn('expert');
+  const firstId = await uploaded(owner);
+  const existing = await fileRow(firstId);
+  const nextId = newId();
+  await database.db.insert(files).values({
+    id: nextId,
+    ownerUserId: owner.id,
+    kind: existing.kind,
+    storageKey: `cv/${owner.id}/${nextId}`,
+    contentType: PDF,
+    sizeBytes: 4,
+    uploadedAt: new Date(),
+  });
+  expect((await view(ops, firstId)).status).toBe(200);
+  expect((await view(ops, firstId)).status).toBe(200);
+  // The actor and first-file buckets each have two hits. A different file
+  // exercises only the former and its own fresh item bucket.
+  await database.db.execute(sql`
+    UPDATE rate_limits SET hits = array_fill(clock_timestamp(), ARRAY[300])
+    WHERE cardinality(hits) = 2
+  `);
+  expect((await view(ops, nextId)).status).toBe(429);
+  expect((await view(otherOps, nextId)).status).toBe(200);
 });

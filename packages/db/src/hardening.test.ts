@@ -28,6 +28,7 @@ import {
   makeJobStep,
   makeProject,
   makeUser,
+  rejectionOf,
   sqlStateOf,
 } from './testing/fixtures.js';
 import { createTestDatabase, loadTestEnv } from './testing/index.js';
@@ -335,21 +336,16 @@ describe('signed contracts', () => {
     expect(states).toEqual(states.map(() => SQLSTATE.restrictViolation));
   });
 
-  it('still lets erasure scrub personal data and lets ops void a signed contract', async () => {
+  // Who may clear the personal columns is covered in frozen-records.test.ts.
+  it('still lets ops void a signed contract', async () => {
     const { contract } = await signedContract();
 
-    const [scrubbed] = await db
-      .update(contracts)
-      .set({ mergeData: {}, signerName: null, signerIp: null })
-      .where(eq(contracts.id, contract.id))
-      .returning();
     const [voided] = await db
       .update(contracts)
       .set({ status: 'voided', voidedAt: new Date(), voidReason: 'Superseded.' })
       .where(eq(contracts.id, contract.id))
       .returning();
 
-    expect(scrubbed?.signerName).toBeNull();
     expect(voided?.status).toBe('voided');
   });
 
@@ -455,6 +451,19 @@ describe('attempt limit', () => {
       );
 
       expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(3);
+      // The other seventeen must fail because of the limit, not for some
+      // unrelated reason such as a connection error or a deadlock.
+      const rejections = await Promise.all(
+        results.flatMap((result) =>
+          result.status === 'rejected' ? [rejectionOf(Promise.reject(result.reason))] : [],
+        ),
+      );
+      expect(rejections).toEqual(
+        Array.from({ length: 17 }, () => ({
+          code: SQLSTATE.checkViolation,
+          constraint: 'assessment_attempts_max_attempts',
+        })),
+      );
     } finally {
       await pool.end();
     }
@@ -473,9 +482,16 @@ describe('attempt limit', () => {
 
     await db.execute(sql`
       INSERT INTO assessment_attempts
-        (id, expert_id, assessment_id, assessment_version_id, attempt_number, status)
-      SELECT gen_random_uuid(), id, ${attempt.assessmentId}, ${attempt.assessmentVersionId}, 1, 'expired'
+        (id, expert_id, assessment_id, assessment_version_id, attempt_number, status, responses)
+      SELECT gen_random_uuid(), id, ${attempt.assessmentId}, ${attempt.assessmentVersionId}, 1,
+             'expired', '{"q1": "answer"}'
       FROM users WHERE full_name = ${marker}
+      ORDER BY id
+    `);
+    // The personal-data guard on its own, without the attempt limit's lock.
+    await db.execute(sql`
+      UPDATE expert_profiles SET headline = 'Bulk edit'
+      WHERE user_id IN (SELECT id FROM users WHERE full_name = ${marker})
     `);
 
     const [row] = await db.execute<{ total: number }>(sql`

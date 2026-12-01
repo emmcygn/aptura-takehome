@@ -1,3 +1,4 @@
+import { ExpertErasedError } from '@aptura/db';
 import { UploadRejectedError } from '@aptura/ports';
 import { TRPCError, type TRPCDefaultErrorShape } from '@trpc/server';
 import { ZodError } from 'zod';
@@ -65,7 +66,7 @@ const bySqlState: Readonly<Record<string, ConstraintError>> = {
   },
 };
 
-const CONSTRAINT_STATES = new Set(['23505', '23514']);
+const CONSTRAINT_STATES = new Set(['23001', '23503', '23505', '23514', '25000', '55000']);
 
 const uploadReasons = {
   bad_key: 'upload_not_allowed',
@@ -80,6 +81,33 @@ const uploadMessages = {
   upload_too_large: 'The file is empty or too large.',
 } as const;
 
+const databaseUnavailable = {
+  code: 'SERVICE_UNAVAILABLE',
+  reason: 'database_unavailable',
+  message: 'The database is temporarily unavailable. Please try again.',
+} as const;
+const databaseConnectionCodes = new Set([
+  'CONNECT_TIMEOUT',
+  'QUEUE_TIMEOUT',
+  'QUERY_TIMEOUT',
+  'CONNECTION_CLOSED',
+  'CONNECTION_DESTROYED',
+  'CONNECTION_ENDED',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'EPIPE',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+]);
+const expertErased = {
+  code: 'CONFLICT',
+  reason: 'expert_erased',
+  message: 'This expert’s personal data has been erased.',
+} as const;
+
 /** The error to show the caller, or undefined when it is not one they should see. */
 export function toAppError(error: unknown): AppError | undefined {
   if (error instanceof AppError) return error;
@@ -92,14 +120,49 @@ export function toAppError(error: unknown): AppError | undefined {
       cause: error,
     });
   }
+  if (error instanceof ExpertErasedError) {
+    return new AppError({ ...expertErased, cause: error });
+  }
   const database = findDatabaseError(error);
+  if (error instanceof Error) {
+    const candidate: unknown = error.name === 'DrizzleQueryError' ? error.cause : error;
+    if (candidate instanceof Error && 'code' in candidate && typeof candidate.code === 'string') {
+      const code = candidate.code;
+      const postgresDriverCode = code.endsWith('_TIMEOUT') || code.startsWith('CONNECTION_');
+      if ((postgresDriverCode || candidate !== error) && databaseConnectionCodes.has(code)) {
+        return new AppError({ ...databaseUnavailable, cause: error });
+      }
+    }
+  }
   if (database === undefined) return undefined;
   const { sqlState, constraint } = database;
+  if (sqlState === '23001' && constraint === 'expert_personal_data_erased') {
+    return new AppError({ ...expertErased, cause: error });
+  }
+  if (
+    sqlState.startsWith('08') ||
+    ['57014', '57P01', '57P02', '57P03', '53300'].includes(sqlState)
+  ) {
+    return new AppError({ ...databaseUnavailable, cause: error });
+  }
   const spec =
     (CONSTRAINT_STATES.has(sqlState) && constraint !== undefined
       ? byConstraint.get(constraint)
       : undefined) ?? bySqlState[sqlState];
   return spec === undefined ? undefined : new AppError({ ...spec, cause: error });
+}
+
+/** A raw connection failure at the boundary of a DB-only operation. */
+export function rethrowDatabaseError(error: unknown): never {
+  if (
+    error instanceof Error &&
+    'code' in error &&
+    typeof error.code === 'string' &&
+    databaseConnectionCodes.has(error.code)
+  ) {
+    throw new AppError({ ...databaseUnavailable, cause: error });
+  }
+  throw error;
 }
 
 /** Turns whatever a procedure threw into a tRPC error with the right code. */
@@ -128,12 +191,13 @@ export function formatTrpcError(opts: {
   shape: TRPCDefaultErrorShape;
   error: TRPCError;
   requestId: string | undefined;
+  path?: string | undefined;
 }): { message: string; code: TRPCDefaultErrorShape['code']; data: ApiErrorData } {
   const { shape, error } = opts;
   const data: ApiErrorData = {
     code: shape.data.code,
     httpStatus: shape.data.httpStatus,
-    path: shape.data.path,
+    path: opts.path,
     reason: shape.data.code.toLowerCase(),
     requestId: opts.requestId ?? currentRequestId() ?? 'unknown',
   };
@@ -142,9 +206,11 @@ export function formatTrpcError(opts: {
     return { code: shape.code, message: cause.message, data: { ...data, reason: cause.reason } };
   }
   if (error.code === 'BAD_REQUEST' && cause instanceof ZodError) {
-    const fieldErrors: Record<string, string[]> = {};
+    const fieldErrors: Record<string, string[]> = Object.create(null) as Record<string, string[]>;
     for (const issue of cause.issues) {
-      (fieldErrors[issue.path.join('.') || '(input)'] ??= []).push(issue.message);
+      const field =
+        issue.code === 'unrecognized_keys' ? '(input)' : issue.path.join('.') || '(input)';
+      (fieldErrors[field] ??= []).push('This value is invalid.');
     }
     return {
       code: shape.code,

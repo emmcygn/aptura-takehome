@@ -82,10 +82,16 @@ async function listen(cert: string | null): Promise<number> {
 }
 
 /** The error code a fresh process gets when it connects. */
-async function connect(url: string, ca: string | null): Promise<string> {
+async function connect(url: string, ca: string | null, mode: string): Promise<string> {
   const { stdout } = await run(
     process.execPath,
-    ['--import', 'tsx', fileURLToPath(new URL('./testing/tls-probe.ts', import.meta.url)), url],
+    [
+      '--import',
+      'tsx',
+      fileURLToPath(new URL('./testing/tls-probe.ts', import.meta.url)),
+      url,
+      mode,
+    ],
     {
       cwd: fileURLToPath(new URL('..', import.meta.url)),
       env: {
@@ -114,36 +120,33 @@ afterAll(() => {
   rmSync(dir, { recursive: true });
 });
 
-describe('createDb with sslmode=verify-full', () => {
+describe.each(['default', 'watched'])('createDb with sslmode=verify-full (%s)', (mode) => {
+  const probe = (url: string, ca: string | null) => connect(url, ca, mode);
   it('connects when the CA is in NODE_EXTRA_CA_CERTS and the host name matches', async () => {
-    expect(await connect(urlFor('localhost', await listen('good')), 'test-ca')).toBe(TRUSTED);
+    expect(await probe(urlFor('localhost', await listen('good')), 'test-ca')).toBe(TRUSTED);
   });
 
   it('refuses a certificate from a CA it does not know', async () => {
     const port = await listen('good');
 
-    expect(await connect(urlFor('localhost', port), null)).toMatch(/UNABLE_TO_|SELF_SIGNED/);
-    expect(await connect(urlFor('localhost', port), 'other-ca')).toMatch(/UNABLE_TO_|SELF_SIGNED/);
+    expect(await probe(urlFor('localhost', port), null)).toMatch(/UNABLE_TO_|SELF_SIGNED/);
+    expect(await probe(urlFor('localhost', port), 'other-ca')).toMatch(/UNABLE_TO_|SELF_SIGNED/);
   });
 
   it('refuses a trusted certificate for another host name', async () => {
     const port = await listen('wrong-host');
 
-    expect(await connect(urlFor('localhost', port), 'test-ca')).toBe(
-      'ERR_TLS_CERT_ALTNAME_INVALID',
-    );
+    expect(await probe(urlFor('localhost', port), 'test-ca')).toBe('ERR_TLS_CERT_ALTNAME_INVALID');
   });
 
   it('does not accept a "localhost" certificate when it connects to an IP address', async () => {
     const port = await listen('good');
 
-    expect(await connect(urlFor('127.0.0.1', port), 'test-ca')).toBe(
-      'ERR_TLS_CERT_ALTNAME_INVALID',
-    );
+    expect(await probe(urlFor('127.0.0.1', port), 'test-ca')).toBe('ERR_TLS_CERT_ALTNAME_INVALID');
   });
 
   it('never falls back to plain text when the server says it has no TLS', async () => {
-    expect(await connect(urlFor('localhost', await listen(null)), 'test-ca')).toBe(
+    expect(await probe(urlFor('localhost', await listen(null)), 'test-ca')).toBe(
       'SSL_NOT_SUPPORTED',
     );
   });
@@ -152,6 +155,6 @@ describe('createDb with sslmode=verify-full', () => {
     // Guards the test itself: the refusals above come from verify-full.
     const port = await listen('wrong-host');
 
-    expect(await connect(urlFor('localhost', port, 'require'), null)).toBe(TRUSTED);
+    expect(await probe(urlFor('localhost', port, 'require'), null)).toBe(TRUSTED);
   });
 });

@@ -21,10 +21,12 @@ const MINOR_DIGITS: Readonly<Record<string, number>> = {
 
 const minorDigits = (currency: string): number => MINOR_DIGITS[currency.toUpperCase()] ?? 2;
 
-const isWhole = (amountMinor: number, currency: string): boolean =>
-  amountMinor % 10 ** minorDigits(currency) === 0;
-
-function money(amountMinor: number, currency: string, locale: string, decimals: boolean): string {
+/** `formatMoney(150000, 'GBP')` gives `£1,500.00`. The amount is in integer minor units (pence). */
+export function formatMoney(
+  amountMinor: number,
+  currency: string,
+  { locale = DEFAULT_LOCALE }: LocaleOption = {},
+): string {
   if (!Number.isSafeInteger(amountMinor)) {
     throw new RangeError(`Money must be a whole number of minor units, got ${amountMinor}`);
   }
@@ -34,66 +36,19 @@ function money(amountMinor: number, currency: string, locale: string, decimals: 
   const whole = padded.slice(0, padded.length - digits);
   const fraction = padded.slice(padded.length - digits);
   const decimal = `${amountMinor < 0 ? '-' : ''}${whole}${digits > 0 ? `.${fraction}` : ''}`;
-  const shown = decimals ? digits : 0;
   return new Intl.NumberFormat(locale, {
     style: 'currency',
     currency,
-    minimumFractionDigits: shown,
-    maximumFractionDigits: shown,
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
   }).format(decimal as `${number}`);
-}
-
-/** `formatMoney(150000, 'GBP')` gives `£1,500.00`. The amount is in integer minor units (pence). */
-export function formatMoney(
-  amountMinor: number,
-  currency: string,
-  { locale = DEFAULT_LOCALE }: LocaleOption = {},
-): string {
-  return money(amountMinor, currency, locale, true);
-}
-
-/** Job listings use `hour`, `task` or `case`. Offers can also use `day` or `fixed`. */
-export type PayUnit = 'hour' | 'day' | 'task' | 'case' | 'fixed';
-
-const PAY_UNIT_WORDS: Readonly<Record<PayUnit, string>> = {
-  hour: 'per hour',
-  day: 'per day',
-  task: 'per task',
-  case: 'per case',
-  fixed: 'fixed fee',
-};
-
-export type Pay = {
-  currency: string;
-  minMinor: number;
-  /** Leave out, or pass null, for a single rate. */
-  maxMinor?: number | null;
-  unit: PayUnit;
-};
-
-/**
- * `£45 per hour`, `US$1,500–US$2,000 per case` or `£5,000 fixed fee`. Decimals show only if an
- * amount needs them. Throws `RangeError` for an unknown unit, because guessing could misstate pay.
- */
-export function formatPay(
-  { currency, minMinor, maxMinor, unit }: Pay,
-  { locale = DEFAULT_LOCALE }: LocaleOption = {},
-): string {
-  // API data can be newer than these types. `hasOwn` also rejects names like "toString".
-  if (!Object.hasOwn(PAY_UNIT_WORDS, unit)) {
-    throw new RangeError(`Unknown pay unit: "${String(unit)}"`);
-  }
-  const amounts = [...new Set([minMinor, maxMinor ?? minMinor])].sort((a, b) => a - b);
-  const decimals = !amounts.every((amount) => isWhole(amount, currency));
-  const text = amounts.map((amount) => money(amount, currency, locale, decimals)).join('–');
-  return `${text} ${PAY_UNIT_WORDS[unit]}`;
 }
 
 // --- Dates -----------------------------------------------------------------
 
 /**
- * A `Date`, epoch milliseconds, or an ISO string with `Z` or an offset. Strings without an offset
- * are rejected, because the browser would silently read them in its own time zone.
+ * A `Date`, epoch milliseconds, or an ISO timestamp with a four-digit year and `Z` or an offset
+ * such as `+05`, `+0530` or `+05:30`. The time zone is required for timestamp strings.
  */
 export type Instant = Date | number | string;
 
@@ -105,16 +60,18 @@ export type DateOptions = LocaleOption & {
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 // The date, the time, then Z or an offset such as +05:30, +0530 or +05.
 const TIMESTAMP =
-  /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(?:Z|([+-]\d{2}):?(\d{2})?)$/i;
+  /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(?:Z|([+-]\d{2})(?::?(\d{2}))?)$/i;
 
 /** Reads a moment in time, and throws `RangeError` for anything unclear or impossible. */
 export function toInstant(value: Instant): Date {
   let parsed = value;
   if (typeof value === 'string') {
-    const [, day = '', time, offsetHours, offsetMinutes = '00'] = TIMESTAMP.exec(value) ?? [];
+    const timestamp = TIMESTAMP.exec(value);
+    if (!timestamp) throw new RangeError('Expected an ISO timestamp with a time zone');
+    const [, day = '', time, offsetHours, offsetMinutes = '00'] = timestamp;
     // Checked as written, before the offset is applied, because an offset can change the date.
-    if (day !== '') toCalendarDate(day);
-    // Not every browser reads every offset format, so always use +05:30.
+    toCalendarDate(day);
+    // Normalize offsets to +05:30 for consistent parsing across browsers.
     parsed = `${day}T${time}${offsetHours ? `${offsetHours}:${offsetMinutes}` : 'Z'}`;
   }
   const date = new Date(parsed);

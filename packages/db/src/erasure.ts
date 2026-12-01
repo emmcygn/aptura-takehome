@@ -1,12 +1,13 @@
-import { and, eq, inArray, isNull, notInArray, or, sql } from 'drizzle-orm';
-import type { Db, Tx } from './client.js';
+import { and, eq, inArray, isNotNull, isNull, notExists, or, sql } from 'drizzle-orm';
+import { appendEventRow } from './append-event.js';
 import { eraseFakeProviderStates } from './erasure-fake-providers.js';
+import type { Tx } from './client.js';
+import { lockUserRows } from './expert-lock.js';
 import { newId } from './ids.js';
 import {
   applications,
   assessmentAttempts,
   contracts,
-  events,
   expertProfiles,
   files,
   identityVerifications,
@@ -19,44 +20,88 @@ import {
   users,
 } from './schema/index.js';
 
-export interface EraseExpertOptions {
+export type EraseExpertOptions = {
   /** The ops user who approved the request; null when a scheduled job runs it. */
   actorUserId: string | null;
-  /**
-   * Keep the personal data inside **signed** contracts (name, merge fields,
-   * signer IP) and their PDF. Default true: a signed agreement is usually kept
-   * under a legal obligation, which is an exemption from erasure. Pass false
-   * once the retention period has ended.
-   */
-  keepSignedContracts?: boolean;
-}
+} & (
+  | { keepSignedContracts?: true; approvedSignedContractIds?: never }
+  | {
+      keepSignedContracts: false;
+      /** IDs of specific signed contracts whose holds ended. Reuse them across retries. */
+      approvedSignedContractIds: readonly string[];
+    }
+);
 
 export interface EraseExpertResult {
-  /** S3 objects to delete. Set `files.purged_at` when each one is gone. */
+  /** Pending tombstone keys. After commit and upload expiry, delete and acknowledge each purge once. */
   storageKeys: string[];
+  /** Unfiled fake PDFs with durable cleanup records. These are not file tombstones. */
+  fakePdfKeys: string[];
   /** Checks the identity vendor must be asked to delete on its side. */
   identityChecks: { provider: string; providerReference: string }[];
 }
 
 /**
  * Remove an expert's personal data from every core table, keeping the rows so
- * history, counts and foreign keys stay intact. Run it inside a transaction.
+ * history, counts and foreign keys stay intact.
  *
- * `events` is not touched: it is append-only and holds ids only, which no
- * longer lead to a person once this has run. One `user.erased` event is added.
+ * Needs a READ COMMITTED transaction, so it is all or nothing and sees every
+ * row written before it got the lock. Erase one expert per transaction and
+ * call this before locking or writing any non-user rows. It locks the expert
+ * and event actor in ID order. It waits for this expert's active writers and
+ * clears their data. Later writers are refused. Delete returned objects only
+ * from committed tombstones after every upload grant for the file has expired.
+ * After success, set `purged_at` only where it is still null.
+ *
+ * `events` is not touched: it is append-only, so whatever a payload holds
+ * stays. Nothing in the database keeps personal data out of payloads; the
+ * API's `recordEvent` does. One `user.erased` event is added.
  *
  * Feature teams: if your tables hold personal data, erase it in the same
  * transaction, right after calling this.
  */
 export async function eraseExpertPersonalData(
-  tx: Db | Tx,
-  expertId: string,
+  tx: Tx,
+  requestedExpertId: string,
   options: EraseExpertOptions,
 ): Promise<EraseExpertResult> {
-  const keepSigned = options.keepSignedContracts ?? true;
-  const now = new Date();
+  return eraseCoreExpertPersonalData(tx, requestedExpertId, options, eraseFakeProviderStates);
+}
 
-  const [user] = await tx
+/** Historical upgrade fixtures use the core path before platform tables exist. */
+export async function eraseCoreExpertPersonalData(
+  tx: Tx,
+  requestedExpertId: string,
+  options: EraseExpertOptions,
+  eraseProviderStates?: typeof eraseFakeProviderStates,
+): Promise<EraseExpertResult> {
+  const approvedIds =
+    options.keepSignedContracts === false ? options.approvedSignedContractIds : [];
+  if (!Array.isArray(approvedIds)) throw new Error('Invalid approved signed contract IDs');
+  const approved = new Set<string>();
+  for (const id of approvedIds) {
+    if (typeof id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) {
+      throw new Error('Invalid approved signed contract IDs');
+    }
+    approved.add(id.toLowerCase());
+  }
+  const actorIds = options.actorUserId === null ? [] : [options.actorUserId];
+  const usersById = await lockUserRows(tx, [requestedExpertId], actorIds);
+  const expert = usersById.get(requestedExpertId.toLowerCase());
+  if (expert?.role !== 'expert') throw new Error('No expert with the requested ID');
+  for (const actorId of actorIds) {
+    if (usersById.get(actorId.toLowerCase())?.role !== 'ops')
+      throw new Error('Invalid erasure actor');
+  }
+  const expertId = expert.id;
+  const [settings] = await tx.execute<{ isolation: string }>(
+    sql`SELECT current_setting('transaction_isolation') AS isolation`,
+  );
+  if (settings?.isolation !== 'read committed' && settings?.isolation !== 'read uncommitted') {
+    throw new Error('Erasure must run at READ COMMITTED to see rows committed while it waited');
+  }
+
+  await tx
     .update(users)
     .set({
       // No "+": normalize_email drops a +tag, which would give every erased
@@ -65,11 +110,10 @@ export async function eraseExpertPersonalData(
       fullName: 'Erased user',
       passwordHash: '!erased',
       status: 'deactivated',
-      anonymizedAt: now,
+      // A second run (legal hold lifted) keeps the original date.
+      anonymizedAt: sql`coalesce(${users.anonymizedAt}, now())`,
     })
-    .where(and(eq(users.id, expertId), eq(users.role, 'expert')))
-    .returning({ id: users.id });
-  if (!user) throw new Error(`No expert with id ${expertId}`);
+    .where(eq(users.id, expertId));
 
   await tx
     .update(expertProfiles)
@@ -97,15 +141,62 @@ export async function eraseExpertPersonalData(
     })
     .where(eq(expertProfiles.userId, expertId));
 
-  const signedContract = and(
-    eq(contracts.expertId, expertId),
-    sql`${contracts.signedAt} IS NOT NULL`,
-  );
-  const heldFileIds = keepSigned
-    ? (
-        await tx.select({ id: contracts.signedFileId }).from(contracts).where(signedContract)
-      ).flatMap((row) => (row.id === null ? [] : [row.id]))
-    : [];
+  const applicationIds = (
+    await tx
+      .update(applications)
+      .set({ declineReason: null })
+      .where(eq(applications.expertId, expertId))
+      .returning({ id: applications.id })
+  ).map((row) => row.id);
+  if (applicationIds.length > 0) {
+    await tx
+      .update(offers)
+      .set({ message: null })
+      .where(inArray(offers.applicationId, applicationIds));
+  }
+
+  // Lock existing contracts before the files they may reference. The users
+  // lock excludes new signing transactions, including inserts.
+  const lockedContracts = await tx
+    .select({ id: contracts.id })
+    .from(contracts)
+    .where(eq(contracts.expertId, expertId))
+    .orderBy(contracts.id)
+    .for('no key update');
+  await tx
+    .update(contracts)
+    .set({ mergeData: {}, signerName: null, signerIp: null, voidReason: null })
+    .where(and(eq(contracts.expertId, expertId), isNull(contracts.signedAt)));
+  const approvedLockedIds = lockedContracts.filter(({ id }) => approved.has(id));
+  if (approvedLockedIds.length > 0) {
+    await tx.execute(sql`
+      SELECT public.clear_signed_contract_personal_data(
+        ${expertId}::uuid,
+        ARRAY[${sql.join(
+          approvedLockedIds.map(({ id }) => sql`${id}::uuid`),
+          sql`, `,
+        )}]::uuid[]
+      )
+    `);
+  }
+
+  // Link writers take locks on these files. Check references in a separate
+  // statement so READ COMMITTED sees a link committed while we waited here.
+  await tx
+    .select({ id: files.id })
+    .from(files)
+    .where(eq(files.ownerUserId, expertId))
+    .orderBy(files.id)
+    .for('update');
+  const remainsHeld = and(isNotNull(contracts.signedAt), isNull(contracts.holdReleasedAt));
+  const heldPdf = tx
+    .select({ id: contracts.id })
+    .from(contracts)
+    .where(and(eq(contracts.signedFileId, files.id), remainsHeld));
+  const linkedCv = tx
+    .select({ id: expertProfiles.userId })
+    .from(expertProfiles)
+    .where(eq(expertProfiles.cvFileId, files.id));
   const erasedFiles = await tx
     .update(files)
     .set({
@@ -113,20 +204,8 @@ export async function eraseExpertPersonalData(
       originalFilename: null,
       sha256: null,
     })
-    .where(
-      and(
-        eq(files.ownerUserId, expertId),
-        heldFileIds.length > 0 ? notInArray(files.id, heldFileIds) : undefined,
-      ),
-    )
+    .where(and(eq(files.ownerUserId, expertId), notExists(heldPdf), notExists(linkedCv)))
     .returning({ storageKey: files.storageKey, purgedAt: files.purgedAt });
-
-  await tx
-    .update(contracts)
-    .set({ mergeData: {}, signerName: null, signerIp: null, voidReason: null })
-    .where(
-      and(eq(contracts.expertId, expertId), keepSigned ? isNull(contracts.signedAt) : undefined),
-    );
 
   await tx
     .update(notes)
@@ -147,37 +226,34 @@ export async function eraseExpertPersonalData(
       providerReference: identityVerifications.providerReference,
     });
 
+  // A signal can belong to two experts, so two erasures can need the same rows.
+  // Lock them in id order: they then wait for each other instead of deadlocking.
+  const namesExpert = or(
+    eq(integritySignals.expertId, expertId),
+    eq(integritySignals.relatedExpertId, expertId),
+  );
   await tx
-    .update(integritySignals)
-    .set({ evidence: {}, resolutionNote: null })
-    .where(
-      or(eq(integritySignals.expertId, expertId), eq(integritySignals.relatedExpertId, expertId)),
-    );
+    .select({ id: integritySignals.id })
+    .from(integritySignals)
+    .where(namesExpert)
+    .orderBy(integritySignals.id)
+    .for('no key update');
+  await tx.update(integritySignals).set({ evidence: {}, resolutionNote: null }).where(namesExpert);
 
-  const applicationIds = (
-    await tx
-      .update(applications)
-      .set({ declineReason: null })
-      .where(eq(applications.expertId, expertId))
-      .returning({ id: applications.id })
-  ).map((row) => row.id);
-  if (applicationIds.length > 0) {
-    await tx
-      .update(offers)
-      .set({ message: null })
-      .where(inArray(offers.applicationId, applicationIds));
-  }
   await tx
     .update(projectAssignments)
     .set({ removalNote: null, roleTitle: null })
     .where(eq(projectAssignments.expertId, expertId));
 
-  const unfiledKeys = await eraseFakeProviderStates(tx, expertId);
-
   await tx.delete(sessions).where(eq(sessions.userId, expertId));
-  await tx.delete(notifications).where(eq(notifications.recipientUserId, expertId));
 
-  await tx.insert(events).values({
+  const fakePdfKeys = eraseProviderStates ? await eraseProviderStates(tx, expertId) : [];
+
+  const [held] = await tx.execute<{ kept: boolean }>(sql`SELECT EXISTS (
+    SELECT 1 FROM ${contracts}
+    WHERE ${and(eq(contracts.expertId, expertId), isNotNull(contracts.signedFileId), remainsHeld)}
+  ) AS kept`);
+  await appendEventRow(tx, {
     id: newId(),
     actorUserId: options.actorUserId,
     actorRole: options.actorUserId === null ? 'system' : 'ops',
@@ -185,14 +261,16 @@ export async function eraseExpertPersonalData(
     subjectType: 'user',
     subjectId: expertId,
     expertId,
-    payload: { keptSignedContracts: keepSigned && heldFileIds.length > 0 },
+    payload: { keptSignedContracts: held?.kept === true },
   });
 
+  await tx.delete(notifications).where(eq(notifications.recipientUserId, expertId));
+
   return {
-    storageKeys: [
-      ...erasedFiles.filter((file) => file.purgedAt === null).map((file) => file.storageKey),
-      ...unfiledKeys,
-    ],
+    storageKeys: erasedFiles
+      .filter((file) => file.purgedAt === null)
+      .map((file) => file.storageKey),
+    fakePdfKeys,
     identityChecks,
   };
 }

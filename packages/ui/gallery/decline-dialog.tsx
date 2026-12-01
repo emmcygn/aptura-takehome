@@ -2,12 +2,26 @@ import { Button, Dialog, Field, Form, Textarea, useToast } from '@aptura/ui';
 import { useEffect, useRef, useState } from 'react';
 
 type Person = { id: string; name: string };
+export type SavedDecline = { person: Person; reason: string; note: string };
+
+async function saveDecline(decline: SavedDecline): Promise<SavedDecline> {
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  return decline;
+}
 
 /**
  * Two separate fields, built only from shared pieces: a reason the expert sees, and a private note.
  * The caller sets `key` to the record's id, so each record starts with a fresh dialog.
  */
-export function DeclineDialog({ person, onClose }: { person: Person; onClose: () => void }) {
+export function DeclineDialog({
+  person,
+  onClose,
+  onSaved,
+}: {
+  person: Person;
+  onClose: () => void;
+  onSaved: (decline: SavedDecline) => void;
+}) {
   const toast = useToast();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -33,12 +47,16 @@ export function DeclineDialog({ person, onClose }: { person: Person; onClose: ()
     >
       <Form
         onSubmit={async (data) => {
-          const reason = String(data.get('reason')).trim();
+          const reasonValue = data.get('reason');
+          const noteValue = data.get('note');
+          const reason = typeof reasonValue === 'string' ? reasonValue.trim() : '';
+          const note = typeof noteValue === 'string' ? noteValue.trim() : '';
           setError(reason === '' ? 'Enter a reason to share with the expert.' : undefined);
           if (reason === '') return;
           setBusy(true);
-          await new Promise((resolve) => setTimeout(resolve, 800));
+          const saved = await saveDecline({ person, reason, note });
           if (!open.current) return;
+          onSaved(saved);
           toast({ title: `${person.name} declined` });
           onClose();
         }}
