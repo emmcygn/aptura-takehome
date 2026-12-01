@@ -5,6 +5,7 @@ import { build, type Rolldown } from 'vite';
 import { beforeAll, describe, expect, it } from 'vitest';
 
 const galleryConfig = fileURLToPath(new URL('../gallery/vite.config.ts', import.meta.url));
+const domainRoot = fileURLToPath(new URL('../../domain/', import.meta.url)).replaceAll('\\', '/');
 
 /**
  * Builds the gallery with Vite. The gallery folder is the Vite root, so Tailwind's automatic
@@ -50,7 +51,11 @@ describe('a real Vite build', () => {
 
   it('bundles UI and shared pay code without database or server modules', () => {
     expect(moduleIds.some((id) => id.includes('/packages/ui/src/status-badge.tsx'))).toBe(true);
-    expect(moduleIds.some((id) => id.includes('/packages/domain/src/pay.ts'))).toBe(true);
+    const domainModules = moduleIds
+      .filter((id) => id.startsWith(domainRoot))
+      .map((id) => id.slice(domainRoot.length))
+      .sort();
+    expect(domainModules, 'Gallery browser build domain modules').toEqual(['src/pay.ts']);
     expect(moduleIds.filter((id) => /\/packages\/(?!ui\/|domain\/)/.test(id))).toEqual([]);
     expect(
       moduleIds.filter((id) =>

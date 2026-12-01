@@ -25,8 +25,12 @@ it('bundles the domain entry point for browsers with only domain runtime code', 
     logLevel: 'silent',
   });
 
-  const modules = Object.keys(metafile.inputs);
-  expect(modules).toContain('src/pay.ts');
-  expect(modules.filter((id) => !id.startsWith('src/'))).toEqual([]);
+  expect(Object.keys(metafile.inputs).sort(), 'Domain browser build inputs').toEqual([
+    'src/application-status.ts',
+    'src/index.ts',
+    'src/pay.ts',
+    'src/steps.ts',
+    'src/stuck.ts',
+  ]);
   expect(Object.values(metafile.outputs).flatMap((output) => output.imports)).toEqual([]);
 });
