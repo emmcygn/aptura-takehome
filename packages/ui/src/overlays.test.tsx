@@ -703,3 +703,18 @@ describe('Toast', () => {
     quiet.mockRestore();
   });
 });
+
+it('constrains the user menu to the available width and wraps long text', async () => {
+  render(
+    <DropdownMenu
+      trigger={<Button>Account</Button>}
+      heading={'a'.repeat(64) + '@example.test'}
+      items={[{ label: 'a'.repeat(200), onSelect() {} }]}
+    />,
+  );
+  await userEvent.click(screen.getByRole('button', { name: 'Account' }));
+  expect(screen.getByRole('menu')).toHaveClass(
+    'max-w-(--radix-dropdown-menu-content-available-width)',
+    'wrap-anywhere',
+  );
+});
