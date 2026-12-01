@@ -1144,15 +1144,44 @@ Replacing the offer check also takes `ACCESS EXCLUSIVE` on `offers`. Both locks 
 and writes on their tables until commit. Adding the column needs no table rewrite. The
 backfill scans `jobs`, creates new row versions for paid listings and produces WAL.
 Validation scans both tables. On large tables, size the maintenance window for those
-scans, the backfill and any replica lag. The lock timeout limits the wait to acquire a
-lock and does not limit how long the migration holds it.
+scans, the backfill and any replica lag.
 
-Pause traffic and background consumers that read or write listings or offers, and drain
-their in-flight transactions before running `pnpm db:migrate`. An old writer that inserts
-a paid listing without a unit or clears its last rate while leaving a unit will fail.
-An old reader may report new units as hourly or reject them, and new code requires the new
-column and constraints. Once migration succeeds, deploy or enable the unit-aware ops,
-expert and backend versions together, then resume traffic and consumers.
+Before running `pnpm db:migrate`, stop application traffic, background consumers, reports,
+maintenance jobs and any other work that can read, write or lock `jobs` or `offers`. Let
+in-flight transactions commit or roll them back, including sessions waiting or idle with
+an open transaction. Even a report can deadlock if it reads `offers` first and then needs
+`jobs` while the migration holds its exclusive lock on `jobs` and waits for `offers`.
+
+The runner sets `lock_timeout` to five seconds for each individual lock wait in a migration
+statement. The backfill, scans and time holding locks are outside that limit. The runner
+rolls back the entire pay file if a lock wait times out or a deadlock aborts it, and exits
+with the error. Run it again manually after recovery. The runner's advisory lock for
+serializing migration runs is acquired separately by polling.
+
+Keep the maintenance pause in place after a failure. Use `pg_stat_activity` and `pg_locks`
+to identify remaining sessions holding or waiting for locks on the two tables.
+`pg_blocking_pids` identifies blockers while a wait is live. Coordinate with the session
+owners to finish or roll back their transactions and confirm the locks are released.
+If an abandoned session must be terminated, have an authorized operator verify the
+session and its work before terminating it, which rolls back its open transaction.
+
+After rollback, check that `drizzle.__drizzle_migrations` has no entry for the pay file's
+journal timestamp (`1796088779623`). Use `information_schema.columns` to confirm that
+`public.jobs.rate_unit` is absent. Confirm that the `jobs_set_updated_at` trigger on
+`public.jobs` is enabled (`pg_trigger.tgenabled = 'O'`) and that `pg_get_constraintdef`
+for `offers_rate_unit_check` on `public.offers` still lists only `hour`, `day` and `fixed`.
+The pay file saves its journal entry in the same transaction as the schema and backfill,
+so these changes roll back together. Earlier committed files stay applied. Once the checks
+and drain are complete, rerun `pnpm db:migrate`. If a lost connection left the outcome
+uncertain, verify the journal and schema first. The runner skips an already committed file
+after checking its hash.
+
+Keep the old application and workers stopped even when their SQL would succeed. For
+example, an old writer could edit the amount of a per-case listing as if it were an
+hourly rate. PostgreSQL would accept the new amount and keep the listing per case.
+An old writer can also fail when inserting paid terms without a unit, and an old reader
+can mislabel a new unit. Once migration succeeds, enable the unit-aware ops, expert and
+backend versions together, then resume traffic, consumers and other database work.
 
 ## Roles and grants
 
@@ -1248,8 +1277,9 @@ be run any number of times. Neither runs when `NODE_ENV=production`. The seed cr
 - 2 ops users and 12 experts, with at least one expert at each of the ten application
   statuses;
 - 3 projects, 5 jobs (1 evergreen, 1 draft, 1 with a `project_test` step), including
-  published hourly, per-task and per-case listings. Seed offers use the listing's minimum,
-  currency and unit;
+  published hourly, per-task and per-case listings. The financial listing pays in JPY
+  and the others use USD. Seed offers use the listing's minimum, currency and unit.
+  The offer-sent event and the linked signed contract carry those same terms;
 - 3 assessments, one of each kind, each with a published version 1;
 - the MSA contract template with a published version 1;
 - the rows that make the pipeline stages real: CV files, attempts, step results, offers,

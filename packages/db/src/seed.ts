@@ -33,6 +33,7 @@ import {
   projects,
   users,
 } from './schema/index.js';
+import { seedContractPay, type SeedOffer } from './seed-contract-pay.js';
 
 export interface SeedOptions {
   /** Password every seed account signs in with (`SEED_PASSWORD`). */
@@ -504,8 +505,9 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         '{{legal_name}} of {{country}} (the "Expert").',
         '',
         '1. The Expert provides services on projects accepted through the Aptura platform.',
-        '2. Fees are set per project in the accepted offer.',
-        '3. The Expert keeps all client material confidential.',
+        '2. The Expert keeps all client material confidential.',
+        '',
+        '{{pay_terms}}',
         '',
         'Signed: {{signer_name}}',
       ].join('\n'),
@@ -601,7 +603,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         status: 'published',
         skills: ['financial modelling', 'valuation'],
         domains: ['finance'],
-        rate: { minMinor: 22000, maxMinor: 40000, currency: 'USD', unit: 'task' },
+        rate: { minMinor: 32000, maxMinor: 58000, currency: 'JPY', unit: 'task' },
         steps: [
           { kind: 'cv' },
           { kind: 'details' },
@@ -752,7 +754,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       let blocked = false;
       let submittedRecorded = false;
       let passedRecorded = false;
-      let offerId: string | null = null;
+      let seededOffer: SeedOffer | null = null;
       const assessmentScore = 74 + ((index * 7) % 22);
 
       for (const step of stepsByJob[expert.job]) {
@@ -814,15 +816,19 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
           if (reached(REACHED_OFFERED)) {
             const accepted = reached(REACHED_ONBOARDING);
             const sentAt = clock.tick();
-            offerId = newId();
             const { project: projectKey, rate } = jobSeeds[expert.job];
-            const pay = { rateMinor: rate.minMinor, currency: rate.currency, rateUnit: rate.unit };
+            seededOffer = {
+              id: newId(),
+              rateMinor: rate.minMinor,
+              currency: rate.currency,
+              rateUnit: rate.unit,
+            };
+            const { id: offerId, ...pay } = seededOffer;
             await tx.insert(offers).values({
-              id: offerId,
+              ...seededOffer,
               applicationId,
               projectId: projectKey === null ? null : projectIds[projectKey],
               status: accepted ? 'accepted' : 'sent',
-              ...pay,
               hoursPerWeek: 20,
               startsOn: isoDate(new Date(sentAt.getTime() + 14 * DAY_MS)),
               message: 'We would like to bring you onto the project at the rate below.',
@@ -954,7 +960,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
               expertId,
               expert,
               applicationId,
-              offerId,
+              offer: seededOffer,
               templateId: msaTemplateId,
               templateVersionId: msaVersionId,
               at,
@@ -1160,7 +1166,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
           projectId: projectIds[projectKey],
           expertId,
           applicationId,
-          offerId,
+          offerId: must(seededOffer ?? undefined, 'offer for staffing').id,
           status: 'active',
           roleTitle: jobSeeds[expert.job].title,
           assignedBy: byOps.actorUserId,
@@ -1393,13 +1399,14 @@ async function addSignedMsa(
     expertId: string;
     expert: ExpertSeed;
     applicationId: string;
-    offerId: string | null;
+    offer: SeedOffer | null;
     templateId: string;
     templateVersionId: string;
     at: Date;
   },
 ): Promise<void> {
-  const { expertId, expert, applicationId, offerId, templateId, templateVersionId, at } = input;
+  const { expertId, expert, applicationId, offer, templateId, templateVersionId, at } = input;
+  const pay = seedContractPay(offer);
   const fileId = newId();
   const contractId = newId();
   await tx.insert(files).values({
@@ -1419,13 +1426,14 @@ async function addSignedMsa(
     templateId,
     templateVersionId,
     applicationId,
-    offerId,
+    offerId: pay.offerId,
     status: 'signed',
     mergeData: {
       legal_name: expert.fullName,
       country: expert.countryCode,
       effective_date: isoDate(at),
       signer_name: expert.fullName,
+      ...pay.mergeData,
     },
     esignProvider: 'fake',
     esignReference: `seed-${contractId}`,

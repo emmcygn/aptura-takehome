@@ -1,3 +1,5 @@
+import { appendFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { eq, sql } from 'drizzle-orm';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -13,7 +15,8 @@ import {
   files,
   users,
 } from './schema/index.js';
-import { makeAssessment, makeContractTemplate, makeUser } from './testing/fixtures.js';
+import { populateCa6df7f } from './testing/ca6df7f-fixture.js';
+import { makeAssessment, makeUser } from './testing/fixtures.js';
 import { loadTestEnv } from './testing/index.js';
 import {
   CA6DF7F_LAST_TAG,
@@ -323,79 +326,64 @@ describe('upgrading a database from ca6df7f', () => {
   async function seededAtCa6df7f(): Promise<Db> {
     const db = await emptyDatabase(2);
     await runMigrations(db, { migrationsFolder: migrationsUpTo(CA6DF7F_LAST_TAG) });
-    // Keep this fixture compatible with the historical schema, independent of the demo seed.
-    const ops = await makeUser(db, 'ops');
-    const expert = await makeUser(db, 'expert');
-    const jobId = newId();
-    await db.execute(sql`
-      INSERT INTO public.jobs (id, title, description, created_by)
-      VALUES (${jobId}, 'Historical listing', 'Historical listing', ${ops.id})
-    `);
-    await db.insert(applications).values({ jobId, expertId: expert.id });
-
-    const { template, version } = await makeContractTemplate(db, ops.id);
-    const cvId = newId();
-    const contractFileId = newId();
-    await db.insert(files).values([
-      {
-        id: cvId,
-        ownerUserId: expert.id,
-        kind: 'cv',
-        storageKey: cvId,
-        contentType: 'application/pdf',
-        sizeBytes: 1,
-      },
-      {
-        id: contractFileId,
-        ownerUserId: expert.id,
-        kind: 'contract',
-        storageKey: contractFileId,
-        contentType: 'application/pdf',
-        sizeBytes: 1,
-      },
-    ]);
-    await db
-      .update(expertProfiles)
-      .set({ cvFileId: cvId })
-      .where(eq(expertProfiles.userId, expert.id));
-    await db.insert(contracts).values({
-      expertId: expert.id,
-      templateId: template.id,
-      templateVersionId: version.id,
-      status: 'signed',
-      signedAt: new Date(),
-      signedFileId: contractFileId,
-    });
-    const assessment = await makeAssessment(db, ops.id);
-    await db.insert(assessmentAttempts).values({
-      expertId: expert.id,
-      assessmentId: assessment.assessment.id,
-      assessmentVersionId: assessment.version.id,
-      attemptNumber: 1,
-      status: 'expired',
-    });
+    await populateCa6df7f(db);
     return db;
   }
 
-  /** A hash of every row of every table, so any changed value shows up. */
-  async function contents(db: Db): Promise<Record<string, string>> {
+  const rowCounts = {
+    application_steps: 1,
+    applications: 1,
+    assessment_attempts: 1,
+    assessment_versions: 1,
+    assessments: 1,
+    contract_template_versions: 1,
+    contract_templates: 1,
+    contracts: 1,
+    events: 1,
+    expert_profiles: 2,
+    expert_step_results: 1,
+    files: 2,
+    identity_verifications: 1,
+    integrity_signals: 1,
+    job_steps: 1,
+    jobs: 1,
+    notes: 1,
+    notifications: 1,
+    offers: 1,
+    project_assignments: 1,
+    projects: 1,
+    sessions: 0,
+    users: 3,
+  };
+
+  /** Compare whole rows as text to retain exact timestamp and numeric precision. */
+  async function contents(db: Db): Promise<Record<string, string[]>> {
     const tables = await db.execute<{ name: string }>(
       sql`SELECT tablename::text AS name FROM pg_tables WHERE schemaname = 'public'`,
     );
-    const result: Record<string, string> = {};
+    const result: Record<string, string[]> = {};
     for (const { name } of tables) {
-      const [row] = await db.execute<{ hash: string }>(sql`
-        SELECT count(*) || ':' || coalesce(md5(string_agg(t::text, '|' ORDER BY t::text)), '') AS hash
-        FROM ${sql.identifier(name)} AS t
+      const rows = await db.execute<{ row: string }>(sql`
+        SELECT to_jsonb(t)::text AS row
+        FROM public.${sql.identifier(name)} AS t
+        ORDER BY to_jsonb(t)::text COLLATE "C"
       `);
-      result[name] = row?.hash ?? '';
+      result[name] = rows.map(({ row }) => row);
     }
     return result;
   }
 
+  async function populatedContents(db: Db) {
+    const tables = await contents(db);
+    expect(
+      Object.fromEntries(Object.entries(tables).map(([table, rows]) => [table, rows.length])),
+    ).toEqual(rowCounts);
+    return tables;
+  }
+
   it('keeps every seeded row exactly as it was, and validates the new keys', async () => {
     const db = await seededAtCa6df7f();
-    const before = await contents(db);
+    const before = await populatedContents(db);
 
     const applied = await upgradeFileKeys(db);
 
@@ -424,6 +412,30 @@ describe('upgrading a database from ca6df7f', () => {
           'FOREIGN KEY (cv_file_id, user_id) REFERENCES files(id, owner_user_id) ON DELETE SET NULL (cv_file_id)',
       },
     ]);
+  });
+
+  it.each([
+    ['offers', 'UPDATE public.offers SET message = NULL'],
+    // A DDL rewrite can change an event even with its append-only row trigger enabled.
+    [
+      'events',
+      `ALTER TABLE public.events ALTER COLUMN payload TYPE jsonb
+      USING CASE WHEN type = 'offer.sent' THEN '{}'::jsonb ELSE payload END`,
+    ],
+    ['project_assignments', 'DELETE FROM public.project_assignments'],
+  ])('detects a destructive earlier migration in %s', async (table, mutation) => {
+    const db = await seededAtCa6df7f();
+    const before = await populatedContents(db);
+    const folder = migrationsUpTo(fileKeysMigration);
+    appendFileSync(
+      join(folder, '20261201010800_integrity_rules.sql'),
+      `\n--> statement-breakpoint\n${mutation};\n`,
+    );
+
+    expect(await runMigrations(db, { migrationsFolder: folder })).toHaveLength(5);
+
+    const after = await contents(db);
+    expect(after[table]).not.toEqual(before[table]);
   });
 
   /** Ways a ca6df7f database can already break a rule the upgrade adds. */
