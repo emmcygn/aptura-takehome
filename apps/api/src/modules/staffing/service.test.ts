@@ -21,6 +21,9 @@ import { SEED_EMAILS, seed } from '@aptura/db/seed';
 import { and, eq, inArray } from 'drizzle-orm';
 import { expect, it, vi } from 'vitest';
 import { insertUser, useTestDatabase } from '../../testing/database.js';
+import { createTestApp } from '../../testing/app.js';
+import { assignExpert } from './assignment-action.js';
+import { readPreview } from './assignment-reads.js';
 import { createStaffingService } from './service.js';
 
 const database = useTestDatabase();
@@ -445,4 +448,51 @@ it('reports ready, staffed and pre-ready demo records without suggesting Invite 
     { expertId: staffedId, status: 'already_assigned', assignmentId: assignment?.id },
     { expertId: passedId, status: 'not_eligible', reason: 'no_ready_application' },
   ]);
+});
+
+// Swarm M3: every seeded Ready expert showed "must agree to the project terms first".
+it('lets ops assign the seeded Ready experts who accepted an offer for the project', async () => {
+  const { db } = await fixture();
+  await seed(db, { password: 'test seed password' });
+  const [actor] = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(inArray(users.email, [...SEED_EMAILS.ops]));
+  if (actor === undefined) throw new Error('Missing demo ops user');
+  const preview = async (projectName: string, email: string) => {
+    const [project] = await db
+      .select({ id: projects.id })
+      .from(projects)
+      .where(eq(projects.name, projectName));
+    const [person] = await db.select({ id: users.id }).from(users).where(eq(users.email, email));
+    if (project === undefined || person === undefined) throw new Error('Missing demo records');
+    const reply = await readPreview(db, actor.id, { projectId: project.id, expertId: person.id });
+    return { projectId: project.id, expertId: person.id, result: reply.result };
+  };
+  const oncology = 'Oncology trial protocol review';
+  const models = 'Financial model evaluation';
+  const liora = await preview(oncology, 'liora.venn@example.com');
+  expect(liora.result.status).toBe('can_assign');
+  expect((await preview(models, 'soren.quill@example.com')).result.status).toBe('can_assign');
+  expect((await preview(models, 'priya.noll@example.com')).result).toMatchObject({
+    status: 'not_eligible',
+    reason: 'hours_unavailable',
+  });
+  // The seed gives these a real blocker on purpose; the agreement is no longer it.
+  expect((await preview(oncology, 'niko.arlen@example.com')).result).toMatchObject({
+    status: 'not_eligible',
+    reason: 'hours_unavailable',
+  });
+  expect((await preview(oncology, 'tamsin.vale@example.com')).result.status).toBe('needs_test');
+
+  if (liora.result.status !== 'can_assign') throw new Error('No preview');
+  const { applicationLifecycle } = createTestApp(db).deps.seams;
+  await expect(
+    assignExpert(db, applicationLifecycle, {
+      actorId: actor.id,
+      projectId: liora.projectId,
+      expertId: liora.expertId,
+      expected: liora.result.expected,
+    }),
+  ).resolves.toMatchObject({ status: 'assigned' });
 });

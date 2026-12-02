@@ -189,3 +189,22 @@ it('removes from the pool with a reason and shows when', async () => {
     reason: 'integrity',
   });
 });
+
+// Swarm minor 9: an unknown expert ID showed "Something went wrong / Try again".
+it('says the expert was not found, with a way back, when the record is a 404', async () => {
+  network((path) => {
+    if (path === 'auth.me') return { data: { user: account } };
+    if (path === 'experts.record') return { status: 404, reason: 'not_found' };
+    return { data: null };
+  });
+  const router = createAppRouter(
+    createMemoryHistory({ initialEntries: ['/experts/00000000-0000-0000-0000-000000000000'] }),
+  );
+  render(<App router={router} />, { onCaughtError: () => undefined });
+  expect(await screen.findByRole('heading', { name: 'Expert not found' })).toBeVisible();
+  expect(screen.getByRole('link', { name: 'Back to applicants' })).toHaveAttribute(
+    'href',
+    '/applicants',
+  );
+  expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+});

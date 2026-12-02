@@ -1804,9 +1804,12 @@ it('keeps a failed PDF attempt pending and returns a generic error', async () =>
     expect(failed.raw).not.toContain(canary);
     expect(failed.raw).not.toContain('ETIMEDOUT');
     const logs = output.join('');
-    expect(logs).toContain('"err":{"name":"AppError","cause":{"name":"Error","code":"ETIMEDOUT"}}');
+    // Swarm M6: the class, message and frames are logged; the canary in the cause is not.
+    expect(logs).toContain(
+      '"err":{"name":"AppError","message":"The provider is temporarily unavailable."',
+    );
+    expect(logs).toMatch(/"cause":\{"name":"Error","code":"ETIMEDOUT","stack":\[/);
     expect(logs).not.toContain(canary);
-    expect(logs).not.toContain('"stack"');
     expect(
       (await owner.browser.query('expert', 'fakeProviders.esign.status', { ref })).data,
     ).toEqual({ status: 'sent', returnUrl: RETURN_URL });

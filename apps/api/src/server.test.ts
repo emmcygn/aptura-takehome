@@ -299,8 +299,31 @@ describe('logs', () => {
     log.error({ err: error }, 'it failed');
 
     expect(text()).toContain('"sqlState":"23');
-    expect(text()).not.toContain('"stack"');
     expect(text()).not.toMatch(/Ines|Castillo|Seville|INSERT/);
+  });
+
+  // Swarm M6: every 500 logged only {"name":"Error"}, so none could be traced.
+  it('keep the class, a redacted message and the stack frames, under the request ID', () => {
+    const { log, text } = capturingLogger();
+    class BlobPutRejectedError extends Error {}
+    const cause = new BlobPutRejectedError(
+      'Put of "cv/Ines Castillo.pdf" for ines@example.com failed at https://s3.test/x?sig=abc +44 7700 900123',
+    );
+    class ProviderError extends Error {}
+    log.error(
+      { err: new ProviderError('provider failed', { cause }), requestId: 'req-1' },
+      'failed',
+    );
+    const line = JSON.parse(text().trim()) as {
+      requestId: string;
+      err: { message: string; stack: string[]; cause: { type: string; message: string } };
+    };
+    expect(line.requestId).toBe('req-1');
+    expect(line.err.message).toBe('provider failed');
+    expect(line.err.stack[0]).toMatch(/^at .*server\.test\.ts:\d+:\d+\)?$/);
+    expect(line.err.cause.type).toBe('BlobPutRejectedError');
+    expect(line.err.cause.message).toBe('Put of [quoted] for [email] failed at [url] [number]');
+    expect(text()).not.toMatch(/Ines|Castillo|ines@|sig=abc|7700/);
   });
 
   it('leave out messages, secret fields and what port adapters add', () => {

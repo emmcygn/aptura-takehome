@@ -1,7 +1,7 @@
 import { Worker } from 'node:worker_threads';
 import { z } from 'zod';
 import { coverageSchema, EXTRACT_FAILURES, type ExtractResult } from '../../../talent/types.js';
-import { CV_LIMITS } from './limits.js';
+import { CV_EXTRACT_QUEUE, CV_LIMITS } from './limits.js';
 
 const replySchema = z.discriminatedUnion('ok', [
   z.strictObject({
@@ -13,8 +13,53 @@ const replySchema = z.discriminatedUnion('ok', [
   z.strictObject({ ok: z.literal(false), code: z.enum(EXTRACT_FAILURES) }),
 ]);
 
-/** Reading one file at a time limits how much memory bad files can use together. */
-let running = false;
+/**
+ * Reading few files at a time limits how much memory bad files can use
+ * together. Others wait their turn in a short queue, first come first served.
+ */
+let running = 0;
+const waiting: (() => void)[] = [];
+
+/** Waits for a turn, or throws `ExtractBusyError` if the queue is full or the wait is too long. */
+async function takeTurn(signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  if (running < CV_EXTRACT_QUEUE.running && waiting.length === 0) {
+    running += 1;
+    return;
+  }
+  if (waiting.length >= CV_EXTRACT_QUEUE.waiting) throw new ExtractBusyError();
+  await new Promise<void>((resolve, reject) => {
+    const give = () => {
+      cleanup();
+      // The slot is handed over: `running` stays the same.
+      resolve();
+    };
+    const giveUp = () => {
+      cleanup();
+      const index = waiting.indexOf(give);
+      if (index !== -1) waiting.splice(index, 1);
+      reject(new ExtractBusyError());
+    };
+    const timer = setTimeout(giveUp, CV_EXTRACT_QUEUE.waitMs);
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', giveUp);
+    };
+    signal.addEventListener('abort', giveUp, { once: true });
+    waiting.push(give);
+  });
+}
+
+function endTurn(): void {
+  const next = waiting.shift();
+  if (next !== undefined) next();
+  else running -= 1;
+}
+
+/** How many files are being read and waiting right now (for tests and logs). */
+export function extractQueueDepth(): { running: number; waiting: number } {
+  return { running, waiting: waiting.length };
+}
 
 /** How long a thread started from TypeScript source may take to be ready (tests only). */
 const SOURCE_START_MS = 60_000;
@@ -46,13 +91,13 @@ export async function extractCvText(
     return { ok: false, code: 'type_mismatch' };
   }
   if (bytes.byteLength > CV_LIMITS.bytes) return { ok: false, code: 'too_large' };
-  if (running) throw new ExtractBusyError();
-  signal.throwIfAborted();
-  running = true;
+  await takeTurn(signal);
   try {
+    // Cancelled while it waited: it never started on the file.
+    if (signal.aborted) throw new ExtractBusyError();
     return await runThread(bytes, contentType, signal);
   } finally {
-    running = false;
+    endTurn();
   }
 }
 

@@ -21,6 +21,7 @@ import { createTestApp } from '../../../testing/app.js';
 import { insertUser, useTestDatabase } from '../../../testing/database.js';
 import { lockRace, userForUpdate } from '../../../testing/lock-race.js';
 import { textPdf } from './cv-fixtures.js';
+import { CV_EXTRACT_QUEUE } from './limits.js';
 import type { CvOutput } from './output.js';
 import { ATTEMPTS, claimParse, finishParse, parseCv } from './parse-job.js';
 import { demoOutput } from './reader.js';
@@ -489,6 +490,61 @@ describe('repeated, late and replaced jobs', () => {
     expect(await t.rows()).toMatchObject([{ status: 'failed', failureCode: 'unavailable' }]);
     expect(await t.grants()).toHaveLength(1);
   });
+
+  it('waits when this process is busy reading, without using an attempt', async () => {
+    const t = await setUp();
+    const cv = await t.upload();
+    const saved = { ...CV_EXTRACT_QUEUE };
+    try {
+      // No room at all: every read comes back busy.
+      CV_EXTRACT_QUEUE.running = 0;
+      CV_EXTRACT_QUEUE.waiting = 0;
+      for (let i = 0; i < 5; i++) {
+        await t.parse(cv);
+        expect(await t.rows()).toMatchObject([{ status: 'queued', attemptsUsed: 0 }]);
+        await t.skipWait();
+      }
+      expect(t.generateObject).not.toHaveBeenCalled();
+      // The upload's job, then a check and a follow-up for each busy try.
+      expect(await t.jobs()).toHaveLength(1 + 5 * 2);
+    } finally {
+      Object.assign(CV_EXTRACT_QUEUE, saved);
+    }
+    await t.parse(cv);
+    expect(await t.rows()).toMatchObject([{ status: 'ready', attemptsUsed: 1 }]);
+    expect(t.generateObject).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads a burst of 20 CVs in the end, none failed and none using a second attempt', async () => {
+    const all = await Promise.all(
+      Array.from({ length: 20 }, async () => {
+        const t = await setUp();
+        return { t, cv: await t.upload() };
+      }),
+    );
+    let sawBusy = false;
+    for (let round = 0; round < 20; round++) {
+      const open: typeof all = [];
+      for (const item of all) {
+        const [row] = await item.t.rows();
+        if (row?.status !== 'ready') open.push(item);
+        expect(row?.status).not.toBe('failed');
+        expect(row?.attemptsUsed ?? 0).toBeLessThanOrEqual(1);
+      }
+      if (open.length === 0) break;
+      for (const { t } of open) {
+        const [row] = await t.rows();
+        if (row?.status === 'queued' && row.attemptsUsed === 0 && round > 0) sawBusy = true;
+      }
+      await Promise.all(open.map(({ t }) => t.skipWait()));
+      await Promise.all(open.map(({ t, cv }) => t.parse(cv)));
+    }
+    // More than one runs and eight wait, so some were told busy and came back.
+    expect(sawBusy).toBe(true);
+    for (const { t } of all) {
+      expect(await t.rows()).toMatchObject([{ status: 'ready', attemptsUsed: 1 }]);
+    }
+  }, 240_000);
 
   it.each(['refused', 'truncated', 'bad_output', 'rejected'] as const)(
     'does not pay for another try after %s',

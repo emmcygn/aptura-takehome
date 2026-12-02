@@ -30,6 +30,7 @@ const apps = {
       ['/applicants', 'Experts in review'],
       ['/onboarding', 'Who is stuck'],
       ['/assessments', 'Assessments'],
+      ['/assessments/held', 'Held results'],
       ['/projects', 'Projects'],
       ['/search', 'Search'],
     ],
@@ -120,6 +121,13 @@ for (const app of sites) {
     }) => {
       const other = otherApp(app);
       health.allowResponse(other, '/api/trpc/auth.signIn', 403);
+      // The expert home's to-do list reads offers and proof; an expert with no
+      // onboarding yet (Jonas) gets 403 there, which only leaves those cards out.
+      if (app === 'expert') {
+        for (const read of ['onboarding.myOffers', 'onboarding.myProof']) {
+          health.allowResponse('expert', `/api/trpc/${read}`, 403);
+        }
+      }
       await openSignIn(page, other);
       const refused = page.waitForResponse((response) => signInRequest(new URL(response.url())));
       await submitSignIn(page, { email });

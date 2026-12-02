@@ -8,6 +8,7 @@ import { payoutStatusKey, type PayoutStatus } from './payout-api';
 const WAITING_ON: Record<NonNullable<PayoutStatus['waitingOn']>, string> = {
   assessment: 'Reviews usually take a day.',
   offer: 'Your offer is on its way.',
+  answer: 'Your offer is waiting for your answer.',
   onboarding: 'Your checks are being processed.',
   project: 'We are matching you to a project.',
   approval: 'The team approves work as it comes in.',

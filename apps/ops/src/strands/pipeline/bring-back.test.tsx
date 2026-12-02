@@ -125,7 +125,7 @@ it("fills the email's pay from the chosen project, marks what was changed, and s
     return undefined;
   });
   await screen.findByRole('checkbox', { name: 'Choose Liora Venn' });
-  expect(screen.getByLabelText('Rate')).toHaveValue('90');
+  expect(screen.getByLabelText('Rate')).toHaveValue('');
   fireEvent.change(screen.getByLabelText('Bring them back to'), { target: { value: projectId } });
 
   await waitFor(() => expect(screen.getByLabelText('Rate')).toHaveValue('120'));

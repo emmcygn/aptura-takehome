@@ -77,6 +77,18 @@ function ExpertRecord({ expertId }: { expertId: string }) {
   }
 
   if (record.data === undefined) {
+    // An unknown or removed expert is not a failure to retry (swarm minor 9).
+    if (record.isError && describeProblem(record.error).status === 404) {
+      return (
+        <div className="flex flex-col gap-2">
+          <h2 className="font-heading text-2xl">Expert not found</h2>
+          <p className="text-ink-muted">This expert does not exist, or their record was removed.</p>
+          <p>
+            <a href="/applicants">Back to applicants</a>
+          </p>
+        </div>
+      );
+    }
     return record.isError ? (
       <ErrorState
         message={describeProblem(record.error).message}

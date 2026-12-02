@@ -261,6 +261,9 @@ export function buildServer(deps: AppDeps): FastifyInstance {
         };
         if (error.code === 'INTERNAL_SERVER_ERROR') {
           deps.log.error({ ...fields, err: error.cause ?? error }, 'procedure failed');
+        } else if (SERVER_SIDE_REFUSALS.has(error.code)) {
+          // A 503 or 504 is our failure, not the caller's: keep what caused it (swarm M4).
+          deps.log.warn({ ...fields, err: error.cause ?? error }, 'procedure unavailable');
         } else {
           deps.log.info(fields, 'procedure refused');
         }
@@ -270,6 +273,12 @@ export function buildServer(deps: AppDeps): FastifyInstance {
 
   return app;
 }
+
+const SERVER_SIDE_REFUSALS = new Set<string>([
+  'SERVICE_UNAVAILABLE',
+  'BAD_GATEWAY',
+  'GATEWAY_TIMEOUT',
+]);
 
 /** The same fields as a tRPC error's `data`, for everything that is not tRPC. */
 function errorBody(reason: string, message: string, requestId: string) {

@@ -7,14 +7,7 @@ import { createDb, type Db, type Tx } from './client.js';
 import { eraseCoreExpertPersonalData } from './erasure.js';
 import { newId } from './ids.js';
 import { NO_TRANSACTION_MARKER, runMigrations } from './migrate.js';
-import {
-  applications,
-  assessmentVersions,
-  contracts,
-  expertProfiles,
-  files,
-  users,
-} from './schema/index.js';
+import { applications, contracts, expertProfiles, files, users } from './schema/index.js';
 import { CA6DF7F_ROW_COUNTS, populateCa6df7f } from './testing/ca6df7f-fixture.js';
 import {
   openTransaction,
@@ -644,16 +637,12 @@ describe('upgrading a database from ca6df7f', () => {
     const expert = await makeUser(db, 'expert');
     const { assessment, version } = await makeAssessment(db, ops.id, { maxAttempts: 1 });
     const laterVersion = newId();
-    await db.insert(assessmentVersions).values({
-      id: laterVersion,
-      assessmentId: assessment.id,
-      version: 2,
-      content: {},
-      passScore: 70,
-      maxAttempts: 3,
-      publishedAt: new Date(),
-      createdBy: ops.id,
-    });
+    // Only columns that exist at ca6df7f; Drizzle would name the newer ones too.
+    await db.execute(sql`
+      INSERT INTO assessment_versions
+        (id, assessment_id, version, content, pass_score, max_attempts, published_at, created_by)
+      VALUES (${laterVersion}, ${assessment.id}, 2, '{}'::jsonb, 70, 3, now(), ${ops.id})
+    `);
     for (const [index, versionId] of [version.id, laterVersion, laterVersion].entries()) {
       await insertLegacyAttempt(db, {
         id: newId(),

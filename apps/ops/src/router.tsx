@@ -355,6 +355,12 @@ function PrivateShell({
     setCounts((current) => (current[path] === value ? current : { ...current, [path]: value }));
   }, []);
   const navigation = pages.filter(({ navOrder }) => navOrder !== undefined);
+  // The deepest menu path that holds this page is the one marked current, so
+  // /assessments/held marks Held results and not Assessments too.
+  const current = navigation
+    .map(({ path }) => path)
+    .filter((path) => pathname === path || pathname.startsWith(`${path}/`))
+    .sort((a, b) => b.length - a.length)[0];
   return (
     <AppShell
       productName={PRODUCT}
@@ -366,7 +372,7 @@ function PrivateShell({
           label: title,
           href: path,
           count: counts[path],
-          active: pathname === path || pathname.startsWith(`${path}/`),
+          active: path === current,
         }))}
       userMenu={{ name, detail: email, items: [{ label: 'Sign out', onSelect: onSignOut }] }}
       notifications={<NotificationsSlot />}

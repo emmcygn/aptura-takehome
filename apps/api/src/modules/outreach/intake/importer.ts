@@ -8,8 +8,8 @@ import {
 } from '@aptura/db';
 import { and, eq, sql } from 'drizzle-orm';
 import { recordModuleEvent } from '../../../core/events/record-event.js';
-import { enqueueInTx } from '../../../core/jobs/outbox.js';
 import { retryableTransaction } from '../../../core/transaction.js';
+import { enqueueDedup } from '../demo.js';
 import { events } from '../events.js';
 import { createSource, importRecords, type ImportRow } from '../identity.js';
 import { prospectCandidateSchema, type ProspectCandidate } from './candidate.js';
@@ -145,7 +145,8 @@ export async function importIntakeRecord(db: Db, intakeRecordId: string): Promis
       subjectId: row.id,
       payload: { prospectId: record.personId },
     });
-    await enqueueInTx(tx, 'outreach.resolve_identities', { requestedAt: new Date() });
+    // At most one dedup job a minute, however many records arrive.
+    await enqueueDedup(tx);
     return 'imported' as const;
   });
 }

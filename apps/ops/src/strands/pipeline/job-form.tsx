@@ -58,6 +58,8 @@ type State = {
   estimates: Record<keyof Minutes, string>;
 };
 
+const PAY_KEYS = new Set<keyof State>(['payMode', 'unit', 'currency', 'min', 'max']);
+
 const STEP_LABELS: Record<string, string> = {
   cv: 'Upload CV',
   details: 'Personal details',
@@ -242,8 +244,19 @@ export function JobForm(props: JobFormProps) {
   const dirty = JSON.stringify(state) !== baseline;
   useEffect(() => onDirtyChange?.(dirty), [dirty, onDirtyChange]);
 
-  const set = <K extends keyof State>(key: K, value: State[K]) =>
+  // Changing a field clears its error, so a filled field doesn't stay red (swarm minor 7).
+  const set = <K extends keyof State>(key: K, value: State[K]) => {
     setState((current) => ({ ...current, [key]: value }));
+    const cleared =
+      key === 'estimates'
+        ? Object.keys(value as State['estimates'])
+        : [PAY_KEYS.has(key) ? 'pay' : key];
+    setErrors((current) =>
+      cleared.some((name) => name in current)
+        ? Object.fromEntries(Object.entries(current).filter(([name]) => !cleared.includes(name)))
+        : current,
+    );
+  };
   const lockedQuizIds = useMemo(
     () => (locked === null ? null : (initial?.assessmentIds ?? [])),
     [locked, initial],

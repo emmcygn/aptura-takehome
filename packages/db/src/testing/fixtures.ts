@@ -163,7 +163,7 @@ export async function makeAssessment(
         (id, assessment_id, version, content, pass_score, max_attempts, published_at, created_by)
       VALUES (${values.id}, ${values.assessmentId}, ${values.version},
         ${JSON.stringify(values.content)}::jsonb, ${values.passScore}, ${values.maxAttempts},
-        ${values.publishedAt}, ${values.createdBy})
+        ${values.publishedAt?.toISOString() ?? null}::timestamptz, ${values.createdBy})
     `);
     const version = {
       ...values,

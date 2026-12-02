@@ -243,7 +243,8 @@ it('bounds the FIFO queue and frees a slot only when the worker exits', async ()
   expect(await active[0]).toBe('valid');
   expect(workers).toHaveLength(4);
   first?.emit('exit', 1);
-  await vi.advanceTimersByTimeAsync(499);
+  // Swarm M4: a slot that frees seconds later still serves the queued upload.
+  await vi.advanceTimersByTimeAsync(4_999);
   expect(workers).toHaveLength(5);
   workers[4]?.emit('message', 'ready');
   workers[4]?.emit('message', 'valid');

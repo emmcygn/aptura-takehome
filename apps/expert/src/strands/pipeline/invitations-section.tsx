@@ -37,11 +37,13 @@ export function InvitationsSection() {
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const opened = useRef(new Set<string>());
-  const list = useQuery(
-    scope.query(invitationsKey, (rpc, signal) =>
+  // Ops can invite at any time, so check again now and then (swarm minor 1).
+  const list = useQuery({
+    ...scope.query(invitationsKey, (rpc, signal) =>
       rpc.projects.myInvitations.query(undefined, { signal }),
     ),
-  );
+    refetchInterval: 15_000,
+  });
 
   // Coming from the email link counts as opening it, once per invitation.
   const linked = new URLSearchParams(window.location.search).get('invitation');

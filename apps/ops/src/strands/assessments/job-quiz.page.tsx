@@ -100,8 +100,16 @@ export default function Page({ params }: PageProps) {
       setBusy(false);
     }
   };
-  const save = () =>
-    run(async () => {
+  // Checked here too, so the field is highlighted instead of the server sending a 400 (swarm minor 8).
+  const passMarkInvalid =
+    !Number.isFinite(form.passMark) || form.passMark < 0 || form.passMark > 100;
+  const save = () => {
+    if (passMarkInvalid) {
+      setMessage(null);
+      setError('Check the highlighted fields.');
+      return Promise.resolve();
+    }
+    return run(async () => {
       if (active === null) {
         await rpc.assessments.jobQuiz.createDraft.mutate({ jobId, quiz: form });
       } else {
@@ -113,6 +121,7 @@ export default function Page({ params }: PageProps) {
       }
       setMessage('Draft saved.');
     });
+  };
 
   return (
     <div className="flex flex-col gap-6">
@@ -157,7 +166,12 @@ export default function Page({ params }: PageProps) {
                   onChange={(event) => setForm({ ...form, title: event.target.value })}
                 />
               </Field>
-              <Field label="Pass mark (%)" required hint="Enter a number from 0 to 100.">
+              <Field
+                label="Pass mark (%)"
+                required
+                hint="Enter a number from 0 to 100."
+                error={passMarkInvalid ? 'Enter a number from 0 to 100.' : undefined}
+              >
                 <Input
                   inputMode="decimal"
                   value={String(form.passMark)}

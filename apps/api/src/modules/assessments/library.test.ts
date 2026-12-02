@@ -14,6 +14,7 @@ import { createTestApp, insertAccount, TestBrowser, type TestApp } from '../../t
 import { useTestDatabase } from '../../testing/database.js';
 import { insertApplication, insertQuiz, jobInput } from '../../testing/jobs.js';
 import type { AttemptView, StartResult, SubmitResult } from './api-types.js';
+import { listLibrary } from './library.js';
 
 /* The ops assessment library: what it lists, reuse on another job, and archive. */
 
@@ -408,5 +409,18 @@ describe('archiving a quiz', () => {
       versionId: next.data!.versionId,
     });
     expect(publish.error?.data.reason).toBe('assessment_archived');
+  });
+});
+
+// Swarm M2: live /assessments said "no assessments" while seeded quizzes were in use.
+// The live ops bundle predated the library page; this pins that the query lists them.
+describe('the library on the demo seed', () => {
+  it('lists every seeded assessment with the jobs that use it', async () => {
+    const { seed } = await import('@aptura/db/seed');
+    await seed(database.db, { password: 'library seed test' });
+    const { items } = await listLibrary(database.db);
+    const quiz = items.find(({ title }) => title === 'Clinical research fundamentals');
+    expect(quiz?.jobs.length).toBeGreaterThan(0);
+    expect(items.length).toBe((await database.db.select().from(assessments)).length);
   });
 });

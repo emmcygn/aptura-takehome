@@ -377,6 +377,8 @@ describe('a new job', () => {
     expect(created).toHaveLength(0);
 
     fireEvent.change(screen.getByLabelText(/^Project/), { target: { value: 'talent-pool' } });
+    // Swarm minor 7: the error clears as soon as the field changes.
+    expect(screen.queryByText(/Choose a project, or Always open/)).toBeNull();
     expect(screen.getByText(/You cannot staff them from here/)).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Create job' }));
     await waitFor(() => expect(created).toHaveLength(1));

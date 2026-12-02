@@ -100,8 +100,9 @@ export default function OutreachPage() {
     <div className="flex min-w-0 flex-col gap-4">
       <SequencesLink />
       <p>
-        Outreach goes to people, not list rows: one email per person per campaign. Locally it lands
-        in Mailpit, never in a real inbox.
+        Outreach goes to people, not list rows: one email per person per campaign. Emails never
+        reach the people themselves: locally they land in Mailpit, and on the hosted demo they go to
+        the demo's redirect inbox.
       </p>
       <div className="grid gap-4 lg:grid-cols-2">
         <Card className="flex flex-col gap-3">

@@ -21,7 +21,11 @@ export type PayDraft = {
   unit: 'hour' | 'day' | 'task' | 'case' | 'fixed';
 };
 
-export const defaultPay: PayDraft = { rate: '90', currency: 'GBP', unit: 'hour' };
+/**
+ * When no job on the project lists pay. The rate stays empty, so ops must type
+ * one: a made-up default ended up on invites that didn't match the job (swarm M5).
+ */
+export const defaultPay: PayDraft = { rate: '', currency: 'GBP', unit: 'hour' };
 
 /** Whole minor units from what ops typed. Null when it is not a usable amount. */
 export function payOf(draft: PayDraft) {
@@ -36,7 +40,7 @@ export function payOf(draft: PayDraft) {
   };
 }
 
-type JobRate = {
+export type JobRate = {
   rateMinMinor: number | null;
   rateMaxMinor: number | null;
   rateCurrency: string | null;
@@ -139,18 +143,23 @@ export function InvitePanel({
   projectId,
   skills,
   role,
+  jobs,
 }: {
   projectId: string;
   skills: readonly string[];
   /** What the invite email says about the work. Pay comes from the fields below. */
   role?: Omit<RoleFields, 'pay'>;
+  /** The project's jobs. The invite starts from the pay they advertise. */
+  jobs: readonly JobRate[];
 }) {
   const { rpc, query } = usePrivateApi();
   const cache = useQueryClient();
   const [mode, setMode] = useState<'ranked' | 'pool'>('ranked');
   const [skill, setSkill] = useState(skills[0] ?? '');
   const [picked, setPicked] = useState<Map<string, Person>>(new Map());
-  const [pay, setPay] = useState(defaultPay);
+  const [draft, setPay] = useState<PayDraft | null>(null);
+  const projectPay = payFromJobs(jobs);
+  const pay = draft ?? projectPay ?? defaultPay;
   const [message, setMessage] = useState('');
   // One key per click on Send. A retry after a network error reuses it, so nothing sends twice.
   const key = useRef(crypto.randomUUID());
@@ -285,7 +294,7 @@ export function InvitePanel({
             ))}
           </ul>
         )}
-        <PayFields pay={pay} onChange={setPay} />
+        <PayFields pay={pay} onChange={setPay} from={projectPay} />
         {role !== undefined && (
           <RoleSummary
             role={{ ...role, pay: payOf(pay) }}

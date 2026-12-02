@@ -15,6 +15,7 @@ import { insertAccount, TestBrowser } from '../../testing/app.js';
 import { useTestDatabase } from '../../testing/database.js';
 import { insertProject, signInOps } from '../../testing/jobs.js';
 import { addDemoProject } from './demo.js';
+import { listProjects, readProject } from './service.js';
 
 const database = useTestDatabase();
 
@@ -636,4 +637,20 @@ describe('the made-up project', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ status: 'draft', clientName: 'Brightwater Medical' });
   });
+});
+
+// Swarm M7: the list showed 0 jobs and 0 / 5 staffed while the project page showed 2 and 1.
+it('counts jobs and staffed people on the list exactly as the project page does', async () => {
+  const { seed } = await import('@aptura/db/seed');
+  await seed(database.db, { password: 'projects list test' });
+  const { projects } = await listProjects(database.db);
+  expect(projects.some(({ jobCount }) => jobCount > 0)).toBe(true);
+  for (const row of projects) {
+    const page = await readProject(database.db, row.id);
+    expect({ id: row.id, jobs: row.jobCount, active: row.activeCount }).toEqual({
+      id: row.id,
+      jobs: page.jobs.length,
+      active: page.activeCount,
+    });
+  }
 });

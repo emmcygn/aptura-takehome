@@ -64,3 +64,26 @@ it('loads a draft that already holds results', async () => {
   open(true);
   expect(await screen.findByRole('checkbox', { name: /Hold results for review/ })).toBeChecked();
 });
+
+const emptyJobId = '0198b3c4-0000-7000-8000-000000000001';
+
+// Swarm minor 8: a pass mark of 150 went to the server and came back as a 400.
+it('highlights a pass mark over 100 and sends nothing', async () => {
+  const sent: string[] = [];
+  network((path) => {
+    if (path === 'auth.me') return { data: { user: account } };
+    if (path === 'assessments.jobQuiz.get') return { data: { quiz: null } };
+    sent.push(path);
+    return { data: null };
+  });
+  const router = createAppRouter(
+    createMemoryHistory({ initialEntries: [`/jobs/${emptyJobId}/quiz`] }),
+  );
+  render(<App router={router} />, { onCaughtError: () => undefined });
+  const passMark = await screen.findByLabelText(/^Pass mark/);
+  fireEvent.change(passMark, { target: { value: '150' } });
+  expect(screen.getAllByText('Enter a number from 0 to 100.').length).toBeGreaterThan(1);
+  fireEvent.click(screen.getByRole('button', { name: /Save draft/ }));
+  expect(await screen.findByText('Check the highlighted fields.')).toBeVisible();
+  expect(sent.filter((path) => path.startsWith('assessments.jobQuiz.create'))).toEqual([]);
+});

@@ -65,7 +65,7 @@ test('import, dedup, outreach, sign-up, and ops sees a linked expert', async ({
       .poll(
         async () => {
           await ops.getByRole('button', { name: 'Refresh' }).click();
-          return ops.getByText('2 IDs merged').count();
+          return ops.getByText('2 IDs merged', { exact: true }).count();
         },
         { timeout: 30_000, intervals: [1_000, 2_000] },
       )

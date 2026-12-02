@@ -13,3 +13,15 @@ export const CV_LIMITS = {
   startMs: 6_000,
   extractMs: 5_000,
 } as const;
+
+/**
+ * How many files one process reads at once, and how many may wait for a turn.
+ * A file that finds the queue full is "busy": its job tries again shortly,
+ * without using one of its attempts.
+ */
+export const CV_EXTRACT_QUEUE = {
+  running: 1,
+  waiting: 8,
+  /** Longest a file waits for a turn before it gives up as busy. */
+  waitMs: 6_000,
+};

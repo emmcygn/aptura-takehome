@@ -6,8 +6,8 @@ import { Worker } from 'node:worker_threads';
 import { build } from 'esbuild';
 import { describe, expect, it } from 'vitest';
 import { textPdf } from './cv-fixtures.js';
-import { ExtractBusyError, extractCvText } from './extract.js';
-import { CV_LIMITS } from './limits.js';
+import { ExtractBusyError, extractCvText, extractQueueDepth } from './extract.js';
+import { CV_EXTRACT_QUEUE, CV_LIMITS } from './limits.js';
 import { quoteFinder } from './text.js';
 
 const PDF = 'application/pdf';
@@ -80,11 +80,32 @@ describe('reading CV text', () => {
     });
   });
 
-  it('reads one file at a time, and frees the slot afterwards', async () => {
+  it('reads one file at a time, and the next waits its turn instead of being refused', async () => {
     const first = text(LINES.join('\n'));
-    await expect(text('another')).rejects.toBeInstanceOf(ExtractBusyError);
+    const second = text(LINES.join('\n'));
+    expect(extractQueueDepth()).toEqual({ running: 1, waiting: 1 });
     await expect(first).resolves.toMatchObject({ ok: true });
-    await expect(text(LINES.join('\n'))).resolves.toMatchObject({ ok: true });
+    await expect(second).resolves.toMatchObject({ ok: true });
+    expect(extractQueueDepth()).toEqual({ running: 0, waiting: 0 });
+  });
+
+  it('says busy, without reading, when the queue is full or the wait is too long', async () => {
+    const saved = { ...CV_EXTRACT_QUEUE };
+    try {
+      CV_EXTRACT_QUEUE.waiting = 1;
+      const first = text(LINES.join('\n'));
+      const second = text(LINES.join('\n'));
+      await expect(text('a third')).rejects.toBeInstanceOf(ExtractBusyError);
+      await expect(Promise.all([first, second])).resolves.toMatchObject([{ ok: true }, { ok: true }]);
+
+      CV_EXTRACT_QUEUE.waitMs = 1;
+      const slow = text(LINES.join('\n'));
+      await expect(text('too late')).rejects.toBeInstanceOf(ExtractBusyError);
+      await expect(slow).resolves.toMatchObject({ ok: true });
+      expect(extractQueueDepth()).toEqual({ running: 0, waiting: 0 });
+    } finally {
+      Object.assign(CV_EXTRACT_QUEUE, saved);
+    }
   });
 
   it('stops when the job is cancelled', async () => {
