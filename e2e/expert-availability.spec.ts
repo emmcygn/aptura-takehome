@@ -14,9 +14,16 @@ const STAYS = 'Liora Venn';
 test.describe.configure({ retries: 0 });
 
 async function openBringBack(ops: Page) {
+  const dormant = (response: { url(): string }) =>
+    new URL(response.url()).pathname === '/api/trpc/projects.dormant';
+  // Let the first list load before changing the filter, so its request is not cancelled.
+  const first = ops.waitForResponse(dormant);
   await ops.goto(origin('ops') + '/bring-back');
+  await first;
   // The seeded past project ended 20 days ago.
+  const filtered = ops.waitForResponse(dormant);
   await ops.getByLabel('Away for at least (days)').fill('7');
+  await filtered;
   await expect(ops.getByRole('checkbox', { name: `Choose ${STAYS}` })).toBeVisible();
 }
 
