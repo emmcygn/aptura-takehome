@@ -24,11 +24,9 @@ const notFound = () =>
 
 function fakeIdentity(ctx: Context): FakeIdentity {
   const { identity } = ctx.ports;
-  if (
-    !demoAllowed(ctx.env) ||
-    ctx.env.IDENTITY_PROVIDER !== 'fake' ||
-    !(identity instanceof FakeIdentity)
-  ) {
+  // The adapter, not the setting, decides: a sandbox provider whose keys are missing or still
+  // REPLACE_ME falls back to this fake, and its practice page must then keep working.
+  if (!demoAllowed(ctx.env) || !(identity instanceof FakeIdentity)) {
     throw notFound();
   }
   return identity;
@@ -36,7 +34,7 @@ function fakeIdentity(ctx: Context): FakeIdentity {
 
 function fakeESign(ctx: Context): FakeESign {
   const { esign } = ctx.ports;
-  if (!demoAllowed(ctx.env) || ctx.env.ESIGN_PROVIDER !== 'fake' || !(esign instanceof FakeESign)) {
+  if (!demoAllowed(ctx.env) || !(esign instanceof FakeESign)) {
     throw notFound();
   }
   return esign;
