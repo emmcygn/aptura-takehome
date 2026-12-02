@@ -25,10 +25,12 @@ beforeAll(async () => {
       CASE WHEN n % 3 = 0 THEN 'contacted' ELSE 'new' END,
       timestamptz '2026-11-01 00:00:00+00' + (n / 4) * interval '7 microseconds'
     FROM generate_series(1, ${PEOPLE}) AS n`);
-  // Twenty merged-away IDs: never listed, and counted on their own.
+  // Twenty merged-away IDs: never listed, and counted on their own. None of the search rows,
+  // so the search test always finds all of them (the IDs are random).
   await db.execute(sql`
     UPDATE prospects SET merged_into = (SELECT id FROM prospects ORDER BY id LIMIT 1)
-    WHERE id IN (SELECT id FROM prospects ORDER BY id DESC LIMIT 20)`);
+    WHERE id IN (SELECT id FROM prospects WHERE display_name NOT LIKE 'Zebedee%'
+      ORDER BY id DESC LIMIT 20)`);
   await db.execute(sql`
     INSERT INTO intake_records
       (id, source, source_record_key, schema_version, received_at, status, held_payload, last_received_at)
