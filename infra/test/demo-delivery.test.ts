@@ -734,7 +734,8 @@ sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 99)
     // A retired name replaced in place is still a replacement, so it is still refused.
     const replaced = update([change('ServerAddress', 'AWS::EC2::EIP', 'True', [], 'Modify')]);
     expect(replaced.status).toBe(7);
-  });
+    // Four script runs: about 14 s on a CI runner, past the 5 s default.
+  }, 30_000);
 
   it('update applies the site-login removal with its dynamic re-checks', () => {
     const ripple = {
