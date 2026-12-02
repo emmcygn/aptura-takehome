@@ -163,13 +163,13 @@ describe('ops review → tier → re-staff list → invite', () => {
         projectId: trialsId,
         expertId: mirela,
       }),
-    ).toEqual({ invited: true, alreadyInvited: false });
+    ).toEqual({ invited: true, alreadyInvited: false, alreadyContactedAt: null });
     expect(
       await inviteToProject({ db, env: target.deps.env }, opsId, {
         projectId: trialsId,
         expertId: mirela,
       }),
-    ).toEqual({ invited: true, alreadyInvited: true });
+    ).toEqual({ invited: true, alreadyInvited: true, alreadyContactedAt: null });
     const sent = await db
       .select({ data: notifications.data, channel: notifications.channel })
       .from(notifications)
@@ -258,7 +258,7 @@ describe('override', () => {
 describe('eval suite', () => {
   it('trusts the fake judge on the made-up samples (κ ≥ 0.6) and shows the disagreements', async () => {
     const result = await runEvalSuite(new FakeAssessor());
-    expect(result.labels).toBe(16);
+    expect(result.labels).toBe(17);
     expect(result.kappa).toBeGreaterThanOrEqual(0.6);
     expect(result.trusted).toBe(true);
     expect(result.enoughLabels).toBe(false);

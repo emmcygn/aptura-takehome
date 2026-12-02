@@ -1,0 +1,99 @@
+[
+  {
+    "sourceRecordId": "referral_form-sample",
+    "status": "queued",
+    "candidate": {
+      "schemaVersion": 1,
+      "name": {
+        "full": "Siobhán O'Brien",
+        "given": "Siobhán",
+        "middle": null,
+        "family": "O'Brien",
+        "prefix": null,
+        "suffix": null
+      },
+      "emails": [
+        "siobhan.obrien@example.com"
+      ],
+      "phones": [
+        {
+          "e164": "+353875550142",
+          "extension": null
+        }
+      ],
+      "linkedinSlug": null,
+      "npi": null,
+      "orcid": null,
+      "jobs": [
+        {
+          "organization": "Brookfall Childrens Hospital",
+          "title": "Consultant dermatologist",
+          "start": null,
+          "end": null,
+          "current": true
+        }
+      ],
+      "credentials": [],
+      "location": {
+        "city": null,
+        "region": null,
+        "country": "IE"
+      },
+      "specialties": [
+        "dermatology"
+      ],
+      "headline": null,
+      "notes": "Great teacher. Reads well on stage.",
+      "consent": {
+        "lawfulBasis": "consent",
+        "consentGiven": true,
+        "capturedAt": "2026-11-30T10:15:00.000Z",
+        "noticeVersion": "privacy-2026-10"
+      },
+      "provenance": {
+        "name": {
+          "from": "form:candidate.firstName+lastName",
+          "adapter": "referral_form@1",
+          "untrusted": false
+        },
+        "emails": {
+          "from": "form:candidate.email",
+          "adapter": "referral_form@1",
+          "untrusted": false
+        },
+        "phones": {
+          "from": "form:candidate.phone",
+          "adapter": "referral_form@1",
+          "untrusted": false
+        },
+        "jobs": {
+          "from": "form:candidate.currentEmployer+currentTitle",
+          "adapter": "referral_form@1",
+          "untrusted": true
+        },
+        "location": {
+          "from": "form:candidate.country",
+          "adapter": "referral_form@1",
+          "untrusted": false
+        },
+        "specialties": {
+          "from": "form:candidate.specialty",
+          "adapter": "referral_form@1",
+          "untrusted": false
+        },
+        "notes": {
+          "from": "form:candidate.note",
+          "adapter": "referral_form@1",
+          "untrusted": true
+        },
+        "consent": {
+          "from": "form:consent",
+          "adapter": "referral_form@1",
+          "untrusted": false
+        }
+      }
+    },
+    "stripped": [],
+    "emailHashes": 2
+  }
+]

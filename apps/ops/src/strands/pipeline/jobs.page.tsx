@@ -90,7 +90,11 @@ export default function Page() {
         getRowHref={(row) => `/jobs/${row.id}`}
         columns={[
           { id: 'title', header: 'Job', cell: (row) => row.title },
-          { id: 'project', header: 'Project', cell: (row) => row.project?.name ?? 'No project' },
+          {
+            id: 'project',
+            header: 'Project',
+            cell: (row) => row.project?.name ?? <Badge tone="info">Always open: talent pool</Badge>,
+          },
           {
             id: 'status',
             header: 'Status',

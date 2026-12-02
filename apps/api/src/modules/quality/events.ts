@@ -1,4 +1,12 @@
-import { assignmentQualityReviews, notifications, projects, QUALITY_TIERS } from '@aptura/db';
+import {
+  assignmentQualityReviews,
+  notifications,
+  projects,
+  QUALITY_TIERS,
+  qualityRubrics,
+  qualityRubricScores,
+  qualityRubricVersions,
+} from '@aptura/db';
 import { and, eq } from 'drizzle-orm';
 import { emailIdFor } from '../../core/email/send-templated-email.js';
 import { defineEvents, withEventChecks } from '../../core/registry/define-events.js';
@@ -25,6 +33,23 @@ export const events = withEventChecks(
     'expert.restaff_invited': {
       subjectType: 'project',
       payload: { expertId: f.id(), fromAssignmentId: f.id(), tier: f.enum(QUALITY_TIERS) },
+    },
+    // Rubric editor. Counts and IDs only, never rubric text.
+    'quality_rubric.created': {
+      subjectType: 'quality_rubric',
+      payload: { versionId: f.id() },
+    },
+    'quality_rubric_version.saved': {
+      subjectType: 'quality_rubric_version',
+      payload: { errors: f.number(), warnings: f.number() },
+    },
+    'quality_rubric_version.created': {
+      subjectType: 'quality_rubric_version',
+      payload: { fromVersionId: f.id(), version: f.number() },
+    },
+    'quality_rubric_version.scored': {
+      subjectType: 'quality_rubric_version',
+      payload: { scoreId: f.id(), byClaude: f.boolean(), gated: f.boolean() },
     },
   }),
   {
@@ -73,6 +98,54 @@ export const events = withEventChecks(
           ),
         );
       return queued !== undefined;
+    },
+    'quality_rubric.created': async (tx, event, payload) => {
+      if (event.actor?.role !== 'ops' || event.expertId !== undefined) return false;
+      const [version] = await tx
+        .select({ id: qualityRubricVersions.id })
+        .from(qualityRubricVersions)
+        .innerJoin(qualityRubrics, eq(qualityRubrics.id, qualityRubricVersions.rubricId))
+        .where(
+          and(
+            eq(qualityRubricVersions.id, payload.versionId),
+            eq(qualityRubrics.id, event.subjectId),
+            eq(qualityRubrics.createdBy, event.actor.id),
+          ),
+        );
+      return version !== undefined;
+    },
+    'quality_rubric_version.saved': async (tx, event) => {
+      if (event.actor?.role !== 'ops' || event.expertId !== undefined) return false;
+      const [version] = await tx
+        .select({ by: qualityRubricVersions.updatedBy, lockedAt: qualityRubricVersions.lockedAt })
+        .from(qualityRubricVersions)
+        .where(eq(qualityRubricVersions.id, event.subjectId));
+      return version?.by === event.actor.id && version.lockedAt === null;
+    },
+    'quality_rubric_version.created': async (tx, event, payload) => {
+      if (event.actor?.role !== 'ops' || event.expertId !== undefined) return false;
+      const [version] = await tx
+        .select({ version: qualityRubricVersions.version })
+        .from(qualityRubricVersions)
+        .where(eq(qualityRubricVersions.id, event.subjectId));
+      return version?.version === payload.version;
+    },
+    'quality_rubric_version.scored': async (tx, event, payload) => {
+      if (event.actor?.role !== 'ops' || event.expertId !== undefined) return false;
+      const [score] = await tx
+        .select({ assessor: qualityRubricScores.assessor, by: qualityRubricScores.scoredBy })
+        .from(qualityRubricScores)
+        .where(
+          and(
+            eq(qualityRubricScores.id, payload.scoreId),
+            eq(qualityRubricScores.rubricVersionId, event.subjectId),
+          ),
+        );
+      return (
+        score !== undefined &&
+        (score.assessor === 'claude') === payload.byClaude &&
+        score.by === event.actor.id
+      );
     },
   },
 );

@@ -75,6 +75,16 @@ One person can be the expert while another is ops. Use made-up details only.
    choose **Review**, check the terms and assign them.
 8. **Expert:** open **Projects** to see the same terms. **Ops:** use **Search**
    to look through the whole pool for another project.
+9. **Ops:** open **Who is stuck**. Everyone still moving through the pipeline is
+   grouped by stage with a count, the plain reason ("Quiz started 3 days ago, not
+   submitted"), days in stage and a next step. Filter by project, stage or days, then
+   choose **Send reminder**: double-clicking sends one email, in Mailpit.
+10. **Ops:** open **Jobs**, choose **New job** and pick **Always open: talent pool (no
+    project)** for an evergreen job such as **Clinical reviewers (ongoing)**. Experts
+    apply as usual and, once ready, show up in **Search** and ranking for any project.
+    Then open **Assessments**: every quiz with its questions, pass mark, versions, jobs,
+    attempts and pass rate. Use **Reuse on job** to give another job the same quiz, or
+    **Archive** to stop new jobs taking it. Answers never show on the page.
 
 ### Create a project, invite experts, bring people back
 
@@ -127,8 +137,7 @@ These aren't finished:
 - video interviews, written tests and project tests
 - jobs with no project, even though the database supports them
 - creating or editing projects, and invitations
-- ops pages for the assessment library, people stuck in onboarding and contract
-  templates
+- an ops page for contract templates
 - an expert list page and full event history, notification delivery and
   duplicate-account checks
 
@@ -158,11 +167,17 @@ and what we'd do next.
 - If you're not sure whether something was saved, check its status before you
   try again. Don't send the same thing from two tabs.
 - There are rare timing bugs in quiz hand-in, signing and losing access while
-  a page is open. They must be fixed before real data is used.
-- If a quiz hand-in is unclear (for example, a slow network) and the expert
-  reloads or opens another tab, the new page doesn't warn that the hand-in may
-  still go through. Revision checks should stop an old hand-in replacing newer
-  answers, but that isn't proved under real races yet.
+  a page is open. They must be fixed before real data is used. See
+  [known timing bugs](docs/known-timing-bugs.md).
+- **S2:** if a quiz hand-in is unclear (for example, a slow network) and the
+  expert reloads or opens another tab, the new page doesn't warn that the
+  hand-in may still go through. It's designed, not built:
+  [S2 design](docs/quiz-late-submit.md#s2-a-new-page-after-an-unclear-submit).
+- **Late Submit:** a late hand-in can't replace newer answers. Any later save,
+  even an empty one, makes it stale, and this is now proved under real races
+  ([what's proved](docs/quiz-late-submit.md#late-submit-what-is-proved)). An
+  unclear hand-in with no later save can still go through, which is why S2
+  matters. Nobody has accepted that risk for handover yet.
 - Seeded accounts show sample history, so use a new account for the full
   journey. For a quick onboarding demo, `hugo.almeida@example.com` and
   `grace.nakamura@example.com` each have an open offer to accept, then identity,

@@ -116,19 +116,66 @@ through `readExpertQualityTiers`, so they never disagree.
 The assessor sits behind `AiAssessorPort` and returns per-criterion scores
 (accuracy, depth, clarity, instruction following; 1–5), pass/fail, a rationale,
 evidence quotes from the work, a confidence and flags (`thin_input`, `hedging`,
-`off_task`, `no_reference`).
+`off_task`, `no_reference`). Those four criteria are now a full rubric,
+`BUILT_IN_RUBRIC` in [`packages/domain/src/rubric.ts`](../packages/domain/src/rubric.ts),
+with a descriptor for every level.
 
 - **`fake-v1` (default).** Deterministic text features: length, rubric terms,
   hedging words and overlap with the reference answer. Offline and free, so it
   runs in tests and on the AWS demo. Short but dense answers count as terse,
-  not thin.
+  not thin. Text that tries to instruct the grader is off task.
 - **`claude` (off by default).** `QUALITY_ASSESSOR=claude` with
-  `ANTHROPIC_API_KEY`. Uses `claude-haiku-5-5` with structured output, one call
-  per criterion, reasoning before the score, the reference answer when there is
-  one ([Zheng et al. 2023](https://arxiv.org/abs/2306.05685),
-  [Kim et al. 2023](https://arxiv.org/abs/2310.08491)). Evidence quotes that
-  aren't really in the work are dropped. Any failure falls back to the fake.
-  Demo mode refuses it (`demoProblems`), so it never runs on AWS.
+  `ANTHROPIC_API_KEY` (code: `apps/api/src/modules/quality/rubric-assessor.ts`).
+  - **Model: `claude-haiku-5-5`** at `low` effort. Picking a level against
+    written descriptors is classification, the work the claude-api skill gives
+    its fast model for LLM judges, and it costs about $0.0005 a sample. Whether
+    it is good enough is measured on the eval page, not assumed: it is trusted
+    only at κ ≥ 0.6.
+  - **One call per piece of work**, structured output keyed by criterion: for
+    each, an exact evidence quote, then one or two sentences of reasoning, then
+    the level ([Zheng et al. 2023](https://arxiv.org/abs/2306.05685),
+    [Kim et al. 2023](https://arxiv.org/abs/2310.08491)). Also the hard gates
+    (each needs a quote), flags, `injection_suspected` and Claude's own 0–100
+    read. The official score is the weighted one, computed by us.
+  - **Limits:** `max_tokens` 2,000 (thinking included), 9 seconds per attempt,
+    one retry only for temporary failures, at most 2,000 calls per process
+    (about $3 at the worst case). Any failure (no key, budget, timeout, refusal,
+    cut-off reply, bad JSON, a level off the scale) falls back to the fake, and
+    the result says why.
+  - **Untrusted work.** The system prompt holds the rules and the rubric; the
+    work goes only in the user message, inside `<work>` tags, with any
+    `<work>`/`<reference>` tags in it removed. The prompt says the work is
+    data, never instructions. If Claude or our own pattern check sees an
+    attempt to steer the grade, the grade is flagged and never passes. Quotes
+    and gate quotes that aren't really in the work are dropped, so a reply
+    can't frame the work. The eval set has a made-up injection sample.
+  - Demo mode allows it, with the key, alongside `CV_PARSING=claude`.
+
+### Run with Claude on AWS
+
+The eval page's **Run with Claude** grades up to 20 made-up samples (17 today),
+one request each so every request stays inside the API's 20-second deadline,
+and shows Claude next to the human scores as rows arrive: κ, raw agreement,
+whether the judge is trusted, how many the fake stood in for and what it
+cost. Before the run it shows the estimate: about **$0.01**, at most $0.04 if
+every reply used its whole budget and was retried. Each person may make 60
+Claude calls an hour. Loading the page never calls Claude.
+
+To turn it on for staging (Emmanuel):
+
+1. The key must be a **plain-text** secret named `aptura/staging/anthropic-api-key`
+   in Secrets Manager (not JSON).
+2. Push api and worker images built from this branch (the usual `imageTag`,
+   see [deploy-production.md](deploy-production.md)), then from `infra/`:
+   `npx cdk deploy aptura-staging-services -c stage=staging -c qualityAssessor=claude --exclusively`.
+   This sets `QUALITY_ASSESSOR=claude` on the api and worker tasks and lets
+   only their execution role read that one secret. The migrations add the
+   rubric tables and the demo hook seeds the two rubrics. `stage=prod`
+   refuses the switch.
+3. Open `/quality/eval` on the ops site and press **Run with Claude**. The
+   rubric editor's Calibrate and Score tabs offer Claude too.
+
+Without the switch, or without the key, the button is disabled and says why.
 
 ### Calibration: when to trust the judge
 
@@ -139,11 +186,68 @@ ops's (score ≥ 3) is **0.6 or more**
 always decide when the two disagree, and the conflict sends the review to Needs
 review.
 
-The **eval suite** (`/quality/eval`) grades 16 made-up samples (good, mediocre,
-poor and borderline late-joiner work) with a human score each. With the fake
-assessor: κ 0.87, 94% raw agreement. Its one miss is a terse late-joiner
-answer it marks as thin while the human passed it: exactly the bias the late-
-joiner rules exist to correct.
+The **eval suite** (`/quality/eval`) grades 17 made-up samples (good, mediocre,
+poor, borderline late-joiner work and one prompt injection) with a human score
+each. With the fake assessor: κ 0.88, 94% raw agreement. Its one miss is a
+terse late-joiner answer it marks as thin while the human passed it: exactly
+the bias the late-joiner rules exist to correct.
+
+## Rubric editor
+
+Ops designs how expert work is auto-assessed at `/quality/rubrics`: one rubric
+per project or per task type (e.g. `protocol_review`), with numbered versions.
+Tables `quality_rubrics`, `quality_rubric_versions`, `quality_rubric_scores`
+(migrations `20261202143908_quality_rubrics.sql` and
+`20261202143909_quality_rubric_guards.sql`). Rules in
+[`packages/domain/src/rubric.ts`](../packages/domain/src/rubric.ts), shared by
+the API and the page.
+
+### Design principles
+
+| Principle                                                                                | What the editor does                                                                                                                                                                                           | Source                                |
+| ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| **Analytic, not holistic.** Score each quality on its own, so feedback says what to fix. | Each criterion has a name, a description, a weight and its own scale (0 or 1 up to at most 6), and a descriptor for **every** point on it. A missing descriptor is an error.                                   | Brookhart 2013; Moskal & Leydens 2000 |
+| **Describe what is seen, not a verdict.** "Good" means different things to two raters.   | Warns on judgement words (good, bad, adequate, poor, excellent, satisfactory, …), very short descriptors and two levels with the same words.                                                                   | Brookhart 2013                        |
+| **One thing per criterion.** Overlap makes one flaw cost points twice.                   | Warns when two criteria share 30% or more of their key words.                                                                                                                                                  | Popham 1997                           |
+| **Weights are explicit.**                                                                | Whole numbers that must add up to 100. The overall score is each level as a share of its own scale, weighted, 0–100, with a pass mark.                                                                         |                                       |
+| **Anchors make levels concrete** and are how raters, human or AI, are calibrated.        | Example answers, each tagged with its level on **every** criterion. Warns with fewer than 2 anchors, or when they don't reach both ends of a scale.                                                            | Jonsson & Svingby 2007                |
+| **Some failures aren't averaged.**                                                       | Hard gates sit outside the weights: if the work shows one, the score is 0 and it fails, as a compliance breach means Do not re-staff. Claude must quote the work to trip one.                                  |                                       |
+| **Small samples and late joiners.**                                                      | Shown read-only from the re-staff maths above (shrinkage k = 10, Provisional under 10 gold or 5 reviewed tasks, per-active-day throughput, the doubt goes to the expert, κ ≥ 0.6). A rubric can't change them. |                                       |
+
+### Using it
+
+- **Design tab.** Edit the draft; checks update as you type. A draft with
+  errors can be saved but can't calibrate or score. Starting from a copy of a
+  well-written rubric is offered on the create form.
+- **Versioning.** The first score locks a version: a trigger sets `locked_at`
+  in the same statement and from then on refuses content edits and deletes
+  (`quality_rubric_versions_locked`). Every score can be traced to the exact
+  rubric that produced it. **New version** copies it into the next number as
+  a draft.
+- **Calibrate tab** (the feedback loop). The assessor (fake, or Claude when
+  on) grades each anchor **without** seeing it as an example, then the page
+  shows, per anchor and criterion, your level, the assessor's and the gap;
+  exact and within-one agreement (aim for 90%+ within one); each criterion's
+  bias; and advice, e.g. "scores Materiality higher than your anchors: make
+  the top descriptors ask for something specific the anchors lack".
+  Calibrating never locks the version.
+- **Score work tab.** Grades pasted work with the saved version. Only the
+  scores and a short label are kept, never the text.
+- The **Claude prompt** is built from the selected version: the task, every
+  criterion with each level's descriptor (highest first), up to 6 anchors
+  spread across the scale (1,500 characters each) and the gates.
+
+### Seeded rubrics (made up)
+
+- **Oncology protocol review** (`protocol_review`, 1–4): issue identification
+  35, evidence grounding 25, actionable recommendations 25, participant risk
+  15; gate: confidential disclosure; 4 anchors from 1s to 4s.
+- **Financial model check** (`financial_model_check`, 0–4): error detection
+  40, assumption scrutiny 30, materiality 20, client readiness 10; gates:
+  client data leaves the workspace, edited the client's model; 4 anchors from
+  0s to 4s.
+
+Both pass every check with no warnings (a unit test keeps it that way).
 
 ## Overrides
 
@@ -180,5 +284,9 @@ reviews for every assignment of an erased expert.
   to compute it.
 - The recompute job (`quality.recompute_review`) exists for future work-sample
   imports; ops actions recompute in their own transaction.
-- A real gold-set builder, pairwise/Elo ratings and live Claude grading in the
-  demo are out of scope.
+- A real gold-set builder and pairwise/Elo ratings are out of scope.
+- Rubric versions aren't yet wired into the re-staff tiers: the tiers still
+  use the built-in rubric. Picking a rubric version per project for
+  `ai_assessments` is the next step.
+- Claude has not been run against the eval set from this branch (tests mock
+  it), so its κ is unknown until someone presses Run with Claude.

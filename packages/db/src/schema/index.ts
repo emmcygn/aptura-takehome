@@ -25,3 +25,5 @@ export * from './talent.js';
 export * from './outreach.js';
 export * from './payouts.js';
 export * from './quality.js';
+export * from './intake.js';
+export * from './quality-rubrics.js';

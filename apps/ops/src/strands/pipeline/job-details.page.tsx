@@ -190,7 +190,7 @@ function ExistingJob({ jobId }: { jobId: string }) {
   const initial: JobFormValues = {
     title: saved.title,
     description: saved.description,
-    projectId: saved.projectId ?? '',
+    projectId: saved.projectId,
     requirements: saved.requirements,
     skills: saved.skills,
     domains: saved.domains,
@@ -214,6 +214,7 @@ function ExistingJob({ jobId }: { jobId: string }) {
         <Badge tone={TONES[saved.status] ?? 'neutral'}>
           {LABELS[saved.status] ?? saved.status}
         </Badge>
+        {saved.projectId === null && <Badge tone="info">Always open: talent pool</Badge>}
         <span className="text-ink-muted tabular-nums">
           Revision {saved.revision} · {data.applicationCount}{' '}
           {data.applicationCount === 1 ? 'application' : 'applications'}

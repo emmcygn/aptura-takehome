@@ -27,8 +27,15 @@ interface AccessLosses {
   listeners: Set<() => void>;
   subscribe: (listener: () => void) => () => void;
 }
-/** Data that is cleared together. Ranking, search and staffing need the same ops access. */
-const SHARED_KEYS = [['talent'], ['pipeline', 'staffing'], ['pipeline', 'expert-record']] as const;
+/** Data that is cleared together. Ranking, search, staffing and projects need the same ops access. */
+const SHARED_KEYS = [
+  ['talent'],
+  ['pipeline', 'staffing'],
+  ['pipeline', 'expert-record'],
+  ['projects'],
+  ['pipeline', 'stuck'],
+  ['pipeline', 'assessments'],
+] as const;
 const isShared = (queryKey: QueryKey) =>
   SHARED_KEYS.some((key) => key.every((part, index) => queryKey[index] === part));
 
@@ -71,7 +78,7 @@ function reportFailure(client: QueryClient, error: unknown) {
   for (const queryKey of SHARED_KEYS) client.removeQueries({ queryKey });
 }
 
-/** Use this for every ranking, search or staffing request that isn't a query, so a refusal clears the page. */
+/** Use this for every ranking, search, staffing or projects request that isn't a query, so a refusal clears the page. */
 export async function watchAccess<T>(
   client: QueryClient,
   request: Promise<T>,
@@ -86,7 +93,7 @@ export async function watchAccess<T>(
 }
 
 /**
- * If any ranking, search or staffing request is refused access, this removes everything inside it, including
+ * If any ranking, search, staffing or projects request is refused access, this removes everything inside it, including
  * unsaved work, and clears what was cached. Only Try again can bring it back. That makes
  * a new request, shows none of its data, then starts the view again from nothing.
  */

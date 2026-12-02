@@ -7,4 +7,6 @@ export const jobs = defineJobs({
   'outreach.resolve_identities': { requestedAt: f.date() },
   /** Sends one outreach email. Never sends twice, even on redelivery. */
   'outreach.deliver_email': { enrollmentId: f.id() },
+  /** Imports one record the intake gateway accepted, then queues the dedup job. Repeat-safe. */
+  'outreach.import_intake_record': { intakeRecordId: f.id() },
 });

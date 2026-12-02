@@ -1,6 +1,7 @@
 import { Badge, Button, Card, Checkbox, Field, Input, Select, Textarea } from '@aptura/ui';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRef, useState } from 'react';
+import { watchAccess } from '../../access';
 import { describeProblem } from '../../problems';
 import { usePrivateApi } from '../../router';
 
@@ -34,39 +35,97 @@ export function payOf(draft: PayDraft) {
   };
 }
 
+type JobRate = {
+  rateMinMinor: number | null;
+  rateMaxMinor: number | null;
+  rateCurrency: string | null;
+  rateUnit: string | null;
+};
+
+/**
+ * The pay a project's jobs advertise, as a draft ops can change. The first job with pay wins and
+ * the amount starts at its advertised minimum, as offers do. Null when no job lists pay.
+ */
+export function payFromJobs(jobs: readonly JobRate[]): PayDraft | null {
+  for (const job of jobs) {
+    const minor = job.rateMinMinor ?? job.rateMaxMinor;
+    if (minor === null || job.rateCurrency === null || job.rateUnit === null) continue;
+    const unit = UNIT_OPTIONS.find(({ value }) => value === job.rateUnit)?.value;
+    if (unit === undefined) continue;
+    return { rate: String(minor / 100), currency: job.rateCurrency, unit };
+  }
+  return null;
+}
+
+const UNIT_OPTIONS: { value: PayDraft['unit']; label: string }[] = [
+  { value: 'hour', label: 'Hour' },
+  { value: 'day', label: 'Day' },
+  { value: 'task', label: 'Task' },
+  { value: 'case', label: 'Case' },
+  { value: 'fixed', label: 'Fixed' },
+];
+
+/** Blue when a field still holds the project's value, amber once ops has changed it. */
+function SourceHint({ from, same }: { from: string; same: boolean }) {
+  return same ? (
+    <Badge tone="info">From the project</Badge>
+  ) : (
+    <Badge tone="warning">Changed (project: {from})</Badge>
+  );
+}
+
 export function PayFields({
   pay,
   onChange,
+  from = null,
 }: {
   pay: PayDraft;
   onChange: (next: PayDraft) => void;
+  /** The project's own pay. When given, each field says whether it still matches. */
+  from?: PayDraft | null;
 }) {
+  const currencies = [...new Set(['GBP', 'USD', 'EUR', pay.currency])];
+  const unitLabel = (unit: string) =>
+    UNIT_OPTIONS.find(({ value }) => value === unit)?.label ?? unit;
+  const sameRate =
+    from !== null && Number(pay.rate) === Number(from.rate) && pay.rate.trim() !== '';
   return (
     <div className="grid gap-4 sm:grid-cols-3">
-      <Field label="Rate">
+      <Field
+        label="Rate"
+        hint={from === null ? undefined : <SourceHint from={from.rate} same={sameRate} />}
+      >
         <Input
           inputMode="decimal"
           value={pay.rate}
           onChange={(e) => onChange({ ...pay, rate: e.target.value })}
         />
       </Field>
-      <Field label="Currency">
+      <Field
+        label="Currency"
+        hint={
+          from === null ? undefined : (
+            <SourceHint from={from.currency} same={pay.currency === from.currency} />
+          )
+        }
+      >
         <Select
           value={pay.currency}
-          options={['GBP', 'USD', 'EUR'].map((value) => ({ value, label: value }))}
+          options={currencies.map((value) => ({ value, label: value }))}
           onChange={(e) => onChange({ ...pay, currency: e.target.value })}
         />
       </Field>
-      <Field label="Per">
+      <Field
+        label="Per"
+        hint={
+          from === null ? undefined : (
+            <SourceHint from={unitLabel(from.unit)} same={pay.unit === from.unit} />
+          )
+        }
+      >
         <Select
           value={pay.unit}
-          options={[
-            { value: 'hour', label: 'Hour' },
-            { value: 'day', label: 'Day' },
-            { value: 'task', label: 'Task' },
-            { value: 'case', label: 'Case' },
-            { value: 'fixed', label: 'Fixed' },
-          ]}
+          options={UNIT_OPTIONS}
           onChange={(e) => onChange({ ...pay, unit: e.target.value as PayDraft['unit'] })}
         />
       </Field>
@@ -104,14 +163,17 @@ export function InvitePanel({
   // A search sends a POST, so it runs on a button, never by itself when a filter changes.
   const pool = useMutation({
     mutationFn: () =>
-      rpc.search.run.mutate({
-        skills: { terms: skill === '' ? [] : [skill], match: 'any' },
-        domains: { terms: [], match: 'any' },
-        score: null,
-        projects: { ids: [], match: 'any' },
-        includeBlocked: false,
-        limit: 20,
-      }),
+      watchAccess(
+        cache,
+        rpc.search.run.mutate({
+          skills: { terms: skill === '' ? [] : [skill], match: 'any' },
+          domains: { terms: [], match: 'any' },
+          score: null,
+          projects: { ids: [], match: 'any' },
+          includeBlocked: false,
+          limit: 20,
+        }),
+      ),
   });
 
   const people: Person[] =
@@ -142,13 +204,16 @@ export function InvitePanel({
     mutationFn: async () => {
       const amount = payOf(pay);
       if (amount === null) throw new Error('Enter the rate as a number.');
-      return rpc.projects.invite.mutate({
-        projectId,
-        expertIds: [...picked.keys()],
-        pay: amount,
-        message: message.trim() === '' ? null : message.trim(),
-        idempotencyKey: key.current,
-      });
+      return watchAccess(
+        cache,
+        rpc.projects.invite.mutate({
+          projectId,
+          expertIds: [...picked.keys()],
+          pay: amount,
+          message: message.trim() === '' ? null : message.trim(),
+          idempotencyKey: key.current,
+        }),
+      );
     },
     onSuccess: () => {
       key.current = crypto.randomUUID();

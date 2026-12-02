@@ -10,6 +10,8 @@ import {
 } from '@aptura/db';
 import { and, eq, inArray } from 'drizzle-orm';
 import { fakeGrade } from './assessor.js';
+import { SEED_RUBRICS } from './rubric-fixtures.js';
+import { insertSeedRubric } from './rubrics.js';
 import { recomputeReviews } from './review.js';
 
 /*
@@ -317,5 +319,12 @@ export async function seedQualityDemo(db: Db, now = new Date()): Promise<void> {
       }
       await recomputeReviews(tx, projectId, 'all', now);
     }
+  });
+}
+
+/** The two made-up rubrics, once each. Repeat-safe. */
+export async function seedRubricDemo(db: Db): Promise<void> {
+  await db.transaction(async (tx) => {
+    for (const seed of SEED_RUBRICS) await insertSeedRubric(tx, seed);
   });
 }

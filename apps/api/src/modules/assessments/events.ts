@@ -3,6 +3,7 @@ import {
   assessments,
   assessmentVersions,
   jobQuizzes,
+  jobSteps,
   type Tx,
 } from '@aptura/db';
 import { ASSESSMENT_KINDS } from '@aptura/db/enums';
@@ -43,6 +44,11 @@ const definitions = defineEvents({
     subjectType: 'assessment',
     payload: { assessmentId: f.id(), jobId: f.id(), versionId: f.id() },
   },
+  'assessment.reused': {
+    subjectType: 'assessment',
+    payload: { assessmentId: f.id(), jobId: f.id() },
+  },
+  'assessment.archived': { subjectType: 'assessment', payload: { assessmentId: f.id() } },
 });
 
 async function jobQuizEvent(
@@ -137,4 +143,30 @@ export const events = withEventChecks(definitions, {
   'job_quiz.updated': (tx, event, payload) => jobQuizEvent(tx, event, payload, false),
   'job_quiz.versioned': (tx, event, payload) => jobQuizEvent(tx, event, payload, false),
   'job_quiz.published': (tx, event, payload) => jobQuizEvent(tx, event, payload, true),
+  'assessment.reused': async (tx, event, { assessmentId, jobId }) => {
+    if (
+      event.actor?.role !== 'ops' ||
+      event.subjectId !== assessmentId ||
+      event.expertId !== undefined
+    )
+      return false;
+    const [row] = await tx
+      .select({ id: jobSteps.id })
+      .from(jobSteps)
+      .where(and(eq(jobSteps.jobId, jobId), eq(jobSteps.assessmentId, assessmentId)));
+    return row !== undefined;
+  },
+  'assessment.archived': async (tx, event, { assessmentId }) => {
+    if (
+      event.actor?.role !== 'ops' ||
+      event.subjectId !== assessmentId ||
+      event.expertId !== undefined
+    )
+      return false;
+    const [row] = await tx
+      .select({ status: assessments.status })
+      .from(assessments)
+      .where(eq(assessments.id, assessmentId));
+    return row?.status === 'archived';
+  },
 });

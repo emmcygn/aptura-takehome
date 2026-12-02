@@ -10,9 +10,10 @@ import { POSTAL_ADDRESS } from './layout.js';
 import { SAMPLE_VARS } from './samples.js';
 
 describe('email templates', () => {
-  it('has the seven templates', () => {
+  it('has the eight templates', () => {
     expect([...TEMPLATE_KEYS].sort()).toEqual([
       'assessment.result',
+      'expert.nudge',
       'expert.reactivation',
       'expert.welcome',
       'offer.sent',

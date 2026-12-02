@@ -78,8 +78,9 @@ const envSchema = z
     /**
      * The AI assessor that grades expert work for the quality module. `fake`
      * (the default) scores from text features and calls nothing. `claude`
-     * sends made-up work samples to a small Claude model with
-     * `ANTHROPIC_API_KEY`. Never on the AWS demo.
+     * lets ops grade with a small Claude model and `ANTHROPIC_API_KEY`: the
+     * eval page's made-up samples, rubric anchors and work ops pastes in. It
+     * falls back to the fake without a key or on any failure.
      */
     QUALITY_ASSESSOR: z.preprocess(emptyToUndefined, z.enum(['fake', 'claude']).default('fake')),
     EMBEDDING_PROVIDER: z.string().min(1),
@@ -159,6 +160,33 @@ const envSchema = z
 export type Env = z.infer<typeof envSchema>;
 
 /**
+ * What the AWS stacks put in a key secret until someone pastes the real key
+ * (docs/deploy-production.md). A key with this value counts as unset.
+ */
+export const SECRET_PLACEHOLDER = 'REPLACE_ME';
+
+/** Never sends: `.invalid` never resolves. The demo stack uses it too. */
+const NO_SEND_SMTP_URL = 'smtps://mail.invalid:465';
+
+/**
+ * A key secret still holding the placeholder falls back safely instead of
+ * failing startup: no Anthropic key means demo CV suggestions, and Resend
+ * without a key goes back to SMTP. The redirect inbox still applies. An SMTP
+ * URL still holding placeholder credentials becomes one that never sends.
+ */
+function dropPlaceholderSecrets(configured: EnvSource): void {
+  const isPlaceholder = (value: string | undefined) => value?.trim() === SECRET_PLACEHOLDER;
+  if (isPlaceholder(configured['ANTHROPIC_API_KEY'])) delete configured['ANTHROPIC_API_KEY'];
+  if (isPlaceholder(configured['RESEND_API_KEY'])) {
+    delete configured['RESEND_API_KEY'];
+    if (configured['EMAIL_TRANSPORT'] === 'resend') configured['EMAIL_TRANSPORT'] = 'smtp';
+  }
+  if (configured['SMTP_URL']?.includes(`//${SECRET_PLACEHOLDER}:`)) {
+    configured['SMTP_URL'] = NO_SEND_SMTP_URL;
+  }
+}
+
+/**
  * Parse and validate environment variables. This is the only place in the
  * codebase that interprets `process.env`; everything else receives an `Env`.
  * Without an argument it also reads the development env files (see
@@ -166,6 +194,7 @@ export type Env = z.infer<typeof envSchema>;
  */
 export function loadEnv(source: EnvSource = resolveEnvSource(process.env)): Env {
   const configured = { ...source };
+  dropPlaceholderSecrets(configured);
   if (configured.NODE_ENV !== 'production') {
     for (const setting of providerSettings) configured[setting] ??= 'fake';
   }

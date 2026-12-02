@@ -12,6 +12,7 @@ import {
 } from '@aptura/db';
 import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import type { Context } from '../../context.js';
+import { claimProjectOutreach } from '../../core/email/project-outreach.js';
 import { sendTemplatedEmail } from '../../core/email/send-templated-email.js';
 import { AppError } from '../../core/errors/app-error.js';
 import { rethrowDatabaseError } from '../../core/errors/database-connection.js';
@@ -42,7 +43,9 @@ export type InviteOutcome =
   | { expertId: string; result: 'sent'; invitationId: string }
   /** The same click was already processed, or a pending invitation exists. */
   | { expertId: string; result: 'already_sent' | 'already_invited'; invitationId: string }
-  | { expertId: string; result: 'not_eligible' };
+  | { expertId: string; result: 'not_eligible' }
+  /** Emailed about this project in the last 7 days, by Bring back or the re-staff list. */
+  | { expertId: string; result: 'already_contacted'; contactedAt: Date };
 
 /** One stable UUID for (project, expert, key), so a repeat of the same click finds the same row. */
 export function invitationIdFor(projectId: string, expertId: string, key: string): string {
@@ -135,6 +138,25 @@ export async function sendInvitations(
             sql`${projectInvitations.expiresAt} <= now()`,
           ),
         );
+      if (input.kind === 'reactivation') {
+        // The shared rule: one outreach per expert and project in 7 days (core/email).
+        const contactedAt = await claimProjectOutreach(tx, {
+          projectId: input.projectId,
+          expertId,
+        });
+        if (contactedAt !== null) {
+          const [same] = await tx
+            .select({ id: projectInvitations.id })
+            .from(projectInvitations)
+            .where(eq(projectInvitations.id, invitationId));
+          outcomes.push(
+            same === undefined
+              ? { expertId, result: 'already_contacted', contactedAt }
+              : { expertId, result: 'already_sent', invitationId },
+          );
+          continue;
+        }
+      }
       const inserted = await tx
         .insert(projectInvitations)
         .values({
@@ -214,6 +236,7 @@ export async function sendInvitations(
                 inviteUrl: expertLink(ctx.env, invitationId),
               },
         dedupeKey: `project_invitation.sent:${invitationId}`,
+        ...(input.kind === 'reactivation' ? { outreach: { projectId: input.projectId } } : {}),
       });
       outcomes.push({ expertId, result: 'sent', invitationId });
     }

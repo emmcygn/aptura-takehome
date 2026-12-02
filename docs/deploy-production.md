@@ -10,7 +10,7 @@ deploy passed its smoke test; it was then torn down with `live.sh teardown` on
 | What            | Where                                                              |
 | --------------- | ------------------------------------------------------------------ |
 | Expert portal   | https://app.apturademo.emmanuelcuyugan.com                         |
-| Ops app         | https://ops.apturademo.emmanuelcuyugan.com (IP allow-list)         |
+| Ops app         | https://ops.apturademo.emmanuelcuyugan.com (open, sign-in gates)   |
 | API origin      | `api-origin.apturademo.emmanuelcuyugan.com` (ALB, CloudFront only) |
 | Stacks          | `aptura-staging-{network,data,services,web}` in `us-east-1`        |
 | Teardown starts | **2026-12-04T09:34Z**, automatically (see below)                   |
@@ -20,7 +20,7 @@ deploy passed its smoke test; it was then torn down with `live.sh teardown` on
 ```mermaid
 flowchart LR
   E[Expert browser] -->|HTTPS app.apturademo| EC[Expert CloudFront + WAF rate limit]
-  O[Ops browser] -->|HTTPS ops.apturademo| OC[Ops CloudFront + WAF IP allow-list]
+  O[Ops browser] -->|HTTPS ops.apturademo| OC[Ops CloudFront + WAF rate limit, opsAccess=open]
   EC -->|static files, OAC| ES[(Private expert site S3)]
   OC -->|static files, OAC| OS[(Private ops site S3)]
   EC -->|/api/* + X-Origin-Verify + X-Aptura-Edge: expert| ALB[ALB HTTPS api-origin.apturademo]
@@ -34,7 +34,8 @@ flowchart LR
   W --> U
   API & W -->|ECR, Secrets Manager, SQS| NAT[1 NAT gateway]
   E -. presigned upload .-> U
-  W -.->|SMTP, placeholder| SES[SES domain identity + DKIM]
+  W -->|HTTPS, redirected to one inbox| RS[Resend API]
+  W -->|HTTPS, CV text of made-up CVs| CL[Claude API, claude-haiku-5-5]
   CW[CloudWatch alarms] --> SNS[SNS topic, KMS key]
 ```
 
@@ -55,7 +56,7 @@ one worker task at 0.5 vCPU / 1 GB (x86_64), two WAF web ACLs.
 | RDS Postgres `db.t4g.medium` single-AZ | $0.065/h + 20 GB gp3 at $0.115/GB-month                                           | $3.27      |
 | Fargate api + worker                   | 2 × (0.5 vCPU × $0.04048 + 1 GB × $0.004445) /h                                   | $2.37      |
 | WAF                                    | 2 web ACLs × $5/month + 3 rules × $1/month, prorated                              | $0.86      |
-| Secrets Manager                        | 7 secrets × $0.40/month, prorated                                                 | $0.18      |
+| Secrets Manager                        | 9 secrets × $0.40/month, prorated                                                 | $0.23      |
 | KMS                                    | 1 key (alert topic) × $1/month, prorated                                          | $0.07      |
 | CloudFront                             | price class 100, a few thousand requests                                          | $0.05      |
 | Route 53                               | 1 hosted zone ($0.50, not prorated); alias queries free                           | $0.50      |
@@ -63,11 +64,12 @@ one worker task at 0.5 vCPU / 1 GB (x86_64), two WAF web ACLs.
 | ACM, EventBridge Scheduler             | free                                                                              | $0.00      |
 | CloudWatch                             | Container Insights, ~22 alarms, ~10 log metrics, ~0.5 GB logs                     | $0.90      |
 | ECR, S3, SQS, CDK bootstrap            | small images and objects, long polling                                            | $0.05      |
-| **Subtotal**                           |                                                                                   | **$12.68** |
-| Buffer (15%)                           |                                                                                   | $1.90      |
-| **This deploy**                        |                                                                                   | **$14.58** |
+| Ops WAF rules, Claude, Resend          | ops rate limit + common rule set prorated; ~55 Haiku CV reads; Resend free tier   | $0.15      |
+| **Subtotal**                           |                                                                                   | **$12.88** |
+| Buffer (15%)                           |                                                                                   | $1.93      |
+| **This deploy**                        |                                                                                   | **$14.81** |
 | Existing `aptura-demo-app` (48 h)      | from [demo-deploy.md](demo-deploy.md); torn down early, so this is an upper bound | $6.00      |
-| **Total**                              | budget `aptura-demo-10usd` is set to $30                                          | **$20.58** |
+| **Total**                              | budget `aptura-demo-10usd` is set to $30                                          | **$20.81** |
 
 That is under the $28 ceiling, so the staging sizing was kept as is: no further
 reduction was needed. The deploy window is shorter than 48 hours (about 13:00Z on
@@ -94,6 +96,9 @@ secret is in it. `cdk.json` pins `stage=dev`, and `cdk.json` context wins over
   "emailDomain": "apturademo.emmanuelcuyugan.com",
   "emailFrom": "noreply@apturademo.emmanuelcuyugan.com",
   "opsAllowedCidrs": ["<your IPv4>/32"],
+  "opsAccess": "open",
+  "cvParsing": "claude",
+  "emailRedirectTo": "emmanuelcuyugan@gmail.com",
   "albCertificateArn": "<ACM cert for api-origin.apturademo…>",
   "cloudfrontCertificateArn": "<ACM cert for app. and ops.apturademo…>",
   "llmProvider": "fake",
@@ -147,7 +152,88 @@ Order (all with `AWS_PROFILE=aptura-demo AWS_SHARED_CREDENTIALS_FILE=/dev/null`,
 10. **DNS records.** Alias `app.` and `ops.` to their distributions and `api-origin.`
     to the ALB.
 
-### Smoke test (2026-12-02, after rollout)
+## Redeploying a new `main` (done 2026-12-02 for PR #7)
+
+1. Build both images from the new commit (`--platform linux/amd64`) and push them with a new
+   `imageTag`. Put the tag in `infra/cdk.context.json`.
+2. `cdk deploy aptura-staging-data aptura-staging-web -c stage=staging --exclusively`.
+3. `cdk deploy aptura-staging-services -c stage=staging -c apiMinTasks=0 -c workerMinTasks=0
+--exclusively`, so no old or new task runs while the schema changes.
+4. Register `aptura-staging-migrate` from the new api task definition (api container only,
+   no port or health check) and run `["node","migrate.js"]`. On PR #7 it applied 3 files
+   (M1 outbound prospects, M2 payouts, M3 quality reviews), exit 0.
+5. **Reseed.** `demo-seed.js` skips everything once the first ops user exists, so new seed
+   data needs an empty database. A one-off task family `aptura-staging-dbwipe`
+   (`postgres:16-alpine`, only the `DATABASE_URL` secret) ran
+   `DROP SCHEMA IF EXISTS drizzle CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public;`.
+   Then `migrate.js` again (24 applied) and `demo-seed.js` with the temporary
+   `aptura-staging-seed-task` role (deleted straight after). Result: 55 experts, 88 people
+   from 97 prospect records (9 deliberate duplicates merged, 2 pairs left for review), 8
+   quality reviews (Liora, Hugo, Niko and five others), 8 payout profiles. Keiko and Jonas
+   have no payout profile on purpose: they are the live payout demo
+   (`apps/api/src/modules/payouts/demo.ts`). Made-up data only, so wiping is safe here; never
+   do this on a database with real data.
+6. `cdk deploy aptura-staging-services -c stage=staging --exclusively` (1 api, 1 worker).
+7. Build both web apps, add the banner and publish them (`infra/README.md`).
+
+The reseed enqueues a CV parse for every seeded expert. With the Claude key in place that is
+about 53 `claude-haiku-5-5` calls (a few cents), and the worker briefly scales out on queue
+depth.
+
+## Claude CV parsing and Resend email
+
+Context `cvParsing=claude` and `emailRedirectTo=<address>` (both need `demoDeploymentId`;
+prod refuses them) make the data stack create one secret each, and the services stack inject
+them into both containers:
+
+| Secret                             | Env in api and worker | Plain env set with it                                                                                     |
+| ---------------------------------- | --------------------- | --------------------------------------------------------------------------------------------------------- |
+| `aptura/staging/anthropic-api-key` | `ANTHROPIC_API_KEY`   | `CV_PARSING=claude`                                                                                       |
+| `aptura/staging/resend-api-key`    | `RESEND_API_KEY`      | `EMAIL_TRANSPORT=resend`, `EMAIL_REDIRECT_TO=<address>`, `EMAIL_FROM=Aptura demo <onboarding@resend.dev>` |
+
+**Key handoff.** CloudFormation creates both secrets with the value `REPLACE_ME`. Emmanuel
+pastes the real keys in the Secrets Manager console (nobody else reads or prints them). The
+template value never changes, so later deploys keep the pasted keys. ECS reads secrets only
+when a task starts, so after pasting, restart both services:
+
+```sh
+for s in $(aws ecs list-services --cluster aptura-staging --query serviceArns --output text); do
+  aws ecs update-service --cluster aptura-staging --service "$s" --force-new-deployment >/dev/null
+done
+```
+
+**Fallback while a key is missing or still `REPLACE_ME`** (`loadEnv` in
+`packages/config/src/env.ts`, tested in `env.test.ts`): a key equal to `REPLACE_ME` counts
+as unset, and nothing crashes.
+
+- Anthropic: the Claude reader has no key, so every CV gets the labelled demo suggestions
+  (`fallback: no_key` in the worker log) and no call is made.
+- Resend: transport goes back to `smtp`, still behind the redirect. An `SMTP_URL` that still
+  has the `REPLACE_ME` credentials becomes `smtps://mail.invalid:465`, which never resolves,
+  so nothing is sent (like Mailpit, nothing leaves).
+- A key that is really empty still fails startup, as before.
+
+**Sender.** `onboarding@resend.dev` is Resend's shared test sender. It only delivers to the
+address that owns the Resend account, which is why the redirect is that address. Verifying
+`apturademo.emmanuelcuyugan.com` in Resend was skipped: it needs three more DNS records and
+a wait, for a 48-hour demo. To switch later, verify the domain in Resend, add its records to
+the Route 53 zone, set context `resendFrom` to e.g. `Aptura demo <noreply@apturademo.emmanuelcuyugan.com>`
+and redeploy services.
+
+### Smoke test (2026-12-02, PR #7 on `9c383b2e7abb-20261202141542`)
+
+| Check                                                                                           | Result                                                                                                                                            |
+| ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| app `/`, `/sign-in`; ops `/`, `/sign-in`, `/sourcing`, `/payouts`, `/quality/eval`, `/projects` | 200, demo banner present                                                                                                                          |
+| signed-out `auth.me` on both sites                                                              | `{"user":null}`                                                                                                                                   |
+| `auth.signUp` for a made-up expert, then `auth.me` with its cookie                              | 200, the new expert is returned                                                                                                                   |
+| ops session (seeded ops user, password read only into a shell variable)                         | `outreach.prospects` 88 people, `reviewPairs` 2, `payouts.assignments`, `quality.evalSuite`, `quality.roster` 8 rows, `projects.opsList`: all 200 |
+| ops from another IP (a Fargate task, egress via the NAT, not this Mac)                          | `/sign-in` 200, `auth.me` `{"user":null}`; ops WAF default `Allow`, rules `rate-limit-per-ip`, `aws-common-rule-set`                              |
+| made-up CV uploaded by the smoke expert                                                         | `cv_parses` row `ready`, `parser_version` `claude-haiku-5-5-v1`; no warn or error lines in the worker log (no fallback)                           |
+| one outreach email to a made-up prospect                                                        | `outreach_enrollments.send_outcome` `accepted` by Resend, redirected to the one inbox                                                             |
+| `https://api-origin.apturademo…/healthz` directly                                               | 403                                                                                                                                               |
+
+### First smoke test (2026-12-02, first rollout)
 
 | Check                                                                        | Result                                 |
 | ---------------------------------------------------------------------------- | -------------------------------------- |
@@ -174,12 +260,21 @@ AWS_PROFILE=aptura-demo AWS_SHARED_CREDENTIALS_FILE=/dev/null aws secretsmanager
 The seeded emails are `SEED_EMAILS` in `packages/db/src/seed.ts` (for example
 `olivia.park@aptura.test` for ops).
 
-### Ops allow-list
+### Ops access (demo only: open)
 
-The ops WAF blocks every address not in `opsAllowedCidrs`. It holds the IPv4 address
-this Mac had at deploy time. To let another address in, add it to `opsAllowedCidrs` in
-`infra/cdk.context.json` and redeploy the web stack:
-`npx cdk deploy aptura-staging-web -c stage=staging --exclusively`.
+One context value, `opsAccess`, decides who reaches ops (`infra/lib/web-stack.ts`):
+
+- `"open"` (**this deploy**, Emmanuel's call for the demo): the ops WAF allows every address,
+  behind the same per-IP rate limit (2,000 per 5 minutes) and AWS common rule set (count
+  mode) as the expert site. Sign-in is the only gate. `config.ts` refuses it with
+  `stage=prod`.
+- `"allow-list"` (the default): only `opsAllowedCidrs` (this Mac's IPv4 at deploy time) get
+  in; everything else is blocked.
+
+**To turn the allow-list back on**, change one line in `infra/cdk.context.json`,
+`"opsAccess": "open"` → `"opsAccess": "allow-list"` (or delete it), then
+`npx cdk deploy aptura-staging-web -c stage=staging --exclusively`. The IP set stays in
+place either way, so `opsAllowedCidrs` is still current.
 
 ## Teardown
 
@@ -257,13 +352,14 @@ and `web-stack.ts`):
   ID still pins the exact two URLs, bucket and queue.
 - **New context keys** `apiMinTasks` and `workerMinTasks` (defaults unchanged: 2/1 in
   prod, 1/1 elsewhere). The first deploy used 0 so the migration ran before any task.
-- **No email is sent.** `SMTP_URL` keeps the stack's `REPLACE_ME` placeholder and SES is
-  in the sandbox. The app on `main` has no email-redirect setting, so no redirect address
-  was verified. The app on `main` has no Resend adapter either, so no test email was sent.
+- **Email goes through Resend, to one inbox only.** `EMAIL_REDIRECT_TO` sends every email
+  to emmanuelcuyugan@gmail.com whoever it was for. SES stays unused (sandbox, `SMTP_URL`
+  placeholder).
+- **CV parsing calls Claude** (`CV_PARSING=claude`, `claude-haiku-5-5`) for made-up CVs.
 - **Fix found by the first real deploy:** `data-stack.ts` excluded every punctuation
   character from the RDS password while Secrets Manager required each character type,
   so CloudFormation refused to create the secret. The generated secret now also sets
   `ExcludePunctuation` (same alphanumeric alphabet), with a test.
 - **No alert subscriber:** `alertEmail` is unset, so alarms go to an SNS topic nobody
   reads.
-- **Ops is open only to one IPv4 address** (this Mac at deploy time).
+- **Ops is open to every address** (`opsAccess=open`), behind the rate limit and managed rules; sign-in is the gate.

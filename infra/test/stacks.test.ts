@@ -1040,7 +1040,8 @@ describe('infrastructure (dev defaults)', () => {
       'EMAIL_TRANSPORT',
       'RESEND_API_KEY',
       'EMAIL_REDIRECT_TO',
-      // The fake AI quality assessor is the default; production never turns on the Claude one.
+      // The fake AI quality assessor is the default. Context qualityAssessor=claude turns
+      // the Claude one on outside prod (see the test below).
       'QUALITY_ASSESSOR',
     ]);
 
@@ -1172,6 +1173,112 @@ describe('task counts and the demo switch', () => {
       expect(names).toContain('DEMO_DEPLOYMENT_ID');
     }
     expect(() => configFor({ ...prodContext, demoDeploymentId: id })).toThrow(/demoDeploymentId/);
+  });
+
+  it('opens ops to every address only with opsAccess=open, keeping rate limit and rules', () => {
+    const opsAcl = (context: Record<string, unknown>) =>
+      Object.values(synth(context).web.findResources('AWS::WAFv2::WebACL'))
+        .map((r) => asJson(r['Properties']))
+        .find((p) => String(p['Name']).endsWith('-ops')) as Json;
+    const closed = opsAcl({ stage: 'staging', opsAllowedCidrs: ['198.51.100.1/32'] });
+    expect(closed['DefaultAction']).toEqual({ Block: {} });
+    expect((closed['Rules'] as Json[]).map((r) => r['Name'])).toEqual(['allow-listed-ips']);
+    const open = opsAcl({ stage: 'staging', opsAccess: 'open' });
+    expect(open['DefaultAction']).toEqual({ Allow: {} });
+    expect((open['Rules'] as Json[]).map((r) => r['Name'])).toEqual([
+      'rate-limit-per-ip',
+      'aws-common-rule-set',
+    ]);
+    expect(() => configFor({ ...prodContext, opsAccess: 'open' })).toThrow(/opsAccess/);
+    expect(() => configFor({ opsAccess: 'everyone' })).toThrow(/opsAccess/);
+  });
+
+  it('wires the demo Claude and Resend keys from their own placeholder secrets', () => {
+    const id = 'a'.repeat(64);
+    const demo = synth({
+      stage: 'staging',
+      demoDeploymentId: id,
+      cvParsing: 'claude',
+      emailRedirectTo: 'owner@example.com',
+    });
+    for (const name of ['anthropic-api-key', 'resend-api-key']) {
+      demo.data.hasResourceProperties('AWS::SecretsManager::Secret', {
+        Name: `aptura/staging/${name}`,
+        SecretString: 'REPLACE_ME',
+      });
+    }
+    const containers = Object.values(demo.services.findResources('AWS::ECS::TaskDefinition'))
+      .flatMap((t) => asJson(t['Properties'])['ContainerDefinitions'] as Json[])
+      .filter((c) => c['Name'] === 'api' || c['Name'] === 'worker');
+    expect(containers).toHaveLength(2);
+    for (const c of containers) {
+      const plain = Object.fromEntries(
+        (c['Environment'] as Json[]).map((e) => [e['Name'], e['Value']]),
+      );
+      const secret = (c['Secrets'] as Json[]).map((s) => s['Name']);
+      expect(plain).toMatchObject({
+        CV_PARSING: 'claude',
+        EMAIL_TRANSPORT: 'resend',
+        EMAIL_REDIRECT_TO: 'owner@example.com',
+        EMAIL_FROM: 'Aptura demo <onboarding@resend.dev>',
+      });
+      expect(secret).toEqual(expect.arrayContaining(['ANTHROPIC_API_KEY', 'RESEND_API_KEY']));
+      expect(plain).not.toHaveProperty('ANTHROPIC_API_KEY');
+      expect(plain).not.toHaveProperty('RESEND_API_KEY');
+    }
+    expect(() => configFor({ stage: 'staging', cvParsing: 'claude' })).toThrow(/demoDeploymentId/);
+    expect(() => configFor({ stage: 'staging', emailRedirectTo: 'a@b.co' })).toThrow(
+      /demoDeploymentId/,
+    );
+    expect(() => configFor({ demoDeploymentId: id, cvParsing: 'anthropic' })).toThrow(/cvParsing/);
+  });
+});
+
+describe('the Claude quality assessor switch', () => {
+  const container = (template: Template, name: string) => {
+    const defs = Object.values(template.findResources('AWS::ECS::TaskDefinition'));
+    const found = defs
+      .flatMap((d) => asJson(d['Properties'])['ContainerDefinitions'] as Json[])
+      .find((c) => c['Name'] === name);
+    if (found === undefined) throw new Error(`no ${name} container`);
+    return found;
+  };
+
+  it('is off by default', () => {
+    const { services } = synth({ stage: 'staging' });
+    for (const name of ['api', 'worker']) {
+      const env = (container(services, name)['Environment'] as Json[]).map((e) => e['Name']);
+      expect(env).not.toContain('QUALITY_ASSESSOR');
+    }
+  });
+
+  it('reads the hand-made staging key and sets QUALITY_ASSESSOR=claude on both tasks', () => {
+    const { services } = synth({ stage: 'staging', qualityAssessor: 'claude' });
+    for (const name of ['api', 'worker']) {
+      const found = container(services, name);
+      expect(found['Environment']).toContainEqual({ Name: 'QUALITY_ASSESSOR', Value: 'claude' });
+      const secret = (found['Secrets'] as Json[]).find((s) => s['Name'] === 'ANTHROPIC_API_KEY');
+      expect(JSON.stringify(secret)).toContain('secret:aptura/staging/anthropic-api-key');
+    }
+    // The execution role may read that one secret, by its name prefix.
+    expect(JSON.stringify(services.toJSON())).toMatch(
+      /secret:aptura\/staging\/anthropic-api-key-\?\?\?\?\?\?/,
+    );
+  });
+
+  it('keeps the provider-keys secret when the anthropic LLM provider already set the key', () => {
+    const { services } = synth({ qualityAssessor: 'claude', llmProvider: 'anthropic' });
+    const secret = (container(services, 'api')['Secrets'] as Json[]).find(
+      (s) => s['Name'] === 'ANTHROPIC_API_KEY',
+    );
+    expect(JSON.stringify(secret)).not.toContain('anthropic-api-key');
+  });
+
+  it('refuses an unknown value, and prod', () => {
+    expect(() => configFor({ qualityAssessor: 'gpt' })).toThrow(/qualityAssessor/);
+    expect(() => configFor({ ...prodContext, qualityAssessor: 'claude' })).toThrow(
+      /qualityAssessor/,
+    );
   });
 });
 

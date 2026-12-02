@@ -91,3 +91,22 @@ export {
   type OfferPay,
   type PayDefault,
 } from '@aptura/domain';
+// Rubric checks and agreement maths, so the ops rubric editor and eval page
+// show the same results the API enforces.
+export {
+  blankLevels,
+  calibrationReport,
+  cohensKappa,
+  judgeTrust,
+  RUBRIC_LIMITS,
+  scoreRubric,
+  validateRubric,
+  type CalibrationInput,
+  type CalibrationReport,
+  type RubricAnchor,
+  type RubricCheck,
+  type RubricContent,
+  type RubricCriterion,
+  type RubricGate,
+  type RubricIssue,
+} from '@aptura/domain';

@@ -3429,6 +3429,133 @@ describe('a Submit that arrives late', () => {
   });
 });
 
+/*
+ * The Late Submit races that were still unproved (docs/quiz-late-submit.md). The rule the pages
+ * rely on: a Submit hands in only the revision it names, and any later save, even an empty one,
+ * makes it stale. A save that is refused or never lands settles nothing.
+ */
+describe('Late Submit: saves that do or do not settle an earlier Submit', () => {
+  const EMPTY: AnswerChanges = {};
+  const setPool = ({ step }: Online, poolStatus: 'active' | 'blocked') =>
+    database.db.transaction(async (tx) => {
+      await lockOwner(tx, step);
+      await tx
+        .update(expertProfiles)
+        .set({ poolStatus })
+        .where(eq(expertProfiles.userId, step.expert.id));
+    });
+
+  it.each([
+    ['two empty saves', EMPTY, EMPTY],
+    ['an empty save, then an edited one', EMPTY, WRONG],
+    ['an edited save, then an empty one', WRONG, EMPTY],
+  ] as const)(
+    'keeps one of two saves from the same revision (%s), and an old Submit is stale',
+    async (_name, firstChanges, secondChanges) => {
+      const online = await beginSaved();
+      const { api, attemptId } = online;
+      const race = await raceOnExpert(
+        online,
+        overHttp(online, (page) => page.save(attemptId, 1, firstChanges)),
+        overHttp(online, (page) => page.save(attemptId, 1, secondChanges)),
+      );
+      const kept = { ...RIGHT, ...firstChanges };
+      expect(race.first.data).toMatchObject({
+        outcome: 'saved',
+        attempt: { state: 'open', revision: 2, answers: kept },
+      });
+      // The second was based on revision 1, so it can't replace the first.
+      expect(race.second.data).toMatchObject({
+        outcome: 'stale',
+        attempt: { state: 'open', revision: 2, answers: kept },
+      });
+      expect(await readEverything()).toEqual(race.afterFirst);
+
+      const late = await changesNothing(() => api.submit(attemptId, 1));
+      expect(late.data).toMatchObject({
+        outcome: 'stale',
+        attempt: { state: 'open', revision: 2 },
+      });
+      expect((await api.submit(attemptId, 2)).data).toMatchObject({
+        outcome: 'submitted',
+        attempt: { endReason: 'handed_in', revision: 2, answers: kept },
+      });
+      await expectMarkedOnce(attemptId);
+    },
+  );
+
+  it('settles nothing with an empty save refused while access is blocked', async () => {
+    const online = await beginSaved();
+    const { api, attemptId } = online;
+    await setPool(online, 'blocked');
+    const refused = await changesNothing(() => api.save(attemptId, 1, EMPTY));
+    expect(refused.data).toMatchObject({ outcome: 'access_ended', attempt: { revision: 1 } });
+    await setPool(online, 'active');
+    // The page saw a refusal, not a newer revision, so the earlier Submit can still land.
+    expect((await api.submit(attemptId, 1)).data).toMatchObject({
+      outcome: 'submitted',
+      attempt: { state: 'passed', endReason: 'handed_in', revision: 1, answers: RIGHT },
+    });
+    await expectMarkedOnce(attemptId);
+  });
+
+  it('settles nothing with an empty save from a signed-out tab or another account', async () => {
+    const online = await beginSaved();
+    const { api, attemptId, browser, step } = online;
+    const stranger = quiz(await signIn(await insertAccount(database.db, 'expert')), step.stepId);
+    const other = await changesNothing(() => stranger.save(attemptId, 1, EMPTY));
+    expect(other.data).toBeUndefined();
+    expect(other.error).toBeDefined();
+
+    expect((await browser.mutate('expert', 'auth.signOut')).status).toBe(200);
+    const signedOut = await changesNothing(() => api.save(attemptId, 1, EMPTY));
+    expect(signedOut.error?.data.reason).toBe('signed_out');
+
+    const again = quiz(await signIn(step.expert), step.stepId);
+    expect((await again.get(attemptId)).data?.progress).toMatchObject({
+      state: 'open',
+      revision: 1,
+    });
+    expect((await again.submit(attemptId, 1)).data?.outcome).toBe('submitted');
+    await expectMarkedOnce(attemptId);
+  });
+
+  it('answers stale to a repeat of a real save after another device saved, but keeps its answers', async () => {
+    const { api, attemptId } = await beginSaved();
+    const saveId = newId();
+    expect((await api.save(attemptId, 1, WRONG, saveId)).data?.attempt.revision).toBe(2);
+    // Another device sends an empty save from the revision it saw.
+    expect((await api.save(attemptId, 2, EMPTY)).data).toMatchObject({
+      outcome: 'saved',
+      attempt: { revision: 3, answers: WRONG },
+    });
+    const repeated = await changesNothing(() => api.save(attemptId, 1, WRONG, saveId));
+    // `stale` here doesn't mean lost: the answers it sent are the saved ones.
+    expect(repeated.data).toMatchObject({
+      outcome: 'stale',
+      attempt: { state: 'open', revision: 3, answers: WRONG },
+    });
+    const late = await changesNothing(() => api.submit(attemptId, 2));
+    expect(late.data).toMatchObject({ outcome: 'stale', attempt: { revision: 3 } });
+  });
+
+  it('answers an exact repeat of an overdue save, and a fresh read then closes the attempt', async () => {
+    const { api, attemptId } = await beginSaved();
+    const saveId = newId();
+    expect((await api.save(attemptId, 1, EMPTY, saveId)).data?.attempt.revision).toBe(2);
+    await makeOverdue(attemptId);
+    const repeated = await api.save(attemptId, 1, EMPTY, saveId);
+    expect(repeated.data?.outcome).toBe('saved');
+    // `saved` alone never proves the attempt is still open; the page must read it again.
+    const read = await api.result(attemptId);
+    expect(read.data).toBeDefined();
+    expect((await api.get(attemptId)).data?.progress.state).not.toBe('open');
+    const late = await changesNothing(() => api.submit(attemptId, 1));
+    expect(late.data?.outcome).toBe('closed');
+    await expectMarkedOnce(attemptId);
+  });
+});
+
 describe('My assessments', () => {
   const list = (browser: TestBrowser, cursor?: string) =>
     browser.query<MyAssessments>(

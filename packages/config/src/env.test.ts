@@ -56,6 +56,31 @@ describe('loadEnv', () => {
     expect(env.EMAIL_REDIRECT_TO).toBe('someone@example.com');
   });
 
+  it('falls back safely while key secrets still hold the placeholder', () => {
+    const placeholder = {
+      ...example,
+      CV_PARSING: 'claude',
+      ANTHROPIC_API_KEY: 'REPLACE_ME',
+      EMAIL_TRANSPORT: 'resend',
+      RESEND_API_KEY: 'REPLACE_ME',
+      EMAIL_REDIRECT_TO: 'someone@example.com',
+      SMTP_URL: 'smtps://REPLACE_ME:REPLACE_ME@email-smtp.us-east-1.amazonaws.com:465',
+    };
+    const env = loadEnv(placeholder);
+    expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(env.CV_PARSING).toBe('claude');
+    expect(env.RESEND_API_KEY).toBeUndefined();
+    expect(env.EMAIL_TRANSPORT).toBe('smtp');
+    expect(env.EMAIL_REDIRECT_TO).toBe('someone@example.com');
+    expect(env.SMTP_URL).toBe('smtps://mail.invalid:465');
+
+    const real = loadEnv({ ...placeholder, ANTHROPIC_API_KEY: 'sk-x', RESEND_API_KEY: 're_k' });
+    expect(real.ANTHROPIC_API_KEY).toBe('sk-x');
+    expect(real.EMAIL_TRANSPORT).toBe('resend');
+    // A key that is really missing still fails startup.
+    expect(() => loadEnv({ ...placeholder, RESEND_API_KEY: '' })).toThrow(/RESEND_API_KEY/);
+  });
+
   it('treats empty optional values as unset', () => {
     const env = loadEnv({ ...example, ANTHROPIC_API_KEY: '', S3_ENDPOINT: '' });
 

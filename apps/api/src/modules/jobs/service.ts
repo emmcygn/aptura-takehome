@@ -340,8 +340,10 @@ export function publishIssues(input: {
 }): string[] {
   const { job, requirements, project, steps, quizzes } = input;
   const issues: string[] = [];
-  if (job.projectId === null) issues.push('Choose a project. Only project jobs can be published.');
-  else if (project === undefined) issues.push('The project no longer exists.');
+  // No project means an evergreen talent-pool job, which is open all the time.
+  if (job.projectId === null) {
+    // Nothing to check.
+  } else if (project === undefined) issues.push('The project no longer exists.');
   else if (project.status !== 'active') {
     issues.push(`The project "${project.name}" must be active. It is ${project.status}.`);
   }
@@ -409,7 +411,10 @@ export async function createJob(
   checkRequestDeadline(ctx.deadline);
   return retryableTransaction(ctx.db, async (tx) => {
     await lockOpsActor(tx, actorId);
-    assertProjectUsable((await lockProjects(tx, [input.projectId])).get(input.projectId), false);
+    // No project means an evergreen talent-pool job. Staffing still needs a real project.
+    if (input.projectId !== null) {
+      assertProjectUsable((await lockProjects(tx, [input.projectId])).get(input.projectId), false);
+    }
     await checkNewQuizzes(tx, input.assessmentIds, []);
     const jobId = newId();
     await tx.insert(jobs).values({
@@ -831,7 +836,7 @@ export async function readJobForOps(db: Db, jobId: string) {
           },
           missing,
           /** False when closing the job is permanent. Anything else in `missing` can be fixed. */
-          canReopen: job.projectId !== null && managed,
+          canReopen: managed,
           projects: projectRows.map((row) => ({
             ...row,
             selectable: !['archived', 'completed'].includes(row.status),

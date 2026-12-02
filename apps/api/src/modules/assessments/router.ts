@@ -11,6 +11,7 @@ import {
 } from './job-quizzes.js';
 import type { getPracticePage, updatePractice } from './practice.js';
 import { practiceAnswers } from './practice-quiz.js';
+import { archiveAssessment, listLibrary, reuseAssessment } from './library.js';
 import { deliveryRouter } from './router-delivery.js';
 
 const id = z.uuid().transform((value) => value.toLowerCase());
@@ -49,6 +50,18 @@ type PracticeUpdate = Awaited<ReturnType<typeof updatePractice>>;
 
 export const assessmentsRouter = router({
   delivery: deliveryRouter,
+  /** The ops library of every assessment: never returns questions or answers. */
+  library: router({
+    list: opsProcedure.query(({ ctx }) => listLibrary(ctx.db)),
+    reuse: opsProcedure
+      .input(z.strictObject({ assessmentId: id, jobId: id }))
+      .mutation(({ ctx, input }) =>
+        reuseAssessment(ctx, ctx.user.id, input.assessmentId, input.jobId),
+      ),
+    archive: opsProcedure
+      .input(z.strictObject({ assessmentId: id }))
+      .mutation(({ ctx, input }) => archiveAssessment(ctx, ctx.user.id, input.assessmentId)),
+  }),
   jobQuiz: router({
     get: opsProcedure
       .input(z.strictObject({ jobId: id }))

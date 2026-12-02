@@ -1,0 +1,42 @@
+[
+  {
+    "sourceRecordId": "csv-002",
+    "status": "quarantined",
+    "reasons": [
+      {
+        "code": "email_invalid",
+        "path": "emails.0"
+      },
+      {
+        "code": "phone_invalid",
+        "path": "phones.0"
+      },
+      {
+        "code": "npi_invalid",
+        "path": "npi"
+      },
+      {
+        "code": "date_future",
+        "path": "jobs.0.start"
+      },
+      {
+        "code": "no_identifier",
+        "path": "emails"
+      }
+    ],
+    "held": {
+      "id": "csv-002",
+      "full_name": "Bram Example",
+      "emails": "bram.example@example",
+      "phones": "555-0199",
+      "npi": "1555000004",
+      "employer": "Harborview Clinical Research",
+      "title": "Cardiologist",
+      "start_date": "2031-01",
+      "specialties": "cardiology",
+      "country": "US"
+    },
+    "stripped": [],
+    "emailHashes": 0
+  }
+]

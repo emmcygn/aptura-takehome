@@ -32,6 +32,7 @@ it('bundles the domain entry point for browsers with only domain runtime code', 
     'src/pay.ts',
     'src/payouts.ts',
     'src/quality.ts',
+    'src/rubric.ts',
     'src/steps.ts',
     'src/stuck.ts',
   ]);

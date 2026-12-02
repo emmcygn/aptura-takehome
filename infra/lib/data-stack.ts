@@ -35,6 +35,10 @@ export class DataStack extends Stack {
   readonly smtpUrlSecret: secretsmanager.Secret;
   /** JSON secret holding third-party keys, e.g. `ANTHROPIC_API_KEY`. */
   readonly providerKeysSecret: secretsmanager.Secret;
+  /** `ANTHROPIC_API_KEY` for the demo's `CV_PARSING=claude`, when `cvParsing` is set. */
+  readonly anthropicKeySecret: secretsmanager.Secret | undefined;
+  /** `RESEND_API_KEY` for the demo's redirected email, when `emailRedirectTo` is set. */
+  readonly resendKeySecret: secretsmanager.Secret | undefined;
   /** Shared token CloudFront sends so the ALB only answers CloudFront. */
   readonly originVerifySecret: secretsmanager.Secret;
 
@@ -157,6 +161,29 @@ export class DataStack extends Stack {
       description: 'JSON of third-party keys. Set ANTHROPIC_API_KEY after deploy.',
       secretObjectValue: { ANTHROPIC_API_KEY: SecretValue.unsafePlainText('REPLACE_ME') },
     });
+    // Demo keys, one secret each, created with the placeholder the app treats as
+    // unset (SECRET_PLACEHOLDER in packages/config). Someone pastes the real value
+    // in the console. The template value never changes, so a redeploy keeps it.
+    const keySecret = (id: string, name: string, description: string) =>
+      new secretsmanager.Secret(this, id, {
+        secretName: `${prefix}/${name}`,
+        description,
+        secretStringValue: SecretValue.unsafePlainText('REPLACE_ME'),
+      });
+    if (config.cvParsing === 'claude') {
+      this.anthropicKeySecret = keySecret(
+        'AnthropicKeySecret',
+        'anthropic-api-key',
+        'ANTHROPIC_API_KEY for CV_PARSING=claude. REPLACE_ME = demo suggestions.',
+      );
+    }
+    if (config.emailRedirectTo !== undefined) {
+      this.resendKeySecret = keySecret(
+        'ResendKeySecret',
+        'resend-api-key',
+        'RESEND_API_KEY for EMAIL_TRANSPORT=resend. REPLACE_ME = no email is sent.',
+      );
+    }
 
     // ---- S3
     // S3 access log request URIs may include presigned query parameters.

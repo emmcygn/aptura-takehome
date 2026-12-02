@@ -1,4 +1,14 @@
-import { Button, EmptyState, ErrorState, Field, Select } from '@aptura/ui';
+import {
+  Badge,
+  Button,
+  EmptyState,
+  ErrorState,
+  Field,
+  Input,
+  Select,
+  applicationStatusMeta,
+  type BadgeTone,
+} from '@aptura/ui';
 import { useInfiniteQuery } from '@tanstack/react-query';
 import { Link, useLocation, useNavigate } from '@tanstack/react-router';
 import { useEffect, useState } from 'react';
@@ -32,6 +42,67 @@ const OWNERS: Record<Row['nextAction']['owner'], string> = {
   unconfirmed: 'Open the review to check',
 };
 
+/** Who acts next, coloured so ops can scan for their own work. */
+const OWNER_TONES: Record<Row['nextAction']['owner'], BadgeTone> = {
+  ops: 'warning',
+  unconfirmed: 'warning',
+  expert: 'info',
+  system: 'neutral',
+  none: 'neutral',
+};
+
+type SortKey = 'expert' | 'job' | 'status' | 'owner' | 'changed';
+export type ApplicantSort = { key: SortKey; direction: 'asc' | 'desc' };
+const COLUMNS: { key: SortKey; label: string }[] = [
+  { key: 'expert', label: 'Expert' },
+  { key: 'job', label: 'Job' },
+  { key: 'status', label: 'Status' },
+  { key: 'owner', label: 'Next to act' },
+  { key: 'changed', label: 'Status changed' },
+];
+const STATUS_ORDER = Object.keys(STATUS_LABELS);
+
+function sortValue(row: Row, key: SortKey): string | number {
+  switch (key) {
+    case 'expert':
+      return (row.expert?.name ?? '').toLowerCase();
+    case 'job':
+      return row.job.title.toLowerCase();
+    case 'status':
+      return STATUS_ORDER.indexOf(row.status);
+    case 'owner':
+      return OWNERS[row.nextAction.owner].toLowerCase();
+    case 'changed':
+      return new Date(row.statusChangedAt).getTime();
+  }
+}
+
+/**
+ * Narrows and orders the rows already loaded. The server pages by newest status change, so
+ * "Load more" adds rows and they are sorted again with the rest.
+ */
+export function viewRows(
+  rows: readonly Row[],
+  { text, owner, sort }: { text: string; owner: string; sort: ApplicantSort },
+): Row[] {
+  const needle = text.trim().toLowerCase();
+  const kept = rows.filter(
+    (row) =>
+      (owner === '' || row.nextAction.owner === owner) &&
+      (needle === '' ||
+        (row.expert?.name ?? '').toLowerCase().includes(needle) ||
+        row.job.title.toLowerCase().includes(needle)),
+  );
+  const sign = sort.direction === 'asc' ? 1 : -1;
+  return kept.sort((a, b) => {
+    const left = sortValue(a, sort.key);
+    const right = sortValue(b, sort.key);
+    if (left < right) return -sign;
+    if (left > right) return sign;
+    return a.applicationId.localeCompare(b.applicationId);
+  });
+}
+
 /** The viewer may no longer see private data, so none of it may stay on the page. */
 export function isLostAccess<T extends { status?: number | undefined }>(
   problem: T | null,
@@ -56,6 +127,9 @@ export default function Page({ params }: PageProps) {
   const search = useLocation({ select: (location) => location.searchStr });
   const navigate = useNavigate();
   const filters = applicantFilters(search);
+  const [text, setText] = useState('');
+  const [owner, setOwner] = useState('');
+  const [sort, setSort] = useState<ApplicantSort>({ key: 'changed', direction: 'desc' });
   const query = useInfiniteQuery({
     queryKey: ['applications', 'opsList', filters],
     initialPageParam: undefined as string | undefined,
@@ -84,7 +158,8 @@ export default function Page({ params }: PageProps) {
   }
   const pages = query.data?.pages;
   const jobs = pages?.[0]?.jobs ?? [];
-  const rows = pages?.flatMap(({ items }) => items) ?? [];
+  const loaded = pages?.flatMap(({ items }) => items) ?? [];
+  const rows = viewRows(loaded, { text, owner, sort });
   const jobOptions = [
     { value: '', label: 'All jobs' },
     ...jobs.map(({ id, title }) => ({ value: id, label: title })),
@@ -95,7 +170,7 @@ export default function Page({ params }: PageProps) {
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
-      <div className="grid max-w-2xl gap-3 sm:grid-cols-2">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <Field label="Job">
           <Select
             value={filters.jobId ?? ''}
@@ -123,6 +198,24 @@ export default function Page({ params }: PageProps) {
             }}
           />
         </Field>
+        <Field label="Next to act">
+          <Select
+            value={owner}
+            options={[
+              { value: '', label: 'Anyone' },
+              ...Object.entries(OWNERS).map(([value, label]) => ({ value, label })),
+            ]}
+            onChange={(event) => setOwner(event.target.value)}
+          />
+        </Field>
+        <Field label="Find expert or job">
+          <Input
+            type="search"
+            value={text}
+            placeholder="Name or job title"
+            onChange={(event) => setText(event.target.value)}
+          />
+        </Field>
       </div>
       {query.isPending && <p role="status">Loading applicants…</p>}
       {report && (
@@ -131,7 +224,13 @@ export default function Page({ params }: PageProps) {
           onRetry={() => (query.isFetchNextPageError ? query.fetchNextPage() : query.refetch())}
         />
       )}
-      {pages !== undefined && rows.length === 0 && (
+      {pages !== undefined && loaded.length > 0 && rows.length === 0 && (
+        <EmptyState
+          title="No loaded applications match."
+          description="Clear the search or the Next to act filter."
+        />
+      )}
+      {pages !== undefined && loaded.length === 0 && (
         <EmptyState
           title={
             filters.jobId === undefined && filters.status === undefined
@@ -149,15 +248,42 @@ export default function Page({ params }: PageProps) {
             <caption className="sr-only">Applicants</caption>
             <thead className="bg-subtle">
               <tr className="border-b border-line">
-                {['Expert', 'Job', 'Status', 'Next to act', 'Status changed'].map((header) => (
-                  <th
-                    key={header}
-                    scope="col"
-                    className="px-cell-x py-cell-y text-label font-medium whitespace-nowrap text-ink-muted uppercase"
-                  >
-                    {header}
-                  </th>
-                ))}
+                {COLUMNS.map(({ key, label }) => {
+                  const active = sort.key === key;
+                  return (
+                    <th
+                      key={key}
+                      scope="col"
+                      aria-sort={
+                        active ? (sort.direction === 'asc' ? 'ascending' : 'descending') : undefined
+                      }
+                      className="px-cell-x py-cell-y text-label font-medium whitespace-nowrap text-ink-muted uppercase"
+                    >
+                      <button
+                        type="button"
+                        className="inline-flex items-center gap-1 rounded-sm uppercase hover:text-ink"
+                        onClick={() =>
+                          setSort({
+                            key,
+                            direction:
+                              active && sort.direction === 'asc'
+                                ? 'desc'
+                                : active
+                                  ? 'asc'
+                                  : key === 'changed'
+                                    ? 'desc'
+                                    : 'asc',
+                          })
+                        }
+                      >
+                        {label}
+                        <span aria-hidden="true" className={active ? 'text-ink' : 'opacity-40'}>
+                          {active ? (sort.direction === 'asc' ? '▲' : '▼') : '↕'}
+                        </span>
+                      </button>
+                    </th>
+                  );
+                })}
                 <th scope="col" className="px-cell-x py-cell-y">
                   <span className="sr-only">Actions</span>
                 </th>
@@ -179,10 +305,14 @@ export default function Page({ params }: PageProps) {
                     {row.job.title}
                   </td>
                   <td className="px-cell-x py-cell-y whitespace-nowrap">
-                    {STATUS_LABELS[row.status]}
+                    <Badge tone={applicationStatusMeta(row.status, 'ops').tone}>
+                      {STATUS_LABELS[row.status]}
+                    </Badge>
                   </td>
                   <td className="px-cell-x py-cell-y whitespace-nowrap">
-                    {OWNERS[row.nextAction.owner]}
+                    <Badge tone={OWNER_TONES[row.nextAction.owner]}>
+                      {OWNERS[row.nextAction.owner]}
+                    </Badge>
                   </td>
                   <td className="px-cell-x py-cell-y whitespace-nowrap text-ink-muted tabular-nums">
                     <time dateTime={String(row.statusChangedAt)}>

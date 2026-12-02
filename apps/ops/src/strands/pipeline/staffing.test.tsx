@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { createMemoryHistory } from '@tanstack/react-router';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import { App, createAppRouter } from '../../router';
 import { account, requestId, wireReply } from '../../test/network';
@@ -157,4 +157,85 @@ it('shows a refusal, then clears everything private when access is refused', asy
   fireEvent.click(check);
   expect(await screen.findByText("You don't have access to this")).toBeVisible();
   expect(screen.queryByText(/Ada Lovelace/)).not.toBeInTheDocument();
+});
+
+it('shows every ready person with their status in one table, without opening each one', async () => {
+  const people = [
+    { expertId, fullName: 'Ada Lovelace', jobTitle: 'Clinical reviewer' },
+    {
+      expertId: '0198b3c4-0000-7000-8000-000000000006',
+      fullName: 'Priya Noll',
+      jobTitle: 'Financial model auditor',
+    },
+    {
+      expertId: '0198b3c4-0000-7000-8000-000000000007',
+      fullName: 'Soren Quill',
+      jobTitle: 'Financial model auditor',
+    },
+  ];
+  const results: Record<string, unknown> = {
+    [people[0]!.expertId]: { status: 'can_assign', jobTitle: 'Clinical reviewer', expected },
+    [people[1]!.expertId]: { status: 'needs_consent' },
+    [people[2]!.expertId]: { status: 'not_eligible', reason: 'pool_paused' },
+  };
+  vi.stubGlobal('fetch', async (resource: RequestInfo | URL) => {
+    const url = new URL(String(resource), location.origin);
+    const path = url.pathname.slice('/api/trpc/'.length);
+    const input = JSON.parse(url.searchParams.get('input') ?? '{}') as { expertId?: string };
+    switch (path) {
+      case 'auth.me':
+        return wireReply(path, { data: { user: account } });
+      case 'staffing.readyExperts':
+        return wireReply(path, {
+          data: { project: { ...project, status: 'active' }, items: people, nextCursor: null },
+        });
+      case 'staffing.assignments':
+        return wireReply(path, { data: { project, items: [], nextCursor: null } });
+      case 'staffing.preview': {
+        const person = people.find(({ expertId: id }) => id === input.expertId)!;
+        return wireReply(path, {
+          data: {
+            project,
+            person: { id: person.expertId, fullName: person.fullName },
+            result: results[person.expertId],
+          },
+        });
+      }
+      default:
+        throw new Error(`Unexpected request to ${path}`);
+    }
+  });
+  const router = createAppRouter(
+    createMemoryHistory({ initialEntries: [`/projects/${projectId}/staffing`] }),
+  );
+  render(<App router={router} />, { onCaughtError: () => undefined });
+
+  const table = await screen.findByRole('table', { name: 'Ready people' });
+  await waitFor(() => expect(within(table).queryByText('Checking…')).not.toBeInTheDocument());
+  const order = () =>
+    within(table)
+      .getAllByRole('rowheader')
+      .map((cell) => cell.textContent);
+  // Sorted by status: who can be assigned first.
+  expect(order()).toEqual(['Ada Lovelace', 'Priya Noll', 'Soren Quill']);
+  expect(within(table).getByText('Can assign')).toBeVisible();
+  expect(within(table).getByText('Waiting on them')).toBeVisible();
+  expect(
+    within(table).getByText('This expert must agree to the project terms first.'),
+  ).toBeVisible();
+  expect(within(table).getByText("Can't assign")).toBeVisible();
+  expect(
+    within(table).getByText('This expert is paused, so they cannot be assigned.'),
+  ).toBeVisible();
+
+  fireEvent.click(within(table).getByRole('button', { name: /^Expert/ }));
+  fireEvent.click(within(table).getByRole('button', { name: /^Expert/ }));
+  expect(order()).toEqual(['Soren Quill', 'Priya Noll', 'Ada Lovelace']);
+
+  fireEvent.change(screen.getByLabelText('Show'), { target: { value: 'can_assign' } });
+  expect(order()).toEqual(['Ada Lovelace']);
+  expect(screen.getByRole('option', { name: 'Waiting on them (1)' })).toBeInTheDocument();
+
+  fireEvent.click(within(table).getByRole('button', { name: 'Review Ada Lovelace' }));
+  expect(await screen.findByRole('button', { name: 'Assign Ada Lovelace' })).toBeVisible();
 });

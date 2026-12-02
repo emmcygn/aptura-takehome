@@ -16,6 +16,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import { useState } from 'react';
 import type { PageProps } from '../../pages';
+import { AccessBoundary, watchAccess } from '../../access';
 import { describeProblem } from '../../problems';
 import { usePrivateApi } from '../../router';
 import { PageSlot } from '../../slots';
@@ -56,6 +57,14 @@ function problemText(error: unknown): string {
 }
 
 export default function Page({ params }: PageProps) {
+  return (
+    <AccessBoundary subject="this project">
+      <ProjectPage params={params} />
+    </AccessBoundary>
+  );
+}
+
+function ProjectPage({ params }: Pick<PageProps, 'params'>) {
   const projectId = params.projectId ?? '';
   if (projectId === 'new') return <NewProject />;
   if (!UUID.test(projectId)) {
@@ -80,7 +89,7 @@ function useTerms() {
 }
 
 function NewProject() {
-  const { rpc } = usePrivateApi();
+  const { rpc, queryClient } = usePrivateApi();
   const navigate = useNavigate();
   const terms = useTerms();
   const [status, setStatus] = useState<'draft' | 'active'>('draft');
@@ -114,7 +123,10 @@ function NewProject() {
         }
         onSave={async (input) => {
           try {
-            const created = await rpc.projects.create.mutate({ input, status });
+            const created = await watchAccess(
+              queryClient,
+              rpc.projects.create.mutate({ input, status }),
+            );
             await navigate({ to: `/projects/${created.projectId}` });
             return null;
           } catch (error) {
@@ -175,7 +187,7 @@ function ExistingProject({
   async function move(status: (typeof nextStatuses)[number]) {
     setProblem(null);
     try {
-      await rpc.projects.setStatus.mutate({ projectId, status });
+      await watchAccess(cache, rpc.projects.setStatus.mutate({ projectId, status }));
       await refresh();
     } catch (error) {
       setProblem(problemText(error));
@@ -207,7 +219,7 @@ function ExistingProject({
             submitLabel="Save changes"
             onSave={async (input) => {
               try {
-                await rpc.projects.update.mutate({ projectId, input });
+                await watchAccess(cache, rpc.projects.update.mutate({ projectId, input }));
                 await refresh();
                 setEditing(false);
                 return null;

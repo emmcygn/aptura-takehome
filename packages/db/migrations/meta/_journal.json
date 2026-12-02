@@ -169,6 +169,27 @@
       "when": 1796215978020,
       "tag": "20261202125258_quality_reviews",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796222253016,
+      "tag": "20261202143733_sourcing_intake",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1796222348590,
+      "tag": "20261202143908_quality_rubrics",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1796222349049,
+      "tag": "20261202143909_quality_rubric_guards",
+      "breakpoints": true
     }
   ]
 }

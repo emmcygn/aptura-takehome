@@ -1,5 +1,6 @@
 import { Badge, ButtonLink, DataTable, formatDate, type BadgeTone } from '@aptura/ui';
 import { useQuery } from '@tanstack/react-query';
+import { AccessBoundary } from '../../access';
 import type { PageProps } from '../../pages';
 import { describeProblem } from '../../problems';
 import { usePrivateApi } from '../../router';
@@ -104,9 +105,12 @@ function ProjectTable() {
 /** The project list and New project come from here. The ranking links come from the slot. */
 export default function Page({ params }: PageProps) {
   return (
-    <div className="flex min-w-0 flex-col gap-8">
-      <ProjectTable />
-      <PageSlot name="projects" params={params} />
-    </div>
+    // One boundary for the page: losing access clears the table and the ranking links together.
+    <AccessBoundary subject="these projects">
+      <div className="flex min-w-0 flex-col gap-8">
+        <ProjectTable />
+        <PageSlot name="projects" params={params} />
+      </div>
+    </AccessBoundary>
   );
 }

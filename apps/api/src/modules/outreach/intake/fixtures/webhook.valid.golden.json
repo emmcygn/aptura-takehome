@@ -1,0 +1,112 @@
+[
+  {
+    "sourceRecordId": "webhook-sample",
+    "status": "queued",
+    "candidate": {
+      "schemaVersion": 1,
+      "name": {
+        "full": "Dr. Lena Ortiz, MD",
+        "given": "Lena",
+        "middle": null,
+        "family": "Ortiz",
+        "prefix": "Dr.",
+        "suffix": "MD"
+      },
+      "emails": [
+        "lena.ortiz@example.com"
+      ],
+      "phones": [
+        {
+          "e164": "+12025550147",
+          "extension": null
+        }
+      ],
+      "linkedinSlug": null,
+      "npi": null,
+      "orcid": null,
+      "jobs": [
+        {
+          "organization": "Riverside Oncology Institute",
+          "title": "Medical oncologist",
+          "start": "2019-03",
+          "end": null,
+          "current": true
+        }
+      ],
+      "credentials": [
+        {
+          "kind": "board_certification",
+          "name": "Medical Oncology",
+          "issuer": "ABIM",
+          "region": null
+        }
+      ],
+      "location": {
+        "city": "Springfield",
+        "region": null,
+        "country": "US"
+      },
+      "specialties": [
+        "clinical trials",
+        "oncology"
+      ],
+      "headline": "Medical oncologist, Riverside Oncology Institute",
+      "notes": null,
+      "consent": {
+        "lawfulBasis": "legitimate_interest",
+        "consentGiven": null,
+        "capturedAt": null,
+        "noticeVersion": null
+      },
+      "provenance": {
+        "name": {
+          "from": "json:name",
+          "adapter": "webhook@1",
+          "untrusted": false
+        },
+        "emails": {
+          "from": "json:emails",
+          "adapter": "webhook@1",
+          "untrusted": false
+        },
+        "phones": {
+          "from": "json:phones",
+          "adapter": "webhook@1",
+          "untrusted": false
+        },
+        "jobs": {
+          "from": "json:jobs",
+          "adapter": "webhook@1",
+          "untrusted": true
+        },
+        "credentials": {
+          "from": "json:credentials",
+          "adapter": "webhook@1",
+          "untrusted": true
+        },
+        "location": {
+          "from": "json:location",
+          "adapter": "webhook@1",
+          "untrusted": false
+        },
+        "specialties": {
+          "from": "json:specialties",
+          "adapter": "webhook@1",
+          "untrusted": false
+        },
+        "headline": {
+          "from": "json:headline",
+          "adapter": "webhook@1",
+          "untrusted": true
+        },
+        "consent": {
+          "from": "json:consent",
+          "adapter": "webhook@1",
+          "untrusted": false
+        }
+      }
+    },
+    "stripped": [],
+    "emailHashes": 1
+  }
+]

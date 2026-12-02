@@ -7,6 +7,12 @@ export type QualityReview = Awaited<ReturnType<Api['quality']['review']['query']
 export type QualityRestaff = Awaited<ReturnType<Api['quality']['restaff']['query']>>;
 export type QualityEval = Awaited<ReturnType<Api['quality']['evalSuite']['query']>>;
 export type QualityExpert = Awaited<ReturnType<Api['quality']['expert']['query']>>;
+export type QualityClaudeEval = Awaited<ReturnType<Api['quality']['claudeEval']['query']>>;
+export type QualityClaudeRow = Awaited<ReturnType<Api['quality']['claudeEvalSample']['mutate']>>;
+export type QualityRubrics = Awaited<ReturnType<Api['quality']['rubrics']['query']>>;
+export type QualityRubric = Awaited<ReturnType<Api['quality']['rubric']['query']>>;
+export type QualityCalibration = Awaited<ReturnType<Api['quality']['calibrateAnchor']['mutate']>>;
+export type QualityRubricScore = Awaited<ReturnType<Api['quality']['scoreRubricSample']['mutate']>>;
 export type Tier = QualityRoster['rows'][number]['tier']['tier'];
 
 const TONES: Record<Tier, BadgeTone> = {
@@ -61,4 +67,26 @@ export const qualityLinks = [
   { href: '/quality', label: 'Roster' },
   { href: '/quality/restaff', label: 'Re-staff' },
   { href: '/quality/eval', label: 'AI assessor eval' },
+  { href: '/quality/rubrics', label: 'Rubrics' },
 ] as const;
+
+/** US dollars, with enough places to show a fraction of a cent. */
+export function usd(value: number): string {
+  return value < 0.01 ? `$${value.toFixed(4)}` : `$${value.toFixed(2)}`;
+}
+
+/** Why Claude didn't grade, in words. */
+export const FALLBACK_LABELS: Record<string, string> = {
+  off: 'Claude is off',
+  no_key: 'no API key',
+  budget: 'call budget used up',
+  unexpected: 'unexpected error',
+  refused: 'Claude declined',
+  truncated: 'reply cut off',
+  bad_output: 'reply wasn’t valid JSON',
+  rate_limited: 'rate limited',
+  unavailable: 'Anthropic unavailable',
+  timeout: 'timed out',
+  network: 'network error',
+  rejected: 'request rejected',
+};

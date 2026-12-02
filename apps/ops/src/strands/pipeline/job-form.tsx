@@ -15,10 +15,14 @@ type Unit = 'hour' | 'task' | 'case';
 type PayMode = 'none' | 'single' | 'range' | 'up_to';
 type Minutes = { cv: number; details: number; identity: number; contract: number };
 
+/** The choice that makes a job evergreen: always open, no project. */
+export const TALENT_POOL = 'talent-pool';
+
 export type JobFormValues = {
   title: string;
   description: string;
-  projectId: string;
+  /** Null is an evergreen talent-pool job. */
+  projectId: string | null;
   requirements: string[];
   skills: string[];
   domains: string[];
@@ -100,7 +104,7 @@ function stateOf(values: JobFormValues | null): State {
   return {
     title: values?.title ?? '',
     description: values?.description ?? '',
-    projectId: values?.projectId ?? '',
+    projectId: values === null ? '' : (values.projectId ?? TALENT_POOL),
     requirements: values?.requirements.join('\n') ?? '',
     skills: values?.skills.join(', ') ?? '',
     domains: values?.domains.join(', ') ?? '',
@@ -171,7 +175,7 @@ function build(
   if (state.description.trim() === '') errors.description = 'Enter a description.';
   else if (state.description.trim().length > 10000)
     errors.description = 'Use 10,000 characters or fewer.';
-  if (state.projectId === '') errors.projectId = 'Choose a project.';
+  if (state.projectId === '') errors.projectId = 'Choose a project, or Always open (talent pool).';
   if (lines(state.requirements).length > 20) errors.requirements = 'Use at most 20 requirements.';
   if (lines(state.requirements).some((line) => line.length > 300)) {
     errors.requirements = 'Keep each requirement under 300 characters.';
@@ -193,7 +197,7 @@ function build(
     values: {
       title: state.title.trim(),
       description: state.description.trim(),
-      projectId: state.projectId,
+      projectId: state.projectId === TALENT_POOL ? null : state.projectId,
       requirements: lines(state.requirements),
       skills: tags(state.skills),
       domains: tags(state.domains),
@@ -307,18 +311,28 @@ export function JobForm(props: JobFormProps) {
             hint={
               locked?.reason === 'applications'
                 ? 'The project is fixed because experts have applied.'
-                : undefined
+                : state.projectId === TALENT_POOL
+                  ? 'Always open. Experts apply and get ready, then show up in search and ranking for any project. You cannot staff them from here: invite them to a real project.'
+                  : undefined
             }
           >
             <Select
               value={state.projectId}
               placeholder="Choose a project"
               disabled={locked !== null}
-              options={projects.map((project) => ({
-                value: project.id,
-                label: `${project.name} (${project.status})`,
-                disabled: !project.selectable && project.id !== initial?.projectId,
-              }))}
+              options={[
+                {
+                  value: TALENT_POOL,
+                  label: 'Always open: talent pool (no project)',
+                  // A job with a project cannot lose it.
+                  disabled: initial?.projectId != null,
+                },
+                ...projects.map((project) => ({
+                  value: project.id,
+                  label: `${project.name} (${project.status})`,
+                  disabled: !project.selectable && project.id !== initial?.projectId,
+                })),
+              ]}
               onChange={(e) => set('projectId', e.target.value)}
             />
           </Field>

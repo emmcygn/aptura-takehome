@@ -1,0 +1,30 @@
+[
+  {
+    "sourceRecordId": "referral_form-sample",
+    "status": "quarantined",
+    "reasons": [
+      {
+        "code": "consent_refused",
+        "path": "consent.consentGiven"
+      }
+    ],
+    "held": {
+      "referrer": {
+        "name": "Pat Referrer",
+        "email": "pat.referrer@example.com"
+      },
+      "candidate": {
+        "firstName": "Mirela",
+        "lastName": "Example",
+        "email": "mirela@example.com"
+      },
+      "consent": {
+        "candidateAgreed": false,
+        "agreedAt": "2026-11-30T10:15:00Z",
+        "noticeVersion": "privacy-2026-10"
+      }
+    },
+    "stripped": [],
+    "emailHashes": 2
+  }
+]

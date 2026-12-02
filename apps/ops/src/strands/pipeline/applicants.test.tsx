@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { createMemoryHistory } from '@tanstack/react-router';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { expect, it } from 'vitest';
 import { App, createAppRouter } from '../../router';
 import { account, network } from '../../test/network';
@@ -77,4 +77,93 @@ it('passes, then shows the saved status and the Send offer link', async () => {
     `/applications/${applicationId}/offer`,
   );
   expect(screen.queryByText(/Pass is final/)).not.toBeInTheDocument();
+});
+
+function listRow(
+  n: number,
+  over: { name: string; job: string; status: string; owner: string; at: string },
+) {
+  return {
+    applicationId: `0198b3c4-0000-7000-8000-00000000010${n}`,
+    status: over.status,
+    statusChangedAt: over.at,
+    job: { id: jobId, title: over.job },
+    expert: { id: expertId, name: over.name },
+    nextAction: { owner: over.owner, code: 'review' },
+  };
+}
+
+const listed = {
+  items: [
+    listRow(1, {
+      name: 'Hugo Almeida',
+      job: 'Trial reviewer',
+      status: 'offered',
+      owner: 'expert',
+      at: '2026-12-02T11:00:00.000Z',
+    }),
+    listRow(2, {
+      name: 'Benedikt Larsen',
+      job: 'Financial auditor',
+      status: 'submitted',
+      owner: 'unconfirmed',
+      at: '2026-11-30T13:00:00.000Z',
+    }),
+    listRow(3, {
+      name: 'Amara Okafor',
+      job: 'Trial reviewer',
+      status: 'ready',
+      owner: 'ops',
+      at: '2026-12-01T22:00:00.000Z',
+    }),
+  ],
+  nextCursor: null,
+  jobs: [{ id: jobId, title: 'Trial reviewer' }],
+};
+
+const names = () => screen.getAllByRole('rowheader').map((cell) => cell.textContent);
+
+it('sorts by a column header and filters by who acts next and by name or job', async () => {
+  open('/applicants', () => listed);
+  await screen.findByText('Hugo Almeida');
+  // Newest status change first by default.
+  expect(names()).toEqual(['Hugo Almeida', 'Amara Okafor', 'Benedikt Larsen']);
+
+  fireEvent.click(screen.getByRole('button', { name: /^Expert/ }));
+  expect(names()).toEqual(['Amara Okafor', 'Benedikt Larsen', 'Hugo Almeida']);
+  expect(screen.getByRole('columnheader', { name: /^Expert/ })).toHaveAttribute(
+    'aria-sort',
+    'ascending',
+  );
+  fireEvent.click(screen.getByRole('button', { name: /^Expert/ }));
+  expect(names()).toEqual(['Hugo Almeida', 'Benedikt Larsen', 'Amara Okafor']);
+
+  fireEvent.change(screen.getByLabelText('Next to act'), { target: { value: 'ops' } });
+  expect(names()).toEqual(['Amara Okafor']);
+  fireEvent.change(screen.getByLabelText('Next to act'), { target: { value: '' } });
+
+  fireEvent.change(screen.getByLabelText('Find expert or job'), {
+    target: { value: 'financial' },
+  });
+  expect(names()).toEqual(['Benedikt Larsen']);
+  fireEvent.change(screen.getByLabelText('Find expert or job'), { target: { value: 'nobody' } });
+  expect(screen.getByText('No loaded applications match.')).toBeInTheDocument();
+});
+
+it('shows status and next to act as coloured badges', async () => {
+  open('/applicants', () => listed);
+  await screen.findByText('Hugo Almeida');
+  const table = within(screen.getByRole('table'));
+  const status = table.getByText('Offered');
+  const owner = table.getByText('Open the review to check');
+  // Both are badges, not bare text, so they carry a tone colour.
+  expect(status.closest('[data-tone]')).toHaveAttribute('data-tone', 'warning');
+  expect(owner.closest('[data-tone]')).toHaveAttribute('data-tone', 'warning');
+  expect(table.getByText('Ready').closest('[data-tone]')).toHaveAttribute('data-tone', 'success');
+  expect(
+    table
+      .getAllByText('Expert')
+      .find((cell) => cell.closest('td'))
+      ?.closest('[data-tone]'),
+  ).toHaveAttribute('data-tone', 'info');
 });

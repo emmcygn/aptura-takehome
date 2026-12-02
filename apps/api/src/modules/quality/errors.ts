@@ -12,4 +12,14 @@ export const constraintErrors: ConstraintErrors = {
     reason: 'invalid_input',
     message: 'Give a reason of 10 to 1,000 characters.',
   },
+  quality_rubric_versions_locked: {
+    code: 'CONFLICT',
+    reason: 'rubric_locked',
+    message: 'This version has scored work, so it can’t change. Make a new version instead.',
+  },
+  quality_rubrics_name_unique: {
+    code: 'CONFLICT',
+    reason: 'rubric_name_taken',
+    message: 'A rubric already has that name.',
+  },
 };

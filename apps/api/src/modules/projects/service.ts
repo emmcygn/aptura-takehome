@@ -213,7 +213,16 @@ export async function readProject(db: Db, projectId: string) {
   const [project] = await db.select().from(projects).where(eq(projects.id, projectId));
   if (project === undefined) throw projectNotFound();
   const projectJobs = await db
-    .select({ id: jobs.id, title: jobs.title, status: jobs.status })
+    .select({
+      id: jobs.id,
+      title: jobs.title,
+      status: jobs.status,
+      // The advertised pay, so Bring back can start from it.
+      rateMinMinor: jobs.rateMinMinor,
+      rateMaxMinor: jobs.rateMaxMinor,
+      rateCurrency: jobs.rateCurrency,
+      rateUnit: jobs.rateUnit,
+    })
     .from(jobs)
     .where(eq(jobs.projectId, projectId))
     .orderBy(desc(jobs.createdAt), desc(jobs.id));

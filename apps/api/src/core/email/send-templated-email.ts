@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { notifications, users, type Tx } from '@aptura/db';
 import { and, eq } from 'drizzle-orm';
 import { enqueueInTx } from '../jobs/outbox.js';
+import { claimProjectOutreach, projectOutreachKey } from './project-outreach.js';
 import { parseTemplateVars, renderTemplate } from './templates/catalog.js';
 
 /*
@@ -25,13 +26,20 @@ export interface TemplatedEmail {
   vars: Record<string, unknown>;
   /** Globally unique for this email, e.g. `offer.sent:<offerId>`. A retry queues nothing new. */
   dedupeKey: string;
+  /**
+   * Set for an email that asks an expert to work on a project. Only one is sent per
+   * expert and project in 7 days, across every page that sends one (`project-outreach.ts`).
+   */
+  outreach?: { projectId: string };
 }
 
 export interface QueuedEmail {
-  /** False when the recipient is gone (erased or missing). */
+  /** False when the recipient is gone (erased or missing), or was contacted too recently. */
   queued: boolean;
   /** The `notifications` row, for user recipients. */
   notificationId?: string;
+  /** Set when `outreach` refused it: when this expert was last contacted about the project. */
+  alreadyContactedAt?: Date;
 }
 
 /**
@@ -92,6 +100,16 @@ export async function sendTemplatedEmail(tx: Tx, email: TemplatedEmail): Promise
   if (recipient === undefined || recipient.anonymizedAt !== null) return { queued: false };
 
   const id = emailIdFor(key);
+  const outreachKey =
+    email.outreach === undefined ? undefined : projectOutreachKey(email.outreach.projectId, userId);
+  if (email.outreach !== undefined) {
+    const contactedAt = await claimProjectOutreach(
+      tx,
+      { projectId: email.outreach.projectId, expertId: userId },
+      id,
+    );
+    if (contactedAt !== null) return { queued: false, alreadyContactedAt: contactedAt };
+  }
   const inserted = await tx
     .insert(notifications)
     .values({
@@ -101,7 +119,11 @@ export async function sendTemplatedEmail(tx: Tx, email: TemplatedEmail): Promise
       channel: 'email',
       status: 'pending',
       title: subject,
-      data: { template: email.template, vars },
+      data: {
+        template: email.template,
+        vars,
+        ...(outreachKey === undefined ? {} : { outreachKey }),
+      },
     })
     .onConflictDoNothing({ target: notifications.id })
     .returning({ id: notifications.id });
