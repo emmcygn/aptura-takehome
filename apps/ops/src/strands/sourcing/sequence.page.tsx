@@ -234,7 +234,14 @@ function Sequence({ sequenceId }: { sequenceId: string }) {
           >
             {data.status === 'active' ? 'Pause sequence' : 'Resume sequence'}
           </Button>
-          <Button onClick={() => void view.refetch()}>Refresh</Button>
+          <Button
+            onClick={() => {
+              people.reload();
+              void view.refetch();
+            }}
+          >
+            Refresh
+          </Button>
         </ActionRow>
         {message && <p role="status">{message}</p>}
       </Card>
