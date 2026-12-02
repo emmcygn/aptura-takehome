@@ -229,6 +229,48 @@ const expectedOffers = [
     contractAmount: 'JPY 32000 per task',
     staffed: true,
   },
+  {
+    email: 'liora.venn@example.com',
+    title: 'Clinical trial protocol reviewer',
+    status: 'accepted',
+    contractAmount: 'USD 350.00 per case',
+    staffed: false,
+  },
+  {
+    email: 'mirela.stone@example.com',
+    title: 'Join the Aptura expert pool',
+    status: 'accepted',
+    contractAmount: 'USD 60.00 per hour',
+    staffed: false,
+  },
+  {
+    email: 'niko.arlen@example.com',
+    title: 'Clinical trial protocol reviewer',
+    status: 'accepted',
+    contractAmount: 'USD 350.00 per case',
+    staffed: false,
+  },
+  {
+    email: 'priya.noll@example.com',
+    title: 'Financial model auditor',
+    status: 'accepted',
+    contractAmount: 'JPY 32000 per task',
+    staffed: false,
+  },
+  {
+    email: 'soren.quill@example.com',
+    title: 'Financial model auditor',
+    status: 'accepted',
+    contractAmount: 'JPY 32000 per task',
+    staffed: false,
+  },
+  {
+    email: 'tamsin.vale@example.com',
+    title: 'Lead protocol reviewer',
+    status: 'accepted',
+    contractAmount: 'USD 140.00 per hour',
+    staffed: false,
+  },
 ];
 
 function renderContract(body: string, mergeData: unknown): string {
@@ -314,9 +356,9 @@ async function readSeedPay() {
 
   expect(offerRows.map(({ email }) => email)).toEqual(expectedOffers.map(({ email }) => email));
   expect(offerRows).toHaveLength(await countRows(offers));
-  expect(offerEvents).toHaveLength(8);
-  expect(contractRows).toHaveLength(3);
-  expect(assignments).toHaveLength(3);
+  expect(offerEvents).toHaveLength(20);
+  expect(contractRows).toHaveLength(9);
+  expect(assignments).toHaveLength(6);
   expect(contractRows).toHaveLength(await countRows(contracts));
   expect(assignments).toHaveLength(await countRows(projectAssignments));
 
@@ -434,10 +476,32 @@ async function readSeedPay() {
       status: assignment.status,
       offerId: assignment.offerId,
       applicationId: assignment.applicationId,
-    }));
+    }))
+    .sort((left, right) => left.email.localeCompare(right.email));
   expect(priorAssignments).toEqual([
     {
+      email: 'ewan.cress@example.com',
+      project: 'Financial model evaluation',
+      status: 'removed',
+      offerId: null,
+      applicationId: null,
+    },
+    {
       email: 'ines.castillo@example.com',
+      project: 'Financial model evaluation',
+      status: 'removed',
+      offerId: null,
+      applicationId: null,
+    },
+    {
+      email: 'priya.noll@example.com',
+      project: 'Financial model evaluation',
+      status: 'removed',
+      offerId: null,
+      applicationId: null,
+    },
+    {
+      email: 'soren.quill@example.com',
       project: 'Financial model evaluation',
       status: 'removed',
       offerId: null,
@@ -566,9 +630,9 @@ describe('seed', () => {
       .groupBy(users.role);
     const evergreen = await db.select({ value: count() }).from(jobs).where(isNull(jobs.projectId));
 
-    expect(summary).toMatchObject({ seeded: true, opsUsers: 2, experts: 12 });
+    expect(summary).toMatchObject({ seeded: true, opsUsers: 2, experts: 55 });
     expect(byRole.find((row) => row.role === 'ops')?.value).toBe(2);
-    expect(byRole.find((row) => row.role === 'expert')?.value).toBe(12);
+    expect(byRole.find((row) => row.role === 'expert')?.value).toBe(55);
     expect(await countRows(projects)).toBe(3);
     expect(await countRows(jobs)).toBe(6);
     expect(evergreen[0]?.value).toBe(1);
@@ -795,7 +859,7 @@ describe('seed', () => {
 
       expect(again.seeded).toBe(true);
       expect(await db.$count(files, eq(files.id, id))).toBe(0);
-      expect(await countRows(users)).toBe(14);
+      expect(await countRows(users)).toBe(57);
       resets.push(await readSeedPay());
     }
     expect(resets[1]).toEqual(resets[0]);

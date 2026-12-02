@@ -14,6 +14,7 @@ if (outdir === undefined || extra.length > 0) {
   process.exitCode = 1;
 } else {
   const app = new App({ outdir, analyticsReporting: false });
-  createDemoStack(app);
+  // The gated GitHub path retains its documented reviewer login.
+  createDemoStack(app, { siteLogin: true });
   app.synth();
 }

@@ -243,7 +243,7 @@ describe('sign-in and sign-out', () => {
     expect(types.map((row) => row.type).sort()).toEqual(['user.signed_in', 'user.signed_out']);
   });
 
-  it('answers the same for an unknown email, a wrong password and the other role', async () => {
+  it('answers the same for an unknown email, a wrong password, the other role with a wrong password and a suspended account', async () => {
     const expert = await insertAccount(database.db, 'expert');
     const ops = await insertAccount(database.db, 'ops');
     const suspended = await insertAccount(database.db, 'expert');
@@ -253,8 +253,8 @@ describe('sign-in and sign-out', () => {
     const answers = [
       await browser.signIn('expert', 'nobody@example.test'),
       await browser.signIn('expert', expert.email, 'wrong password'),
-      await browser.signIn('expert', ops.email),
-      await browser.signIn('ops', expert.email),
+      await browser.signIn('expert', ops.email, 'wrong password'),
+      await browser.signIn('ops', expert.email, 'wrong password'),
       await browser.signIn('expert', suspended.email),
     ].map(({ status, error, setCookies }) => ({
       status,
@@ -267,6 +267,45 @@ describe('sign-in and sign-out', () => {
     expect(answers[0]?.data).toMatchObject({ reason: 'invalid_credentials' });
     for (const answer of answers) expect(answer).toEqual(answers[0]);
   });
+
+  it.each([
+    { role: 'ops', site: 'expert', url: PRODUCTION.OPS_APP_URL, app: 'ops' },
+    { role: 'expert', site: 'ops', url: PRODUCTION.EXPERT_APP_URL, app: 'expert' },
+  ] as const)(
+    'points an $role account with the right password to the $app app, without signing in',
+    async ({ role, site, url, app }) => {
+      const user = await insertAccount(database.db, role);
+      const { status, error, setCookies } = await new TestBrowser(prod).signIn(site, user.email);
+
+      expect(status).toBe(403);
+      expect(error?.message).toBe(`This is an ${app} account. Sign in at the ${app} app.`);
+      expect(error?.data).toMatchObject({ reason: 'other_app_account', link: url });
+      expect(setCookies).toEqual([]);
+      expect(await database.db.select().from(sessions).where(eq(sessions.userId, user.id))).toEqual(
+        [],
+      );
+    },
+  );
+
+  it.each([
+    { role: 'ops', site: 'expert' },
+    { role: 'expert', site: 'ops' },
+  ] as const)(
+    'keeps the generic answer for an $role account with a wrong password on the $site site',
+    async ({ role, site }) => {
+      const user = await insertAccount(database.db, role);
+      const { status, error } = await new TestBrowser(prod).signIn(
+        site,
+        user.email,
+        'wrong password',
+      );
+
+      expect(status).toBe(401);
+      expect(error?.message).toBe('The email or password is incorrect.');
+      expect(error?.data).toMatchObject({ reason: 'invalid_credentials' });
+      expect(error?.data).not.toHaveProperty('link');
+    },
+  );
 
   it('does the same password work for an unknown email or an erased account as for a wrong password', async () => {
     const expert = await insertAccount(database.db, 'expert');
@@ -416,7 +455,7 @@ describe('who can use which site', () => {
         const user = await insertAccount(database.db, role);
         const { status } = await new TestBrowser(target(environment)).signIn(site, user.email);
 
-        expect(status).toBe(site === null ? 403 : site === role ? 200 : 401);
+        expect(status).toBe(site === role ? 200 : 403);
       },
     );
 
@@ -464,7 +503,12 @@ describe('who can use which site', () => {
       'x-aptura-app': 'ops',
     });
 
-    expect([none.status, expertEdge.status]).toEqual([403, 401]);
+    expect([none.status, expertEdge.status]).toEqual([403, 403]);
+    // Still the expert site: the ops account is sent to the ops app, not signed in.
+    expect([none.error?.data.reason, expertEdge.error?.data.reason]).toEqual([
+      'wrong_site',
+      'other_app_account',
+    ]);
   });
 
   it('development ignores the edge header', async () => {

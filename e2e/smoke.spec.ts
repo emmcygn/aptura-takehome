@@ -83,8 +83,6 @@ declare global {
   }
 }
 
-const denied = 'The email or password is incorrect.';
-
 const heading = (page: Page, name: string) =>
   page.getByRole('main').getByRole('heading', { name, exact: true, level: 1 });
 const nav = (page: Page) => page.getByRole('navigation', { name: 'Main', exact: true });
@@ -111,18 +109,27 @@ function navLink(menu: Locator, path: string, title: string) {
 }
 
 for (const app of sites) {
-  for (const [index, email] of accountEmails[app].entries()) {
+  // The hand-written accounts. The made-up experts after them share the same sign-in.
+  const named = accountEmails[app].slice(0, accountNames[app].length);
+  for (const [index, email] of named.entries()) {
     test(`${app} seed account ${index + 1} is accepted only in its own app`, async ({
       page,
       health,
     }) => {
       const other = otherApp(app);
-      health.allowResponse(other, '/api/trpc/auth.signIn', 401);
+      health.allowResponse(other, '/api/trpc/auth.signIn', 403);
       await openSignIn(page, other);
       const refused = page.waitForResponse((response) => signInRequest(new URL(response.url())));
       await submitSignIn(page, { email });
-      expect((await refused).status()).toBe(401);
-      await expect(page.getByRole('alert').getByText(denied, { exact: true })).toBeVisible();
+      expect((await refused).status()).toBe(403);
+      const alert = page.getByRole('alert');
+      await expect(
+        alert.getByText(`This is an ${app} account. Sign in at the ${app} app.`, { exact: true }),
+      ).toBeVisible();
+      await expect(alert.getByRole('link', { name: `Go to the ${app} app` })).toHaveAttribute(
+        'href',
+        origin(app),
+      );
       await expect(page).toHaveURL(origin(other) + '/sign-in');
       await expect(page.getByRole('banner')).toBeHidden();
       await signIn(page, app, { email });
@@ -372,9 +379,18 @@ for (const app of sites) {
   test(`${app} protects the private document when going Back after sign-out`, async ({
     page,
     context,
+    health,
   }, info) => {
     const [path, title] = apps[app].pages[0];
     const away = otherApp(app);
+    // A page can still be loading its list when this test leaves it, which aborts the fetch.
+    const running = new Set<Request>();
+    page.on('request', (request) => running.add(request));
+    page.on('requestfinished', (request) => running.delete(request));
+    page.on('requestfailed', (request) => running.delete(request));
+    const allowLeaving = () => {
+      for (const request of running) health.allowAbort(request, 'net::ERR_ABORTED');
+    };
 
     await page.addInitScript((appOrigin) => {
       if (location.origin !== appOrigin) return;
@@ -442,14 +458,17 @@ for (const app of sites) {
     await signIn(page, app);
     await expectPage(page, app, [path, title]);
     // Start from a private document navigation so Back exercises the document lifecycle.
+    allowLeaving();
     await page.reload();
     await expectPage(page, app, [path, title]);
     const initial = await read();
 
+    allowLeaving();
     await openSignIn(page, away);
     const restored = await back('signed in', initial.documentId);
     await expectPage(page, app, [path, title]);
 
+    allowLeaving();
     await openSignIn(page, away);
     const otherTab = await context.newPage();
     await otherTab.bringToFront();

@@ -1,6 +1,9 @@
 import { TRPCClientError } from '@trpc/client';
 import { SITE } from './site';
 
+/** The app for the other role. */
+const OTHER_APP = String(SITE) === 'expert' ? 'ops' : 'expert';
+
 export class ConnectionError extends Error {}
 
 export class SessionFenceError extends Error {
@@ -49,6 +52,20 @@ function safeRequestId(value: unknown) {
   return typeof value === 'string' && /^[a-z\d-]{1,80}$/i.test(value) ? value : undefined;
 }
 
+/** Another Aptura app's address: https, or http on this machine only. Nothing else is linked. */
+function appLink(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > 200) return undefined;
+  try {
+    const url = new URL(value);
+    const local = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
+    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) return undefined;
+    if (url.username || url.password) return undefined;
+    return url.origin;
+  } catch {
+    return undefined;
+  }
+}
+
 export class HttpFailure extends Error {
   readonly status: number;
   readonly reason: string | undefined;
@@ -58,6 +75,8 @@ export class HttpFailure extends Error {
   readonly path: string | undefined;
   readonly requestId: string | undefined;
   readonly retryAfter: string | undefined;
+  /** Only for `other_app_account`: where that account signs in. */
+  readonly link: string | undefined;
   readonly fields: Partial<Record<'email' | 'password' | 'fullName', true>> = {};
 
   constructor(response: Response, body: unknown) {
@@ -86,6 +105,7 @@ export class HttpFailure extends Error {
     this.requestId =
       safeRequestId(response.headers.get('x-request-id')) ??
       safeRequestId(field(data, 'requestId'));
+    this.link = this.reason === 'other_app_account' ? appLink(field(data, 'link')) : undefined;
     const retryAfter = response.headers.get('retry-after');
     if (
       retryAfter &&
@@ -161,6 +181,8 @@ export function describeProblem(error: unknown, context: ProblemContext = 'page'
     else if (context === 'sign-in') {
       message = `This sign-in page is for ${String(SITE) === 'expert' ? 'expert' : 'operations'} accounts.`;
     } else message = 'This action is unavailable in this app.';
+  } else if (reason === 'other_app_account') {
+    message = `This is an ${OTHER_APP} account. Sign in at the ${OTHER_APP} app.`;
   } else if (reason === 'rate_limited' || status === 429) {
     message = timing
       ? `Too many attempts. Try again in ${timing}.`
@@ -182,6 +204,8 @@ export function describeProblem(error: unknown, context: ProblemContext = 'page'
     path,
     requestId,
     fields,
+    link: reason === 'other_app_account' ? failure?.link : undefined,
+    otherApp: OTHER_APP,
     retryable: offline || (typeof status === 'number' && status >= 500),
     uncertain: offline || status === undefined || status < 400 || status >= 500,
     unavailable: status === 404 || status === 410 || reason === 'expired',

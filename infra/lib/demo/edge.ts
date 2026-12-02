@@ -48,3 +48,23 @@ async function handler(event) {
   }
   return request;
 }`;
+
+const ROUTING_FUNCTION = String.raw`async function handler(event) {
+  const request = event.request;
+  delete request.headers.authorization;
+  const uri = request.uri;
+  if (
+    (request.method === 'GET' || request.method === 'HEAD') &&
+    !uri.startsWith('/assets/') &&
+    !uri.startsWith('/api/') &&
+    uri !== '/favicon.ico' &&
+    uri !== '/robots.txt'
+  ) {
+    request.uri = '/index.html';
+  }
+  return request;
+}`;
+
+/** Keeps the optional browser login separate from routing shared by both modes. */
+export const edgeFunctionCode = (siteLogin: boolean): string =>
+  siteLogin ? EDGE_FUNCTION : ROUTING_FUNCTION;

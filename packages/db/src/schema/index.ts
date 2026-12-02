@@ -5,6 +5,7 @@ export * from './experts.js';
 export * from './projects.js';
 export * from './assessments.js';
 export * from './jobs.js';
+export * from './job-quizzes.js';
 export * from './applications.js';
 export * from './assessment-attempts.js';
 export * from './assessment-attempt-grants.js';

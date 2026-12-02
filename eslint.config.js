@@ -36,6 +36,11 @@ export default tseslint.config(
       // The opt-in `pnpm test:aws` run is configured by its own variables.
       'packages/ports/src/test-env.ts',
       'packages/ports/scripts/test-aws.mjs',
+      // Dev-server ports and the proxy target come from the shell (see README).
+      'apps/expert/vite.config.ts',
+      'apps/ops/vite.config.ts',
+      // Prints which database `pnpm db:reset` would use.
+      'scripts/db-url.mjs',
     ],
     rules: {
       'no-restricted-properties': [

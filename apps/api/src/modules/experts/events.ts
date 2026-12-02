@@ -1,4 +1,5 @@
-import { events as eventRows, expertCvAttachments, expertProfiles } from '@aptura/db';
+import { events as eventRows, expertCvAttachments, expertProfiles, notes } from '@aptura/db';
+import { POOL_STATUSES, REMOVAL_REASONS } from '@aptura/db/enums';
 import { and, eq, sql } from 'drizzle-orm';
 import { defineEvents, withEventChecks } from '../../core/registry/define-events.js';
 import { f } from '../../core/registry/fields.js';
@@ -10,6 +11,15 @@ export const events = withEventChecks(
       subjectType: 'expert_profile',
       payload: { firstCompletion: f.boolean() },
     },
+    'expert.pool_status_changed': {
+      subjectType: 'expert_profile',
+      payload: {
+        from: f.enum(POOL_STATUSES),
+        to: f.enum(POOL_STATUSES),
+        reason: f.enum(REMOVAL_REASONS),
+      },
+    },
+    'note.created': { subjectType: 'note', payload: {} },
   }),
   {
     'expert.cv_attached': async (tx, event, { fileId }) => {
@@ -62,6 +72,22 @@ export const events = withEventChecks(
           ),
         );
       return earlier === undefined;
+    },
+    'expert.pool_status_changed': async (tx, event, { to }) => {
+      if (event.actor?.role !== 'ops' || event.expertId !== event.subjectId) return false;
+      const [profile] = await tx
+        .select({ status: expertProfiles.poolStatus })
+        .from(expertProfiles)
+        .where(eq(expertProfiles.userId, event.subjectId));
+      return profile?.status === to;
+    },
+    'note.created': async (tx, event) => {
+      if (event.actor?.role !== 'ops' || event.expertId === undefined) return false;
+      const [note] = await tx
+        .select({ expertId: notes.expertId, authorId: notes.authorUserId })
+        .from(notes)
+        .where(eq(notes.id, event.subjectId));
+      return note?.expertId === event.expertId && note.authorId === event.actor.id;
     },
   },
 );

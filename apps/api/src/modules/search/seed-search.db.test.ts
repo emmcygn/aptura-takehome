@@ -4,7 +4,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { materializeLocalDemo } from '../../reset.js';
 import { createTestApp } from '../../testing/app.js';
 import { insertUser, useTestDatabase } from '../../testing/database.js';
-import type { SearchInput } from './query.js';
+import type { SearchInput, SearchRow } from './query.js';
 import { readOptions, runSearch } from './service.js';
 
 /**
@@ -34,41 +34,48 @@ const everyone: SearchInput = {
 };
 
 const search = async (filters: Partial<SearchInput>) => {
-  const page = await runSearch(deps(), opsId, { ...everyone, ...filters });
-  // A seeded search always finishes, so ops never sees a partial result.
-  expect(page).toMatchObject({ nextCursor: null, partial: false });
-  return page.rows;
+  const rows: SearchRow[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await runSearch(deps(), opsId, { ...everyone, ...filters, cursor });
+    // A seeded search always finishes each page, so ops never sees a partial result.
+    expect(page.partial).toBe(false);
+    rows.push(...page.rows);
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor !== undefined);
+  return rows;
 };
 
 const names = (rows: { name: string }[]) => rows.map(({ name }) => name).sort();
 
 describe('pool search on the demo data', () => {
   it('finds the demo experts by skill, field, score and project', async () => {
-    expect(await search({})).toHaveLength(12);
-    expect(names(await search({ skills: { terms: ['clinical trials'], match: 'any' } }))).toEqual([
-      'Amara Okafor',
-      'Chiara Romano',
-      'Hugo Almeida',
-      'Jonas Weber',
-    ]);
+    expect(await search({})).toHaveLength(55);
+    const clinical = names(await search({ skills: { terms: ['clinical trials'], match: 'any' } }));
+    expect(clinical).toHaveLength(9);
+    expect(clinical).toEqual(
+      expect.arrayContaining(['Amara Okafor', 'Chiara Romano', 'Hugo Almeida', 'Jonas Weber']),
+    );
     const both = await search({
       skills: { terms: ['clinical trials', 'protocol review'], match: 'all' },
     });
-    expect(both).toMatchObject([
-      {
-        name: 'Jonas Weber',
-        // Shown in sentence case, as ranking shows them. The filters themselves are unchanged.
-        reasons: [{ label: 'Clinical trials' }, { label: 'Protocol review' }],
-      },
-    ]);
-    expect(names(await search({ domains: { terms: ['finance'], match: 'any' } }))).toEqual([
-      'Benedikt Larsen',
-      'Dev Malhotra',
-      'Grace Nakamura',
-      'Ines Castillo',
-      'Keiko Tanaka',
-    ]);
-    expect(await search({ score: { assessmentId: null, minimum: 80 } })).toHaveLength(4);
+    expect(names(both)).toEqual(['Jonas Weber', 'Liora Venn', 'Tamsin Vale']);
+    expect(both.find(({ name }) => name === 'Jonas Weber')).toMatchObject({
+      // Shown in sentence case, as ranking shows them. The filters themselves are unchanged.
+      reasons: [{ label: 'Clinical trials' }, { label: 'Protocol review' }],
+    });
+    const finance = names(await search({ domains: { terms: ['finance'], match: 'any' } }));
+    expect(finance).toHaveLength(19);
+    expect(finance).toEqual(
+      expect.arrayContaining([
+        'Benedikt Larsen',
+        'Dev Malhotra',
+        'Grace Nakamura',
+        'Ines Castillo',
+        'Keiko Tanaka',
+      ]),
+    );
+    expect(await search({ score: { assessmentId: null, minimum: 80 } })).toHaveLength(16);
 
     const { projects } = await readOptions(deps());
     const oncology = projects.find(({ name }) => name === 'Oncology trial protocol review');

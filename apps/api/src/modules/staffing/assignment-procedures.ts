@@ -2,6 +2,7 @@ import { checkRequestDeadline } from '../../core/http/deadline.js';
 import { consumeRateLimit, type RateLimit } from '../../core/rate-limit.js';
 import { expertProcedure, opsProcedure } from '../../trpc.js';
 import { assignExpert } from './assignment-action.js';
+import { removeAssignment } from './ending.js';
 import {
   readAssignments,
   readMyAssignments,
@@ -14,11 +15,17 @@ import {
   myAssignmentsInputSchema,
   previewInputSchema,
   readyExpertsInputSchema,
+  removeAssignmentInputSchema,
 } from './assignment-schemas.js';
 
 const ASSIGN_LIMIT: RateLimit = {
   name: 'staffing.assign',
   limit: 300,
+  windowSeconds: 15 * 60,
+};
+const REMOVE_LIMIT: RateLimit = {
+  name: 'staffing.remove_assignment',
+  limit: 60,
   windowSeconds: 15 * 60,
 };
 
@@ -48,6 +55,19 @@ export const assignmentProcedures = {
       ctx.deadline,
     );
   }),
+
+  removeAssignment: opsProcedure
+    .input(removeAssignmentInputSchema)
+    .mutation(async ({ ctx, input }) => {
+      await consumeRateLimit(ctx, REMOVE_LIMIT, [ctx.user.id, input.assignmentId]);
+      checkRequestDeadline(ctx.deadline);
+      return removeAssignment(
+        ctx.db,
+        ctx.seams.applicationLifecycle,
+        { ...input, actorId: ctx.user.id },
+        ctx.deadline,
+      );
+    }),
 
   /** The signed-in expert's own active assignments. */
   myAssignments: expertProcedure

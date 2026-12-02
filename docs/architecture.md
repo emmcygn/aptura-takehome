@@ -210,6 +210,16 @@ the new HTML up last. Follow the cache invalidation sequence.
 [Database release procedure](data-model.md#running-migrations-on-aws)
 and [web release procedure](../infra/README.md)
 
+## Job quizzes
+
+Operations can build one multiple-choice quiz for a job. `job_quizzes` links the job to a
+stable assessment, while immutable `assessment_versions` pin the title, questions, answer
+key and pass mark used by each attempt. Publishing a first version replaces the job's
+library assessment step; publishing a later version becomes the version used for new
+attempts without changing attempts already started. Experts receive only the browser-safe
+question projection, and the API grades saved answers and queues the existing pipeline
+reconciliation work.
+
 ## Known limits
 
 - The AWS stack is infrastructure code. API and worker startup in production

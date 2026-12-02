@@ -55,7 +55,11 @@ describe('database erasure', () => {
   }
 
   /** Every table and how many of its rows contain `needle` in any column. */
-  async function tablesContaining(needle: string): Promise<Record<string, number>> {
+  /** With `word`, the needle must be a whole word, so "Ines" skips "business". */
+  async function tablesContaining(
+    needle: string,
+    { word = false } = {},
+  ): Promise<Record<string, number>> {
     const tables = await db.execute<{ name: string }>(sql`
     SELECT tablename::text AS name FROM pg_tables WHERE schemaname = 'public'
   `);
@@ -63,7 +67,7 @@ describe('database erasure', () => {
     for (const table of tables) {
       const [row] = await db.execute<{ total: number }>(sql`
       SELECT count(*)::int AS total FROM ${sql.identifier(table.name)} AS r
-      WHERE r::text ILIKE ${`%${needle}%`}
+      WHERE ${word ? sql`r::text ~* ${`\\m${needle}\\M`}` : sql`r::text ILIKE ${`%${needle}%`}`}
     `);
       if (row && row.total > 0) hits[table.name] = row.total;
     }
@@ -148,6 +152,7 @@ describe('database erasure', () => {
         userAgent: 'Ines Castillo browser',
       });
       const before = await tablesContaining('castillo');
+      expect(await tablesContaining('Ines', { word: true })).not.toEqual({});
 
       const approved = await db
         .select({ id: contracts.id })
@@ -165,7 +170,7 @@ describe('database erasure', () => {
         expect.arrayContaining(['users', 'expert_profiles', 'files', 'contracts']),
       );
       expect(await tablesContaining('castillo')).toEqual({});
-      expect(await tablesContaining('Ines')).toEqual({});
+      expect(await tablesContaining('Ines', { word: true })).toEqual({});
       expect(await tablesContaining(expert.phoneNormalized ?? 'no phone seeded')).toEqual({});
       const retired = await db
         .select({ kind: files.kind, storageKey: files.storageKey, deletedAt: files.deletedAt })

@@ -456,8 +456,8 @@ it('keeps direct personal-data writes in the reviewed writer functions', () => {
     'modules/applications/advance.ts:saveProofStep:applicationSteps',
     'modules/applications/reconcile.ts:projectResult:expertStepResults',
     'modules/applications/reconcile.ts:updateStep:applicationSteps',
-    // Only startApplication calls this. It first locks and checks the expert
-    // FOR UPDATE, then locks the project, job, job steps and profile in order.
+    // Only startApplication and quickApply call this. Each first locks and checks
+    // the expert FOR UPDATE, then locks the project, job, job steps and profile in order.
     'modules/applications/submission.ts:insertDraft:applicationSteps',
     'modules/applications/submission.ts:insertDraft:applications',
     'modules/assessments/answers.ts:saveAnswers:assessmentAttempts',
@@ -472,6 +472,8 @@ it('keeps direct personal-data writes in the reviewed writer functions', () => {
     'modules/experts/cv-service.ts:attachCv:expertProfiles',
     'modules/experts/cv-service.ts:materializeDemoCv:files',
     'modules/experts/details.ts:saveDetails:expertProfiles',
+    'modules/experts/record.ts:insertNote:notes',
+    'modules/experts/record.ts:removeExpertFromPool:expertProfiles',
     'modules/notifications/write-notifications.ts:writeNotifications:notifications',
     'modules/onboarding/contracts.ts:reserveContract:providerOperations',
     'modules/onboarding/contracts.ts:saveContractLink:contracts',
@@ -501,6 +503,7 @@ it('keeps direct personal-data writes in the reviewed writer functions', () => {
     'modules/staffing/consent.ts:saveAgreement:agreementAddenda',
     'modules/staffing/consent.ts:saveAgreement:projectConsents',
     'modules/staffing/consent.ts:saveEarlierText:agreementAddenda',
+    'modules/staffing/ending.ts:removeAssignment:projectAssignments',
   ]);
   // This also type-checks the source, so it needs the same limit.
 }, 120_000);

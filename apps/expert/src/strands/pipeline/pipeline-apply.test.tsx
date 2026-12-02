@@ -206,6 +206,21 @@ describe('an opportunity', () => {
     expect(calls.filter(({ path }) => path === 'applications.start')).toHaveLength(1);
   });
 
+  it('applies with the saved profile in one click and opens the application', async () => {
+    const { router, calls } = open(`/opportunities/${jobId}`, {
+      'jobs.get': job,
+      'applications.quickApplyStatus': { available: true, reason: null },
+      'applications.quickApply': { applicationId, status: 'in_assessment' },
+      ...draftRoutes({ 'jobs.get': job }),
+    });
+    await userEvent.click(await screen.findByRole('button', { name: 'Apply with saved profile' }));
+    await waitFor(() =>
+      expect(router.state.location.pathname).toBe(`/applications/${applicationId}`),
+    );
+    expect(calls.filter(({ path }) => path === 'applications.quickApply')).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: 'Start application' })).toBeNull();
+  });
+
   it('says the account is paused before the Apply action, which still works', async () => {
     open(`/opportunities/${jobId}`, { 'jobs.get': { ...job, accountPaused: true } });
     const note = await screen.findByText(

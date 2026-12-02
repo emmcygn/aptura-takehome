@@ -159,6 +159,7 @@ function ApplicationReview({ applicationId }: { applicationId: string }) {
             {data.job.title}
           </h2>
           <p>{data.expert.name ?? 'Expert details erased'}</p>
+          <ButtonLink href={`/experts/${data.expert.id}`}>Open expert record</ButtonLink>
           <p className="text-ink-muted">
             Expert ID <span className="font-mono text-xs">{data.expert.id}</span>
           </p>

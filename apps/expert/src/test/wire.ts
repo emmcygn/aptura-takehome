@@ -18,12 +18,14 @@ export type Reply = {
   reason?: keyof typeof errors | keyof typeof flatErrors;
   status?: number;
   fields?: readonly string[];
+  link?: string;
 };
 
 export const errors = {
   invalid_credentials: [401, -32001, 'UNAUTHORIZED', 'The email or password is incorrect.'],
   signed_out: [401, -32001, 'UNAUTHORIZED', 'Please sign in.'],
   wrong_site: [403, -32003, 'FORBIDDEN', 'This is not available here.'],
+  other_app_account: [403, -32003, 'FORBIDDEN', 'This account belongs to the other app.'],
   not_found: [404, -32004, 'NOT_FOUND', 'This page does not exist.'],
   session_changed: [409, -32009, 'CONFLICT', 'Your session changed. Please try again.'],
   expert_erased: [409, -32009, 'CONFLICT', 'This expert’s personal data has been erased.'],
@@ -83,6 +85,7 @@ export function wireReply(path: string, reply: Reply) {
           ),
         }
       : {}),
+    ...(reply.link === undefined ? {} : { link: reply.link }),
   } satisfies ApiErrorData;
   return Response.json({ error: { code: numeric, message, data } }, { status, headers });
 }

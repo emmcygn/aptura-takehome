@@ -19,6 +19,8 @@ const quizContent = z
   .strictObject({
     schemaVersion: z.literal(1),
     kind: z.literal('quiz'),
+    /** Job-built quizzes pin their display title with the version. */
+    title: text(160).optional(),
     instructions: z.string().max(4_000),
     items: z
       .array(

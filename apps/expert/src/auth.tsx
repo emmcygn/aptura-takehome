@@ -111,6 +111,13 @@ export function ProblemText({ problem }: { problem: ReturnType<typeof describePr
   return (
     <div role="alert" className="text-danger">
       <p>{problem.message}</p>
+      {problem.link && (
+        <p>
+          <a href={problem.link} className="underline">
+            Go to the {problem.otherApp} app
+          </a>
+        </p>
+      )}
       {problem.requestId && <p className="text-sm">Request ID: {problem.requestId}</p>}
     </div>
   );

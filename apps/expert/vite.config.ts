@@ -4,9 +4,9 @@ import { defineConfig, type ProxyOptions } from 'vite';
 
 import { releaseCheck } from './release-check.ts';
 
-export const appPort = 5173;
+export const appPort = Number(process.env.EXPERT_APP_PORT ?? 5173);
 export const appProxy: ProxyOptions = {
-  target: 'http://localhost:4000',
+  target: process.env.API_URL ?? 'http://localhost:4000',
   changeOrigin: false,
   // Keep the browser Origin. The API compares it to this app's configured origin.
   headers: { 'x-aptura-app': 'expert' },

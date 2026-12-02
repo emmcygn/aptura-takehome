@@ -9,7 +9,7 @@ services:
       POSTGRES_PASSWORD: aptura
       POSTGRES_DB: aptura
     ports:
-      - '5433:5432'
+      - '${POSTGRES_HOST_PORT:-5433}:5432'
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
@@ -29,8 +29,8 @@ services:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin
     ports:
-      - '9000:9000'
-      - '9001:9001'
+      - '${MINIO_API_HOST_PORT:-9000}:9000'
+      - '${MINIO_CONSOLE_HOST_PORT:-9001}:9001'
     volumes:
       - minio-data:/data
     healthcheck:
@@ -59,7 +59,7 @@ services:
   elasticmq:
     image: softwaremill/elasticmq-native:latest@sha256:e4580ab9ad1bd5cd37b4ba04911bc5ccc8cd2d9ab4de56ece65acee71c24e05c
     ports:
-      - '9324:9324'
+      - '${ELASTICMQ_HOST_PORT:-9324}:9324'
     volumes:
       - ./docker/elasticmq.conf:/opt/elasticmq.conf:ro
     healthcheck:
@@ -72,8 +72,8 @@ services:
   mailpit:
     image: axllent/mailpit:latest@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e
     ports:
-      - '1025:1025'
-      - '8025:8025'
+      - '${MAILPIT_SMTP_HOST_PORT:-1025}:1025'
+      - '${MAILPIT_UI_HOST_PORT:-8025}:8025'
     healthcheck:
       test: ['CMD', '/mailpit', 'readyz']
       interval: 3s

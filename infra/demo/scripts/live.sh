@@ -41,8 +41,8 @@ while [[ $# -gt 0 ]]; do
     *) stop 2 "unknown argument" ;;
   esac
 done
-[[ $command =~ ^(estimate|plan-teardown|check|budget|access|deploy|images|release|seed|sites|smoke|status|teardown)$ ]] ||
-  stop 2 'usage: live.sh estimate|plan-teardown|check|budget|access|deploy|images|release|seed|sites|smoke|status|teardown --region <region> [--confirm "<phrase>"]'
+[[ $command =~ ^(estimate|plan-teardown|check|budget|access|deploy|update|images|release|seed|sites|smoke|status|teardown)$ ]] ||
+  stop 2 'usage: live.sh estimate|plan-teardown|check|budget|access|deploy|update|images|release|seed|sites|smoke|status|teardown --region <region> [--confirm "<phrase>"]'
 [[ $region == us-east-1 ]] || stop 2 'This demo is priced and tested for --region us-east-1 only.'
 export AWS_REGION=$region AWS_DEFAULT_REGION=$region
 
@@ -142,8 +142,6 @@ case $command in
       printf '%s' "${chars:0:$1}"
     }
     seed_password=$(random 32)
-    reviewer="reviewer-$(random 8 'a-z0-9')"
-    reviewer_password=$(random 40)
     input=$(mktemp)
     jq -n --arg name "$parameter" --arg value "$seed_password" \
       '{Name: $name, Value: $value, Type: "SecureString", Tier: "Standard",
@@ -158,11 +156,6 @@ case $command in
 
 Made-up data only. Delete this file after teardown.
 
-## Site login (the browser asks once per site)
-
-- User: $reviewer
-- Password: $reviewer_password
-
 ## App accounts
 
 Every seeded account uses this password: $seed_password
@@ -174,7 +167,7 @@ $emails
 \`\`\`
 TEXT
     chmod 0600 "$access_file"
-    unset seed_password reviewer_password
+    unset seed_password
     echo "Wrote $access_file and the SecureString parameter $parameter."
     ;;
 
@@ -214,6 +207,59 @@ TEXT
     printf 'deployed=%s\nserver_stops=%sZ\nteardown_by=%sZ\n' "$deployed" "$stop_at" "$stop_at" >"$deploy_file"
     aws cloudformation wait stack-create-complete --stack-name "$stack"
     echo "Deployed at $deployed. The server stops at ${stop_at}Z. Tear down by then."
+    ;;
+
+  update)
+    require "update $stack"
+    signed_in
+    check_stack
+    template=$(mktemp)
+    changes=$(mktemp)
+    synth "$template"
+    change_set="site-login-$(date -u +%Y%m%d%H%M%S)"
+    aws cloudformation create-change-set --stack-name "$stack" --change-set-name "$change_set" \
+      --change-set-type UPDATE --template-body "file://$template" --capabilities CAPABILITY_IAM \
+      --parameters \
+      'ParameterKey=AmiId,UsePreviousValue=true' \
+      'ParameterKey=InstanceType,UsePreviousValue=true' \
+      'ParameterKey=CloudFrontPrefixListId,UsePreviousValue=true' \
+      'ParameterKey=StopAt,UsePreviousValue=true' >/dev/null
+    rm -f "$template"
+    if ! aws cloudformation wait change-set-create-complete --stack-name "$stack" \
+      --change-set-name "$change_set"; then
+      reason=$(aws cloudformation describe-change-set --stack-name "$stack" \
+        --change-set-name "$change_set" --query StatusReason --output text 2>/dev/null || true)
+      if [[ $reason == *"didn't contain changes"* || $reason == *"No updates are to be performed"* ]]; then
+        aws cloudformation delete-change-set --stack-name "$stack" --change-set-name "$change_set" \
+          2>/dev/null || true
+        rm -f "$changes"
+        echo 'The stack is already up to date.'
+        exit 0
+      fi
+      rm -f "$changes"
+      stop 6 "The update change set failed: $reason"
+    fi
+    aws cloudformation describe-change-set --stack-name "$stack" --change-set-name "$change_set" \
+      --output json >"$changes"
+    jq -r '.Changes[]?.ResourceChange | [.Action, .Replacement // "", .ResourceType, .LogicalResourceId] | @tsv' "$changes"
+    # Changing the function makes CloudFormation re-check everything that reads the
+    # distributions' attributes. Those show as Dynamic and can say Conditional, but the
+    # template for them is unchanged. Only a direct (Static) change to another resource
+    # that could recreate it, or any removal of another resource, is refused.
+    if jq -e 'any(.Changes[]?.ResourceChange;
+      (.ResourceType != "AWS::CloudFront::Function" and .ResourceType != "AWS::CloudFront::KeyValueStore") and
+      (.Action == "Remove" or .Replacement == "True" or
+        any(.Details[]?; .Evaluation == "Static" and
+          ((.Target.RequiresRecreation // "Never") != "Never" or .ChangeSource == "DirectModification"))))' \
+      "$changes" >/dev/null; then
+      aws cloudformation delete-change-set --stack-name "$stack" --change-set-name "$change_set"
+      rm -f "$changes"
+      stop 7 'Refused the update because it could replace or remove another resource.'
+    fi
+    rm -f "$changes"
+    aws cloudformation execute-change-set --stack-name "$stack" --change-set-name "$change_set"
+    aws cloudformation wait stack-update-complete --stack-name "$stack"
+    echo "Updated $stack."
     ;;
 
   images)
@@ -277,16 +323,20 @@ TEXT
     require "publish $stack sites"
     signed_in
     check_stack
-    # GitHub's release job has no sign-in file. It publishes the pages and leaves the login alone.
-    [[ -s $access_file || ${GITHUB_ACTIONS:-} == true ]] || stop 4 'Run access first.'
     for app in expert ops; do
       (cd "$root" && heavy pnpm --filter "@aptura/$app" run build >/dev/null)
     done
+    expert_url=$(output ExpertUrl)
+    ops_url=$(output OpsUrl)
     for site in Expert Ops; do
       app=$(tr '[:upper:]' '[:lower:]' <<<"$site")
       dist=$(mktemp -d)
       cp -R "$root/apps/$app/dist/." "$dist/"
-      node "$root/infra/lib/demo/banner.ts" "$dist/index.html"
+      if [[ $site == Expert ]]; then
+        node "$root/infra/lib/demo/banner.ts" "$dist/index.html" "$ops_url" ops
+      else
+        node "$root/infra/lib/demo/banner.ts" "$dist/index.html" "$expert_url" expert
+      fi
       bucket=$(output "${site}BucketName")
       aws s3 cp --only-show-errors --recursive "$dist/assets/" "s3://$bucket/assets/" \
         --cache-control 'public, max-age=31536000, immutable'
@@ -294,15 +344,16 @@ TEXT
         --content-type 'text/html; charset=utf-8' --cache-control 'no-store'
       rm -rf "$dist"
     done
-    if [[ ! -s $access_file ]]; then
-      echo 'Published both sites. No sign-in file, so the reviewer login is unchanged.'
+    store=$(output ReviewersArn)
+    if [[ $store == None || -z $store || ! -s $access_file ]] ||
+      ! grep -q '^- User: reviewer-' "$access_file"; then
+      echo 'Published both sites. No site login is configured.'
       exit 0
     fi
     login=$(sed -n 's/^- User: //p;s/^- Password: //p' "$access_file" | paste -sd: -)
     reviewer=${login%%:*}
     hash=$(printf '%s' "$login" | shasum -a 256 | cut -d' ' -f1)
     unset login
-    store=$(output ReviewersArn)
     etag=$(aws cloudfront-keyvaluestore describe-key-value-store --kvs-arn "$store" --query ETag --output text)
     aws cloudfront-keyvaluestore put-key --kvs-arn "$store" --key "$reviewer" --value "$hash" \
       --if-match "$etag" >/dev/null
@@ -312,30 +363,37 @@ TEXT
   smoke)
     signed_in
     check_stack
-    # Without the sign-in file (GitHub's release job), only the login wall is checked.
-    login=''
-    [[ ! -s $access_file ]] ||
-      login=$(sed -n 's/^- User: //p;s/^- Password: //p' "$access_file" | paste -sd: -)
     failed=0
+    headers=$(mktemp)
+    body=$(mktemp)
+    request() {
+      curl -sS -D "$headers" -o "$body" -w '%{http_code}' "$1"
+    }
+    no_challenge() {
+      ! grep -qi '^www-authenticate:' "$headers"
+    }
     for site in Expert Ops; do
       url=$(output "${site}Url")
-      for path in / /api/trpc/auth.me; do
-        plain=$(curl -sS -o /dev/null -w '%{http_code}' "$url$path")
-        if [[ -z $login ]]; then
-          echo "$site $path: without login $plain"
-          [[ $plain == 401 ]] || failed=1
-          continue
-        fi
-        signed=$(printf 'user = "%s"\n' "$login" | curl -sS -o /dev/null -w '%{http_code}' --config - "$url$path")
-        echo "$site $path: without login $plain, with login $signed"
-        [[ $plain == 401 && $signed == 200 ]] || failed=1
-      done
-      [[ -z $login ]] ||
-        printf 'user = "%s"\n' "$login" | curl -sS --config - "$url/" | grep -q 'Demo: use made-up data only' ||
-        { echo "$site: no demo banner"; failed=1; }
+      code=$(request "$url/") || code=000
+      if [[ $code == 200 ]] && grep -q 'Demo: use made-up data only' "$body" && no_challenge; then
+        echo "$site /: 200, banner present, no Basic-auth challenge"
+      else
+        echo "$site /: FAILED (HTTP $code, banner or headers wrong)"; failed=1
+      fi
+      code=$(request "$url/api/trpc/auth.me") || code=000
+      if [[ $code == 200 ]] && grep -q '"user":null' "$body" && no_challenge; then
+        echo "$site auth.me: 200, signed out, no Basic-auth challenge"
+      else
+        echo "$site auth.me: FAILED (HTTP $code, body or headers wrong)"; failed=1
+      fi
+      code=$(request "$url/sign-in") || code=000
+      if [[ $code == 200 ]] && no_challenge; then
+        echo "$site /sign-in: 200, SPA rewrite works, no Basic-auth challenge"
+      else
+        echo "$site /sign-in: FAILED (HTTP $code or headers wrong)"; failed=1
+      fi
     done
-    [[ -n $login ]] || echo 'No sign-in file: checked the login wall only, not the signed-in pages.'
-    unset login
+    rm -f "$headers" "$body"
     echo "Expert: $(output ExpertUrl)"
     echo "Ops:    $(output OpsUrl)"
     exit "$failed"

@@ -64,11 +64,11 @@ const saved = async (db: Db) => ({
 
 const total = DEMO_TERMS.reduce((sum, { terms }) => sum + terms.length, 0);
 
-it('lists exactly the ten demo experts, with known terms and no repeats', () => {
+it('lists exactly the fifty-three demo experts, with known terms and no repeats', () => {
   expect(DEMO_TERMS.map(({ email }) => email).sort()).toEqual(
     SEED_EMAILS.experts.filter((email) => !EXCLUDED.includes(email)).sort(),
   );
-  expect(DEMO_TERMS).toHaveLength(10);
+  expect(DEMO_TERMS).toHaveLength(53);
   for (const { email, terms } of DEMO_TERMS) {
     expect(new Set(terms.map(({ field, tag }) => `${field}:${tag}`)).size).toBe(terms.length);
     expect(terms.length, email).toBeLessThanOrEqual(5);
@@ -113,7 +113,7 @@ it('adds each term as the expert, like the picker, and a rerun changes nothing',
     }
 
     const after = await saved(db);
-    expect(after.talent).toHaveLength(10);
+    expect(after.talent).toHaveLength(53);
     expect(after.changes).toHaveLength(total);
     for (const change of after.changes) {
       expect(change).toMatchObject({

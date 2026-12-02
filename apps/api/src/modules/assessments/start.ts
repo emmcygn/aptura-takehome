@@ -265,6 +265,7 @@ async function buildView(
     return api.startView.parse({ ...base, state, assessment: null });
   }
   const { content, rules } = version;
+  const versionTitle = content.title ?? title;
   const extraTime = await readExtraTime(tx, expertId, assessmentId);
   let limitMs =
     rules.timeLimitSeconds === null
@@ -285,7 +286,7 @@ async function buildView(
     state,
     assessment: {
       id: assessmentId,
-      title,
+      title: versionTitle,
       kind: 'quiz',
       instructions: content.instructions,
       itemCount: content.items.length,

@@ -32,14 +32,19 @@ async function rowFor(projectName: string, email: string): Promise<MatchRow> {
   const [expert] = await db.select({ id: users.id }).from(users).where(eq(users.email, email));
   if (project === undefined || expert === undefined) throw new Error('Missing seed rows');
   for (const group of ['ranked', 'needs_checking', 'excluded'] as MatchGroupName[]) {
-    const page = await listMatches(target.deps, {
-      projectId: project.id,
-      group,
-      includePipeline: true,
-      limit: 50,
-    });
-    const row = page.rows.find(({ expertId }) => expertId === expert.id);
-    if (row !== undefined) return row;
+    let cursor: string | undefined;
+    do {
+      const page = await listMatches(target.deps, {
+        projectId: project.id,
+        group,
+        includePipeline: true,
+        limit: 50,
+        cursor,
+      });
+      const row = page.rows.find(({ expertId }) => expertId === expert.id);
+      if (row !== undefined) return row;
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor !== undefined);
   }
   throw new Error(`${email} is not in any group`);
 }

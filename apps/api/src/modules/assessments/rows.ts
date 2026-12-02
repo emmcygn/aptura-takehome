@@ -44,7 +44,7 @@ export async function readQuizAttempt(tx: Tx, attemptId: string, expertId?: stri
       // `attempt.dueAt` has lost its microseconds.
       dueAt: assessmentTimestampText<string | null>(assessmentAttempts.dueAt),
       delivery: assessmentAttemptDelivery,
-      title: assessments.title,
+      assessmentTitle: assessments.title,
       kind: assessments.kind,
       rawContent: assessmentVersions.content,
       rules: {
@@ -78,7 +78,12 @@ export async function readQuizAttempt(tx: Tx, attemptId: string, expertId?: stri
   if (row === undefined) return null;
   const { rawContent, ...rest } = row;
   const content = readContent(row.kind, rawContent);
-  return { ...rest, content, saved: readSavedAnswers(row.attempt.responses, content) };
+  return {
+    ...rest,
+    title: content?.title ?? row.assessmentTitle,
+    content,
+    saved: readSavedAnswers(row.attempt.responses, content),
+  };
 }
 export type QuizRow = NonNullable<Awaited<ReturnType<typeof readQuizAttempt>>>;
 
