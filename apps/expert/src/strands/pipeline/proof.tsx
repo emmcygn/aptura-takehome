@@ -1,7 +1,16 @@
-import { Button, Card, ErrorState, formatDateTime, TextLink } from '@aptura/ui';
+import {
+  Button,
+  Card,
+  Checkbox,
+  ErrorState,
+  formatDateTime,
+  TextLink,
+  type ProviderMode,
+} from '@aptura/ui';
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { describeProblem } from '../../problems';
+import { useProviderMode } from '../../provider-modes';
 import { usePrivateAccountId, usePrivateApi } from '../../router';
 import { isGone } from './application-text';
 import { useRefreshOnFocus, withLimit } from './use-refresh';
@@ -9,6 +18,7 @@ import { useRefreshOnFocus, withLimit } from './use-refresh';
 type Scope = ReturnType<typeof usePrivateApi>;
 export type Proof = Awaited<ReturnType<Scope['rpc']['onboarding']['myProof']['query']>>;
 type Kind = 'identity' | 'contract';
+const BOTH: readonly Kind[] = ['identity', 'contract'];
 type Action = 'open' | 'check' | 'pdf';
 type Offer = 'start' | 'continue' | 'details' | null;
 type Reply<T> = { value: T } | { error: unknown };
@@ -22,6 +32,8 @@ const CHANGED = 'This has changed, so we didn’t open it. Check the latest stat
 const NOT_OPENED = 'Your request worked, but we didn’t open it. Check the latest status.';
 const CANNOT_OPEN = 'We can’t open this link right now.';
 const CONTACT = 'Contact the Aptura team.';
+/** Draft privacy page (lane A). Placeholder until counsel signs it off. */
+const PRIVACY_URL = '/legal/privacy';
 
 /**
  * The only replies whose result is known, each with the only status it can
@@ -240,9 +252,15 @@ async function within(life: AbortSignal, work: (signal: AbortSignal) => Promise<
 export function ProofSection({
   openLink = (url) => window.location.assign(url),
   savedAnswers = 0,
+  kinds = BOTH,
 }: {
   openLink?: (url: string) => void;
   savedAnswers?: number;
+  /**
+   * Which checks to show. Profile → ID check shows the identity check; Onboarding shows the
+   * agreement and links to Profile for the identity check. Both are still read together.
+   */
+  kinds?: readonly Kind[];
 }) {
   const scope = usePrivateApi();
   const accountId = usePrivateAccountId();
@@ -258,6 +276,7 @@ export function ProofSection({
       accountId={accountId}
       openLink={openLink}
       savedAnswers={savedAnswers}
+      kinds={kinds}
     />
   );
 }
@@ -274,11 +293,13 @@ function Proofs({
   accountId,
   openLink,
   savedAnswers,
+  kinds,
 }: {
   scope: Scope;
   accountId: string;
   openLink: (url: string) => void;
   savedAnswers: number;
+  kinds: readonly Kind[];
 }) {
   const forAccount = { expectedExpertId: accountId };
   const [data, setData] = useState<Proof | null>(null);
@@ -314,6 +335,16 @@ function Proofs({
   };
 
   const { onboarding, files } = scope.rpc;
+  /**
+   * Stripe Identity takes a photo ID and a selfie and matches the faces, which is
+   * biometric data. Before we send anyone there they read what happens and agree (C3,
+   * BIO-1). Only the built-in practice check, which collects nothing, skips this. While
+   * the mode is unknown, the step shows.
+   */
+  const identityMode = useProviderMode('identity');
+  const needsConsent = identityMode !== 'practice';
+  const [consentOpen, setConsentOpen] = useState(false);
+  const [consented, setConsented] = useState(false);
 
   /**
    * Hides and clears everything, and stops everything in progress. Called as
@@ -588,9 +619,8 @@ function Proofs({
 
   const hasNothing = ({ state, nextAction }: Proof[Kind]) =>
     state === 'none' && nextAction === 'none';
-  const hasProblem =
-    readProblem !== null || problems.identity !== undefined || problems.contract !== undefined;
-  if (!hasProblem && hasNothing(data.identity) && hasNothing(data.contract)) return null;
+  const hasProblem = readProblem !== null || kinds.some((kind) => problems[kind] !== undefined);
+  if (!hasProblem && kinds.every((kind) => hasNothing(data[kind]))) return null;
 
   const actionButton = (
     kind: Kind,
@@ -613,9 +643,16 @@ function Proofs({
     identity: { start: 'Start identity check', continue: 'Continue identity check' },
     contract: { start: 'Review and sign', continue: 'Continue to agreement' },
   };
+  const openOrAsk = (kind: Kind) => {
+    if (kind === 'identity' && needsConsent && !consented) {
+      setConsentOpen(true);
+      return Promise.resolve();
+    }
+    return open(kind);
+  };
   const actionsFor = (kind: Kind, offer: Offer) => [
     ...(offer === 'start' || offer === 'continue'
-      ? [actionButton(kind, 'open', labels[kind][offer], () => open(kind), true)]
+      ? [actionButton(kind, 'open', labels[kind][offer], () => openOrAsk(kind), true)]
       : []),
     ...(offer === 'details'
       ? [
@@ -662,21 +699,41 @@ function Proofs({
         id="pipeline-proof-heading"
         className="font-heading text-[1.875rem] leading-tight tracking-[-0.01em]"
       >
-        Your identity and agreement
+        {kinds.length === 2
+          ? 'Your identity and agreement'
+          : kinds[0] === 'identity'
+            ? 'Your identity check'
+            : 'Your agreement'}
       </h2>
       {readProblem !== null && (
         <p role="alert">We couldn’t get the latest status. What you see may be out of date.</p>
       )}
-      {show(
-        'identity',
-        'Identity check',
-        identityText(data.identity, identityOffer),
-        actionsFor('identity', identityOffer),
-      )}
-      {show('contract', 'Agreement', contractText(data.contract, contractOffer), [
-        ...pdfActions,
-        ...actionsFor('contract', contractOffer),
-      ])}
+      {kinds.includes('identity') &&
+        show(
+          'identity',
+          'Identity check',
+          identityText(data.identity, identityOffer, identityMode),
+          actionsFor('identity', identityOffer),
+        )}
+      {consentOpen &&
+        needsConsent &&
+        (identityOffer === 'start' || identityOffer === 'continue') && (
+          <IdentityConsent
+            mode={identityMode}
+            busy={busy !== null}
+            onCancel={() => setConsentOpen(false)}
+            onAgree={async () => {
+              setConsented(true);
+              setConsentOpen(false);
+              await open('identity');
+            }}
+          />
+        )}
+      {kinds.includes('contract') &&
+        show('contract', 'Agreement', contractText(data.contract, contractOffer), [
+          ...pdfActions,
+          ...actionsFor('contract', contractOffer),
+        ])}
     </section>
   );
 }
@@ -703,7 +760,91 @@ function localTime(instant: string): string {
   }
 }
 
-function identityText({ state, expiresAt }: Proof['identity'], offer: Offer): string {
+/** What Stripe Identity collects, said before anyone is sent there (C3). */
+const STRIPE_COLLECTS =
+  'Stripe, our identity provider (based in the US), will ask for a photo ID and a selfie, and compare the two.';
+
+/**
+ * The notice and consent step before the redirect to Stripe Identity (BIO-1, BIO-2).
+ * Agreeing is required; declining leaves another route open.
+ */
+function IdentityConsent({
+  mode,
+  busy,
+  onCancel,
+  onAgree,
+}: {
+  mode: ProviderMode | undefined;
+  busy: boolean;
+  onCancel: () => void;
+  onAgree: () => Promise<void>;
+}) {
+  const [agreed, setAgreed] = useState(false);
+  const [missing, setMissing] = useState(false);
+  return (
+    <Card title="Before your identity check" headingLevel={3}>
+      <div className="flex min-w-0 flex-col gap-3">
+        <p>{STRIPE_COLLECTS}</p>
+        <ul className="list-disc pl-5">
+          <li>
+            Matching your selfie to your ID uses your face&rsquo;s features. That is biometric data,
+            so we need your clear agreement first.
+          </li>
+          <li>
+            Stripe handles the images and the match. We keep only the result: passed or not, and
+            when.
+          </li>
+          <li>
+            Stripe deletes the face data within a year. We ask Stripe to delete the images once the
+            check is decided. Our <TextLink href={PRIVACY_URL}>privacy notice (draft)</TextLink> has
+            the details.
+          </li>
+          <li>
+            Prefer not to use face matching? {CONTACT} We will confirm your identity another way.
+          </li>
+        </ul>
+        {mode === 'test' && (
+          <p className="text-ink-muted">
+            Demo: Stripe runs in test mode. Use Stripe&rsquo;s test images, never your real ID.
+          </p>
+        )}
+        <Checkbox
+          label="I agree to Stripe checking my photo ID and selfie, including face matching, to confirm my identity."
+          checked={agreed}
+          required
+          error={missing ? 'Tick the box to continue, or choose another way.' : undefined}
+          onCheckedChange={(checked) => {
+            setAgreed(checked);
+            if (checked) setMissing(false);
+          }}
+        />
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="primary"
+            aria-disabled={busy || undefined}
+            onClick={() => {
+              if (busy) return;
+              if (!agreed) {
+                setMissing(true);
+                return;
+              }
+              void onAgree();
+            }}
+          >
+            Agree and continue to Stripe
+          </Button>
+          <Button onClick={onCancel}>Not now</Button>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function identityText(
+  { state, expiresAt }: Proof['identity'],
+  offer: Offer,
+  mode: ProviderMode | undefined,
+): string {
   switch (state) {
     case 'current':
       return expiresAt === null
@@ -721,7 +862,9 @@ function identityText({ state, expiresAt }: Proof['identity'], offer: Offer): st
     case 'none':
       return offer === null
         ? NOTHING
-        : 'Your turn: complete a demo identity check. You don’t need any documents.';
+        : mode === 'practice'
+          ? 'Your turn: complete a practice identity check. Demo only: you don’t provide any documents.'
+          : `Your turn: confirm your identity. ${STRIPE_COLLECTS}`;
   }
 }
 

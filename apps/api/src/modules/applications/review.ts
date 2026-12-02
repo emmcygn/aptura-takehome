@@ -19,13 +19,14 @@ import {
   type Tx,
 } from '@aptura/db';
 import { isDeepStrictEqual } from 'node:util';
-import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Context } from '../../context.js';
 import { AppError } from '../../core/errors/app-error.js';
 import { rethrowDatabaseError } from '../../core/errors/database-connection.js';
 import { recordModuleEvent } from '../../core/events/record-event.js';
 import { checkRequestDeadline } from '../../core/http/deadline.js';
+import { cappedCount, clampLimit, containsPattern } from '../../core/paging.js';
 import { readDecisionClock } from '../../core/pipeline/consent.js';
 import { consumeRateLimit, type RateLimit } from '../../core/rate-limit.js';
 import { currentDecision } from '../../core/steps.js';
@@ -425,23 +426,38 @@ export async function listApplicants(
     jobId?: string | undefined;
     status?: ApplicationStatus | undefined;
     cursor?: string | undefined;
+    /** Expert name or job title. */
+    search?: string | undefined;
     limit: number;
   },
 ) {
   const after = afterCursor(input.cursor);
+  const limit = clampLimit(input.limit);
+  const search = input.search?.trim();
+  const matching = and(
+    input.jobId === undefined ? undefined : eq(applications.jobId, input.jobId),
+    input.status === undefined ? undefined : eq(applications.status, input.status),
+    // A name only matches while it is shown (not erased), as the list shows it.
+    search
+      ? or(
+          and(
+            isNull(users.anonymizedAt),
+            or(
+              ilike(users.fullName, containsPattern(search)),
+              ilike(expertProfiles.legalName, containsPattern(search)),
+            ),
+          ),
+          ilike(jobs.title, containsPattern(search)),
+        )
+      : undefined,
+  );
   return db
     .transaction(async (tx) => {
       const rows = await applicantRows(tx)
-        .where(
-          and(
-            input.jobId === undefined ? undefined : eq(applications.jobId, input.jobId),
-            input.status === undefined ? undefined : eq(applications.status, input.status),
-            after,
-          ),
-        )
+        .where(and(matching, after))
         .orderBy(desc(applications.statusChangedAt), desc(applications.id))
-        .limit(input.limit + 1);
-      const page = rows.slice(0, input.limit);
+        .limit(limit + 1);
+      const page = rows.slice(0, limit);
       const last = page.at(-1);
       const jobOptions =
         input.cursor === undefined
@@ -456,12 +472,25 @@ export async function listApplicants(
       return {
         items: page.map((row) => applicantSummary(row)),
         nextCursor:
-          rows.length > input.limit && last !== undefined
+          rows.length > limit && last !== undefined
             ? Buffer.from(JSON.stringify([last.exactTime, last.applicationId])).toString(
                 'base64url',
               )
             : null,
         jobs: jobOptions,
+        total:
+          input.cursor === undefined
+            ? await cappedCount(
+                tx,
+                tx
+                  .select({ one: sql`1` })
+                  .from(applications)
+                  .innerJoin(jobs, eq(jobs.id, applications.jobId))
+                  .innerJoin(users, eq(users.id, applications.expertId))
+                  .innerJoin(expertProfiles, eq(expertProfiles.userId, users.id))
+                  .where(matching),
+              )
+            : null,
       };
     }, snapshot)
     .catch(rethrowDatabaseError);

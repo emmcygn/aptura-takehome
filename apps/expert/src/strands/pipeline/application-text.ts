@@ -96,7 +96,8 @@ export function nextText(next: NextAction, quizAvailable: boolean): string {
 }
 
 const messages: Readonly<Partial<Record<string, string>>> = {
-  account_blocked: 'Your account cannot apply right now. Contact the team if you need help.',
+  account_blocked:
+    'Your account cannot apply right now. Contact the team at experts@aptura.example if you need help.',
   already_applied: 'You have already applied to this job.',
   application_closed: 'This assessment is not open for your application.',
   application_cv_busy: 'Your CV is being updated. Wait a moment, then try again.',

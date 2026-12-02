@@ -2,6 +2,7 @@ import { Button, ErrorState, Field, Form, formatPay, Input, Select } from '@aptu
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { describeProblem } from '../../problems';
+import { DetailsNotice } from './data-notice';
 import { usePrivateAccountId, usePrivateApi } from '../../router';
 import {
   detailsKey,
@@ -193,7 +194,8 @@ function validate(values: Values, zoneNames: readonly string[]): Errors {
 }
 
 const serverMessages: Readonly<Partial<Record<string, string>>> = {
-  account_blocked: 'Your account cannot be changed right now. Contact the team if you need help.',
+  account_blocked:
+    'Your account cannot be changed right now. Contact the team at experts@aptura.example if you need help.',
   invalid_input: 'The server did not accept some of these details. Check each field and try again.',
 };
 
@@ -501,6 +503,7 @@ function DetailsFields({
   const preview = ratePreview(values.rateAmount, values.rateCurrency);
   const form = (
     <Form onSubmit={submit} aria-label="Personal details" className="min-w-0 max-w-xl">
+      <DetailsNotice />
       <Field label="Legal name" required error={errors.legalName}>
         <Input
           value={values.legalName}
@@ -608,7 +611,8 @@ function DetailsFields({
       {submitting && locked !== true && (
         <p role="status">
           Your details cannot be changed while a Submit is waiting for its answer. Open that
-          application and check it. If its status does not change, contact the team.
+          application and check it. If its status does not change, contact the team at
+          experts@aptura.example.
         </p>
       )}
       <fieldset disabled={lockedNow} className="contents">

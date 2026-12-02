@@ -1,4 +1,14 @@
-import { Button, Card, Field, Form, Input, TextLink } from '@aptura/ui';
+import {
+  Button,
+  Card,
+  Checkbox,
+  CURRENT_PRIVACY_VERSION,
+  CURRENT_TERMS_VERSION,
+  Field,
+  Form,
+  Input,
+  TextLink,
+} from '@aptura/ui';
 import { useState } from 'react';
 import { describeProblem } from './problems';
 import type { Session } from './session';
@@ -9,6 +19,7 @@ const fieldMessages = {
   email: 'Enter a valid email address (up to 254 characters).',
   password: 'Enter a password of up to 200 characters.',
   fullName: 'Enter your full name (up to 200 characters).',
+  terms: 'Tick the box to agree to the Terms and confirm you have read the Privacy notice.',
 };
 
 type FieldErrors = Partial<Record<keyof typeof fieldMessages, string>>;
@@ -40,14 +51,23 @@ export function AuthForm({
     }
     if (signUp && (fullName.length === 0 || fullName.length > 200))
       errors.fullName = fieldMessages.fullName;
+    if (signUp && data.get('terms') !== 'agreed') errors.terms = fieldMessages.terms;
     setFields(errors);
     setProblem(undefined);
     if (Object.keys(errors).length) return;
 
     setWorking(true);
     try {
-      if (signUp) await session.signUp({ email, password, fullName });
-      else await session.signIn({ email, password });
+      if (signUp) {
+        // The versions are the wording on this page, so the server records what was agreed to.
+        await session.signUp({
+          email,
+          password,
+          fullName,
+          termsVersion: CURRENT_TERMS_VERSION,
+          privacyVersion: CURRENT_PRIVACY_VERSION,
+        });
+      } else await session.signIn({ email, password });
     } catch (error) {
       const failure = describeProblem(error, mode);
       const invalid: FieldErrors = {};
@@ -93,6 +113,27 @@ export function AuthForm({
             autoComplete={signUp ? 'new-password' : 'current-password'}
           />
         </Field>
+        {signUp && (
+          <Checkbox
+            name="terms"
+            value="agreed"
+            required
+            error={fields.terms}
+            label={
+              <>
+                I agree to the{' '}
+                <TextLink href="/legal/terms" target="_blank" rel="noopener">
+                  Terms
+                </TextLink>{' '}
+                and have read the{' '}
+                <TextLink href="/legal/privacy" target="_blank" rel="noopener">
+                  Privacy notice
+                </TextLink>
+                .
+              </>
+            }
+          />
+        )}
         {problem && <ProblemText problem={problem} />}
         {working && <p role="status">{signUp ? 'Creating your account…' : 'Signing in…'}</p>}
         <Button type="submit" variant="primary">

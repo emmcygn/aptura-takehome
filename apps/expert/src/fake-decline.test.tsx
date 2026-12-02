@@ -25,7 +25,7 @@ function openRouter() {
 }
 
 /** Opens the real page in the real app. Only the API's replies are made up. */
-function openPage(html = '<p>Terms</p>') {
+function openPage(html = '<p>Clauses</p>') {
   const server = {
     status: 'sent',
     sent: [] as { path: string; input: unknown }[],
@@ -58,7 +58,7 @@ function openPage(html = '<p>Terms</p>') {
 
 /** Both kinds of agreement have a Decline button. */
 const PAGES = [
-  ['an agreement that can be signed', '<p>Terms</p>'],
+  ['an agreement that can be signed', '<p>Clauses</p>'],
   ['an agreement with no text', ''],
 ] as const;
 
@@ -82,7 +82,7 @@ describe.each(PAGES)('declining %s', (_name, html) => {
       const { warning } = await askToDecline();
       const dialog = within(warning);
       expect(dialog.getByText(/all your applications/)).toBeVisible();
-      expect(dialog.getByText(/can’t change/)).toBeVisible();
+      expect(dialog.getByText(/contact us to reopen it/)).toBeVisible();
       // The safe choice has focus.
       const cancel = dialog.getByRole('button', { name: 'Cancel' });
       await waitFor(() => expect(cancel).toHaveFocus());
@@ -100,7 +100,9 @@ describe.each(PAGES)('declining %s', (_name, html) => {
     const { confirm } = await askToDecline();
     fireEvent.click(confirm);
     fireEvent.click(confirm);
-    expect(await screen.findByText('Demo contract declined.')).toBeVisible();
+    expect(
+      await screen.findByText('Demo contract declined (demo). To reopen it, contact us.'),
+    ).toBeVisible();
     await expectClosed();
     expect(server.sent.map(({ path }) => path)).toEqual(['fakeProviders.esign.decline']);
   });
@@ -126,7 +128,9 @@ it('has no Cancel while an answer is being saved, so it can’t look undone', as
   expect(screen.getByText('Saving your answer…')).toBeVisible();
   server.status = 'declined';
   await act(async () => reply({ data: { status: 'declined', returnUrl } }));
-  expect(await screen.findByText('Demo contract declined.')).toBeVisible();
+  expect(
+    await screen.findByText('Demo contract declined (demo). To reopen it, contact us.'),
+  ).toBeVisible();
 });
 
 it('after an uncertain reply and a reload, tries the same answer again without asking', async () => {
@@ -150,7 +154,9 @@ it('after an uncertain reply and a reload, tries the same answer again without a
     return { data: { status: 'declined', returnUrl } };
   };
   fireEvent.click(retry);
-  expect(await screen.findByText('Demo contract declined.')).toBeVisible();
+  expect(
+    await screen.findByText('Demo contract declined (demo). To reopen it, contact us.'),
+  ).toBeVisible();
   expect(screen.queryByRole('alertdialog')).toBeNull();
   expect(server.sent.map(({ path }) => path)).toEqual([
     'fakeProviders.esign.decline',
@@ -170,7 +176,9 @@ describe('while the warning is open', () => {
     const { confirm } = await askToDecline();
     server.status = 'signed';
     await otherTab();
-    expect(await screen.findByText('Demo contract signed.')).toBeVisible();
+    expect(
+      await screen.findByText('Demo contract signed (demo only, not a real agreement).'),
+    ).toBeVisible();
     await expectClosed();
     fireEvent.click(confirm);
     expect(server.sent).toEqual([]);
@@ -184,7 +192,7 @@ describe('while the warning is open', () => {
     await expectClosed();
     fireEvent.click(confirm);
     expect(server.sent).toEqual([]);
-    expect(screen.queryByText('Terms')).toBeNull();
+    expect(screen.queryByText('Clauses')).toBeNull();
   });
 
   it.each(['they sign out', 'another account signs in'] as const)(
@@ -221,7 +229,9 @@ describe('while the warning is open', () => {
     await act(async () => finishCheck());
     await waitFor(() => expect(declineButtonBehind()).not.toHaveAttribute('aria-disabled', 'true'));
     fireEvent.click(within(warning).getByRole('button', { name: 'Decline' }));
-    expect(await screen.findByText('Demo contract declined.')).toBeVisible();
+    expect(
+      await screen.findByText('Demo contract declined (demo). To reopen it, contact us.'),
+    ).toBeVisible();
     expect(server.sent).toHaveLength(1);
   });
 
@@ -256,7 +266,9 @@ describe('while the warning is open', () => {
     expect(confirm).toBeInTheDocument();
     await waitFor(() => expect(declineButtonBehind()).not.toHaveAttribute('aria-disabled', 'true'));
     fireEvent.click(confirm);
-    expect(await screen.findByText('Demo contract declined.')).toBeVisible();
+    expect(
+      await screen.findByText('Demo contract declined (demo). To reopen it, contact us.'),
+    ).toBeVisible();
     expect(server.sent.map(({ path }) => path)).toEqual(['fakeProviders.esign.decline']);
   });
 
@@ -280,7 +292,9 @@ describe('while the warning is open', () => {
 
     // They can still ask again, and that sends one answer.
     fireEvent.click((await askToDecline()).confirm);
-    expect(await screen.findByText('Demo contract declined.')).toBeVisible();
+    expect(
+      await screen.findByText('Demo contract declined (demo). To reopen it, contact us.'),
+    ).toBeVisible();
     expect(server.sent).toHaveLength(1);
   });
 });

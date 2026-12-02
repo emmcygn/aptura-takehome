@@ -8,30 +8,59 @@ import {
 } from '@aptura/db';
 import { and, eq, sql } from 'drizzle-orm';
 import { recordModuleEvent } from '../../../core/events/record-event.js';
-import { enqueueInTx } from '../../../core/jobs/outbox.js';
 import { retryableTransaction } from '../../../core/transaction.js';
+import { enqueueDedup } from '../demo.js';
 import { events } from '../events.js';
 import { createSource, importRecords, type ImportRow } from '../identity.js';
 import { prospectCandidateSchema, type ProspectCandidate } from './candidate.js';
 import { isSuppressedHash } from './gate.js';
 import { adapterFor } from './sources.js';
 
-/** The W1 source an intake source feeds, made once. */
-async function prospectSourceFor(tx: Tx, source: IntakeSource): Promise<string> {
+async function linkedSource(tx: Tx, source: IntakeSource): Promise<string | undefined> {
   const [link] = await tx
     .select({ id: intakeSourceLinks.prospectSourceId })
     .from(intakeSourceLinks)
     .where(eq(intakeSourceLinks.source, source));
-  if (link !== undefined) return link.id;
-  const adapter = adapterFor(source);
-  const id = await createSource(tx, {
-    kind: adapter.prospectSourceKind,
-    label: `Intake gateway: ${adapter.label}`,
-    createdBy: null,
-  });
-  await tx.insert(intakeSourceLinks).values({ source, prospectSourceId: id });
-  return id;
+  return link?.id;
 }
+
+/**
+ * The W1 source an intake source feeds, made once. Two first imports can race
+ * here: the loser's link insert does nothing (ON CONFLICT DO NOTHING) and it
+ * re-reads the winner's link. Its own prospect source row goes too: it was made
+ * in a savepoint that is rolled back, so no orphan source is left.
+ */
+async function prospectSourceFor(tx: Tx, source: IntakeSource): Promise<string> {
+  const existing = await linkedSource(tx, source);
+  if (existing !== undefined) return existing;
+  const adapter = adapterFor(source);
+  const won = await tx
+    .transaction(async (sp) => {
+      const id = await createSource(sp, {
+        kind: adapter.prospectSourceKind,
+        label: `Intake gateway: ${adapter.label}`,
+        createdBy: null,
+      });
+      const [inserted] = await sp
+        .insert(intakeSourceLinks)
+        .values({ source, prospectSourceId: id })
+        .onConflictDoNothing({ target: intakeSourceLinks.source })
+        .returning({ id: intakeSourceLinks.prospectSourceId });
+      // Lost the race: roll back the savepoint so the unused source goes too.
+      if (inserted === undefined) throw new LostLinkRace();
+      return inserted.id;
+    })
+    .catch((error: unknown) => {
+      if (error instanceof LostLinkRace) return undefined;
+      throw error;
+    });
+  if (won !== undefined) return won;
+  const winner = await linkedSource(tx, source);
+  if (winner === undefined) throw new Error(`intake source link for ${source} vanished`);
+  return winner;
+}
+
+class LostLinkRace extends Error {}
 
 /** The job the person holds now: current first, then the latest start. */
 function currentJob(candidate: ProspectCandidate) {
@@ -145,7 +174,8 @@ export async function importIntakeRecord(db: Db, intakeRecordId: string): Promis
       subjectId: row.id,
       payload: { prospectId: record.personId },
     });
-    await enqueueInTx(tx, 'outreach.resolve_identities', { requestedAt: new Date() });
+    // At most one dedup job a minute, however many records arrive.
+    await enqueueDedup(tx);
     return 'imported' as const;
   });
 }

@@ -266,6 +266,8 @@ describe('a refusal between a page being drawn and its effects, in real React or
         expect(screen.getByRole('button', { name: 'Submit revision 7' })).toBeVisible(),
       );
       screen.getByRole('button', { name: 'Submit revision 7' }).click();
+      await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Hand in' })).toBeVisible());
+      screen.getByRole('button', { name: 'Hand in' }).click();
       await tick();
       expect(delivery.submit.mutate).toHaveBeenCalledTimes(1);
       expect(registered()).toBeUndefined();

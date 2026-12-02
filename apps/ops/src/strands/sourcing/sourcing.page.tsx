@@ -5,7 +5,6 @@ import {
   ErrorState,
   Field,
   Input,
-  PracticeNotice,
   Tabs,
   TextLink,
   Textarea,
@@ -14,6 +13,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useLocation, useNavigate } from '@tanstack/react-router';
 import { useState, type FormEvent } from 'react';
 import { describeProblem } from '../../problems';
+import { ProviderNotice } from '../../provider-modes';
 import { usePrivateApi } from '../../router';
 import { DuplicatePair } from './duplicate-pair';
 import { at } from './sourcing-ui';
@@ -114,10 +114,13 @@ export default function SourcingPage() {
                       <dd>{dedup.unchecked}</dd>
                     </dl>
                   )}
-                  <PracticeNotice lead="Practice provider: the sourcing agent is a stub.">
+                  <ProviderNotice
+                    kind="sourcing"
+                    lead="Practice provider: the sourcing agent is a stub."
+                  >
                     It adds made-up rows and does not search the web. In production, an agent
                     searches public sources and pushes leads through intake.
-                  </PracticeNotice>
+                  </ProviderNotice>
                   <div className="flex flex-wrap gap-2">
                     <Button
                       variant="primary"

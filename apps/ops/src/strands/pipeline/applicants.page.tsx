@@ -7,6 +7,8 @@ import {
   Input,
   Select,
   applicationStatusMeta,
+  formatShowing,
+  useDebouncedValue,
   type BadgeTone,
 } from '@aptura/ui';
 import { useInfiniteQuery } from '@tanstack/react-query';
@@ -117,7 +119,12 @@ export function applicantFilters(search: string) {
   const status = (Object.keys(STATUS_LABELS) as Row['status'][]).find(
     (value) => value === fields.get('status'),
   );
-  return { jobId: uuid.test(job) ? job : undefined, status };
+  const text = (fields.get('search') ?? '').trim().slice(0, 100);
+  return {
+    jobId: uuid.test(job) ? job : undefined,
+    status,
+    search: text === '' ? undefined : text,
+  };
 }
 
 export default function Page({ params }: PageProps) {
@@ -127,14 +134,24 @@ export default function Page({ params }: PageProps) {
   const search = useLocation({ select: (location) => location.searchStr });
   const navigate = useNavigate();
   const filters = applicantFilters(search);
-  const [text, setText] = useState('');
+  const [text, setText] = useState(filters.search ?? '');
+  // The server searches every application, 300 ms after typing stops; the URL keeps it.
+  const settled = useDebouncedValue(text.trim());
+  useEffect(() => {
+    if ((settled || undefined) === filters.search) return;
+    void navigate({
+      to: '/applicants',
+      search: { ...filters, search: settled || undefined },
+      replace: true,
+    });
+  }, [settled, filters, navigate]);
   const [owner, setOwner] = useState('');
   const [sort, setSort] = useState<ApplicantSort>({ key: 'changed', direction: 'desc' });
   const query = useInfiniteQuery({
     queryKey: ['applications', 'opsList', filters],
     initialPageParam: undefined as string | undefined,
     queryFn: ({ pageParam, signal }) =>
-      rpc.applications.opsList.query({ ...filters, cursor: pageParam, limit: 25 }, { signal }),
+      rpc.applications.opsList.query({ ...filters, cursor: pageParam, limit: 50 }, { signal }),
     getNextPageParam: (page) => page.nextCursor ?? undefined,
     enabled: lost === null,
     refetchOnWindowFocus: true,
@@ -159,7 +176,8 @@ export default function Page({ params }: PageProps) {
   const pages = query.data?.pages;
   const jobs = pages?.[0]?.jobs ?? [];
   const loaded = pages?.flatMap(({ items }) => items) ?? [];
-  const rows = viewRows(loaded, { text, owner, sort });
+  const rows = viewRows(loaded, { text: filters.search ?? '', owner, sort });
+  const total = pages?.[0]?.total ?? null;
   const jobOptions = [
     { value: '', label: 'All jobs' },
     ...jobs.map(({ id, title }) => ({ value: id, label: title })),
@@ -334,6 +352,12 @@ export default function Page({ params }: PageProps) {
             </tbody>
           </table>
         </div>
+      )}
+      {pages !== undefined && loaded.length > 0 && (
+        <p aria-live="polite" className="text-sm text-ink-muted tabular-nums">
+          {formatShowing(loaded.length, total)}
+          {owner !== '' && ` (${rows.length} with this Next to act)`}
+        </p>
       )}
       {query.hasNextPage && (
         <Button

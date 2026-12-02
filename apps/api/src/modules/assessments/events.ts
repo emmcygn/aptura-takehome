@@ -1,4 +1,5 @@
 import {
+  assessmentAdjustments,
   assessmentAttempts,
   assessments,
   assessmentVersions,
@@ -49,6 +50,11 @@ const definitions = defineEvents({
     payload: { assessmentId: f.id(), jobId: f.id() },
   },
   'assessment.archived': { subjectType: 'assessment', payload: { assessmentId: f.id() } },
+  /** An expert asked for extra time. No reason is asked for or kept (compliance C8). */
+  'assessment_adjustment.requested': {
+    subjectType: 'assessment_adjustment',
+    payload: { assessmentId: f.id() },
+  },
 });
 
 async function jobQuizEvent(
@@ -157,6 +163,25 @@ export const events = withEventChecks(definitions, {
       .from(jobSteps)
       .where(and(eq(jobSteps.jobId, jobId), eq(jobSteps.assessmentId, assessmentId)));
     return row !== undefined;
+  },
+  'assessment_adjustment.requested': async (tx, event, { assessmentId }) => {
+    if (
+      event.actor?.role !== 'expert' ||
+      event.expertId === undefined ||
+      event.actor.id !== event.expertId
+    )
+      return false;
+    const [row] = await tx
+      .select({ status: assessmentAdjustments.status })
+      .from(assessmentAdjustments)
+      .where(
+        and(
+          eq(assessmentAdjustments.id, event.subjectId),
+          eq(assessmentAdjustments.expertId, event.expertId),
+          eq(assessmentAdjustments.assessmentId, assessmentId),
+        ),
+      );
+    return row?.status === 'requested';
   },
   'assessment.archived': async (tx, event, { assessmentId }) => {
     if (

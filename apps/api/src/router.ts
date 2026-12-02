@@ -1,5 +1,6 @@
 import { authRouter } from './core/auth/router.js';
 import { fakeProvidersRouter } from './core/fake-providers/router.js';
+import { systemRouter } from './core/provider-modes.js';
 import { filesRouter } from './core/files/router.js';
 import { applicationsRouter } from './modules/applications/index.js';
 import { assessmentsRouter } from './modules/assessments/index.js';
@@ -25,6 +26,7 @@ const routes = {
   auth: authRouter,
   files: filesRouter,
   fakeProviders: fakeProvidersRouter,
+  system: systemRouter,
 
   // Strand 1
   jobs: jobsRouter,

@@ -6,6 +6,7 @@ import {
   type Tx,
   type UserRole,
 } from '@aptura/db';
+import { CURRENT_PRIVACY_VERSION, CURRENT_TERMS_VERSION } from '@aptura/domain';
 import { eq } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Context } from '../../context.js';
@@ -75,9 +76,26 @@ const accountAddress = z.object({ email: accountEmail });
 /** Creates an expert account and signs it in. The database adds the expert's profile. */
 export async function signUp(
   ctx: Context,
-  input: { email: string; password: string; fullName: string },
+  input: {
+    email: string;
+    password: string;
+    fullName: string;
+    termsVersion: string;
+    privacyVersion: string;
+  },
 ): Promise<AccountUser> {
   const { email } = accountAddress.parse(input);
+  // The page may be an old one from before the wording changed: make the expert read the new one.
+  if (
+    input.termsVersion !== CURRENT_TERMS_VERSION ||
+    input.privacyVersion !== CURRENT_PRIVACY_VERSION
+  ) {
+    throw new AppError({
+      code: 'BAD_REQUEST',
+      reason: 'legal_version_changed',
+      message: 'Our terms or privacy notice changed. Reload the page and agree again.',
+    });
+  }
   const passwordHash = await withPasswordSlot(async () => {
     checkRequestDeadline(ctx.deadline);
     await consumeRateLimit(ctx, SIGN_UP_LIMIT, [rateLimitNetwork(ctx.http.ip)]);
@@ -102,7 +120,11 @@ export async function signUp(
       subjectType: 'user',
       subjectId: created.id,
       expertId: created.id,
-      payload: { role: created.role },
+      payload: {
+        role: created.role,
+        termsVersion: CURRENT_TERMS_VERSION,
+        privacyVersion: CURRENT_PRIVACY_VERSION,
+      },
     });
     const token = await startSession(tx, ctx, created);
     checkRequestDeadline(ctx.deadline);

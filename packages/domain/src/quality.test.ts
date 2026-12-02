@@ -341,13 +341,33 @@ describe('agreement', () => {
     expect(cohensKappa([]).n).toBe(0);
   });
 
-  it('trusts the judge at κ ≥ 0.6, and says when labels are few', () => {
-    expect(judgeTrust(0.6, 250)).toMatchObject({ trusted: true, enoughLabels: true });
-    expect(judgeTrust(0.59, 250).trusted).toBe(false);
+  it('trusts the judge at κ ≥ 0.6 on enough labels', () => {
+    expect(judgeTrust(0.6, 250)).toMatchObject({
+      trusted: true,
+      enoughLabels: true,
+      provisional: false,
+      badge: 'Trusted (κ ≥ 0.6)',
+    });
+    expect(judgeTrust(0.59, 250)).toMatchObject({
+      trusted: false,
+      provisional: false,
+      badge: 'Not trusted (κ < 0.6)',
+    });
+  });
+
+  // Compliance C9: below the label threshold the judge is provisional, never trusted.
+  it('calls the judge provisional, not trusted, below 200 labels, whatever κ is', () => {
     const few = judgeTrust(0.8, 16);
-    expect(few.trusted).toBe(true);
-    expect(few.enoughLabels).toBe(false);
+    expect(few).toMatchObject({
+      trusted: false,
+      enoughLabels: false,
+      provisional: true,
+      badge: 'Provisional (16 of 200 labels)',
+    });
     expect(few.summary).toContain('16 labels');
+    expect(few.summary).not.toMatch(/trusted for this project: yes/);
+    expect(judgeTrust(0.8, 199).trusted).toBe(false);
+    expect(judgeTrust(0.8, 200).trusted).toBe(true);
   });
 
   it('measures the mean AI-vs-human gap', () => {

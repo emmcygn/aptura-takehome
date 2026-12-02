@@ -7,7 +7,16 @@ import {
   type IntakeStatus,
 } from '@aptura/db';
 import { prospectDisplayId } from '@aptura/domain';
-import { and, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
+import {
+  cappedCount,
+  clampLimit,
+  keysetAfter,
+  keysetKey,
+  keysetOrder,
+  toPage,
+  type Keyset,
+} from '../../../core/paging.js';
 import type { Reason } from './candidate.js';
 import { sourceRecordKey } from './envelope.js';
 import { ADAPTERS } from './sources.js';
@@ -97,13 +106,30 @@ function sampleText(sample: unknown): string {
   return typeof sample === 'string' ? sample : JSON.stringify(sample, null, 2);
 }
 
+/** Newest first, for both intake lists. */
+const INTAKE_ORDER: Keyset = {
+  sort: intakeRecords.lastReceivedAt,
+  cast: 'timestamptz',
+  id: intakeRecords.id,
+  direction: 'desc',
+};
+
 /**
  * The quarantine, newest first. Ops sees the held payload so they can fix it;
  * nothing else in the system shows it, and erasure clears it.
  */
-export async function listQuarantine(db: Db, input: { source?: IntakeSource; limit: number }) {
+export async function listQuarantine(
+  db: Db,
+  input: { source?: IntakeSource | undefined; limit?: number; cursor?: string | undefined },
+) {
+  const limit = clampLimit(input.limit, 25);
+  const matching = and(
+    eq(intakeRecords.status, 'quarantined'),
+    input.source === undefined ? undefined : eq(intakeRecords.source, input.source),
+  );
   const rows = await db
     .select({
+      pageKey: keysetKey(INTAKE_ORDER),
       id: intakeRecords.id,
       source: intakeRecords.source,
       reasons: intakeRecords.reasons,
@@ -114,25 +140,43 @@ export async function listQuarantine(db: Db, input: { source?: IntakeSource; lim
       lastReceivedAt: intakeRecords.lastReceivedAt,
     })
     .from(intakeRecords)
-    .where(
-      and(
-        eq(intakeRecords.status, 'quarantined'),
-        input.source === undefined ? undefined : eq(intakeRecords.source, input.source),
-      ),
-    )
-    .orderBy(desc(intakeRecords.lastReceivedAt), desc(intakeRecords.id))
-    .limit(input.limit);
-  return rows.map((row) => ({
-    ...row,
-    reasons: row.reasons as Reason[],
-    heldPayload: sampleText(row.heldPayload),
-  }));
+    .where(and(matching, keysetAfter(INTAKE_ORDER, input.cursor)))
+    .orderBy(...keysetOrder(INTAKE_ORDER))
+    .limit(limit + 1);
+  const page = toPage(rows, limit, (row) => [row.pageKey, row.id]);
+  return {
+    items: page.items.map(({ pageKey: _pageKey, ...row }) => ({
+      ...row,
+      reasons: row.reasons as Reason[],
+      heldPayload: sampleText(row.heldPayload),
+    })),
+    nextCursor: page.nextCursor,
+    total:
+      input.cursor === undefined
+        ? await cappedCount(
+            db,
+            db
+              .select({ one: sql`1` })
+              .from(intakeRecords)
+              .where(matching),
+          )
+        : null,
+  };
 }
 
 /** Recent records that got through, with the person they became. Metadata only. */
-export async function listRecentIntake(db: Db, limit: number) {
+export async function listRecentIntake(
+  db: Db,
+  input: { source?: IntakeSource | undefined; limit?: number; cursor?: string | undefined } = {},
+) {
+  const limit = clampLimit(input.limit, 25);
+  const matching = and(
+    sql`${intakeRecords.status} <> 'quarantined'`,
+    input.source === undefined ? undefined : eq(intakeRecords.source, input.source),
+  );
   const rows = await db
     .select({
+      pageKey: keysetKey(INTAKE_ORDER),
       id: intakeRecords.id,
       source: intakeRecords.source,
       status: intakeRecords.status,
@@ -147,10 +191,21 @@ export async function listRecentIntake(db: Db, limit: number) {
     })
     .from(intakeRecords)
     .leftJoin(prospects, eq(prospects.id, intakeRecords.prospectId))
-    .where(sql`${intakeRecords.status} <> 'quarantined'`)
-    .orderBy(desc(intakeRecords.lastReceivedAt), desc(intakeRecords.id))
-    .limit(limit);
-  return rows.map((row) => {
+    .where(and(matching, keysetAfter(INTAKE_ORDER, input.cursor)))
+    .orderBy(...keysetOrder(INTAKE_ORDER))
+    .limit(limit + 1);
+  const page = toPage(rows, limit, (row) => [row.pageKey, row.id]);
+  const total =
+    input.cursor === undefined
+      ? await cappedCount(
+          db,
+          db
+            .select({ one: sql`1` })
+            .from(intakeRecords)
+            .where(matching),
+        )
+      : null;
+  const items = page.items.map((row) => {
     const personId = row.mergedInto ?? row.prospectId;
     return {
       id: row.id,
@@ -165,6 +220,7 @@ export async function listRecentIntake(db: Db, limit: number) {
       merged: row.mergedInto !== null || row.mergedIntoBy > 0,
     };
   });
+  return { items, nextCursor: page.nextCursor, total };
 }
 
 export type PartnerRecordStatus = IntakeStatus | 'unknown';

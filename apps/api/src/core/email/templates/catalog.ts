@@ -1,7 +1,7 @@
 import { formatAmount, formatPay } from '@aptura/domain';
 import { RATE_UNITS } from '@aptura/db';
 import { z } from 'zod';
-import { render, withBrandOrigin, type RenderedEmail } from './layout.js';
+import { render, withRenderContext, type RenderContext, type RenderedEmail } from './layout.js';
 
 /*
  * Every email Aptura sends. Each template has a vars schema (checked when the email is
@@ -159,7 +159,7 @@ export const TEMPLATES = {
             kind: 'text',
             text: v.passed
               ? 'Your application now moves on to review by the Aptura team. We usually reply within a few working days.'
-              : 'Thank you for taking it. This time the result was below what the project needs, so we will not take this application further. It does not affect other jobs you apply for.',
+              : 'Thank you for taking it. This time the result was below what the project needs, so we will not take this application further. If another job uses the same assessment, this result may count for that job too. If you think it was marked wrongly, reply to this email and a person will review it.',
           },
           {
             kind: 'facts',
@@ -319,9 +319,17 @@ export const TEMPLATES = {
       currency: z.string().regex(/^[A-Z]{3}$/),
       invoiceNumber: z.string().regex(/^[A-Z0-9-]{1,40}$/),
       invoiceUrl: link,
+      /** Set while payouts use the practice provider (C50): says no real money moved. */
+      practice: z.boolean().optional(),
     }),
     (v) =>
       render({
+        ...(v.practice === true
+          ? {
+              practice:
+                'Demo only: this is a practice payout. No real money moved, and nothing will arrive in your bank.',
+            }
+          : {}),
         subject: `You've been paid ${formatAmount(v.amountMinor, v.currency)}`,
         preheader: `Invoice ${v.invoiceNumber} is paid.`,
         greeting: `Hi ${v.firstName},`,
@@ -335,7 +343,7 @@ export const TEMPLATES = {
             kind: 'facts',
             rows: [
               ['Amount', formatAmount(v.amountMinor, v.currency)],
-              ['Self-billing invoice', v.invoiceNumber],
+              ['Invoice', v.invoiceNumber],
             ],
           },
         ],
@@ -375,15 +383,19 @@ export function parseTemplateVars(template: string, vars: unknown): Record<strin
   return parsed.data as Record<string, unknown>;
 }
 
-/** `brandOrigin` is the expert site's origin, where the logo image is hosted. */
+/**
+ * `brandOrigin` is the expert site's origin, where the logo image is hosted. `context`
+ * adds the topic unsubscribe link and the configured postal address.
+ */
 export function renderTemplate(
   template: string,
   vars: unknown,
   brandOrigin?: string,
+  context: Omit<RenderContext, 'brandOrigin'> = {},
 ): RenderedEmail {
   const parsed = parseTemplateVars(template, vars);
   const entry = TEMPLATES[template as TemplateKey] as unknown as {
     build: (vars: Record<string, unknown>) => RenderedEmail;
   };
-  return withBrandOrigin(brandOrigin, () => entry.build(parsed));
+  return withRenderContext({ ...context, brandOrigin }, () => entry.build(parsed));
 }

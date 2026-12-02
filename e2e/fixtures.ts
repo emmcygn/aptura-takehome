@@ -41,6 +41,29 @@ export async function signIn(page: Page, app: App, account = seededAccount(app))
   await expect(page.getByRole('banner')).toBeVisible();
 }
 
+/**
+ * Follows a main-menu link. Links in a closed group are hidden, so open the group first, as a
+ * person would. The groups are in each app's src/nav.ts.
+ */
+export async function openMenuItem(page: Page, label: string, group?: string) {
+  const menu = page.getByRole('navigation', { name: 'Main', exact: true });
+  if (group !== undefined) {
+    const heading = menu.getByRole('button', { name: new RegExp(`^${group}(?: \\d+)?$`) });
+    if ((await heading.getAttribute('aria-expanded')) === 'false') await heading.click();
+  }
+  await menu.getByRole('link', { name: new RegExp(`^${label}(?: \\d+)?$`) }).click();
+}
+
+/**
+ * A new expert lands on the guided setup at /welcome. Leave it for later, as an expert in a
+ * hurry would, and arrive on Home with the "Finish setting up" banner.
+ */
+export async function finishSetupLater(page: Page) {
+  await expect(page).toHaveURL(/\/welcome$/);
+  await page.getByRole('button', { name: 'I’ll finish later' }).click();
+  await expect(page.getByRole('heading', { name: /^Finish setting up/ })).toBeVisible();
+}
+
 export async function signOut(page: Page, accountName: string) {
   await page.getByRole('banner').getByRole('button', { name: accountName, exact: true }).click();
   await page.getByRole('menuitem', { name: 'Sign out', exact: true }).click();

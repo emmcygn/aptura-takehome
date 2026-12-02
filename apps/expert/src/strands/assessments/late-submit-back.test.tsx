@@ -55,7 +55,8 @@ async function slowSubmitThenBack() {
   await later(0);
   const reply = held<unknown>();
   delivery.submit.mutate.mockReturnValue(reply.promise as never);
-  screen.getByRole('button', { name: 'Submit revision 7' }).click();
+  await act(async () => screen.getByRole('button', { name: 'Submit revision 7' }).click());
+  await act(async () => screen.getByRole('button', { name: 'Hand in' }).click());
   await later(0);
   // Back: the Review page goes, the attempt page comes with its new load still on its way.
   cleanup();

@@ -1,4 +1,13 @@
-import { ActionRow, Button, ButtonLink, Card, CardSkeleton, Checkbox, Loading } from '@aptura/ui';
+import {
+  ActionRow,
+  Button,
+  ButtonLink,
+  Card,
+  CardSkeleton,
+  Checkbox,
+  ConfirmDialog,
+  Loading,
+} from '@aptura/ui';
 import {
   useCallback,
   useEffect,
@@ -434,6 +443,8 @@ function ReviewBody({
     !behind &&
     (!mustConfirm || stands(confirmed)) &&
     (!allBlank || blankOk);
+  // The answers were final when asked: any change since, or the time ending, closes the question.
+  const [asking, setAsking] = useState<number | null>(null);
   const submit = () => {
     // Everything is checked again at the click, against what is known now. A click on answers that
     // have since changed, even if React has not drawn the new ones, does nothing.
@@ -542,12 +553,34 @@ function ReviewBody({
           {/* Not `disabled`: that would drop keyboard focus while a hand-in is working. A click or
               Enter on it does nothing while it is off: the shared Button ignores it, and `submit`
               checks everything again. */}
-          <Button variant="primary" aria-disabled={canSubmit ? undefined : true} onClick={submit}>
+          <Button
+            variant="primary"
+            aria-disabled={canSubmit ? undefined : true}
+            onClick={() => {
+              if (canSubmit) setAsking(changes);
+            }}
+          >
             {`Submit revision ${progress.revision}`}
           </Button>
           <ButtonLink href={attemptPath(attemptId)}>Back to answers</ButtonLink>
         </ActionRow>
       </div>
+      <ConfirmDialog
+        open={asking === changes && !countdown.expired}
+        onOpenChange={(open) => setAsking(open ? changes : null)}
+        title={`Hand in revision ${progress.revision}?`}
+        description={`These answers will count and you cannot change them afterwards.${
+          unanswered > 0
+            ? ` ${unanswered} ${unanswered === 1 ? 'question is' : 'questions are'} unanswered and will get no credit.`
+            : ''
+        }`}
+        confirmLabel="Hand in"
+        cancelLabel="Keep checking"
+        onConfirm={() => {
+          setAsking(null);
+          submit();
+        }}
+      />
     </div>
   );
 }

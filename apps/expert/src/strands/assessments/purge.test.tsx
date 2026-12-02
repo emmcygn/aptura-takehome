@@ -122,6 +122,7 @@ describe.each(refusals)('the review page, on a %i', (status, code, reason) => {
     await open();
     delivery.submit.mutate.mockRejectedValue(error());
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     reviewHasNothing();
     expect(navigation.go).not.toHaveBeenCalled();
@@ -142,8 +143,10 @@ describe.each(refusals)('the review page, on a %i', (status, code, reason) => {
     );
     delivery.getResult.mutate.mockRejectedValue(error());
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     reviewHasNothing();
   });
@@ -158,6 +161,7 @@ describe.each(refusals)('the review page, on a %i', (status, code, reason) => {
     await later(30_000);
     delivery.submit.mutate.mockRejectedValue(error());
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     await act(async () => slow.release(reviewView()));
     await later(0);
@@ -172,6 +176,7 @@ describe.each(refusals)('the review page, on a %i', (status, code, reason) => {
     const slow = held<unknown>();
     delivery.submit.mutate.mockReturnValueOnce(slow.promise);
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     delivery.getAttempt.mutate.mockRejectedValue(error());
     await later(30_000);

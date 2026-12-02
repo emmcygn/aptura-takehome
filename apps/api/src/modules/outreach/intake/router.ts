@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { INTAKE_SOURCES } from '@aptura/db';
 import { z } from 'zod';
+import { pageFields } from '../../../core/paging.js';
 import { checkRequestDeadline } from '../../../core/http/deadline.js';
 import { opsProcedure, router } from '../../../trpc.js';
 import { MAX_BATCH_RECORDS, MAX_BODY_BYTES } from './envelope.js';
@@ -32,13 +33,23 @@ export const intakeRouter = router({
 
   quarantine: opsProcedure
     .input(
-      z.strictObject({ source: source.optional(), limit: z.int().min(1).max(200).default(50) }),
+      z.strictObject({
+        source: source.optional(),
+        cursor: pageFields(25).cursor,
+        limit: pageFields(25).limit,
+      }),
     )
     .query(({ ctx, input }) => listQuarantine(ctx.db, input)),
 
   recent: opsProcedure
-    .input(z.strictObject({ limit: z.int().min(1).max(200).default(25) }))
-    .query(({ ctx, input }) => listRecentIntake(ctx.db, input.limit)),
+    .input(
+      z.strictObject({
+        source: source.optional(),
+        cursor: pageFields(25).cursor,
+        limit: pageFields(25).limit,
+      }),
+    )
+    .query(({ ctx, input }) => listRecentIntake(ctx.db, input)),
 
   /**
    * Test-send: ops pastes a payload (JSON for JSON sources, CSV text for CSV

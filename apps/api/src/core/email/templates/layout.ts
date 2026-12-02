@@ -12,8 +12,13 @@ export interface RenderedEmail {
   headers?: Record<string, string>;
 }
 
-/** Made-up, like all demo data. A real sender needs its real postal address (CAN-SPAM). */
-export const POSTAL_ADDRESS = 'Aptura, 1 Example Street, London EC1A 1AA, United Kingdom';
+/**
+ * Made-up, like all demo data, and marked as a placeholder. A real sender needs its real
+ * postal address (CAN-SPAM, PECR reg 23): set `POSTAL_ADDRESS`. Production outside the
+ * approved demo refuses to start without it (C55, `packages/config/src/env.ts`).
+ */
+export const POSTAL_ADDRESS =
+  'Aptura Ltd (placeholder), company no. TBC, 1 Example Street, London EC1A 1AA, United Kingdom';
 
 /** Who an expert writes to. Made-up (`.example` never delivers); set the real inbox before launch. */
 export const CONTACT_EMAIL = 'experts@aptura.example';
@@ -60,6 +65,15 @@ export interface Layout {
   action: { label: string; url: string };
   /** Outreach only: adds the unsubscribe line and headers. */
   unsubscribeUrl?: string;
+  /** A practice line under the headline, e.g. "no real money moved" (C50). */
+  practice?: string;
+}
+
+/** What an expert can switch off from the email itself (C23): the topic's own link. */
+export interface TopicUnsubscribe {
+  url: string;
+  /** Plain words for the topic, e.g. "new project invitations". */
+  label: string;
 }
 
 type FactRow = readonly [string, string];
@@ -110,15 +124,32 @@ const contactText = `Questions? Email ${CONTACT_EMAIL} and a person on the Aptur
  * action link is used (both sites serve `/brand/`).
  */
 let brandOrigin: string | undefined;
+/** Set only while one email renders, like `brandOrigin`. */
+let topicUnsubscribe: TopicUnsubscribe | undefined;
+let postalAddress: string | undefined;
 
-export function withBrandOrigin<T>(origin: string | undefined, run: () => T): T {
-  const previous = brandOrigin;
-  brandOrigin = origin === undefined ? undefined : new URL(origin).origin;
+export interface RenderContext {
+  brandOrigin?: string | undefined;
+  /** For an expert email with an optional topic: the link that turns that topic off. */
+  topicUnsubscribe?: TopicUnsubscribe | undefined;
+  /** `POSTAL_ADDRESS` from the env; the marked placeholder when unset. */
+  postalAddress?: string | undefined;
+}
+
+export function withRenderContext<T>(context: RenderContext, run: () => T): T {
+  const previous = { brandOrigin, topicUnsubscribe, postalAddress };
+  brandOrigin = context.brandOrigin === undefined ? undefined : new URL(context.brandOrigin).origin;
+  topicUnsubscribe = context.topicUnsubscribe;
+  postalAddress = context.postalAddress;
   try {
     return run();
   } finally {
-    brandOrigin = previous;
+    ({ brandOrigin, topicUnsubscribe, postalAddress } = previous);
   }
+}
+
+export function withBrandOrigin<T>(origin: string | undefined, run: () => T): T {
+  return withRenderContext({ brandOrigin: origin }, run);
 }
 
 /** The logo (when we know where it is hosted) beside the name. Alt text and the name are the fallback. */
@@ -130,6 +161,10 @@ function headerHtml(actionUrl: string): string {
 
 export function render(layout: Layout): RenderedEmail {
   const blocks = presentBlocks(layout.blocks);
+  const address = postalAddress ?? POSTAL_ADDRESS;
+  // Outreach has its own wording; an expert email with a topic gets the topic's link.
+  const topic = layout.unsubscribeUrl === undefined ? topicUnsubscribe : undefined;
+  const unsubscribeUrl = layout.unsubscribeUrl ?? topic?.url;
   const footerText = [
     'Aptura: reliable AI for finance, healthcare and law, shaped by experts.',
     ...(layout.unsubscribeUrl === undefined
@@ -138,11 +173,18 @@ export function render(layout: Layout): RenderedEmail {
           "You're getting this because a public source lists your expertise. We won't email you again if you unsubscribe:",
           layout.unsubscribeUrl,
         ]),
-    POSTAL_ADDRESS,
+    ...(topic === undefined
+      ? []
+      : [
+          `You're getting this because you have an Aptura expert account. To stop ${topic.label}, unsubscribe:`,
+          topic.url,
+        ]),
+    address,
   ];
   const text = [
     layout.greeting,
     layout.headline,
+    ...(layout.practice === undefined ? [] : [layout.practice]),
     ...blocks.map(blockText),
     `What to do next: ${layout.next}`,
     `${layout.action.label}: ${layout.action.url}`,
@@ -158,20 +200,26 @@ export function render(layout: Layout): RenderedEmail {
   const contact = `<p style="margin:0;font:13px/1.5 ${FONT};color:${MUTED}">Questions? Email <a href="mailto:${CONTACT_EMAIL}" style="color:${INK}">${CONTACT_EMAIL}</a> and a person on the Aptura team will reply.</p>`;
   const headline = `<h1 style="margin:0 0 16px;font:600 22px/1.3 ${FONT};letter-spacing:-0.01em;color:${INK}">${escapeHtml(layout.headline)}</h1>`;
   const unsubscribe =
-    layout.unsubscribeUrl === undefined
+    layout.unsubscribeUrl !== undefined
+      ? `<p style="margin:0 0 8px;font:12px/1.5 ${FONT};color:${MUTED}">You're getting this because a public source lists your expertise. <a href="${escapeHtml(layout.unsubscribeUrl)}" style="color:${MUTED};text-decoration:underline">Unsubscribe</a> and we won't email you again.</p>`
+      : topic !== undefined
+        ? `<p style="margin:0 0 8px;font:12px/1.5 ${FONT};color:${MUTED}">You're getting this because you have an Aptura expert account. <a href="${escapeHtml(topic.url)}" style="color:${MUTED};text-decoration:underline">Unsubscribe from ${escapeHtml(topic.label)}</a>.</p>`
+        : '';
+  const practice =
+    layout.practice === undefined
       ? ''
-      : `<p style="margin:0 0 8px;font:12px/1.5 ${FONT};color:${MUTED}">You're getting this because a public source lists your expertise. <a href="${escapeHtml(layout.unsubscribeUrl)}" style="color:${MUTED};text-decoration:underline">Unsubscribe</a> and we won't email you again.</p>`;
-  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(layout.subject)}</title></head><body style="margin:0;padding:0;background:#fafafa"><span style="display:none;max-height:0;overflow:hidden">${escapeHtml(layout.preheader)}</span><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#fafafa"><tr><td align="center" style="padding:24px 12px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px"><tr><td style="padding:0 4px 16px;font:600 20px/1 ${FONT};letter-spacing:-0.02em;color:${LOGO}">${headerHtml(layout.action.url)}</td></tr><tr><td style="background:#ffffff;border:1px solid ${LINE};border-top:4px solid ${LOGO};border-radius:8px;padding:28px">${paragraph(escapeHtml(layout.greeting))}${headline}${blocks.map(blockHtml).join('')}${nextHtml}${button}${fallback}${contact}</td></tr><tr><td style="padding:16px 4px 0">${`<p style="margin:0 0 8px;font:12px/1.5 ${FONT};color:${MUTED}">Aptura: reliable AI for finance, healthcare and law, shaped by experts.</p>`}${unsubscribe}<p style="margin:0;font:12px/1.5 ${FONT};color:${MUTED}">${escapeHtml(POSTAL_ADDRESS)}</p></td></tr></table></td></tr></table></body></html>`;
+      : `<p style="margin:0 0 16px;padding:8px 12px;border:1px solid ${LINE};border-radius:6px;font:600 14px/1.5 ${FONT};color:${INK}">${escapeHtml(layout.practice)}</p>`;
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(layout.subject)}</title></head><body style="margin:0;padding:0;background:#fafafa"><span style="display:none;max-height:0;overflow:hidden">${escapeHtml(layout.preheader)}</span><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#fafafa"><tr><td align="center" style="padding:24px 12px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px"><tr><td style="padding:0 4px 16px;font:600 20px/1 ${FONT};letter-spacing:-0.02em;color:${LOGO}">${headerHtml(layout.action.url)}</td></tr><tr><td style="background:#ffffff;border:1px solid ${LINE};border-top:4px solid ${LOGO};border-radius:8px;padding:28px">${paragraph(escapeHtml(layout.greeting))}${headline}${practice}${blocks.map(blockHtml).join('')}${nextHtml}${button}${fallback}${contact}</td></tr><tr><td style="padding:16px 4px 0">${`<p style="margin:0 0 8px;font:12px/1.5 ${FONT};color:${MUTED}">Aptura: reliable AI for finance, healthcare and law, shaped by experts.</p>`}${unsubscribe}<p style="margin:0;font:12px/1.5 ${FONT};color:${MUTED}">${escapeHtml(address)}</p></td></tr></table></td></tr></table></body></html>`;
 
   return {
     subject: layout.subject,
     html,
     text,
-    ...(layout.unsubscribeUrl === undefined
+    ...(unsubscribeUrl === undefined
       ? {}
       : {
           headers: {
-            'List-Unsubscribe': `<${layout.unsubscribeUrl}>`,
+            'List-Unsubscribe': `<${unsubscribeUrl}>`,
             'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
           },
         }),

@@ -1,3 +1,4 @@
+import { CURRENT_PRIVACY_VERSION, CURRENT_TERMS_VERSION } from '@aptura/domain';
 import { createHash } from 'node:crypto';
 import {
   eraseExpertPersonalData,
@@ -11,7 +12,7 @@ import {
 } from '@aptura/db';
 import { verify } from '@node-rs/argon2';
 import type * as Argon2 from '@node-rs/argon2';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createTestApp,
@@ -56,6 +57,8 @@ const newAccount = () => {
     email: `Person${count}@Example.test`,
     password: TEST_PASSWORD,
     fullName: 'Ada Lovelace',
+    termsVersion: CURRENT_TERMS_VERSION,
+    privacyVersion: CURRENT_PRIVACY_VERSION,
   };
 };
 
@@ -94,6 +97,33 @@ describe('sign-up', () => {
     ]);
     // Whole word only: a random ID can contain "ada".
     expect(JSON.stringify(recorded)).not.toMatch(/\bAda\b|Lovelace|Example/i);
+  });
+
+  it('records which terms and privacy notice the expert agreed to, and refuses sign-up without them', async () => {
+    const browser = new TestBrowser(dev);
+    const account = newAccount();
+    const result = await browser.mutate<{ user: { id: string } }>('expert', 'auth.signUp', account);
+    expect(result.status).toBe(200);
+    const id = result.data?.user.id ?? '';
+    const registered = await database.db
+      .select()
+      .from(events)
+      .where(and(eq(events.expertId, id), eq(events.type, 'user.registered')));
+    expect(registered).toHaveLength(1);
+    expect(registered[0]?.payload).toMatchObject({
+      role: 'expert',
+      termsVersion: CURRENT_TERMS_VERSION,
+      privacyVersion: CURRENT_PRIVACY_VERSION,
+    });
+
+    const withoutTerms = { ...newAccount(), termsVersion: undefined };
+    const missing = await new TestBrowser(dev).mutate('expert', 'auth.signUp', withoutTerms);
+    expect(missing.status).toBe(400);
+    const unknown = await new TestBrowser(dev).mutate('expert', 'auth.signUp', {
+      ...newAccount(),
+      privacyVersion: 'privacy_1999_01',
+    });
+    expect(unknown.status).toBe(400);
   });
 
   it('reserves the erasure address before an account can claim it', async () => {
@@ -157,6 +187,8 @@ describe('sign-up', () => {
       email: 'not-an-email',
       password: 'hunter2',
       fullName: ' ',
+      termsVersion: CURRENT_TERMS_VERSION,
+      privacyVersion: CURRENT_PRIVACY_VERSION,
     });
 
     expect(asOps.error?.data.reason).toBe('invalid_input');

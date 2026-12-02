@@ -19,6 +19,15 @@ import { readAllowedFakeState } from './store.js';
  * the check or contract belongs to. Anything else looks like it does not exist.
  */
 
+/** NFKD, case-folded, spaces collapsed: "Zoë  Smith" matches "zoe\u0308 smith". */
+export function normalizeSignerName(value: string): string {
+  return value.normalize('NFKD').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function sameSignerName(typed: string, expected: string): boolean {
+  return normalizeSignerName(typed) === normalizeSignerName(expected);
+}
+
 const notFound = () =>
   new AppError({ code: 'NOT_FOUND', reason: 'not_found', message: 'This page does not exist.' });
 
@@ -159,14 +168,14 @@ const esignRouter = router({
     return envelopeView(await readEnvelope(ctx, ctx.user.id, input.ref));
   }),
 
-  /** The typed signature must match `signerName`, ignoring case and outer spaces. */
+  /** The typed signature must match `signerName`, ignoring case, spacing and Unicode form. */
   sign: expertProcedure
     .input(z.strictObject({ ref, answerId, signature: z.string().trim().min(1).max(200) }))
     .mutation(async ({ ctx, input }) => {
       const provider = fakeESign(ctx);
       const envelope = await readEnvelope(ctx, ctx.user.id, input.ref);
       if (envelope.status !== 'sent') return envelopeView(envelope);
-      if (input.signature.toLowerCase() !== envelope.signer.name.trim().toLowerCase()) {
+      if (!sameSignerName(input.signature, envelope.signer.name)) {
         throw new AppError({
           code: 'BAD_REQUEST',
           reason: 'signature_mismatch',

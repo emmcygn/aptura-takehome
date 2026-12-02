@@ -1,5 +1,5 @@
 import { ActionRow, Badge, Button, Card, formatDate, formatPay, type BadgeTone } from '@aptura/ui';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import { useEffect, useRef, useState } from 'react';
 import { usePrivateApi } from '../../router';
@@ -38,16 +38,23 @@ export function InvitationsSection() {
   const [busy, setBusy] = useState<string | null>(null);
   const opened = useRef(new Set<string>());
   // Ops can invite at any time, so check again now and then (swarm minor 1).
-  const list = useQuery({
-    ...scope.query(invitationsKey, (rpc, signal) =>
-      rpc.projects.myInvitations.query(undefined, { signal }),
-    ),
+  // 20 at a time, newest first; a refresh re-reads every page already shown.
+  const list = useInfiniteQuery({
+    queryKey: invitationsKey,
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam, signal }) =>
+      scope.rpc.projects.myInvitations.query(
+        pageParam === undefined ? undefined : { cursor: pageParam },
+        { signal },
+      ),
+    getNextPageParam: (page) => page.nextCursor ?? undefined,
     refetchInterval: 15_000,
   });
+  const loaded = list.data?.pages.flatMap((page) => page.invitations) ?? [];
 
   // Coming from the email link counts as opening it, once per invitation.
   const linked = new URLSearchParams(window.location.search).get('invitation');
-  const known = list.data?.invitations.some((invitation) => invitation.id === linked) === true;
+  const known = loaded.some((invitation) => invitation.id === linked);
   useEffect(() => {
     if (linked === null || !known || opened.current.has(linked)) return;
     opened.current.add(linked);
@@ -80,7 +87,7 @@ export function InvitationsSection() {
     }
   }
 
-  const invitations = list.data?.invitations ?? [];
+  const invitations = loaded;
   if (invitations.length === 0) return null;
   return (
     <section aria-labelledby="invitations-heading" className="flex min-w-0 flex-col gap-3">
@@ -144,6 +151,13 @@ export function InvitationsSection() {
           </li>
         ))}
       </ul>
+      {list.hasNextPage && (
+        <div>
+          <Button loading={list.isFetchingNextPage} onClick={() => void list.fetchNextPage()}>
+            Show older invitations
+          </Button>
+        </div>
+      )}
     </section>
   );
 }

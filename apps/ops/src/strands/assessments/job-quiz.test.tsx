@@ -48,7 +48,7 @@ function open(holdForReview: boolean) {
 // scoring appear and results to be pending following manual review. Ops should be able to set this."
 it('shows the saved "hold results for review" setting and sends a change with the draft', async () => {
   const calls = open(false);
-  const toggle = await screen.findByRole('checkbox', { name: /Hold results for review/ });
+  const toggle = await screen.findByRole('checkbox', { name: /Hold fails for review/ });
   expect(toggle).not.toBeChecked();
   fireEvent.click(toggle);
   expect(toggle).toBeChecked();
@@ -62,7 +62,7 @@ it('shows the saved "hold results for review" setting and sends a change with th
 
 it('loads a draft that already holds results', async () => {
   open(true);
-  expect(await screen.findByRole('checkbox', { name: /Hold results for review/ })).toBeChecked();
+  expect(await screen.findByRole('checkbox', { name: /Hold fails for review/ })).toBeChecked();
 });
 
 const emptyJobId = '0198b3c4-0000-7000-8000-000000000001';

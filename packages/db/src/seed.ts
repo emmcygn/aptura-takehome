@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { hash } from '@node-rs/argon2';
-import { and, eq, isNull, like, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, like, sql } from 'drizzle-orm';
 import { isReservedAccountEmail } from './account-email.js';
 import { assessmentResults } from './assessment-results.js';
 import type { Db, Tx } from './client.js';
@@ -2726,4 +2726,75 @@ function seedAvailability(
     default:
       return { confirmedAt: daysAgo(8) };
   }
+}
+
+/**
+ * Writes the project-terms agreements a seeded database is missing. The seed
+ * now saves one for every seeded expert who accepted an offer for a project
+ * (see `addSeedConsent`), but a database seeded before that has none, and the
+ * seed skips a seeded database, so those experts can't be assigned.
+ *
+ * Repeat-safe: it touches only seeded experts (`EXPERTS`), only accepted
+ * offers with a project, and only offers with no agreement row at all; a
+ * second run adds 0. Offers already used by an assignment are left alone.
+ */
+export async function backfillSeedAgreements(
+  db: Db,
+  options: { now?: Date } = {},
+): Promise<{ added: number; experts: string[] }> {
+  const now = options.now ?? new Date();
+  const emails = EXPERTS.map((expert) => expert.email.toLowerCase());
+  return db.transaction(
+    async (tx) => {
+      const missing = await tx
+        .select({
+          expertId: users.id,
+          email: users.email,
+          applicationId: offers.applicationId,
+          id: offers.id,
+          projectId: offers.projectId,
+          rateMinor: offers.rateMinor,
+          currency: offers.currency,
+          rateUnit: offers.rateUnit,
+          hoursPerWeek: offers.hoursPerWeek,
+          startsOn: offers.startsOn,
+          respondedAt: offers.respondedAt,
+        })
+        .from(offers)
+        .innerJoin(applications, eq(applications.id, offers.applicationId))
+        .innerJoin(users, eq(users.id, applications.expertId))
+        .where(
+          and(
+            eq(offers.status, 'accepted'),
+            sql`${offers.projectId} IS NOT NULL`,
+            sql`${offers.respondedAt} IS NOT NULL`,
+            inArray(sql`lower(${users.email})`, emails),
+            sql`NOT EXISTS (SELECT 1 FROM ${projectConsents} WHERE ${projectConsents.offerId} = ${offers.id})`,
+            sql`NOT EXISTS (SELECT 1 FROM ${projectAssignments} WHERE ${projectAssignments.offerId} = ${offers.id})`,
+          ),
+        )
+        .orderBy(offers.id);
+      for (const row of missing) {
+        await addSeedConsent(tx, {
+          expertId: row.expertId,
+          applicationId: row.applicationId,
+          offer: {
+            id: row.id,
+            rateMinor: row.rateMinor,
+            currency: row.currency,
+            rateUnit: row.rateUnit,
+            projectId: must(row.projectId ?? undefined, 'offer project'),
+            hoursPerWeek: row.hoursPerWeek ?? 20,
+            startsOn: row.startsOn ?? now.toISOString().slice(0, 10),
+            respondedAt: must(row.respondedAt ?? undefined, 'offer response'),
+          },
+          now,
+          // Not assigned, so like a Ready expert: keep at least two weeks to assign them.
+          refresh: true,
+        });
+      }
+      return { added: missing.length, experts: [...new Set(missing.map((row) => row.email))] };
+    },
+    { isolationLevel: 'serializable' },
+  );
 }

@@ -941,7 +941,10 @@ function ScoreWork({
                 onChange={(event) => setLabel(event.target.value)}
               />
             </Field>
-            <Field label="Work to score">
+            <Field
+              label="Work to score"
+              hint="Made-up or redacted text only. This goes to an AI provider in the US."
+            >
               <Textarea
                 rows={6}
                 value={text}

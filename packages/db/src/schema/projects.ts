@@ -42,6 +42,9 @@ export const projects = pgTable(
     check('projects_required_domains_check', normalizedTags('required_domains')),
     index('projects_status_idx').on(t.status),
     index('projects_created_by_idx').on(t.createdBy),
+    // The projects list and pickers: newest first, and the name search.
+    index('projects_created_idx').on(t.createdAt.desc().nullsFirst(), t.id.desc().nullsFirst()),
+    index('projects_name_trgm_idx').using('gin', t.name.op('gin_trgm_ops')),
   ],
 );
 

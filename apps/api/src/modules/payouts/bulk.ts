@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Env } from '@aptura/config';
 import { expertInvoices, payouts, type Db, type RateUnit } from '@aptura/db';
 import { priceInvoice } from '@aptura/domain';
@@ -10,10 +11,10 @@ import { completeWork } from './payouts.js';
 
 /*
  * The ops Payouts page at scale: one page of assignments at a time, filters,
- * totals per currency, and "Pay all ready" for the current filter. Bulk pay is
- * queued as one worker job per assignment (never paid inside the request), and
- * each one bills the work ref `bulk_<batch>`, so a double click, a retried
- * request or a redelivered job pays each assignment once.
+ * totals per currency, and "Pay approved work" for the current filter. Bulk pay
+ * is queued as one worker job per approved work item (never paid inside the
+ * request), and each one bills the item's own work ref, so a double click, a
+ * retried request, a redelivered job or a second batch pays each item once.
  */
 
 export const PAY_STATES = [
@@ -30,8 +31,8 @@ export type PayState = (typeof PAY_STATES)[number];
 export const PAGE_SIZE = 50;
 /** Assignments enqueued per transaction by "Pay all ready". */
 export const BULK_CHUNK = 100;
-/** The most one "Pay all ready" click can queue. */
-export const BULK_MAX = 5_000;
+/** The most one bulk pay click can queue (C20). Pay again for the rest. */
+export const BULK_MAX = 200;
 
 export interface PayoutFilter {
   status?: PayState | undefined;
@@ -230,14 +231,66 @@ export async function opsPayoutsPage(db: Db, filter: PayoutFilter, page: number)
   };
 }
 
-async function readyRows(db: Db, filter: PayoutFilter) {
-  return db.execute<StagedRow>(sql`
+/*
+ * Bulk pay bills approved work items, never assignments (C18, C19, CM-9). A work item is
+ * one submitted task (`assignment_work_samples`) that ops has reviewed. Each item bills
+ * under its own work ref, `item_<id>`, and `expert_invoices_work_unique` (assignment,
+ * work ref) makes a second invoice for the same item impossible, from any batch or
+ * click. An assignment paid before can be paid again for new approved items.
+ */
+
+/** Payouts above this, in major units of their currency, need a second approver (UI flag). */
+export const SECOND_APPROVER_MAJOR = 1_000;
+
+/** Fixed-fee assignments are paid once, by hand; hours and days need a quantity per item. */
+const ITEM_UNITS: readonly RateUnit[] = ['hour', 'day', 'task', 'case'];
+
+interface ItemRow extends StagedRow {
+  item_id: string;
+  task_ref: string;
+  submitted_at: Date | string;
+  last_paid_at: Date | string | null;
+  total_items: number;
+}
+
+/** The work ref one work item bills under. The same item always gets the same ref. */
+export function itemWorkRef(itemId: string): string {
+  return `item_${itemId.replaceAll('-', '').toLowerCase()}`;
+}
+
+async function approvedItems(db: Db, filter: PayoutFilter) {
+  return db.execute<ItemRow>(sql`
     WITH ${STAGED}
-    SELECT s.* FROM staged s
-    WHERE ${where({ ...filter, status: 'ready' }, { status: true })}
-    ORDER BY s.assigned_at DESC, s.assignment_id
-    LIMIT ${BULK_MAX + 1}
+    SELECT s.*, w.id AS item_id, w.task_ref, w.submitted_at,
+      (SELECT max(po.paid_at) FROM expert_invoices ei JOIN payouts po ON po.invoice_id = ei.id
+        WHERE ei.assignment_id = s.assignment_id AND po.status = 'paid') AS last_paid_at,
+      count(*) OVER ()::int AS total_items
+    FROM staged s
+    JOIN assignment_work_samples w ON w.assignment_id = s.assignment_id
+    WHERE ${where(filter, { status: false })}
+      AND s.rate_minor IS NOT NULL
+      AND s.rate_unit IN (${sql.join(
+        ITEM_UNITS.map((unit) => sql`${unit}`),
+        sql`, `,
+      )})
+      AND s.assignment_status <> 'removed'
+      AND s.payout_readiness = 'ready'
+      AND w.submitted_at IS NOT NULL
+      AND NOT w.abandoned
+      AND w.reviewed_at IS NOT NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM expert_invoices ei
+        WHERE ei.assignment_id = s.assignment_id
+          AND ei.work_ref = 'item_' || replace(w.id::text, '-', '')
+      )
+    ORDER BY w.submitted_at, w.id
+    LIMIT ${BULK_MAX}
   `);
+}
+
+/** Units billed for one item: one task or case, or the hours or days ops typed per item. */
+function unitsFor(row: StagedRow, quantity: number): number {
+  return row.rate_unit === 'task' || row.rate_unit === 'case' ? 1 : quantity;
 }
 
 function amountFor(row: StagedRow, quantity: number): number {
@@ -245,99 +298,184 @@ function amountFor(row: StagedRow, quantity: number): number {
   return priceInvoice([
     {
       description: 'preview',
-      quantity: row.rate_unit === 'fixed' ? 1 : quantity,
+      quantity: unitsFor(row, quantity),
       unit: row.rate_unit,
       unitAmountMinor: row.rate_minor,
     },
   ]).totalMinor;
 }
 
-/** What "Pay all ready" would queue for this filter: the count and totals per currency. */
-export async function readyPreview(db: Db, filter: PayoutFilter, quantity: number) {
-  const rows = await readyRows(db, filter);
-  if (rows.length > BULK_MAX) throw tooMany();
+function minorDigits(currency: string): number {
+  return (
+    new Intl.NumberFormat('en-GB', { style: 'currency', currency }).resolvedOptions()
+      .maximumFractionDigits ?? 2
+  );
+}
+
+/** True above £1,000 (or 1,000 of the payout's currency): show "needs second approver". */
+export function needsSecondApprover(amountMinor: number, currency: string): boolean {
+  return amountMinor > SECOND_APPROVER_MAJOR * 10 ** minorDigits(currency);
+}
+
+const iso = (value: Date | string | null) =>
+  value === null ? null : new Date(value).toISOString();
+
+export interface PreviewItem {
+  itemId: string;
+  assignmentId: string;
+  expertName: string;
+  projectName: string;
+  taskRef: string;
+  submittedAt: string | null;
+  quantity: number;
+  rateUnit: RateUnit;
+  amountMinor: number;
+  currency: string;
+  lastPaidAt: string | null;
+  needsSecondApprover: boolean;
+}
+
+/**
+ * The binding fingerprint of a batch (C49): sha256 over each item's ID, units, amount
+ * and currency, sorted. The client sends back the hash it was shown; pay refuses any
+ * other.
+ */
+export function previewHash(
+  items: readonly Pick<PreviewItem, 'itemId' | 'quantity' | 'amountMinor' | 'currency'>[],
+): string {
+  const lines = items
+    .map((item) => `${item.itemId}:${item.quantity}:${item.amountMinor}:${item.currency}`)
+    .sort();
+  return createHash('sha256').update(lines.join('\n')).digest('hex');
+}
+
+async function buildPreview(db: Db, filter: PayoutFilter, quantity: number) {
+  const rows = await approvedItems(db, filter);
+  const items: PreviewItem[] = rows.map((row) => {
+    const amountMinor = amountFor(row, quantity);
+    const currency = row.currency ?? '';
+    return {
+      itemId: row.item_id,
+      assignmentId: row.assignment_id,
+      expertName: row.expert_name,
+      projectName: row.project_name,
+      taskRef: row.task_ref,
+      submittedAt: iso(row.submitted_at),
+      quantity: unitsFor(row, quantity),
+      rateUnit: row.rate_unit as RateUnit,
+      amountMinor,
+      currency,
+      lastPaidAt: iso(row.last_paid_at),
+      needsSecondApprover: needsSecondApprover(amountMinor, currency),
+    };
+  });
   const totals = new Map<string, number>();
-  for (const row of rows) {
-    if (row.currency === null) continue;
-    totals.set(row.currency, (totals.get(row.currency) ?? 0) + amountFor(row, quantity));
+  for (const item of items) {
+    totals.set(item.currency, (totals.get(item.currency) ?? 0) + item.amountMinor);
   }
   return {
-    count: rows.length,
-    totals: [...totals].map(([currency, totalMinor]) => ({ currency, totalMinor })),
+    count: items.length,
+    /** Approved, unbilled items beyond this batch's cap: pay again to reach them. */
+    remaining: Math.max(0, (rows[0]?.total_items ?? 0) - items.length),
+    max: BULK_MAX,
+    totals: [...totals]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([currency, totalMinor]) => ({ currency, totalMinor })),
+    items,
+    previewHash: previewHash(items),
   };
 }
 
-const tooMany = () =>
-  new AppError({
-    code: 'BAD_REQUEST',
-    reason: 'too_many',
-    message: `Narrow the filter: one click pays at most ${BULK_MAX} assignments.`,
-  });
+/** What "Pay approved work" would pay for this filter: every item, totals per currency, hash. */
+export async function readyPreview(db: Db, filter: PayoutFilter, quantity: number) {
+  return buildPreview(db, filter, quantity);
+}
 
-/** The work ref a bulk batch bills, the same for every retry of that batch. */
+/** The work ref a bulk batch billed before items (kept for invoices already issued). */
 export function bulkWorkRef(batchId: string): string {
   return `bulk_${batchId.replaceAll('-', '').toLowerCase()}`;
 }
 
 /**
- * Queues one `payouts.bulk_pay` job per ready assignment, in chunks of
- * BULK_CHUNK per transaction. Safe to repeat with the same batch ID.
+ * Queues one `payouts.bulk_pay` job per approved item, in chunks of BULK_CHUNK per
+ * transaction, only if the batch still matches the preview ops confirmed. Safe to
+ * repeat with the same batch ID; an item never bills twice whatever the batch.
  */
 export async function payAllReady(
   deps: { db: Db; env: Env },
   opsId: string,
-  input: { filter: PayoutFilter; quantity: number; batchId: string },
+  input: { filter: PayoutFilter; quantity: number; batchId: string; previewHash: string },
 ) {
-  const rows = await readyRows(deps.db, input.filter);
-  if (rows.length > BULK_MAX) throw tooMany();
-  for (let start = 0; start < rows.length; start += BULK_CHUNK) {
-    const chunk = rows.slice(start, start + BULK_CHUNK);
+  const preview = await buildPreview(deps.db, input.filter, input.quantity);
+  if (preview.previewHash !== input.previewHash) {
+    throw new AppError({
+      code: 'CONFLICT',
+      reason: 'preview_changed',
+      message:
+        'What would be paid has changed since your preview. Nothing was paid. Check the new preview and confirm again.',
+    });
+  }
+  for (let start = 0; start < preview.items.length; start += BULK_CHUNK) {
+    const chunk = preview.items.slice(start, start + BULK_CHUNK);
     await retryableTransaction(deps.db, async (tx) => {
-      for (const row of chunk) {
+      for (const item of chunk) {
         await enqueueInTx(
           tx,
           'payouts.bulk_pay',
           {
-            assignmentId: row.assignment_id,
+            assignmentId: item.assignmentId,
+            workItemId: item.itemId,
             opsId,
             batchId: input.batchId,
-            quantity: input.quantity,
+            quantity: item.quantity,
           },
-          { dedupeKey: `payouts.bulk:${input.batchId}:${row.assignment_id}` },
+          { dedupeKey: `payouts.bulk:${input.batchId}:${item.itemId}` },
         );
       }
     });
   }
-  return { queued: rows.length };
+  return { queued: preview.items.length };
 }
 
-/** Worker: bills and pays one assignment of a bulk batch. Repeat-safe via the work ref. */
+/** Worker: bills and pays one approved work item. Repeat-safe via the item's work ref. */
 export async function bulkPayOne(
-  payload: { assignmentId: string; opsId: string; batchId: string; quantity: number },
+  payload: {
+    assignmentId: string;
+    workItemId: string;
+    opsId: string;
+    batchId: string;
+    quantity: number;
+  },
   ctx: Pick<JobContext, 'db' | 'env' | 'log'>,
 ): Promise<void> {
-  // Checked again when the job runs: the assignment may have been paid, or had a payout
-  // started, under another work ref since the click. This batch's own invoice is allowed
-  // through, so a redelivered job still finishes its own payout.
-  const [other] = await ctx.db.execute<{ n: number }>(sql`
-    SELECT count(*)::int AS n FROM expert_invoices ei JOIN payouts po ON po.invoice_id = ei.id
-    WHERE ei.assignment_id = ${payload.assignmentId}
-      AND ei.work_ref <> ${bulkWorkRef(payload.batchId)}
-      AND po.status IN ('queued', 'processing', 'paid')
+  // Read again when the job runs: the item must still be approved work on this assignment.
+  const [item] = await ctx.db.execute<{
+    task_ref: string;
+    project_name: string;
+    submitted_at: Date | string;
+  }>(sql`
+    SELECT w.task_ref, p.name AS project_name, w.submitted_at
+    FROM assignment_work_samples w
+    JOIN project_assignments pa ON pa.id = w.assignment_id
+    JOIN projects p ON p.id = pa.project_id
+    WHERE w.id = ${payload.workItemId}
+      AND w.assignment_id = ${payload.assignmentId}
+      AND w.submitted_at IS NOT NULL
+      AND NOT w.abandoned
+      AND w.reviewed_at IS NOT NULL
   `);
-  if ((other?.n ?? 0) > 0) {
-    ctx.log.warn(
-      { assignmentId: payload.assignmentId },
-      'bulk payout skipped: already paid or paying',
-    );
+  if (item === undefined) {
+    ctx.log.warn({ assignmentId: payload.assignmentId }, 'bulk payout skipped: item not approved');
     return;
   }
+  const period = new Date(item.submitted_at).toISOString().slice(0, 7);
   try {
     await completeWork(ctx, payload.opsId, {
       assignmentId: payload.assignmentId,
-      workRef: bulkWorkRef(payload.batchId),
+      workRef: itemWorkRef(payload.workItemId),
       quantity: payload.quantity,
-      description: 'Work completed (bulk payout)',
+      // "{project} – {task}, {period}" (C19): made-up names only, like every seed.
+      description: `${item.project_name} – ${item.task_ref}, ${period}`.slice(0, 200),
     });
   } catch (error) {
     // No terms or a removed assignment: nothing to pay, and retrying won't change that.

@@ -75,6 +75,8 @@ it.each(['expert', 'ops'] as const)(
       if (path.startsWith('auth.')) continue;
       // The public unsubscribe link in outreach emails needs no account.
       if (path === 'outreach.unsubscribe') continue;
+      // Public: the topic unsubscribe link in expert emails, and which providers are stand-ins.
+      if (path === 'notifications.unsubscribeTopic' || path === 'system.providerModes') continue;
       const { type } = (procedure as { _def: { type: string } })._def;
       const call = type === 'query' ? browser.query.bind(browser) : browser.mutate.bind(browser);
       // An empty input is wrong for most routes. The account is checked first.

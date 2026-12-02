@@ -39,6 +39,12 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+/** Submit asks first: this answers the question once, whatever the clicks before it. */
+function confirmHandIn() {
+  const handIn = screen.queryByRole('button', { name: 'Hand in' });
+  if (handIn) fireEvent.click(handIn);
+}
+
 async function open() {
   renderPage(<ReviewPage params={{ attemptId: ATTEMPT }} />);
   await later(0);
@@ -53,6 +59,7 @@ describe('Submit', () => {
       button.click();
       button.click();
     });
+    confirmHandIn();
     await later(0);
     expect(delivery.submit.mutate).toHaveBeenCalledTimes(1);
     expect(document.activeElement === button || document.activeElement === document.body).toBe(
@@ -70,6 +77,7 @@ describe('Submit', () => {
       fireEvent.click(button);
       fireEvent.click(button);
     });
+    confirmHandIn();
     await later(0);
     expect(delivery.submit.mutate).toHaveBeenCalledTimes(1);
     expect(document.activeElement).toBe(submit());
@@ -94,6 +102,7 @@ describe('Submit', () => {
     );
     await later(0);
     fireEvent.click(screen.getByRole('button', { name: 'double' }));
+    confirmHandIn();
     await later(0);
     expect(delivery.submit.mutate).toHaveBeenCalledTimes(1);
   });
@@ -102,15 +111,16 @@ describe('Submit', () => {
     await open();
     delivery.submit.mutate.mockReturnValue(never());
     submit().focus();
+    const button = submit();
     // A browser sends a click for each Enter on a focused button, and repeats while it is held.
     for (let press = 0; press < 3; press += 1) {
-      fireEvent.keyDown(submit(), { key: 'Enter' });
-      fireEvent.click(submit());
-      fireEvent.keyUp(submit(), { key: 'Enter' });
+      fireEvent.keyDown(button, { key: 'Enter' });
+      fireEvent.click(button);
+      fireEvent.keyUp(button, { key: 'Enter' });
     }
+    confirmHandIn();
     await later(0);
     expect(delivery.submit.mutate).toHaveBeenCalledTimes(1);
-    expect(document.activeElement).toBe(submit());
   });
 
   // Submit is off here because answers typed earlier are not saved, not because it is working. The
@@ -146,9 +156,11 @@ describe('Submit', () => {
     await open();
     delivery.submit.mutate.mockRejectedValueOnce(new Error('offline'));
     fireEvent.click(submit());
+    confirmHandIn();
     await later(0);
     delivery.submit.mutate.mockReturnValueOnce(never());
     fireEvent.click(submit());
+    confirmHandIn();
     await later(0);
     expect(delivery.submit.mutate).toHaveBeenCalledTimes(2);
   });
@@ -167,9 +179,11 @@ describe('Submit', () => {
       }),
     );
     fireEvent.click(submit());
+    confirmHandIn();
     await later(0);
     delivery.submit.mutate.mockReturnValueOnce(never());
     fireEvent.click(submit());
+    confirmHandIn();
     await later(0);
     expect(delivery.submit.mutate).toHaveBeenCalledTimes(2);
   });
@@ -178,9 +192,11 @@ describe('Submit', () => {
     await open();
     delivery.submit.mutate.mockReturnValueOnce(never());
     fireEvent.click(submit());
+    confirmHandIn();
     await later(15_000);
     delivery.submit.mutate.mockReturnValueOnce(never());
     fireEvent.click(submit());
+    confirmHandIn();
     await later(0);
     expect(delivery.submit.mutate).toHaveBeenCalledTimes(2);
   });

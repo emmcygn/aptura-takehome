@@ -1,9 +1,12 @@
+import { isApprovedDemo, type Env } from '@aptura/config';
 import { notifications, users, type Db } from '@aptura/db';
 import type { EmailPort, EmailSendResult } from '@aptura/ports';
 import { and, eq, sql } from 'drizzle-orm';
 import type { JobContext } from '../../core/jobs/handler.js';
 import { retryableTransaction } from '../../core/transaction.js';
 import { renderTemplate } from '../../core/email/templates/catalog.js';
+import { topicUnsubscribeFor } from '../../core/email/topic-unsubscribe.js';
+import type { RenderContext } from '../../core/email/templates/layout.js';
 
 /*
  * Sends one email `notifications` row. The row's `last_error` tracks a send in flight:
@@ -29,7 +32,8 @@ export class RetryEmailError extends Error {
   }
 }
 
-type Claim = { to: string; template: string; vars: unknown } | { done: string };
+type Claim =
+  { to: string; template: string; vars: unknown; recipientId: string } | { done: string };
 
 function claim(db: Db, notificationId: string): Promise<Claim> {
   return retryableTransaction(db, async (tx) => {
@@ -41,6 +45,7 @@ function claim(db: Db, notificationId: string): Promise<Claim> {
         attempts: notifications.attempts,
         data: notifications.data,
         email: users.email,
+        recipientId: users.id,
         anonymizedAt: users.anonymizedAt,
       })
       .from(notifications)
@@ -65,7 +70,12 @@ function claim(db: Db, notificationId: string): Promise<Claim> {
       .update(notifications)
       .set({ attempts: sql`${notifications.attempts} + 1`, lastError: 'sending' })
       .where(eq(notifications.id, notificationId));
-    return { to: row.email, template: data.template, vars: data.vars };
+    return {
+      to: row.email,
+      template: data.template,
+      vars: data.vars,
+      recipientId: row.recipientId,
+    };
   });
 }
 
@@ -95,16 +105,28 @@ function record(db: Db, notificationId: string, result: EmailSendResult): Promis
   });
 }
 
+/**
+ * Real email needs the sender's real postal address (CAN-SPAM, PECR reg 23). Production
+ * outside the approved demo refuses to send with the placeholder (C55).
+ */
+export function postalAddressProblem(
+  env: Pick<Env, 'NODE_ENV' | 'POSTAL_ADDRESS'> & Parameters<typeof isApprovedDemo>[0],
+): boolean {
+  if (env.NODE_ENV !== 'production' || isApprovedDemo(env)) return false;
+  return env.POSTAL_ADDRESS === undefined || /placeholder|example/i.test(env.POSTAL_ADDRESS);
+}
+
 /** Renders and sends, with the row ID as the provider's idempotency key. */
 export async function sendClaimed(
   email: EmailPort,
   notificationId: string,
   claimed: { to: string; template: string; vars: unknown },
   brandOrigin?: string,
+  context: Omit<RenderContext, 'brandOrigin'> = {},
 ): Promise<EmailSendResult> {
   let rendered;
   try {
-    rendered = renderTemplate(claimed.template, claimed.vars, brandOrigin);
+    rendered = renderTemplate(claimed.template, claimed.vars, brandOrigin, context);
   } catch {
     return { status: 'not_accepted', retryable: false, reason: 'invalid_message' };
   }
@@ -138,7 +160,29 @@ export async function deliverEmail(
     }
     return;
   }
-  const result = await sendClaimed(ports.email, notificationId, claimed, env?.EXPERT_APP_URL);
+  if (env !== undefined && postalAddressProblem(env)) {
+    log.warn({ notificationId }, 'email not sent: POSTAL_ADDRESS is not set');
+    await db
+      .update(notifications)
+      .set({ status: 'failed', lastError: 'postal_address_missing' })
+      .where(and(eq(notifications.id, notificationId), eq(notifications.lastError, 'sending')));
+    return;
+  }
+  // An email with an optional topic carries the link that turns that topic off (C23).
+  const context: Omit<RenderContext, 'brandOrigin'> =
+    env === undefined
+      ? {}
+      : {
+          topicUnsubscribe: topicUnsubscribeFor(env, claimed.recipientId, claimed.template),
+          postalAddress: env.POSTAL_ADDRESS,
+        };
+  const result = await sendClaimed(
+    ports.email,
+    notificationId,
+    claimed,
+    env?.EXPERT_APP_URL,
+    context,
+  );
   await record(db, notificationId, result);
   if (result.status === 'unknown') {
     log.warn(

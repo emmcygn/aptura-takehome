@@ -101,6 +101,7 @@ async function submitThenLeave() {
   const reply = held();
   delivery.submit.mutate.mockReturnValueOnce(reply.promise);
   fireEvent.click(screen.getByRole('button', { name: 'Submit revision 7' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Hand in' }));
   await later(0);
   cleanup();
   navigation.go.mockClear();
@@ -303,6 +304,7 @@ describe('Review', () => {
     const reply = held();
     delivery.submit.mutate.mockReturnValueOnce(reply.promise);
     fireEvent.click(screen.getByRole('button', { name: 'Submit revision 7' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Hand in' }));
     await later(15_000);
     expect(screen.getByText(/Submit the same revision again/)).toBeInTheDocument();
     await act(async () => reply.resolve(handedIn()));

@@ -1,5 +1,5 @@
 import { origin, seedPassword } from './runtime.js';
-import { expect, signIn, test } from './fixtures.js';
+import { expect, finishSetupLater, openMenuItem, signIn, test } from './fixtures.js';
 
 /*
  * The main demo: a new job and a new expert, with both apps open in one browser.
@@ -16,6 +16,8 @@ test('an expert goes from a new job to an assigned project', async ({ context, p
 
   await test.step('ops creates and publishes a job', async () => {
     await signIn(ops, 'ops');
+    // Ops lands on Home (Who is stuck), so go to Jobs first.
+    await openMenuItem(ops, 'Jobs', 'Pipeline');
     await ops.getByRole('link', { name: 'New job' }).click();
     await ops.getByLabel(/^Title/).fill(JOB);
     await ops.getByLabel(/^Description/).fill('Review made-up oncology trial protocols.');
@@ -39,6 +41,7 @@ test('an expert goes from a new job to an assigned project', async ({ context, p
     await expert.getByLabel(/^Email/).fill(EXPERT.email);
     await expert.getByLabel(/^Password/).fill(seedPassword);
     await expert.getByRole('button', { name: 'Create account' }).click();
+    await finishSetupLater(expert);
     await expert.getByRole('link', { name: `View ${JOB}` }).click();
     await expert.getByRole('button', { name: 'Start application' }).click();
     await expect(expert.getByText('Your turn: upload your CV.')).toBeVisible();
@@ -72,11 +75,12 @@ test('an expert goes from a new job to an assigned project', async ({ context, p
     await expert.getByRole('radio', { name: 'Good Clinical Practice', exact: true }).check();
     await expert.getByRole('button', { name: 'Review answers' }).click();
     await expert.getByRole('button', { name: /^Submit revision \d+$/ }).click();
+    await expert.getByRole('button', { name: 'Hand in' }).click();
     await expect(expert.getByText(/You passed|Passed/).first()).toBeVisible({ timeout: 30_000 });
   });
 
   await test.step('ops passes the application', async () => {
-    await ops.getByRole('link', { name: 'Experts in review', exact: true }).click();
+    await openMenuItem(ops, 'Experts in review', 'Pipeline');
     await ops
       .getByRole('row')
       .filter({ hasText: EXPERT.name })

@@ -157,9 +157,19 @@ describe('job quiz builder', () => {
     expect(copied?.hold).toBe(true);
   });
 
-  it('defaults to live scoring', async () => {
+  // Compliance C6: a person checks every fail before the expert is told, unless ops turns it off.
+  it('holds fails for review by default', async () => {
     const world = await setup();
     await createJobQuizDraft(world.deps, world.ops.id, world.jobId, draft);
+    expect((await getJobQuiz(database.db, world.jobId)).quiz?.draft?.holdForReview).toBe(true);
+  });
+
+  it('keeps live scoring when ops turns the hold off', async () => {
+    const world = await setup();
+    await createJobQuizDraft(world.deps, world.ops.id, world.jobId, {
+      ...draft,
+      holdForReview: false,
+    });
     expect((await getJobQuiz(database.db, world.jobId)).quiz?.draft?.holdForReview).toBe(false);
   });
 

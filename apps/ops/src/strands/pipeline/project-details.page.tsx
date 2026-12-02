@@ -12,15 +12,22 @@ import {
   formatDate,
   formatDateTime,
   type BadgeTone,
+  cursorTableProps,
+  FilterChips,
+  TableToolbar,
+  useCursorQuery,
+  useTableParams,
 } from '@aptura/ui';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { PageProps } from '../../pages';
 import { AccessBoundary, watchAccess } from '../../access';
 import { describeProblem } from '../../problems';
 import { usePrivateApi } from '../../router';
 import { PageSlot } from '../../slots';
+import type { ApiScope } from '../../trpc';
+import { useUrlParams } from '../../url-params';
 import { InvitePanel } from './invite-panel';
 import { ProjectForm, type ProjectFormValues } from './project-form';
 
@@ -140,6 +147,19 @@ function NewProject() {
 }
 
 const INVITES_REFRESH_MS = 15_000;
+/** The server's page size for a project's invitations. */
+const INVITES_PAGE = 50;
+
+type Invitation = Awaited<
+  ReturnType<ApiScope['rpc']['projects']['invitations']['query']>
+>['items'][number];
+const INVITE_STATUSES: readonly { value: Invitation['status']; label: string }[] = [
+  { value: 'pending', label: 'Pending' },
+  { value: 'accepted', label: 'Accepted' },
+  { value: 'declined', label: 'Declined' },
+  { value: 'expired', label: 'Expired' },
+  { value: 'withdrawn', label: 'Withdrawn' },
+];
 
 function ExistingProject({
   projectId,
@@ -148,7 +168,8 @@ function ExistingProject({
   projectId: string;
   params: PageProps['params'];
 }) {
-  const { rpc, query } = usePrivateApi();
+  const scope = usePrivateApi();
+  const { rpc, query } = scope;
   const cache = useQueryClient();
   const terms = useTerms();
   const [editing, setEditing] = useState(false);
@@ -158,13 +179,41 @@ function ExistingProject({
       api.projects.opsGet.query({ projectId }, { signal }),
     ),
   );
-  // Experts answer in their own app, so check again now and then (swarm minor 1).
-  const invitations = useQuery({
-    ...query(['projects', 'invitations', projectId], (api, signal) =>
-      api.projects.invitations.query({ projectId }, { signal }),
-    ),
-    refetchInterval: INVITES_REFRESH_MS,
+  const inviteParams = useTableParams(useUrlParams(), { filters: ['status'], prefix: 'invites' });
+  const inviteStatus = INVITE_STATUSES.find(
+    ({ value }) => value === inviteParams.filters.status,
+  )?.value;
+  const invitations = useCursorQuery<Invitation>({
+    key: ['projects', 'invitations', projectId, inviteParams.search ?? null, inviteStatus ?? null],
+    owner: scope,
+    getId: (row) => row.id,
+    fetchPage: (cursor, signal) =>
+      watchAccess(
+        scope.queryClient,
+        rpc.projects.invitations.query(
+          { projectId, cursor, search: inviteParams.search, status: inviteStatus },
+          { signal },
+        ),
+        signal,
+      ),
   });
+  // Experts answer in their own app, so check again now and then (swarm minor 1), and after
+  // the invite panel sends (it invalidates this key). Only while one page is on screen, so a
+  // refresh never takes away rows someone loaded.
+  const onFirstPage = invitations.items.length <= INVITES_PAGE;
+  const inviteVersion = useQuery({
+    ...query(['projects', 'invitations', projectId, 'version'], (api, signal) =>
+      api.projects.invitations.query({ projectId, limit: 1 }, { signal }),
+    ),
+    refetchInterval: onFirstPage ? INVITES_REFRESH_MS : false,
+  });
+  const seenVersion = useRef(0);
+  useEffect(() => {
+    const at = inviteVersion.dataUpdatedAt;
+    if (at === 0) return;
+    if (seenVersion.current !== 0 && at !== seenVersion.current) invitations.reload();
+    seenVersion.current = at;
+  }, [inviteVersion.dataUpdatedAt, invitations.reload]);
   const refresh = () => cache.invalidateQueries({ queryKey: ['projects'] });
 
   if (project.isPending) return <p role="status">Loading this project…</p>;
@@ -322,15 +371,30 @@ function ExistingProject({
         <h2 id="invitations-heading" className="font-heading text-xl">
           Invitations
         </h2>
+        <TableToolbar
+          search={{
+            label: 'Search invitations by name',
+            value: inviteParams.searchText,
+            onChange: inviteParams.setSearch,
+          }}
+          filters={
+            <FilterChips
+              label="Invitation status"
+              options={INVITE_STATUSES}
+              value={inviteStatus}
+              onChange={(value) => inviteParams.setFilter('status', value)}
+            />
+          }
+        />
         <DataTable
           label="Invitations"
-          rows={invitations.data?.invitations ?? []}
-          status={invitations.isError ? 'error' : invitations.isPending ? 'loading' : 'ready'}
-          error={{
-            message: describeProblem(invitations.error).message,
-            onRetry: () => invitations.refetch(),
+          {...cursorTableProps(invitations, (error) => describeProblem(error).message)}
+          empty={{
+            title:
+              inviteParams.search || inviteStatus
+                ? 'No invitations match.'
+                : 'Nobody has been invited yet.',
           }}
-          empty={{ title: 'Nobody has been invited yet.' }}
           getRowId={(row) => row.id}
           getRowLabel={(row) => row.expertName}
           columns={[

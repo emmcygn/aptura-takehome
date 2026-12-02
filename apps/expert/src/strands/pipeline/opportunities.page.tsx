@@ -8,11 +8,10 @@ import {
   Loading,
 } from '@aptura/ui';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { usePrivateApi } from '../../router';
 import { AccessGate, privateQuery } from './access';
 import { formatMinutes, problemText } from './application-text';
-import { PageSlot } from '../../slots';
 import { Requirements } from './listing-terms';
 
 type Cursor = { publishedAt: string; id: string };
@@ -117,25 +116,20 @@ function JobsPage({
   );
 }
 
+/** Every open project, a page at a time. Home shows the first few next to what needs doing. */
 export default function Page() {
-  const [jobsAnswered, setJobsAnswered] = useState(false);
-  const markAnswered = useCallback(() => setJobsAnswered(true), []);
   return (
     <div className="flex w-full min-w-0 max-w-2xl flex-col gap-5">
       {/* Voice taken from aptura.ai/experts: short, plain, direct. */}
-      <div className="flex flex-col gap-1" data-testid="opportunities-intro">
-        <p className="font-heading text-xl">Your judgment is what makes AI better.</p>
-        <p className="text-ink-muted">
-          Projects that train and evaluate AI in finance, healthcare and legal. Pick one that fits
-          your week. Pay depends on the project, and you’ll see it before you start.
-        </p>
-      </div>
-      <PageSlot name="opportunities" params={jobsAnswered ? { after: 'jobs' } : {}} />
+      <p className="text-ink-muted" data-testid="opportunities-intro">
+        Projects that train and evaluate AI in finance, healthcare and legal. Pick one that fits
+        your week. Pay depends on the project, and you’ll see it before you start.
+      </p>
       <AccessGate
         title="Could not load opportunities"
         message="You can no longer see these jobs. Try again to load them."
       >
-        <JobsPage cursor={null} onSettled={markAnswered} />
+        <JobsPage cursor={null} />
       </AccessGate>
     </div>
   );

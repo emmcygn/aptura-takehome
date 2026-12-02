@@ -28,6 +28,7 @@ import {
   classify,
   localDatabase,
   plainReason,
+  BOARD_STAGES,
   readStuckBoard,
   wholeDays,
   type BoardRow,
@@ -404,8 +405,29 @@ describe('days in stage, counts and filters', () => {
   it('filters by days and stage, longest wait first, and counts per stage', async () => {
     const w = await theWorld();
     const all = await readStuckBoard(database.db, {}, { now: NOW, canMoveBack: false });
-    const total = Object.values(all.counts).reduce((a, b) => a + b, 0);
+    const total = Object.values(all.counts ?? {}).reduce((a, b) => a + b, 0);
     expect(total).toBe(all.rows.length);
+    expect(all.countsExact).toBe(true);
+    // The SQL stage (filter and counts) agrees with `classify` for every row.
+    for (const stage of BOARD_STAGES) {
+      const only = await readStuckBoard(database.db, { stage }, { now: NOW, canMoveBack: false });
+      expect(only.rows.every((r) => r.stage === stage)).toBe(true);
+      expect(only.rows.length).toBe(all.counts?.[stage]);
+    }
+    // Two at a time: the same rows, in the same order, with no repeats.
+    const paged: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await readStuckBoard(
+        database.db,
+        { limit: 2, cursor },
+        { now: NOW, canMoveBack: false },
+      );
+      expect(page.rows.length).toBeLessThanOrEqual(2);
+      paged.push(...page.rows.map((r) => r.applicationId));
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor !== undefined);
+    expect(paged).toEqual(all.rows.map((r) => r.applicationId));
     const days = all.rows.map((r) => r.daysInStage);
     expect(days).toEqual([...days].sort((a, b) => b - a));
 

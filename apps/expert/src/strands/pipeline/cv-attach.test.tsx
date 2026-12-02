@@ -210,7 +210,9 @@ describe('an uncertain CV attach', () => {
     await waitFor(() => expect(app.count('jobs.get')).toBeGreaterThan(1));
     expect(app.attaches()).toEqual(['file-1']);
     expect(app.count('files.requestUpload')).toBe(1);
-    expect(screen.getAllByText(/contact the team/).length).toBeGreaterThan(0);
+    expect(
+      screen.getAllByText(/contact the team at experts@aptura.example/).length,
+    ).toBeGreaterThan(0);
     expect(screen.queryByText(/reload|sign out|another tab/i)).toBeNull();
   });
 

@@ -57,6 +57,12 @@ const envSchema = z
      * recipient is shown, masked, in the subject and body. Required with `resend`.
      */
     EMAIL_REDIRECT_TO: z.preprocess(emptyToUndefined, z.email().optional()),
+    /**
+     * The sender's real postal address, printed in every email footer (CAN-SPAM, PECR
+     * reg 23). Unset, emails print a marked placeholder; production outside the approved
+     * demo refuses to send email without a real one (C55, `postalAddressProblem`).
+     */
+    POSTAL_ADDRESS: z.preprocess(emptyToUndefined, z.string().trim().min(10).max(200).optional()),
 
     API_URL: appUrl,
     EXPERT_APP_URL: appUrl,

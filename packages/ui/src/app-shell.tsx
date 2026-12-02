@@ -1,27 +1,15 @@
 import { CircleUserRound, Menu, X } from 'lucide-react';
 import { Dialog as RadixDialog } from 'radix-ui';
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button, IconButton } from './button.js';
-import { cn } from './cn.js';
 import { useDensity } from './density.js';
 import { overlayStyles } from './dialog.js';
 import { DropdownMenu, type MenuItem } from './dropdown-menu.js';
 import { BaseLink } from './link.js';
+import type { NavEntry } from './nav-tree.js';
+import { SideNav, useNavGroups } from './side-nav.js';
 
-export type NavItem = {
-  label: string;
-  href: string;
-  /** The app decides this, because only its router knows which page is open. */
-  active?: boolean;
-  icon?: ReactNode;
-  /** A number shown after the label, such as items waiting. */
-  count?: number;
-  /**
-   * Items with the same group sit together under a small heading, after the ungrouped items.
-   * Groups keep the order their first item appears in.
-   */
-  group?: string;
-};
+export type { NavEntry, NavGroup, NavItem } from './nav-tree.js';
 
 export type UserMenu = {
   name: string;
@@ -35,10 +23,15 @@ export type AppShellProps = {
   /** A small logo shown before the name in the header. Decorative: the name is the label. */
   logoSrc?: string;
   homeHref: string;
-  navItems: readonly NavItem[];
+  /** Links, and groups of links that open and close. */
+  navItems: readonly NavEntry[];
+  /** Where to remember which groups are open. Leave out to forget on reload. */
+  navStorageKey?: string;
   userMenu: UserMenu;
   /** Rendered once, at every screen size. */
   notifications?: ReactNode;
+  /** Shown below the page on every screen, such as the legal links. */
+  footer?: ReactNode;
   children: ReactNode;
 };
 
@@ -54,11 +47,15 @@ export function AppShell({
   logoSrc,
   homeHref,
   navItems,
+  navStorageKey,
   userMenu,
   notifications,
+  footer,
   children,
 }: AppShellProps) {
   const mainRef = useRef<HTMLElement>(null);
+  // One state for the sidebar and the phone menu, so both show the same open groups.
+  const groups = useNavGroups(navItems, navStorageKey);
 
   return (
     <div className="min-h-dvh bg-canvas">
@@ -78,6 +75,7 @@ export function AppShell({
         <MobileNav
           productName={productName}
           navItems={navItems}
+          groups={groups}
           focusMain={() => mainRef.current?.focus()}
         />
         <BaseLink href={homeHref} className="flex min-w-0 items-baseline gap-2.5 rounded-sm">
@@ -117,7 +115,7 @@ export function AppShell({
           aria-label="Main"
           className="sticky top-14 hidden h-[calc(100dvh-3.5rem)] overflow-y-auto border-r border-line px-3 py-5 lg:block"
         >
-          <NavList items={navItems} />
+          <SideNav entries={navItems} open={groups.open} onToggle={groups.toggle} />
         </nav>
         <main
           ref={mainRef}
@@ -128,6 +126,7 @@ export function AppShell({
           {children}
         </main>
       </div>
+      {footer}
     </div>
   );
 }
@@ -156,78 +155,15 @@ function Wordmark({ productName }: { productName: string }) {
   );
 }
 
-function NavList({ items, onChoose }: { items: readonly NavItem[]; onChoose?: () => void }) {
-  const loose = items.filter((item) => item.group === undefined);
-  const groups = [
-    ...new Set(items.flatMap((item) => (item.group === undefined ? [] : [item.group]))),
-  ];
-  const idBase = useId();
-  if (groups.length === 0) return <NavLinks items={items} onChoose={onChoose} />;
-  return (
-    <div className="flex flex-col gap-4">
-      <NavLinks items={loose} onChoose={onChoose} />
-      {groups.map((group, index) => (
-        <div key={group} className="flex flex-col gap-1">
-          <p
-            id={`${idBase}-group-${index}`}
-            className="px-3 text-xs font-medium tracking-wide text-ink-muted uppercase"
-          >
-            {group}
-          </p>
-          <NavLinks
-            items={items.filter((item) => item.group === group)}
-            onChoose={onChoose}
-            labelledBy={`${idBase}-group-${index}`}
-          />
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function NavLinks({
-  items,
-  onChoose,
-  labelledBy,
-}: {
-  items: readonly NavItem[];
-  onChoose?: (() => void) | undefined;
-  labelledBy?: string;
-}) {
-  return (
-    // Safari ignores lists without bullets unless the role is written out.
-    <ul role="list" aria-labelledby={labelledBy} className="flex flex-col gap-0.5">
-      {items.map((item) => (
-        <li key={item.href}>
-          <BaseLink
-            href={item.href}
-            aria-current={item.active ? 'page' : undefined}
-            onClick={onChoose}
-            className={cn(
-              'flex min-h-9 items-center gap-2.5 rounded-md px-3 text-button text-ink-muted transition-colors duration-150 hover:bg-hover hover:text-ink pointer-coarse:min-h-11 [&_svg]:size-4 [&_svg]:shrink-0',
-              item.active && 'bg-hover font-medium text-ink',
-            )}
-          >
-            {item.icon}
-            <span className="min-w-0 truncate">{item.label}</span>
-            {item.count !== undefined && (
-              <>
-                {' '}
-                <span className="ml-auto text-xs text-ink-muted tabular-nums">{item.count}</span>
-              </>
-            )}
-          </BaseLink>
-        </li>
-      ))}
-    </ul>
-  );
-}
-
 function MobileNav({
   productName,
   navItems,
+  groups,
   focusMain,
-}: Pick<AppShellProps, 'productName' | 'navItems'> & { focusMain: () => void }) {
+}: Pick<AppShellProps, 'productName' | 'navItems'> & {
+  groups: ReturnType<typeof useNavGroups>;
+  focusMain: () => void;
+}) {
   const density = useDensity();
   const [open, setOpen] = useState(false);
   // Set when the menu closes because of a link or a wider screen. Otherwise Radix returns focus to
@@ -279,8 +215,10 @@ function MobileNav({
             </RadixDialog.Close>
           </div>
           <nav aria-label="Main">
-            <NavList
-              items={navItems}
+            <SideNav
+              entries={navItems}
+              open={groups.open}
+              onToggle={groups.toggle}
               onChoose={() => {
                 focusMainNext.current = true;
                 setOpen(false);

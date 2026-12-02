@@ -3,8 +3,15 @@ import { REMOVAL_REASONS } from '@aptura/db/enums';
 import { consumeRateLimit } from '../../core/rate-limit.js';
 import { checkRequestDeadline } from '../../core/http/deadline.js';
 import { expertProcedure, opsProcedure, router } from '../../trpc.js';
-import { readMyDetails, saveDetails } from './details.js';
-import { detailsInputSchema } from '../../core/expert-details.js';
+import { readMyDetails, saveDetails, saveWelcomeDetails } from './details.js';
+import {
+  countryCodeSchema,
+  detailsInputSchema,
+  legalNameSchema,
+  phoneSchema,
+  timezoneSchema,
+  weeklyHoursSchema,
+} from '../../core/expert-details.js';
 import {
   availabilityInputSchema,
   confirmAvailability,
@@ -21,6 +28,20 @@ import { addExpertNote, readExpertRecord, removeExpertFromPool } from './record.
 const ATTACH_LIMIT = { name: 'experts.attach_cv', limit: 60, windowSeconds: 15 * 60 };
 const expertInput = z.strictObject({ expertId: z.uuid() });
 const privateText = z.string().trim().min(1).max(5_000);
+
+/** The guided setup's details step. The optional LinkedIn link and rate stay as saved. */
+const welcomeDetailsSchema = z.strictObject({
+  legalName: legalNameSchema,
+  phone: phoneSchema,
+  countryCode: countryCodeSchema,
+  timezone: timezoneSchema,
+  weeklyHoursAvailable: weeklyHoursSchema,
+  headline: z
+    .string()
+    .trim()
+    .min(2, 'Add a short headline, such as "Clinical pharmacologist".')
+    .max(160, 'Keep your headline to 160 characters.'),
+});
 
 export const expertsRouter = router({
   record: opsProcedure
@@ -55,6 +76,11 @@ export const expertsRouter = router({
   saveMyDetails: expertProcedure
     .input(detailsInputSchema)
     .mutation(({ ctx, input }) => saveDetails(ctx, ctx.user.id, input)),
+
+  /** The `/welcome` details step: the required details and a headline, in one save. */
+  saveWelcomeDetails: expertProcedure
+    .input(welcomeDetailsSchema)
+    .mutation(({ ctx, input }) => saveWelcomeDetails(ctx, ctx.user.id, input)),
 
   /** Hours, time zone, dates and "not available right now". */
   myAvailability: expertProcedure.query(({ ctx }) => readAvailability(ctx.db, ctx.user.id)),

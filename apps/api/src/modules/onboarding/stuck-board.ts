@@ -13,8 +13,21 @@ import {
   type ApplicationStatus,
   type Db,
 } from '@aptura/db';
-import { and, asc, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, isNull, lte, or, sql, type SQL } from 'drizzle-orm';
+import {
+  clampLimit,
+  containsPattern,
+  COUNT_CAP,
+  keysetAfter,
+  keysetKey,
+  keysetOrder,
+  toPage,
+  type Keyset,
+} from '../../core/paging.js';
 import { MSA_TEMPLATE_KEY } from '../../core/pipeline/proof.js';
+
+/** The project filter lists at most this many projects, by name. */
+const PROJECT_OPTIONS_MAX = 500;
 
 /*
  * The stuck board: every application that is still moving through the pipeline,
@@ -91,20 +104,66 @@ export interface BoardFilter {
   stage?: BoardStage | undefined;
   minDays?: number | undefined;
   applicationId?: string | undefined;
+  /** Expert name or job title. */
+  search?: string | undefined;
+  /** From the previous page's `nextCursor`. */
+  cursor?: string | undefined;
+  /** Rows per page (default 50, at most 100). */
+  limit?: number | undefined;
 }
 
 export interface Board {
-  /** Per stage, after the project and days filters but before the stage filter. */
-  counts: Record<BoardStage, number>;
+  /**
+   * Per stage, after the project, days and search filters but before the stage filter.
+   * First page only (`null` after), and counted up to `COUNT_CAP` rows in all.
+   */
+  counts: Record<BoardStage, number> | null;
+  /** `false` when counting stopped at `COUNT_CAP`, so the real numbers are higher. */
+  countsExact: boolean;
   rows: BoardRow[];
+  /** First page only (`[]` after). */
   projects: { id: string; name: string }[];
   /** True only on a local database, where "move back" may run. */
   canMoveBack: boolean;
-  truncated: boolean;
+  /** Pass back as `cursor` for the next page. `null` on the last page. */
+  nextCursor: string | null;
 }
 
 const DAY_MS = 86_400_000;
-const ROW_LIMIT = 1_000;
+/** The longest wait first. Backed by the partial index `applications_board_idx`. */
+const BOARD_ORDER: Keyset = {
+  sort: applications.statusChangedAt,
+  cast: 'timestamptz',
+  id: applications.id,
+  direction: 'asc',
+};
+
+/**
+ * The board stage of an application, in SQL, so the stage filter and the counts run in the
+ * database. It mirrors `classify` (the tests check they agree): an onboarding application is
+ * at "identity" while its job has an identity step and the expert's newest check is not a
+ * current approval, and at "contract" after that.
+ */
+function stageSql(now: Date): SQL<BoardStage> {
+  return sql<BoardStage>`CASE
+    WHEN ${applications.status} IN ('draft', 'submitted') THEN 'applied'
+    WHEN ${applications.status} = 'in_assessment' THEN 'assessment'
+    WHEN ${applications.status} IN ('passed', 'offered', 'declined') THEN 'offer'
+    WHEN ${applications.status} = 'onboarding'
+      AND EXISTS (SELECT 1 FROM ${jobSteps} WHERE ${jobSteps.jobId} = ${applications.jobId} AND ${jobSteps.kind} = 'identity')
+      AND NOT EXISTS (
+        SELECT 1 FROM (
+          SELECT iv.status, iv.expires_at FROM ${identityVerifications} iv
+          WHERE iv.expert_id = ${applications.expertId}
+          ORDER BY iv.created_at DESC LIMIT 1
+        ) newest
+        WHERE newest.status = 'approved' AND (newest.expires_at IS NULL OR newest.expires_at > ${now.toISOString()}::timestamptz)
+      ) THEN 'identity'
+    WHEN ${applications.status} = 'onboarding' THEN 'contract'
+    WHEN ${applications.status} = 'ready' THEN 'ready'
+    WHEN ${applications.status} = 'staffed' THEN 'staffed'
+  END`;
+}
 
 const OPEN_STATUSES: readonly ApplicationStatus[] = [
   'draft',
@@ -438,8 +497,36 @@ export async function readStuckBoard(
   options: { now?: Date; canMoveBack: boolean },
 ): Promise<Board> {
   const now = options.now ?? new Date();
+  const limit = clampLimit(filter.limit, 50);
+  const search = filter.search?.trim();
+  const stage = stageSql(now);
+  const matching = and(
+    isNull(users.anonymizedAt),
+    filter.projectId === undefined ? undefined : eq(jobs.projectId, filter.projectId),
+    filter.applicationId === undefined ? undefined : eq(applications.id, filter.applicationId),
+    filter.minDays === undefined
+      ? undefined
+      : lte(
+          applications.statusChangedAt,
+          sql`${new Date(now.getTime() - filter.minDays * DAY_MS).toISOString()}::timestamptz`,
+        ),
+    search
+      ? or(
+          ilike(users.fullName, containsPattern(search)),
+          ilike(jobs.title, containsPattern(search)),
+        )
+      : undefined,
+    or(
+      inArray(applications.status, [...OPEN_STATUSES]),
+      and(
+        eq(applications.status, 'declined'),
+        sql`EXISTS (SELECT 1 FROM ${offers} WHERE ${offers.applicationId} = ${applications.id} AND ${offers.status} = 'declined')`,
+      ),
+    ),
+  );
   const base = await db
     .select({
+      pageKey: keysetKey(BOARD_ORDER),
       applicationId: applications.id,
       expertId: applications.expertId,
       expertName: users.fullName,
@@ -456,22 +543,17 @@ export async function readStuckBoard(
     .leftJoin(projects, eq(projects.id, jobs.projectId))
     .where(
       and(
-        isNull(users.anonymizedAt),
-        filter.projectId === undefined ? undefined : eq(jobs.projectId, filter.projectId),
-        filter.applicationId === undefined ? undefined : eq(applications.id, filter.applicationId),
-        or(
-          inArray(applications.status, [...OPEN_STATUSES]),
-          and(
-            eq(applications.status, 'declined'),
-            sql`EXISTS (SELECT 1 FROM ${offers} WHERE ${offers.applicationId} = ${applications.id} AND ${offers.status} = 'declined')`,
-          ),
-        ),
+        matching,
+        filter.stage === undefined ? undefined : sql`${stage} = ${filter.stage}`,
+        keysetAfter(BOARD_ORDER, filter.cursor),
       ),
     )
-    .orderBy(asc(applications.statusChangedAt), asc(applications.id))
-    .limit(ROW_LIMIT + 1);
-  const truncated = base.length > ROW_LIMIT;
-  const found = base.slice(0, ROW_LIMIT);
+    .orderBy(...keysetOrder(BOARD_ORDER))
+    .limit(limit + 1);
+  const { items: found, nextCursor } = toPage(base, limit, (row) => [
+    row.pageKey,
+    row.applicationId,
+  ]);
 
   const appIds = found.map((r) => r.applicationId);
   const expertIds = [...new Set(found.map((r) => r.expertId))];
@@ -621,25 +703,47 @@ export async function readStuckBoard(
     });
   }
 
-  const inScope = all.filter(
-    (r) => filter.minDays === undefined || r.daysInStage >= filter.minDays,
-  );
-  const counts = Object.fromEntries(BOARD_STAGES.map((s) => [s, 0])) as Record<BoardStage, number>;
-  for (const r of inScope) counts[r.stage] += 1;
-  const rows = inScope
-    .filter((r) => filter.stage === undefined || r.stage === filter.stage)
-    // The longest wait first.
-    .sort((a, b) => b.daysInStage - a.daysInStage || a.expertName.localeCompare(b.expertName));
+  // Already filtered and ordered in SQL; a row `classify` drops (an older declined offer
+  // behind a newer one) just leaves the page a row short.
+  const rows = all;
+  const first = filter.cursor === undefined && filter.applicationId === undefined;
+  let counts: Record<BoardStage, number> | null = null;
+  let countsExact = true;
+  if (first) {
+    const capped = db
+      .select({ stage: sql<BoardStage>`${stage}`.as('stage') })
+      .from(applications)
+      .innerJoin(users, eq(users.id, applications.expertId))
+      .innerJoin(jobs, eq(jobs.id, applications.jobId))
+      .where(matching)
+      .limit(COUNT_CAP + 1)
+      .as('capped');
+    const grouped = await db
+      .select({ stage: capped.stage, n: sql<number>`count(*)::int` })
+      .from(capped)
+      .groupBy(capped.stage);
+    counts = Object.fromEntries(BOARD_STAGES.map((s) => [s, 0])) as Record<BoardStage, number>;
+    let seen = 0;
+    for (const { stage: name, n } of grouped) {
+      if (name !== null && name in counts) counts[name] += n;
+      seen += n;
+    }
+    countsExact = seen <= COUNT_CAP;
+  }
 
-  const projectList = await db
-    .select({ id: projects.id, name: projects.name })
-    .from(projects)
-    .orderBy(asc(projects.name));
+  const projectList = first
+    ? await db
+        .select({ id: projects.id, name: projects.name })
+        .from(projects)
+        .orderBy(asc(projects.name))
+        .limit(PROJECT_OPTIONS_MAX)
+    : [];
   return {
     counts,
+    countsExact,
     rows,
     projects: projectList,
     canMoveBack: options.canMoveBack,
-    truncated,
+    nextCursor,
   };
 }

@@ -21,6 +21,8 @@ const api = vi.hoisted(() => ({
   getContract: vi.fn(),
 }));
 const session = vi.hoisted(() => ({ number: 0, accountId: 'account-1' }));
+/** `system.providerModes`: practice unless a test says otherwise. */
+const modes = vi.hoisted(() => ({ identity: 'practice' as 'practice' | 'test' | 'live' }));
 
 vi.mock('../../router', () => {
   const makeScope = () => ({
@@ -34,6 +36,17 @@ vi.mock('../../router', () => {
       },
       files: { viewContractPdf: { mutate: api.viewContractPdf } },
       fakeProviders: { esign: { get: { query: api.getContract } } },
+      system: {
+        providerModes: {
+          query: async () => ({
+            payouts: 'practice',
+            identity: modes.identity,
+            esign: 'practice',
+            sourcing: 'practice',
+            sequences: 'practice',
+          }),
+        },
+      },
     },
     query(key: readonly unknown[], read: (rpc: unknown, signal: AbortSignal) => unknown) {
       return queryOptions({
@@ -138,12 +151,12 @@ async function ready(label: string) {
   return found;
 }
 
-function show() {
+function show(kinds?: readonly ('identity' | 'contract')[]) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const page = (savedAnswers?: number) => (
     <QueryClientProvider client={client}>
       <Profiler id="proof" onRender={() => frames.push(document.body.textContent)}>
-        <ProofSection openLink={openLink} savedAnswers={savedAnswers} />
+        <ProofSection openLink={openLink} savedAnswers={savedAnswers} kinds={kinds} />
       </Profiler>
     </QueryClientProvider>
   );
@@ -161,6 +174,79 @@ beforeEach(() => {
   frames.length = 0;
   session.number = 0;
   session.accountId = 'account-1';
+  modes.identity = 'practice';
+});
+
+describe('identity consent before Stripe (C3)', () => {
+  it('shows what Stripe collects and opens nothing until they agree', async () => {
+    modes.identity = 'test';
+    api.myProof.mockResolvedValue(proof(start));
+    api.startIdentity.mockResolvedValue(started);
+    show();
+    expect(await (await identity()).findByText(/photo ID and a selfie/)).toBeVisible();
+    await userEvent.click(await ready('Start identity check'));
+    const consent = await card('Before your identity check');
+    expect(consent.getByText(/biometric data/)).toBeVisible();
+    expect(consent.getByRole('link', { name: /privacy notice/ })).toHaveAttribute(
+      'href',
+      '/legal/privacy',
+    );
+    expect(consent.getByText(/Stripe’s test images/)).toBeVisible();
+
+    // Without the tick, nothing starts and nothing opens.
+    await userEvent.click(consent.getByRole('button', { name: 'Agree and continue to Stripe' }));
+    expect(consent.getByText(/Tick the box to continue/)).toBeVisible();
+    expect(api.startIdentity).not.toHaveBeenCalled();
+    expect(openLink).not.toHaveBeenCalled();
+
+    await userEvent.click(consent.getByRole('checkbox'));
+    await userEvent.click(consent.getByRole('button', { name: 'Agree and continue to Stripe' }));
+    await waitFor(() => expect(api.startIdentity).toHaveBeenCalledOnce());
+  });
+
+  it('Not now closes the step without starting anything', async () => {
+    modes.identity = 'live';
+    api.myProof.mockResolvedValue(proof(start));
+    show();
+    await userEvent.click(await ready('Start identity check'));
+    await userEvent.click(
+      (await card('Before your identity check')).getByRole('button', { name: 'Not now' }),
+    );
+    expect(screen.queryByRole('region', { name: 'Before your identity check' })).toBeNull();
+    expect(api.startIdentity).not.toHaveBeenCalled();
+  });
+
+  it('the practice check collects nothing, so it needs no consent step', async () => {
+    api.myProof.mockResolvedValue(proof(start));
+    show();
+    expect(await (await identity()).findByText(/Demo only/)).toBeVisible();
+  });
+});
+
+describe('one check at a time', () => {
+  it('shows only the identity check on Profile → ID check', async () => {
+    api.myProof.mockResolvedValue(proof(start, start));
+    show(['identity']);
+    await identity();
+    expect(screen.getByRole('heading', { name: 'Your identity check', level: 2 })).toBeVisible();
+    expect(screen.queryByRole('region', { name: 'Agreement' })).toBeNull();
+  });
+
+  it('shows only the agreement on Onboarding', async () => {
+    api.myProof.mockResolvedValue(proof(start, start));
+    show(['contract']);
+    await contract();
+    expect(screen.getByRole('heading', { name: 'Your agreement', level: 2 })).toBeVisible();
+    expect(screen.queryByRole('region', { name: 'Identity check' })).toBeNull();
+  });
+
+  it('shows nothing on Onboarding when only the identity check has something to do', async () => {
+    api.myProof.mockResolvedValue(proof(start, {}));
+    const { container } = show(['contract']);
+    await waitFor(() => expect(api.myProof).toHaveBeenCalled());
+    await act(async () => {});
+    expect(container).toBeEmptyDOMElement();
+  });
 });
 
 describe('identity', () => {
@@ -240,7 +326,7 @@ describe('identity', () => {
     await waitFor(() => expect(result).toHaveFocus());
   });
 
-  it('says to contact the team after a failed check, with no action', async () => {
+  it('says to contact the team at experts@aptura.example after a failed check, with no action', async () => {
     api.myProof.mockResolvedValue(proof({ state: 'rejected', nextAction: 'wait_for_team' }));
     show();
     const section = await identity();
@@ -1144,13 +1230,16 @@ describe('the agreement', () => {
   it.each([
     ['refused text', { state: 'rejected', stopped: 'text_refused' }, /can’t prepare/],
     ['a decline', { state: 'rejected', stopped: 'declined' }, /You declined/],
-  ] as const)('says to contact the team after %s, with no action', async (_name, view, text) => {
-    api.myProof.mockResolvedValue(proof({}, { ...view, nextAction: 'wait_for_team' }));
-    show();
-    const section = await contract();
-    expect(section.getByText(text)).toHaveTextContent('Contact the Aptura team');
-    expect(section.queryByRole('button')).toBeNull();
-  });
+  ] as const)(
+    'says to contact the team at experts@aptura.example after %s, with no action',
+    async (_name, view, text) => {
+      api.myProof.mockResolvedValue(proof({}, { ...view, nextAction: 'wait_for_team' }));
+      show();
+      const section = await contract();
+      expect(section.getByText(text)).toHaveTextContent('Contact the Aptura team');
+      expect(section.queryByRole('button')).toBeNull();
+    },
+  );
 
   it('asks for missing details instead of offering to start', async () => {
     api.myProof.mockResolvedValue(proof({}, { ...start, missingDetails: true }));
@@ -1591,7 +1680,7 @@ it('the real signing page shows exactly the agreement text that the API makes', 
     returnUrl: 'http://localhost:5173/onboarding',
   });
   render(<FakeSign params={{ ref: 'fake-env-597027fb-1a18-463e-af15-76bfda53137d' }} />);
-  const details = await screen.findByRole('region', { name: 'Contract details' });
+  const details = await screen.findByRole('region', { name: 'Placeholder agreement (demo)' });
   expect(details.querySelector('p')?.textContent).toBe(contractText);
   expect(details.querySelector('b, i')).toBeNull();
 });

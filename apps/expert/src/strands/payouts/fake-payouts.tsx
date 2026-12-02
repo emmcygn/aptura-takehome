@@ -76,8 +76,8 @@ export function FakePayoutSetup({ params }: PageProps) {
         role="note"
         className="rounded-lg bg-warning-tint text-warning-ink px-3 py-2 text-sm font-medium"
       >
-        Practice payout setup — no real bank details. This page stands in for the payout
-        provider&apos;s own secure form.
+        Demo only: nothing here is real. Practice payout setup, no real bank details. This page
+        stands in for the payout provider&apos;s own secure form.
       </p>
       <Card title="Where should we send your pay?">
         <form

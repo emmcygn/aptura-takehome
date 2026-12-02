@@ -59,6 +59,8 @@ export interface EvalSuiteResult {
   labels: number;
   trusted: boolean;
   enoughLabels: boolean;
+  provisional: boolean;
+  badge: string;
   summary: string;
   byCategory: { category: EvalCategory; humanMean: number; aiMean: number; agreement: number }[];
 }
@@ -112,6 +114,8 @@ export async function runEvalSuite(assessor: AiAssessorPort): Promise<EvalSuiteR
     labels: agreement.n,
     trusted: trust.trusted,
     enoughLabels: trust.enoughLabels,
+    provisional: trust.provisional,
+    badge: trust.badge,
     summary: trust.summary,
     byCategory: EVAL_CATEGORIES.map((category) => {
       const mine = rows.filter((row) => row.category === category);

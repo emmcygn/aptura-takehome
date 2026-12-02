@@ -217,6 +217,20 @@ describe('the ops expert record', () => {
     expect(all).toHaveLength(1);
   });
 
+  // Compliance C42: removal is final, so it always says why.
+  it('refuses a pool removal without a note of at least 10 characters', async () => {
+    const world = await staffedExpert();
+    for (const note of [undefined, 'bad'] as const) {
+      const reply = await world.opsBrowser.mutate('ops', 'experts.removeFromPool', {
+        expertId: world.expert.id,
+        reason: 'performance',
+        ...(note === undefined ? {} : { note }),
+      });
+      expect(reply.error?.data).toMatchObject({ reason: 'note_required' });
+    }
+    expect((await world.read()).profile.poolStatus).not.toBe('blocked');
+  });
+
   it('refuses an unknown expert', async () => {
     const world = await staffedExpert();
     const reply = await world.opsBrowser.query('ops', 'experts.record', { expertId: newId() });

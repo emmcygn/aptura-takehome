@@ -32,7 +32,8 @@ const blankQuestion = (): Question => ({
 const blankDraft = (): Draft => ({
   title: '',
   passMark: 70,
-  holdForReview: false,
+  // A person checks every fail before the expert is told (compliance C6).
+  holdForReview: true,
   questions: [blankQuestion(), blankQuestion(), blankQuestion()],
 });
 
@@ -180,11 +181,14 @@ export default function Page({ params }: PageProps) {
                 />
               </Field>
               <Checkbox
-                label="Hold results for review"
-                hint="Experts see no score after they hand in. Their result shows once the team has reviewed and released it."
+                label="Hold fails for review"
+                hint="Recommended: a person checks every fail before the expert is told. Passes are shared at once."
                 checked={form.holdForReview}
                 onCheckedChange={(checked) => setForm({ ...form, holdForReview: checked })}
               />
+              <p className="text-sm text-ink-muted">
+                Time limit: 15 minutes. Experts can ask for extra time from the quiz start page.
+              </p>
             </div>
           </Card>
 

@@ -1369,6 +1369,7 @@ describe('starting the app again after a hand-in whose reply was lost', () => {
     network(server.respond);
     const first = open(`${attemptPath}/review`);
     fireEvent.click(await screen.findByRole('button', { name: 'Submit revision 1' }, wait));
+    fireEvent.click(await screen.findByRole('button', { name: 'Hand in' }, wait));
     expect(
       await screen.findByText(/could not confirm whether your answers were handed in/i, {}, wait),
     ).toBeVisible();

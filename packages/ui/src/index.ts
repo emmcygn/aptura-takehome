@@ -4,10 +4,30 @@ export { useDensity, type Density } from './density.js';
 export { cn } from './cn.js';
 
 // Page layout
-export { AppShell, type AppShellProps, type NavItem, type UserMenu } from './app-shell.js';
+export { AppShell, type AppShellProps, type UserMenu } from './app-shell.js';
+export { SideNav, useNavGroups, type SideNavProps } from './side-nav.js';
+export { TabNav, type TabLink, type TabNavProps } from './tab-nav.js';
+export {
+  checkNav,
+  currentNavPage,
+  isNavGroup,
+  matchRoute,
+  navEntries,
+  navTabs,
+  type NavEntry,
+  type NavGroup,
+  type NavItem,
+  type NavPage,
+  type NavSection,
+  type NavTab,
+} from './nav-tree.js';
+export { CURRENT_PRIVACY_VERSION, CURRENT_TERMS_VERSION } from '@aptura/domain';
+export { LegalFooter } from './legal-footer.js';
+export { LEGAL_LINKS, type LegalPath } from './legal-links.js';
+export { LegalPage, LEGAL_PAGE_NAMES, type LegalPageName } from './legal-pages.js';
 export { PageHeader, type PageHeaderProps } from './page-header.js';
 export { Card, type CardProps } from './card.js';
-export { PracticeNotice, type PracticeNoticeProps } from './practice-notice.js';
+export { PracticeNotice, type PracticeNoticeProps, type ProviderMode } from './practice-notice.js';
 export { TextLink, type LinkComponent, type LinkProps } from './link.js';
 
 // Status and progress
@@ -39,10 +59,37 @@ export {
 export {
   DataTable,
   type DataTableColumn,
+  type DataTableLoadMore,
   type DataTablePagination,
   type DataTableProps,
   type SortState,
 } from './data-table.js';
+export {
+  formatShowing,
+  useCursorQuery,
+  type CursorPage,
+  type CursorQuery,
+  type CursorTotal,
+  type UseCursorQueryOptions,
+} from './use-cursor-query.js';
+export { cursorBarProps, cursorTableProps } from './cursor-table.js';
+export {
+  SEARCH_DEBOUNCE_MS,
+  useDebouncedValue,
+  useTableParams,
+  windowUrlParams,
+  type TableParams,
+  type UrlParamsAdapter,
+} from './use-table-params.js';
+export {
+  FilterChips,
+  LoadMoreBar,
+  TableToolbar,
+  type FilterChipOption,
+  type FilterChipsProps,
+  type LoadMoreBarProps,
+  type TableToolbarProps,
+} from './table-toolbar.js';
 
 // Buttons and forms
 export {

@@ -76,12 +76,12 @@ export function WhileYouWaitCard() {
         <p>
           {attention
             ? 'Check your bank details so we can send it again.'
-            : 'While you wait, add your bank details so we can pay you fast.'}
+            : 'While you wait, add your bank details so nothing holds up your pay.'}
         </p>
         {!attention && (
           <p className="text-sm text-ink-muted">
             {data.waitingOn === null ? '' : `${WAITING_ON[data.waitingOn]} `}
-            Your first payout goes out the moment your work is approved.
+            Your first payout goes out once your work is approved, after the required checks.
           </p>
         )}
         {problem !== null && <p role="alert">{problem}</p>}

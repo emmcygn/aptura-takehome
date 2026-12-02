@@ -88,11 +88,13 @@ async function aThenB(a: ReturnType<typeof deferred>, b: ReturnType<typeof defer
   await openReview();
   delivery.submit.mutate.mockReturnValueOnce(a.promise);
   click('Submit revision 7');
+  click('Hand in');
   await later(0);
   cleanup();
   await openReview();
   delivery.submit.mutate.mockReturnValueOnce(b.promise);
   click('Submit revision 7');
+  click('Hand in');
   await later(0);
 }
 
@@ -136,6 +138,7 @@ describe('an older Submit that is refused while another may have worked (N2)', (
     await openReview();
     delivery.submit.mutate.mockReturnValueOnce(b.promise);
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     cleanup();
     await openReview();
@@ -144,6 +147,7 @@ describe('an older Submit that is refused while another may have worked (N2)', (
       attempt: progress({ state: 'open', revision: 7 }),
     });
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     await act(async () => a.reject(bad()));
     await later(0);
@@ -154,6 +158,7 @@ describe('an older Submit that is refused while another may have worked (N2)', (
     await openReview();
     delivery.submit.mutate.mockRejectedValueOnce(forbidden());
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     // Only this request is known to be refused, so that is what is said (never "not handed in").
     expect(screen.getByText(/hand-in request was refused/i)).toBeInTheDocument();
@@ -191,6 +196,7 @@ describe('a reply that is too late for the page (N11)', () => {
     await openReview();
     delivery.submit.mutate.mockReturnValueOnce(reply.promise);
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     if (how === 'refusal') {
       // Another request about this attempt is refused: this one is now from an older gate state.

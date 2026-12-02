@@ -3,7 +3,14 @@ import {
   Badge,
   Button,
   Card,
+  cursorBarProps,
+  cursorTableProps,
   DataTable,
+  FilterChips,
+  LoadMoreBar,
+  TableToolbar,
+  useCursorQuery,
+  useTableParams,
   ErrorState,
   Field,
   Select,
@@ -15,6 +22,8 @@ import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { describeProblem } from '../../problems';
 import { usePrivateApi } from '../../router';
+import type { ApiScope } from '../../trpc';
+import { useUrlParams } from '../../url-params';
 import { PartnerKeys } from './partner-keys';
 import { at } from './sourcing-ui';
 
@@ -25,6 +34,24 @@ import { at } from './sourcing-ui';
  */
 
 type Reason = { code: string; path: string };
+type IntakeApi = ApiScope['rpc']['outreach']['intake'];
+type QuarantineItem = Awaited<ReturnType<IntakeApi['quarantine']['query']>>['items'][number];
+type RecentItem = Awaited<ReturnType<IntakeApi['recent']['query']>>['items'][number];
+type IntakeSource = QuarantineItem['source'];
+
+/** The intake sources (`INTAKE_SOURCES` in the database package). */
+const INTAKE_SOURCE_NAMES: readonly IntakeSource[] = [
+  'csv',
+  'agent_batch',
+  'webhook',
+  'referral_form',
+  'linkedin_export',
+];
+
+/** A source name from the URL, if it is one the API knows. */
+function intakeSource(value: string | undefined): IntakeSource | undefined {
+  return INTAKE_SOURCE_NAMES.find((name) => name === value);
+}
 type Outcome = {
   sourceRecordId: string;
   status: string;
@@ -70,16 +97,35 @@ export default function SourcesPage() {
       rpc.outreach.intake.sources.query(undefined, { signal }),
     ),
   );
-  const quarantine = useQuery(
-    scope.query(['intake', 'quarantine'], (rpc, signal) =>
-      rpc.outreach.intake.quarantine.query({ limit: 50 }, { signal }),
-    ),
-  );
-  const recent = useQuery(
-    scope.query(['intake', 'recent'], (rpc, signal) =>
-      rpc.outreach.intake.recent.query({ limit: 25 }, { signal }),
-    ),
-  );
+  const url = useUrlParams();
+  const quarantineParams = useTableParams(url, { filters: ['source'], prefix: 'quarantine' });
+  const recentParams = useTableParams(url, { filters: ['source'], prefix: 'recent' });
+  const quarantineSource = intakeSource(quarantineParams.filters.source);
+  const recentSource = intakeSource(recentParams.filters.source);
+  const quarantine = useCursorQuery<QuarantineItem>({
+    key: ['intake', 'quarantine', quarantineSource ?? null],
+    owner: scope,
+    getId: (item) => item.id,
+    fetchPage: (cursor, signal) =>
+      scope.rpc.outreach.intake.quarantine.query(
+        { cursor, ...(quarantineSource === undefined ? {} : { source: quarantineSource }) },
+        { signal },
+      ),
+  });
+  const recent = useCursorQuery<RecentItem>({
+    key: ['intake', 'recent', recentSource ?? null],
+    owner: scope,
+    getId: (item) => item.id,
+    fetchPage: (cursor, signal) =>
+      scope.rpc.outreach.intake.recent.query(
+        { cursor, ...(recentSource === undefined ? {} : { source: recentSource }) },
+        { signal },
+      ),
+  });
+  const sourceChips = (sources.data ?? []).map((item) => ({
+    value: item.source,
+    label: label(item.source),
+  }));
   const [source, setSource] = useState('webhook');
   const [text, setText] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -93,7 +139,9 @@ export default function SourcesPage() {
   // A refresh while one is in flight joins it rather than cancelling it.
   const refresh = () => {
     const keep = { cancelRefetch: false };
-    return Promise.all([sources.refetch(keep), quarantine.refetch(keep), recent.refetch(keep)]);
+    quarantine.reload();
+    recent.reload();
+    return sources.refetch(keep);
   };
 
   async function act(name: string, work: () => Promise<string>) {
@@ -269,10 +317,23 @@ export default function SourcesPage() {
 
       <Card className="flex flex-col gap-3">
         <h2 className="font-heading text-xl">Quarantine</h2>
-        {quarantine.isError && <ErrorState message={describeProblem(quarantine.error).message} />}
-        {quarantine.data?.length === 0 && <p>Nothing in quarantine.</p>}
+        <FilterChips
+          label="Quarantine source"
+          options={sourceChips}
+          value={quarantineSource}
+          onChange={(value) => quarantineParams.setFilter('source', value)}
+        />
+        {quarantine.status === 'error' && (
+          <ErrorState
+            message={describeProblem(quarantine.error).message}
+            onRetry={quarantine.reload}
+          />
+        )}
+        {quarantine.status === 'ready' && quarantine.items.length === 0 && (
+          <p>Nothing in quarantine.</p>
+        )}
         <ul className="flex flex-col gap-4">
-          {(quarantine.data ?? []).map((item) => (
+          {quarantine.items.map((item) => (
             <li key={item.id} className="flex flex-col gap-2 border-b border-line pb-4">
               <p>
                 Record {shortId(item.id)} from {label(item.source)}, last received{' '}
@@ -320,13 +381,30 @@ export default function SourcesPage() {
             </li>
           ))}
         </ul>
+        {quarantine.items.length > 0 && (
+          <LoadMoreBar
+            {...cursorBarProps(
+              quarantine,
+              'More quarantined records',
+              (error) => describeProblem(error).message,
+            )}
+          />
+        )}
       </Card>
 
+      <TableToolbar
+        filters={
+          <FilterChips
+            label="Recent intake source"
+            options={sourceChips}
+            value={recentSource}
+            onChange={(value) => recentParams.setFilter('source', value)}
+          />
+        }
+      />
       <DataTable
         label="Recent intake"
-        rows={recent.data ?? []}
-        status={recent.isError ? 'error' : recent.isPending ? 'loading' : 'ready'}
-        error={{ message: describeProblem(recent.error).message, onRetry: () => recent.refetch() }}
+        {...cursorTableProps(recent, (error) => describeProblem(error).message)}
         empty={{ title: 'Nothing received yet.' }}
         getRowId={(row) => row.id}
         getRowLabel={(row) => `Record ${shortId(row.id)}`}

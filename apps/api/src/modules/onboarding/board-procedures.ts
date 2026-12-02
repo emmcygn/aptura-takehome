@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { pageFields } from '../../core/paging.js';
 import { checkRequestDeadline } from '../../core/http/deadline.js';
 import { consumeRateLimit, type RateLimit } from '../../core/rate-limit.js';
 import { opsProcedure } from '../../trpc.js';
@@ -19,6 +20,7 @@ export const boardProcedures = {
         projectId: z.uuid().toLowerCase().optional(),
         stage: z.enum(BOARD_STAGES).optional(),
         minDays: z.number().int().min(0).max(3650).optional(),
+        ...pageFields(50),
       }),
     )
     .query(({ ctx, input }) =>

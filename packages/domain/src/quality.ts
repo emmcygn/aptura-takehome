@@ -549,27 +549,38 @@ export function cohensKappa(pairs: readonly { a: boolean; b: boolean }[]): {
   return { kappa: Math.round(kappa * 100) / 100, n, observed, expected };
 }
 
-/** Whether the AI judge can be trusted on this project. */
+/**
+ * Whether the AI judge can be trusted on this project. It is trusted only at κ ≥ 0.6 on at least
+ * `JUDGE_TRUST_LABELS` labels. Below that many it is provisional, whatever κ says (compliance C9),
+ * so the label can never say more than the rule.
+ */
 export function judgeTrust(
   kappa: number,
   labels: number,
 ): {
   trusted: boolean;
   enoughLabels: boolean;
+  /** Too few labels to judge yet. */
+  provisional: boolean;
+  /** The short label: "Trusted (κ ≥ 0.6)", "Not trusted (κ < 0.6)" or "Provisional (17 of 200 labels)". */
+  badge: string;
   summary: string;
 } {
-  const trusted = kappa >= JUDGE_TRUST_KAPPA;
+  const agrees = kappa >= JUDGE_TRUST_KAPPA;
   const enoughLabels = labels >= JUDGE_TRUST_LABELS;
-  const base = trusted
-    ? `Judge trusted for this project: yes (κ ${kappa.toFixed(2)} ≥ ${JUDGE_TRUST_KAPPA})`
-    : `Judge trusted for this project: no (κ ${kappa.toFixed(2)} < ${JUDGE_TRUST_KAPPA}). Humans decide.`;
-  return {
-    trusted,
-    enoughLabels,
-    summary: enoughLabels
-      ? base
-      : `${base}. Based on ${labels} labels, under the ${JUDGE_TRUST_LABELS} the rule wants, so check again as labels grow.`,
-  };
+  const trusted = agrees && enoughLabels;
+  const provisional = !enoughLabels;
+  const badge = provisional
+    ? `Provisional (${labels} of ${JUDGE_TRUST_LABELS} labels)`
+    : trusted
+      ? `Trusted (κ ≥ ${JUDGE_TRUST_KAPPA})`
+      : `Not trusted (κ < ${JUDGE_TRUST_KAPPA})`;
+  const summary = provisional
+    ? `Judge provisional for this project: κ ${kappa.toFixed(2)} on ${labels} labels, under the ${JUDGE_TRUST_LABELS} the rule wants. It is not trusted until then. Humans decide.`
+    : trusted
+      ? `Judge trusted for this project: yes (κ ${kappa.toFixed(2)} ≥ ${JUDGE_TRUST_KAPPA}, ${labels} labels)`
+      : `Judge trusted for this project: no (κ ${kappa.toFixed(2)} < ${JUDGE_TRUST_KAPPA}). Humans decide.`;
+  return { trusted, enoughLabels, provisional, badge, summary };
 }
 
 /**

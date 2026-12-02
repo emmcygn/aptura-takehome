@@ -117,7 +117,7 @@ describe('the ranking', () => {
     expect(rules.queryByText(/weren't used/)).toBeNull();
 
     expect(row.getByText('12 hours available for ranking each week')).toBeVisible();
-    expect(screen.getByText(/It doesn't decide anything/)).toBeVisible();
+    expect(screen.getByText(/a person should confirm that tier first/)).toBeVisible();
     expect(screen.getByText(/It doesn't use CVs/)).toBeVisible();
     expect(
       screen.getByText(/hours available for ranking, but other work might not be included\./),

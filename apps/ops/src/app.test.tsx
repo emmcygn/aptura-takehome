@@ -15,6 +15,10 @@ import { safeReturnPath } from './return-path';
 import { collectPages, definePage, strandPages } from './pages';
 import { account, installLocks, network, requestId, wireReply, type Reply } from './test/network';
 
+// The header's extra-time alert reads on every signed-in page. These tests count each request the
+// session makes, so the alert stays out of them (it is tested where it is used).
+vi.mock('./strands/assessments/notifications.slot.tsx', () => ({ default: () => null }));
+
 function open(path: string) {
   const router = createAppRouter(createMemoryHistory({ initialEntries: [path] }));
   render(<App router={router} />, { onCaughtError: () => undefined });
@@ -37,8 +41,8 @@ function deferred<T = Reply>() {
   return { promise, resolve };
 }
 
-const home = '/jobs';
-const homeTitle = 'Jobs';
+const home = '/onboarding';
+const homeTitle = 'Who is stuck';
 
 describe('session and navigation', () => {
   it.each([null, { ...account, role: 'expert' }])(
@@ -48,7 +52,7 @@ describe('session and navigation', () => {
       const router = open('/projects');
       await screen.findByRole('heading', { name: 'Sign in' });
       expect(router.state.location.pathname).toBe('/sign-in');
-      expect(screen.queryByRole('navigation')).toBeNull();
+      expect(screen.queryByRole('navigation', { name: 'Main' })).toBeNull();
     },
   );
 
@@ -112,16 +116,17 @@ describe('session and navigation', () => {
     const initial = await screen.findByRole('heading', { name: homeTitle, level: 1 });
     expect(initial).not.toHaveFocus();
     expect(screen.getByRole('link', { name: 'Skip to main content' })).toBeInTheDocument();
-    for (const [path, title] of [
-      ['/applicants', 'Experts in review'],
-      ['/search', 'Search'],
-      ['/jobs', 'Jobs'],
-      ['/projects', 'Projects'],
+    for (const [path, title, label] of [
+      ['/applicants', 'Experts in review', 'Experts in review'],
+      ['/search', 'Search', 'Expert search'],
+      ['/jobs', 'Jobs', 'Jobs'],
+      ['/projects', 'Projects', 'Projects'],
     ] as const) {
       await act(() => router.navigate({ to: path }));
       const heading = await screen.findByRole('heading', { name: title, level: 1 });
       expect(document.title).toContain(title);
-      expect(screen.getByRole('link', { name: title })).toHaveAttribute('aria-current', 'page');
+      // The group holding the page opens by itself, so its link is there to mark.
+      expect(screen.getByRole('link', { name: label })).toHaveAttribute('aria-current', 'page');
       expect(heading).toHaveFocus();
     }
     // These aren't finished, so they aren't in the menu.
@@ -135,32 +140,56 @@ describe('session and navigation', () => {
     expect(await screen.findByRole('heading', { name: 'Page not found' })).toBeVisible();
   });
 
-  it('groups Sourcing and Internal tools in the menu, and keeps their routes', async () => {
+  it('groups the menu by theme, and keeps every route', async () => {
     network(() => ({ data: { user: account } }));
     open(home);
     await screen.findByRole('heading', { name: homeTitle, level: 1 });
     const nav = screen.getByRole('navigation', { name: 'Main' });
+    const top = within(nav).getAllByRole('list')[0]!;
+    // One-page sections are plain links; the rest are headings that open a list.
+    expect(
+      within(top)
+        .getAllByRole('listitem')
+        .filter((item) => item.parentElement === top)
+        .map((item) => item.firstElementChild?.textContent),
+    ).toEqual([
+      'Who is stuck',
+      'Sourcing',
+      'Pipeline',
+      'Projects',
+      'Expert search',
+      'Quality',
+      'Payouts',
+      'About this demo',
+    ]);
+    for (const name of ['Sourcing', 'Pipeline', 'Projects', 'Quality']) {
+      await userEvent.click(within(nav).getByRole('button', { name }));
+    }
     const group = (name: string) =>
       within(within(nav).getByRole('list', { name }))
         .getAllByRole('link')
         .map((link) => [link.textContent, link.getAttribute('href')]);
     expect(group('Sourcing')).toEqual([
       ['Overview', '/sourcing'],
-      ['Sources', '/sources'],
       ['Prospects', '/prospects'],
+      ['Duplicates', '/sourcing?tab=duplicates'],
+      ['Sources and keys', '/sources'],
       ['Outreach', '/outreach'],
     ]);
-    expect(group('Internal tools')).toEqual([
-      ['Duplicates', '/sourcing?tab=duplicates'],
-      ['Quality eval', '/quality/eval'],
-      ['Held results', '/assessments/held'],
-      ['Rubrics', '/quality/rubrics'],
-      ['About this demo', '/about-demo'],
+    expect(group('Pipeline')).toEqual([
+      ['Jobs', '/jobs'],
+      ['Experts in review', '/applicants'],
+      ['Assessments', '/assessments'],
     ]);
-    // Day-to-day pages stay at the top level.
-    const top = within(nav).getAllByRole('list')[0]!;
-    expect(within(top).getByRole('link', { name: 'Bring back' })).toBeInTheDocument();
-    expect(within(top).queryByRole('link', { name: 'Held results' })).toBeNull();
+    expect(group('Projects')).toEqual([
+      ['Projects', '/projects'],
+      ['Bring back', '/bring-back'],
+    ]);
+    expect(group('Quality')).toEqual([
+      ['Reviews', '/quality'],
+      ['Rubrics', '/quality/rubrics'],
+      ['Eval', '/quality/eval'],
+    ]);
   });
 
   it.each([false, true])('handles sign-out (failure: %s)', async (failed) => {
@@ -395,6 +424,9 @@ it('adds a protected detail page, retries a render failure', async () => {
   render(<App router={router} />, { onCaughtError: () => undefined });
   expect(await screen.findByRole('alert')).toHaveTextContent('We could not load this page.');
   expect(screen.queryByText('private failure')).toBeNull();
+  // Projects is a closed group here, so its heading carries the count.
+  expect(await screen.findByRole('button', { name: 'Projects 3' })).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Projects 3' }));
   expect(await screen.findByRole('link', { name: 'Projects 3' })).toBeVisible();
   attempts++;
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
@@ -430,6 +462,9 @@ it('opens the mobile menu and follows a link by keyboard', async () => {
   trigger.focus();
   await user.keyboard('{Enter}');
   const dialog = await screen.findByRole('dialog');
+  // Projects is a closed group on Home, so open it from the keyboard first.
+  within(dialog).getByRole('button', { name: 'Projects' }).focus();
+  await user.keyboard('{Enter}');
   const link = Array.from(dialog.querySelectorAll('a')).find(
     (node) => node.pathname === '/projects',
   );
@@ -457,7 +492,7 @@ it.each([false, true])(
     document.documentElement.lang = 'en';
     network(() => ({ data: { user: signedIn ? account : null } }));
     open(signedIn ? home : '/sign-in');
-    if (signedIn) await screen.findByRole('navigation');
+    if (signedIn) await screen.findByRole('navigation', { name: 'Main' });
     else await screen.findByLabelText(/^Email\*$/);
     const results = await axe.run(document, { rules: { 'color-contrast': { enabled: false } } });
     expect(results.violations.map(({ id }) => id)).toEqual([]);
@@ -526,7 +561,7 @@ it.each(['site storage', 'Web Locks'])(
       await screen.findByText(/allow site storage and try again in a supported browser/i),
     ).toBeVisible();
     expect(screen.getByRole('button', { name: 'Try again' })).toBeVisible();
-    expect(screen.queryByRole('navigation')).toBeNull();
+    expect(screen.queryByRole('navigation', { name: 'Main' })).toBeNull();
     expect(fetch).not.toHaveBeenCalled();
   },
 );
@@ -543,7 +578,7 @@ it('covers a private page during recovery and offers retry when verification fai
   expect(
     await screen.findByText(/we.ll check your session again automatically in about 3 minutes/i),
   ).toBeVisible();
-  expect(screen.queryByRole('navigation')).toBeNull();
+  expect(screen.queryByRole('navigation', { name: 'Main' })).toBeNull();
   expect(fetch).not.toHaveBeenCalled();
   const expired = stamp.replace(/:\d+$/, `:${Date.now() - 150_000}`);
   localStorage.setItem(key, expired);
@@ -570,7 +605,7 @@ it('keeps the sign-out failure visible while it cannot verify the session', asyn
   fireEvent.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
   expect(await screen.findByText(/could not confirm you signed out/i)).toBeVisible();
   expect(router.state.location.pathname).toBe(home);
-  expect(screen.queryByRole('navigation')).toBeNull();
+  expect(screen.queryByRole('navigation', { name: 'Main' })).toBeNull();
   connected = true;
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
   expect(await screen.findByRole('heading', { name: homeTitle, level: 1 })).toBeVisible();
@@ -1014,12 +1049,12 @@ it('offers to finish an interrupted sign-out and retries until auth.me confirms 
   fireEvent.click(await screen.findByRole('button', { name: 'Finish signing out' }));
   const retry = await screen.findByRole('button', { name: 'Finish signing out' });
   expect(writes).toBe(1);
-  expect(screen.queryByRole('navigation')).toBeNull();
+  expect(screen.queryByRole('navigation', { name: 'Main' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
   fireEvent.click(retry);
   await waitFor(() => expect(confirming).toBe(true));
   expect(localStorage.getItem(key)).toBe(stamp);
-  expect(screen.queryByRole('navigation')).toBeNull();
+  expect(screen.queryByRole('navigation', { name: 'Main' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
   await act(async () => confirmation.resolve({ data: { user: null } }));
   expect(await screen.findByRole('button', { name: 'Sign in' })).toBeVisible();
@@ -1040,7 +1075,7 @@ it.each(['visible', 'hidden', 'success', 'second failure'] as const)(
       return { data: { user: account } };
     });
     const session = open(home).options.context.session;
-    const navigation = await screen.findByRole('navigation');
+    const navigation = await screen.findByRole('navigation', { name: 'Main' });
     const button = screen.getByRole('button', { name: account.fullName });
     button.focus();
     await act(() => session.check());
@@ -1054,7 +1089,7 @@ it.each(['visible', 'hidden', 'success', 'second failure'] as const)(
     );
     const followsUp = scenario === 'visible' || scenario === 'second failure';
     await waitFor(() => expect(checks).toBe(followsUp ? 4 : 3));
-    expect(screen.getByRole('navigation')).toBe(navigation);
+    expect(screen.getByRole('navigation', { name: 'Main' })).toBe(navigation);
     expect(button).toHaveFocus();
     if (scenario === 'hidden' || scenario === 'second failure')
       expect(screen.getByText('Connection problem')).toBeVisible();
@@ -1077,7 +1112,7 @@ it.each(['same', 'changed'] as const)(
     let held = false;
     network(() => (held ? next.promise : { data: { user: account } }));
     open(home);
-    const navigation = await screen.findByRole('navigation');
+    const navigation = await screen.findByRole('navigation', { name: 'Main' });
     held = true;
     if (marker === 'changed') {
       localStorage.setItem(`aptura:${SITE}:session-change`, `${crypto.randomUUID()}:settled`);
@@ -1120,7 +1155,7 @@ it.each(['focus', 'visibility', 'poll', 'online'] as const)(
     render(<App router={router} />);
     const input = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Draft text' });
     const control = screen.getByRole('button', { name: 'Use draft' });
-    const navigation = screen.getByRole('navigation');
+    const navigation = screen.getByRole('navigation', { name: 'Main' });
     input.focus();
     input.setSelectionRange(4, 4);
     const gate = input.closest('[data-private-page]');
@@ -1142,7 +1177,7 @@ it.each(['focus', 'visibility', 'poll', 'online'] as const)(
         act(() => poll());
       }
       await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
-      expect(screen.getByRole('navigation')).toBe(navigation);
+      expect(screen.getByRole('navigation', { name: 'Main' })).toBe(navigation);
       expect(screen.getByRole('textbox', { name: 'Draft text' })).toBe(input);
       expect(screen.getByRole('button', { name: 'Use draft' })).toBe(control);
       expect(input).toBeVisible();
@@ -1175,7 +1210,7 @@ it.each(['changed marker', 'unsettled marker', 'unreadable marker', 'Back cache'
       fetch.mock.calls.length === 1 ? { data: { user: account } } : pending.promise,
     );
     open(home);
-    const navigation = await screen.findByRole('navigation');
+    const navigation = await screen.findByRole('navigation', { name: 'Main' });
     fireEvent(window, new Event('focus'));
     await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
     const key = `aptura:${SITE}:session-change`;
@@ -1214,7 +1249,7 @@ it.each(['offline', '503', 'timeout'] as const)(
       return failure === '503' ? { status: 503, reason: 'database_unavailable' } : hung.promise;
     });
     const session = open(home).options.context.session;
-    const navigation = await screen.findByRole('navigation');
+    const navigation = await screen.findByRole('navigation', { name: 'Main' });
     const control = screen.getByRole('button', { name: account.fullName });
     control.focus();
     failing = true;
@@ -1245,7 +1280,7 @@ it.each(['offline', '503', 'timeout'] as const)(
     failing = false;
     fireEvent(window, new Event('online'));
     await waitFor(() => expect(screen.queryByText('Connection problem')).toBeNull());
-    expect(screen.getByRole('navigation')).toBe(navigation);
+    expect(screen.getByRole('navigation', { name: 'Main' })).toBe(navigation);
     expect(control).toHaveFocus();
     hung.resolve({ data: { user: account } });
   },
@@ -1313,7 +1348,7 @@ it('keeps the focused sign-out recovery button mounted during verification', asy
   expect(
     screen.getByText('Checking whether you’re signed out…').closest('[role="status"]'),
   ).not.toBeNull();
-  expect(screen.queryByRole('navigation')).toBeNull();
+  expect(screen.queryByRole('navigation', { name: 'Main' })).toBeNull();
   await act(async () => pending.resolve({ data: { user: account } }));
   expect(screen.getByRole('button', { name: 'Finish signing out' })).toBe(button);
   expect(button).toHaveFocus();
@@ -1339,7 +1374,7 @@ it.each(['healthy', '503', 'timeout', 'lock error', 'changed marker'] as const)(
       return { data: { user: signedOut ? null : account } };
     });
     const session = open(home).options.context.session;
-    const navigation = await screen.findByRole('navigation');
+    const navigation = await screen.findByRole('navigation', { name: 'Main' });
     const lockFailure = deferred<void>();
     if (result === 'lock error') {
       vi.spyOn(navigator.locks, 'request').mockImplementationOnce(() =>
@@ -1398,7 +1433,7 @@ it.each(['healthy', '503', 'timeout', 'lock error', 'changed marker'] as const)(
       ]),
     ).resolves.toBeUndefined();
     await waitFor(() => expect(posts()).toHaveLength(1));
-    expect(screen.queryByRole('navigation')).toBeNull();
+    expect(screen.queryByRole('navigation', { name: 'Main' })).toBeNull();
     expect(uncovered).not.toHaveBeenCalled();
     unsubscribe();
     await act(async () => {
@@ -1415,7 +1450,7 @@ it('covers and clears the current page when the marker changes before auth.me re
     fetch.mock.calls.length === 1 ? { data: { user: account } } : pending.promise,
   );
   const session = open(home).options.context.session;
-  const navigation = await screen.findByRole('navigation');
+  const navigation = await screen.findByRole('navigation', { name: 'Main' });
   const cache = session.getSnapshot().scope.queryClient;
   cache.setQueryData(['private-draft'], 'Only the previous session can see this');
   fireEvent(window, new Event('focus'));
@@ -1426,5 +1461,43 @@ it('covers and clears the current page when the marker changes before auth.me re
   await act(async () => pending.resolve({ data: { user: account } }));
   expect(navigation).not.toBeInTheDocument();
   expect(cache.getQueryData(['private-draft'])).toBeUndefined();
-  expect(screen.queryByRole('navigation')).toBeNull();
+  expect(screen.queryByRole('navigation', { name: 'Main' })).toBeNull();
+});
+
+describe('legal surface', () => {
+  function expectFooter() {
+    const footer = screen.getByRole('contentinfo');
+    for (const [name, href] of [
+      ['Privacy notice', '/legal/privacy'],
+      ['Terms', '/legal/terms'],
+      ['Cookies', '/legal/cookies'],
+      ['Accessibility', '/legal/accessibility'],
+      ['Company and contact', '/legal/company'],
+      ['Your data', '/legal/your-data'],
+    ] as const) {
+      expect(within(footer).getByRole('link', { name })).toHaveAttribute('href', href);
+    }
+    expect(within(footer).getByText(/Aptura Ltd \(placeholder\), company no\. TBC/)).toBeVisible();
+  }
+
+  it('shows the footer on sign-in', async () => {
+    network(() => ({ data: { user: null } }));
+    open('/sign-in');
+    await screen.findByRole('heading', { name: 'Sign in' });
+    expectFooter();
+  });
+
+  it('shows the footer inside the signed-in app shell', async () => {
+    network(() => ({ data: { user: account } }));
+    open(home);
+    await screen.findByRole('heading', { name: homeTitle, level: 1 });
+    expectFooter();
+  });
+
+  it('renders a legal page as a draft', async () => {
+    network(() => ({ data: { user: null } }));
+    open('/legal/privacy');
+    expect(await screen.findByRole('heading', { name: 'Privacy notice', level: 1 })).toBeVisible();
+    expect(screen.getByText('Draft: solicitor to review')).toBeVisible();
+  });
 });

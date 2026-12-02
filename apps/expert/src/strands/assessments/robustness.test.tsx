@@ -161,9 +161,11 @@ describe('a request that hangs', () => {
     renderPage(<ReviewPage params={{ attemptId: ATTEMPT }} />);
     await later(0);
     fireEvent.click(screen.getByRole('button', { name: 'Submit revision 7' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Hand in' }));
     await later(15_000);
     expect(screen.getByRole('alert')).toHaveTextContent(/safe to repeat/);
     fireEvent.click(screen.getByRole('button', { name: 'Submit revision 7' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Hand in' }));
     await later(0);
     expect(delivery.submit.mutate.mock.calls.map(([input]) => input)).toEqual([
       { attemptId: ATTEMPT, revision: 7 },
@@ -198,8 +200,10 @@ describe('a request that hangs', () => {
     renderPage(<ReviewPage params={{ attemptId: ATTEMPT }} />);
     await later(0);
     fireEvent.click(screen.getByRole('button', { name: 'Submit revision 7' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Hand in' }));
     await later(0);
     fireEvent.click(screen.getByRole('button', { name: 'Submit revision 7' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Hand in' }));
     await later(0);
     // The attempt had closed, so the hand-in did happen. The page does not say it did not.
     expect(delivery.getResult.mutate).toHaveBeenCalled();

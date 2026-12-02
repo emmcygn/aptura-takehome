@@ -112,7 +112,8 @@ const accountBlocked = () =>
   new AppError({
     code: 'FORBIDDEN',
     reason: 'account_blocked',
-    message: 'Your account cannot be changed right now. Contact the team if you need help.',
+    message:
+      'Your account cannot be changed right now. Contact the team at experts@aptura.example if you need help.',
   });
 
 /** Links read before locking changed before they were locked. Run everything again. */
@@ -405,7 +406,7 @@ export function startRefusal(access: StartAccess): AppError | null {
       return new AppError({
         code: 'PRECONDITION_FAILED',
         reason: 'step_locked',
-        message: 'You can’t start this again. Contact the team.',
+        message: 'You can’t start this again. Contact the team at experts@aptura.example.',
       });
     case 'locked':
       return new AppError({

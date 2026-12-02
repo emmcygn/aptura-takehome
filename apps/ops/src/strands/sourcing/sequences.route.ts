@@ -1,4 +1,4 @@
 import { definePage } from '../../pages';
 
-// No nav item: the Outreach page links here only when OUTREACH_SEQUENCES is on.
+// A tab under Outreach (see nav.ts). Sequences sit behind OUTREACH_SEQUENCES.
 export default definePage({ path: '/outreach/sequences', title: 'Outreach sequences' });

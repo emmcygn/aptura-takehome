@@ -260,6 +260,12 @@ export const projectInvitations = pgTable(
       .on(t.projectId, t.expertId)
       .where(sql`status = 'pending'`),
     index('project_invitations_expert_idx').on(t.expertId, t.createdAt.desc().nullsFirst()),
+    // A project's invitations, newest first.
+    index('project_invitations_project_created_idx').on(
+      t.projectId,
+      t.createdAt.desc().nullsFirst(),
+      t.id.desc().nullsFirst(),
+    ),
     index('project_invitations_created_by_idx').on(t.createdBy),
     index('project_invitations_due_idx')
       .on(t.expiresAt, t.id)

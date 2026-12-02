@@ -160,7 +160,7 @@ describe('intake → queue → prospect → dedup', () => {
       .where(eq(prospectSourceRecords.sourceKey, 'lena'));
     expect(await resolveRoot(db, imported.prospectId!)).toBe(lena!.personId);
 
-    const recent = await listRecentIntake(db, 10);
+    const { items: recent } = await listRecentIntake(db, { limit: 10 });
     expect(recent.find((item) => item.id === id)).toMatchObject({
       merged: true,
       status: 'imported',
@@ -252,7 +252,9 @@ describe('intake → queue → prospect → dedup', () => {
       ]) as unknown,
     });
     expect(await queuedImports(bad!.intakeRecordId!)).toBe(0);
-    const [held] = await listQuarantine(db, { limit: 5, source: 'webhook' });
+    const {
+      items: [held],
+    } = await listQuarantine(db, { limit: 5, source: 'webhook' });
     expect(held?.id).toBe(bad!.intakeRecordId);
     expect(held?.heldPayload).toContain('favouriteColour');
 

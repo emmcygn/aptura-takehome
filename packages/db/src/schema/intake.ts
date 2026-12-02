@@ -117,6 +117,16 @@ export const intakeRecords = pgTable(
     index('intake_records_prospect_idx').on(t.prospectId),
     index('intake_records_status_idx').on(t.source, t.status, t.lastReceivedAt.desc().nullsFirst()),
     index('intake_records_email_hashes_idx').using('gin', t.emailHashes),
+    // The quarantine across every source, newest first.
+    index('intake_records_status_received_idx').on(
+      t.status,
+      t.lastReceivedAt.desc().nullsFirst(),
+      t.id.desc().nullsFirst(),
+    ),
+    // Recent records that got through, newest first.
+    index('intake_records_recent_idx')
+      .on(t.lastReceivedAt.desc().nullsFirst(), t.id.desc().nullsFirst())
+      .where(sql`status <> 'quarantined'`),
   ],
 );
 

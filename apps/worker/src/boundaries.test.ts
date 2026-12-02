@@ -44,7 +44,9 @@ it('restricts direct core erasure calls to the application erasure transaction',
         !file.endsWith('.ts') ||
         file.endsWith('.test.ts') ||
         file.startsWith('testing/') ||
-        (app === 'api' && file === 'core/erasure-hooks.ts')
+        (app === 'api' && file === 'core/erasure-hooks.ts') ||
+        // The demo-only purge of made-up swarm experts; it runs the same hooks as erasure.
+        (app === 'api' && file === 'demo-purge.ts')
       )
         continue;
       const path = new URL(file, root);

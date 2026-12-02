@@ -51,6 +51,15 @@ const alreadyRemoved = () =>
     message: 'This expert has already been removed from the pool.',
   });
 
+/** The shortest note that can explain a removal from the pool (compliance C42). */
+export const REMOVAL_NOTE_MIN = 10;
+const noteRequired = () =>
+  new AppError({
+    code: 'BAD_REQUEST',
+    reason: 'note_required',
+    message: `Say why this expert is being removed, in at least ${REMOVAL_NOTE_MIN} characters.`,
+  });
+
 async function requireActiveOps(db: Db | Tx, actorId: string): Promise<void> {
   const [actor] = await db
     .select({ id: users.id })
@@ -330,6 +339,8 @@ export function removeExpertFromPool(
   actorId: string,
   input: { expertId: string; reason: RemovalReason; note?: string | undefined },
 ) {
+  // Removal is final, so it always says why (compliance C42).
+  if ((input.note?.trim().length ?? 0) < REMOVAL_NOTE_MIN) return Promise.reject(noteRequired());
   return mutate(ctx, actorId, input.expertId, REMOVE_POOL_LIMIT, async (tx, profile) => {
     if (profile.poolStatus === 'blocked') throw alreadyRemoved();
     await tx

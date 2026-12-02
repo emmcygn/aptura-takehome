@@ -176,6 +176,7 @@ describe('Review after a final Submit error, across the cutoff', () => {
     renderPage(<ReviewPage params={{ attemptId: ATTEMPT }} />);
     await later(0);
     fireEvent.click(screen.getByRole('button', { name: 'Submit revision 7' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Hand in' }));
     await later(0);
     expect(screen.getByText(/Your hand-in request was refused\./)).toBeVisible();
     expect(document.body.textContent ?? '').toMatch(/try again/i);
@@ -256,6 +257,7 @@ describe('Review', () => {
     renderPage(<ReviewPage params={{ attemptId: ATTEMPT }} />);
     await later(0);
     fireEvent.click(screen.getByRole('button', { name: 'Submit revision 7' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Hand in' }));
     await later(0);
     expect(screen.getByText(/Submit the same revision again/)).toBeVisible();
     await until(16);

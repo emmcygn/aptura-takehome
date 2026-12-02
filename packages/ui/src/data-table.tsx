@@ -31,6 +31,19 @@ export type DataTablePagination = {
   onPageChange: (page: number) => void;
 };
 
+/** A "Load more" footer for server-paged (cursor) lists. See `useCursorQuery`. */
+export type DataTableLoadMore = {
+  hasMore: boolean;
+  loading: boolean;
+  onLoadMore: () => void;
+  /** Such as "Showing 50 of 1,234". */
+  summary?: string;
+  /** Set when the last "load more" failed; the rows already shown stay. */
+  error?: ReactNode;
+  /** The button text. Defaults to "Load more". */
+  label?: string;
+};
+
 export type DataTableProps<Row> = {
   /** What the table lists, such as "Applicants". Read out by screen readers. */
   label: string;
@@ -53,6 +66,7 @@ export type DataTableProps<Row> = {
   sort?: SortState | null;
   onSortChange?: (sort: SortState) => void;
   pagination?: DataTablePagination;
+  loadMore?: DataTableLoadMore;
   className?: string;
 };
 
@@ -77,6 +91,7 @@ export function DataTable<Row>({
   sort = null,
   onSortChange,
   pagination,
+  loadMore,
   className,
 }: DataTableProps<Row>) {
   const isWide = useMediaQuery(WIDE_ENOUGH_FOR_TABLE, true);
@@ -153,7 +168,42 @@ export function DataTable<Row>({
       {pagination && pagination.totalRows > 0 && !pastLastPage && status !== 'error' && (
         <Pagination label={label} lastPage={lastPage} {...pagination} />
       )}
+      {loadMore && hasRows && status !== 'error' && (
+        <LoadMoreFooter tableLabel={label} {...loadMore} />
+      )}
     </KeepRowFocus>
+  );
+}
+
+function LoadMoreFooter({
+  tableLabel,
+  hasMore,
+  loading,
+  onLoadMore,
+  summary,
+  error,
+  label,
+}: DataTableLoadMore & { tableLabel: string }) {
+  const buttonText = label ?? 'Load more';
+  return (
+    <nav
+      aria-label={`More ${tableLabel.toLowerCase()}`}
+      className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-cell-x py-2 text-[0.8125rem] text-ink-muted"
+    >
+      <span className="tabular-nums" aria-live="polite">
+        {summary}
+      </span>
+      {error && (
+        <span role="alert" className="text-danger-ink">
+          {error}
+        </span>
+      )}
+      {hasMore && (
+        <Button size="sm" loading={loading} loadingLabel="Loading…" onClick={onLoadMore}>
+          {buttonText}
+        </Button>
+      )}
+    </nav>
   );
 }
 

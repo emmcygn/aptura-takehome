@@ -356,9 +356,12 @@ describe('privacy', () => {
     await completeWork(target.deps, ops.id, work(assignmentId));
     await drain();
 
-    const payments = await browser.query<{ invoiceId: string }[]>('expert', 'payouts.myPayments');
+    const payments = await browser.query<{ items: { invoiceId: string }[] }>(
+      'expert',
+      'payouts.myPayments',
+    );
     const invoice = await browser.query('expert', 'payouts.myInvoice', {
-      invoiceId: payments.data?.[0]?.invoiceId,
+      invoiceId: payments.data?.items[0]?.invoiceId,
     });
     const responses = [
       started.raw,
@@ -383,7 +386,7 @@ describe('privacy', () => {
     expect(
       (
         await stranger.query('expert', 'payouts.myInvoice', {
-          invoiceId: payments.data?.[0]?.invoiceId,
+          invoiceId: payments.data?.items[0]?.invoiceId,
         })
       ).status,
     ).toBe(404);

@@ -27,7 +27,9 @@ function open() {
     if (path === 'auth.me') return { data: { user: account } };
     if (path === 'outreach.prospects') return { data: { items } };
     if (path === 'outreach.preview') return { data: preview };
-    if (path === 'outreach.enrollments') return { data: [] };
+    if (path === 'outreach.enrollments') {
+      return { data: { items: [], nextCursor: null, total: { count: 0, exact: true } } };
+    }
     return { data: null };
   });
   const router = createAppRouter(createMemoryHistory({ initialEntries: ['/outreach'] }));

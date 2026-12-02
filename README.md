@@ -44,7 +44,9 @@ includes the other demo accounts.
 Ops sign in on the ops app ([localhost:5174](http://localhost:5174)) with the
 seeded ops user, `olivia.park@aptura.test`. Experts sign up on the expert app
 ([localhost:5173](http://localhost:5173)), or use a seeded expert such as
-`amara.okafor@example.com`. An ops account can't sign in on the expert app.
+`amara.okafor@example.com`. Amara has no CV or details yet, so she lands on the guided
+setup at `/welcome`; experts with both, such as `benedikt.larsen@example.com`, go
+straight to Home. An ops account can't sign in on the expert app.
 
 ## Ten-minute walkthrough
 
@@ -55,9 +57,15 @@ One person can be the expert while another is ops. Use made-up details only.
    **Financial model evaluation**. Enter `financial modelling, valuation` as the
    skills and add the **Clinical research fundamentals** quiz. Choose **Create
    job**, then **Publish job**.
-2. **Expert:** create an account, open the job and choose **Start application**.
-   Upload a made-up text CV that mentions financial modelling and valuation.
-   Then save your personal details.
+2. **Expert:** create an account. The guided setup at `/welcome` opens: two steps,
+   about two minutes. Upload a made-up text CV that mentions financial modelling and
+   valuation (or paste it), choose **Next: your details** while it's read, then fill in
+   the details and choose **Save and finish**. When the CV has been read, the headline and
+   field fill themselves in and **Add all N skills** accepts the suggested skills in one
+   click. **You're set up** leads to Home, where **What you need to do** shows the next
+   step. Then open the job and choose **Start application**. Choosing **I'll finish later**
+   instead shows a **Finish setting up (1 of 2 done)** banner on Home that resumes at the
+   right step. See [the onboarding flow](docs/onboarding-flow.md).
 3. **Expert:** open **Profile**. Check the labelled demo suggestions and the words
    they came from. Accept the skills, go back to the application and submit it.
    The page tells you what to do next.

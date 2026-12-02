@@ -17,7 +17,8 @@ const accountBlocked = () =>
   new AppError({
     code: 'FORBIDDEN',
     reason: 'account_blocked',
-    message: 'Your account cannot be changed right now. Contact the team if you need help.',
+    message:
+      'Your account cannot be changed right now. Contact the team at experts@aptura.example if you need help.',
   });
 
 export interface MyDetails {
@@ -81,15 +82,77 @@ export async function readMyDetails(db: Db, expertId: string): Promise<MyDetails
   };
 }
 
+/** The guided setup's details: the required apply details plus a headline. */
+export interface WelcomeDetailsInput {
+  legalName: string;
+  phone: string;
+  countryCode: string;
+  timezone: string;
+  weeklyHoursAvailable: number;
+  headline: string;
+}
+
+type ProfileRow = typeof expertProfiles.$inferSelect;
+type Columns = Partial<
+  Pick<
+    ProfileRow,
+    | 'legalName'
+    | 'phone'
+    | 'countryCode'
+    | 'timezone'
+    | 'linkedinUrl'
+    | 'weeklyHoursAvailable'
+    | 'hourlyRateMinor'
+    | 'rateCurrency'
+    | 'headline'
+  >
+>;
+
 /**
  * Replaces the expert's whole details form. Locks the expert (`FOR UPDATE`, which also
  * refuses an erased account), then their profile, and checks the account again. A save
  * that changes nothing writes nothing and records no event.
  */
-export async function saveDetails(
+export function saveDetails(
   ctx: Pick<Context, 'db' | 'env' | 'deadline'>,
   expertId: string,
   input: DetailsInput,
+): Promise<{ complete: true }> {
+  return writeDetails(ctx, expertId, {
+    legalName: input.legalName,
+    phone: input.phone,
+    countryCode: input.countryCode,
+    timezone: input.timezone,
+    linkedinUrl: input.linkedinUrl,
+    weeklyHoursAvailable: input.weeklyHoursAvailable,
+    hourlyRateMinor: input.hourlyRate?.minor ?? null,
+    rateCurrency: input.hourlyRate?.currency ?? null,
+  });
+}
+
+/**
+ * The guided setup's save. Same locks, checks and event as `saveDetails`. The LinkedIn link and
+ * rate are optional and not asked for here, so whatever is saved for them is kept.
+ */
+export function saveWelcomeDetails(
+  ctx: Pick<Context, 'db' | 'env' | 'deadline'>,
+  expertId: string,
+  input: WelcomeDetailsInput,
+): Promise<{ complete: true }> {
+  return writeDetails(ctx, expertId, {
+    legalName: input.legalName,
+    phone: input.phone,
+    countryCode: input.countryCode,
+    timezone: input.timezone,
+    weeklyHoursAvailable: input.weeklyHoursAvailable,
+    headline: input.headline,
+  });
+}
+
+async function writeDetails(
+  ctx: Pick<Context, 'db' | 'env' | 'deadline'>,
+  expertId: string,
+  next: Columns,
 ): Promise<{ complete: true }> {
   await consumeRateLimit(ctx, SAVE_LIMIT, [expertId]);
   checkRequestDeadline(ctx.deadline);
@@ -113,17 +176,7 @@ export async function saveDetails(
     }
     if (account?.status !== 'active' || profile.poolStatus === 'blocked') throw accountBlocked();
 
-    const next = {
-      legalName: input.legalName,
-      phone: input.phone,
-      countryCode: input.countryCode,
-      timezone: input.timezone,
-      linkedinUrl: input.linkedinUrl,
-      weeklyHoursAvailable: input.weeklyHoursAvailable,
-      hourlyRateMinor: input.hourlyRate?.minor ?? null,
-      rateCurrency: input.hourlyRate?.currency ?? null,
-    };
-    const unchanged = (Object.keys(next) as (keyof typeof next)[]).every(
+    const unchanged = (Object.keys(next) as (keyof Columns)[]).every(
       (column) => profile[column] === next[column],
     );
     if (unchanged && profile.detailsCompletedAt !== null) return;

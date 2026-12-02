@@ -2,7 +2,7 @@ import type { ApiScope } from '../../trpc';
 
 type Rpc = ApiScope['rpc'];
 export type PayoutStatus = Awaited<ReturnType<Rpc['payouts']['myStatus']['query']>>;
-export type Payment = Awaited<ReturnType<Rpc['payouts']['myPayments']['query']>>[number];
+export type Payment = Awaited<ReturnType<Rpc['payouts']['myPayments']['query']>>['items'][number];
 export type Invoice = Awaited<ReturnType<Rpc['payouts']['myInvoice']['query']>>;
 
 export const payoutStatusKey = ['payouts', 'my-status'] as const;

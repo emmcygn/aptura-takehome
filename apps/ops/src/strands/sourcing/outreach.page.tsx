@@ -1,8 +1,22 @@
-import { Button, Card, Checkbox, DataTable, Field, Input } from '@aptura/ui';
+import {
+  Button,
+  Card,
+  Checkbox,
+  cursorTableProps,
+  DataTable,
+  Field,
+  FilterChips,
+  Input,
+  TableToolbar,
+  useCursorQuery,
+  useTableParams,
+} from '@aptura/ui';
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { describeProblem } from '../../problems';
 import { usePrivateApi } from '../../router';
+import type { ApiScope } from '../../trpc';
+import { useUrlParams } from '../../url-params';
 import { SequencesLink } from './sequences-ui';
 import { at, SourceChips } from './sourcing-ui';
 
@@ -16,6 +30,19 @@ const OUTCOMES: Record<string, string> = {
   erased: 'Erased',
   not_found: 'Not found',
 };
+
+type Enrollment = Awaited<
+  ReturnType<ApiScope['rpc']['outreach']['enrollments']['query']>
+>['items'][number];
+
+const ENROLLMENT_STATES: readonly { value: Enrollment['state']; label: string }[] = [
+  { value: 'queued', label: 'Queued' },
+  { value: 'sent', label: 'Sent' },
+  { value: 'followed_up', label: 'Followed up' },
+  { value: 'replied', label: 'Replied' },
+  { value: 'converted', label: 'Converted' },
+  { value: 'stopped', label: 'Stopped' },
+];
 
 type Part = { text: string; kind: 'text' | 'link' | 'break' };
 
@@ -65,11 +92,20 @@ export default function OutreachPage() {
       ),
     ),
   );
-  const enrollments = useQuery(
-    scope.query(['sourcing', 'enrollments'], (rpc, signal) =>
-      rpc.outreach.enrollments.query(undefined, { signal }),
-    ),
-  );
+  const enrollmentParams = useTableParams(useUrlParams(), { filters: ['state'], prefix: 'sent' });
+  const enrollmentState = ENROLLMENT_STATES.find(
+    ({ value }) => value === enrollmentParams.filters.state,
+  )?.value;
+  const enrollments = useCursorQuery<Enrollment>({
+    key: ['sourcing', 'enrollments', enrollmentParams.search ?? null, enrollmentState ?? null],
+    owner: scope,
+    getId: (row) => row.id,
+    fetchPage: (cursor, signal) =>
+      scope.rpc.outreach.enrollments.query(
+        { cursor, search: enrollmentParams.search, state: enrollmentState },
+        { signal },
+      ),
+  });
   const names = new Map((candidates.data?.items ?? []).map((row) => [row.id, row.name]));
 
   async function send() {
@@ -88,7 +124,8 @@ export default function OutreachPage() {
         })),
       );
       setSelected([]);
-      await Promise.all([candidates.refetch(), enrollments.refetch()]);
+      enrollments.reload();
+      await candidates.refetch();
     } catch (error) {
       setProblem(describeProblem(error).message);
     } finally {
@@ -256,15 +293,31 @@ export default function OutreachPage() {
           )}
         </Card>
       </div>
+      <TableToolbar
+        search={{
+          label: 'Search invites by name',
+          value: enrollmentParams.searchText,
+          onChange: enrollmentParams.setSearch,
+        }}
+        actions={<Button onClick={enrollments.reload}>Refresh enrollments</Button>}
+        filters={
+          <FilterChips
+            label="Invite state"
+            options={ENROLLMENT_STATES}
+            value={enrollmentState}
+            onChange={(value) => enrollmentParams.setFilter('state', value)}
+          />
+        }
+      />
       <DataTable
         label="Enrollments"
-        rows={enrollments.data ?? []}
-        status={enrollments.isError ? 'error' : enrollments.isPending ? 'loading' : 'ready'}
-        error={{
-          message: describeProblem(enrollments.error).message,
-          onRetry: () => enrollments.refetch(),
+        {...cursorTableProps(enrollments, (error) => describeProblem(error).message)}
+        empty={{
+          title:
+            enrollmentParams.search || enrollmentState
+              ? 'No invites match.'
+              : 'Nobody has been contacted yet.',
         }}
-        empty={{ title: 'Nobody has been contacted yet.' }}
         getRowId={(row) => row.id}
         getRowLabel={(row) => row.name}
         getRowHref={(row) => `/prospects/${row.prospectId}`}
@@ -282,7 +335,6 @@ export default function OutreachPage() {
           { id: 'sent', header: 'Sent', cell: (row) => at(row.sentAt) },
         ]}
       />
-      <Button onClick={() => void enrollments.refetch()}>Refresh enrollments</Button>
     </div>
   );
 }

@@ -1,4 +1,5 @@
 import { ActionRow, Button, Field, FilePicker } from '@aptura/ui';
+import { CvNotice } from './data-notice';
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { describeProblem } from '../../problems';
@@ -48,7 +49,7 @@ const reasonMessages: Readonly<Partial<Record<string, string>>> = {
   file_not_found: 'We could not find that upload. Try again to upload the file afresh.',
   upload_unavailable: 'File checking is temporarily unavailable. Try again.',
   account_blocked:
-    'Your account cannot change its CV right now. Contact the team if you need help.',
+    'Your account cannot change its CV right now. Contact the team at experts@aptura.example if you need help.',
 };
 
 /** Reasons `experts.attachCv` returns when it refuses. */
@@ -137,9 +138,11 @@ type CvUploadProps = {
   locked?: boolean | undefined;
   /** The same lock, read when something starts, before the screen shows `locked`. */
   lockRef?: { readonly current: boolean } | undefined;
+  /** A file made from pasted text. Each new one is chosen as if it were picked. */
+  pasted?: File | null | undefined;
 };
 
-function CvFields({ onAttached, onDirtyChange, locked, lockRef }: CvUploadProps) {
+function CvFields({ onAttached, onDirtyChange, locked, lockRef, pasted }: CvUploadProps) {
   const scope = usePrivateApi();
   const access = useAccess();
   // This throws if there is no query client, so these safety checks can never be off.
@@ -210,6 +213,15 @@ function CvFields({ onAttached, onDirtyChange, locked, lockRef }: CvUploadProps)
     setFile(chosen ?? null);
     setFileError(chosen ? checkFile(chosen) : null);
   }
+
+  // Pasted text arrives as a new File each time the expert chooses "Use this text".
+  const chooseRef = useRef(choose);
+  useEffect(() => {
+    chooseRef.current = choose;
+  });
+  useEffect(() => {
+    if (pasted) chooseRef.current([pasted]);
+  }, [pasted]);
 
   /**
    * Makes one uploaded file the current CV. Its marker is set before the request can be sent, and
@@ -472,9 +484,10 @@ function CvFields({ onAttached, onDirtyChange, locked, lockRef }: CvUploadProps)
       {submitting && locked !== true && (
         <p role="status">
           Your CV cannot be changed while a Submit is waiting for its answer. Open that application
-          and check it. If its status does not change, contact the team.
+          and check it. If its status does not change, contact the team at experts@aptura.example.
         </p>
       )}
+      <CvNotice />
       <Field label="Your CV" hint={`Allowed: ${FILE_RULES}`} error={fileError ?? undefined}>
         <FilePicker
           files={file ? [file] : []}
@@ -489,7 +502,8 @@ function CvFields({ onAttached, onDirtyChange, locked, lockRef }: CvUploadProps)
           <p role="status">
             We could not confirm that your CV was saved. It may still be saved, so you cannot choose
             another CV or submit an application yet. Try saving that same CV again, or check which
-            CV is saved. If this message stays, you cannot continue, so contact the team.
+            CV is saved. If this message stays, you cannot continue, so contact the team at
+            experts@aptura.example.
           </p>
           <ActionRow>
             <Button

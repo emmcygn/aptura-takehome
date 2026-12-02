@@ -1,5 +1,5 @@
 import { origin } from './runtime.js';
-import { expect, signIn, test } from './fixtures.js';
+import { expect, openMenuItem, signIn, test } from './fixtures.js';
 
 /*
  * One-click apply: a seeded expert who already has a CV, complete details and an
@@ -18,6 +18,8 @@ test('an expert with a saved profile applies in one click', async ({ context, pa
 
   await test.step('ops creates and publishes a job with a quiz', async () => {
     await signIn(ops, 'ops');
+    // Ops lands on Home (Who is stuck), so go to Jobs first.
+    await openMenuItem(ops, 'Jobs', 'Pipeline');
     await ops.getByRole('link', { name: 'New job' }).click();
     await ops.getByLabel(/^Title/).fill(JOB);
     await ops.getByLabel(/^Description/).fill('Review made-up protocol deviations.');

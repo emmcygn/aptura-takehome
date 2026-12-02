@@ -27,6 +27,7 @@ import {
   usePageFocus,
   useQueueObserver,
 } from './parts';
+import { AskForReview } from './human-review';
 
 const POLL_MS = 2_000;
 const GIVE_UP_MS = 60_000;
@@ -313,12 +314,21 @@ function ResultBody({ attemptId, first }: { attemptId: string; first: ResultView
             <Badge tone={tags[progress.state][0]}>{tags[progress.state][1]}</Badge>
           </div>
           <p>{stateText(view)}</p>
-          {view.heldForReview && progress.state === 'waiting' && (
-            <p data-testid="held-for-review">
-              The Aptura team reviews every result for this quiz before it’s shared, so there’s no
-              score yet. You’ll see your result here once the review is done.
+          {view.marks && (
+            <p data-testid="marks">
+              You scored {view.marks.percent}%. The pass mark is {view.marks.passMark}%.
             </p>
           )}
+          {view.heldForReview && progress.state === 'waiting' && view.next === 'ops' && (
+            <p data-testid="held-for-review">
+              A person on the Aptura team checks every fail on this quiz before it’s shared, so
+              there’s no score yet. You’ll see your result here once they’ve checked it.
+            </p>
+          )}
+          {progress.state === 'not_passed' && view.heldForReview && (
+            <p>A person on the Aptura team checked this result before it was shared.</p>
+          )}
+          {progress.state === 'not_passed' && <AskForReview title={view.title} />}
           {reason && <p className="text-ink-muted">{reason}</p>}
           {view.feedback && <p className="whitespace-pre-wrap wrap-anywhere">{view.feedback}</p>}
         </div>

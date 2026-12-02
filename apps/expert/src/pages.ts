@@ -9,7 +9,6 @@ type LoadPage = () => Promise<PageModule>;
 type Definition = {
   path: `/${string}`;
   title: string;
-  navOrder?: number;
 };
 
 type LoadBadge = () => Promise<{ default: ComponentType<BadgeProps> }>;

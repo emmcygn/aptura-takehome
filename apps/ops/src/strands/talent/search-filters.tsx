@@ -219,7 +219,7 @@ export function SearchFiltersForm({
 
       <Field
         label="Re-staff tier"
-        hint="From the newest quality review. Ops only: experts never see their tier."
+        hint="From the newest quality review. Experts aren't shown tier names in the app, but tiers are part of their record and are disclosed if they ask for their data."
       >
         <Select
           placeholder="Any tier, or not reviewed"

@@ -84,7 +84,8 @@ const board = (input: unknown) => {
     rows: shown,
     projects: [{ id: projectId, name: 'Atlas' }],
     canMoveBack: true,
-    truncated: false,
+    countsExact: true,
+    nextCursor: null,
   };
 };
 
@@ -111,13 +112,14 @@ it('filters by stage and by days', async () => {
   expect(screen.getByText('Ready 10 days, not staffed')).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'All stages' }));
   fireEvent.change(screen.getByLabelText('Stuck for more than (days)'), { target: { value: '7' } });
+  // The days box waits for typing to stop before it asks the server.
   await waitFor(() =>
-    expect(screen.queryByText('Quiz started 3 days ago, not submitted')).toBeNull(),
+    expect(calls.some((c) => (c.input as { minDays?: number } | undefined)?.minDays === 7)).toBe(
+      true,
+    ),
   );
-  expect(screen.getByText('Ready 10 days, not staffed')).toBeInTheDocument();
-  expect(calls.some((c) => (c.input as { minDays?: number } | undefined)?.minDays === 7)).toBe(
-    true,
-  );
+  expect(await screen.findByText('Ready 10 days, not staffed')).toBeInTheDocument();
+  expect(screen.queryByText('Quiz started 3 days ago, not submitted')).toBeNull();
 });
 
 it('sends one reminder for a double click', async () => {
@@ -149,7 +151,14 @@ it('asks before moving someone back, and only then calls it', async () => {
 });
 
 it('says nobody is stuck when the board is empty', async () => {
-  open(() => ({ counts, rows: [], projects: [], canMoveBack: false, truncated: false }));
+  open(() => ({
+    counts,
+    rows: [],
+    projects: [],
+    canMoveBack: false,
+    countsExact: true,
+    nextCursor: null,
+  }));
   expect(await screen.findByText('Nobody is stuck here.')).toBeInTheDocument();
 });
 
@@ -162,4 +171,37 @@ it('clears the board and shows no access when the API refuses ops', async () => 
   render(<App router={router} />, { onCaughtError: () => undefined });
   await screen.findByText(/Your account can't open the stuck board/);
   expect(screen.queryByText('Ada Expert')).toBeNull();
+});
+
+it('asks the server for the next page and keeps the rows already shown', async () => {
+  const calls = open((path, input) => {
+    const { cursor } = (input ?? {}) as { cursor?: string };
+    const all = board(input);
+    return cursor === undefined
+      ? { ...all, rows: all.rows.slice(0, 1), nextCursor: 'next' }
+      : { ...all, counts: null, projects: [], rows: all.rows.slice(1), nextCursor: null };
+  });
+  const more = await screen.findByRole('navigation', { name: 'More of the board' });
+  fireEvent.click(within(more).getByRole('button', { name: 'Load more' }));
+  expect(await screen.findByText('Ready 10 days, not staffed')).toBeInTheDocument();
+  expect(
+    calls
+      .filter((c) => c.path === 'onboarding.stuckBoard')
+      .map((c) => (c.input as { cursor?: string }).cursor),
+  ).toContain('next');
+  // The counts from the first page stay.
+  expect(screen.getByRole('button', { name: /Assessment/ })).toHaveTextContent('Assessment 1');
+});
+
+it('searches by expert or job on the server', async () => {
+  const calls = open((path, input) => board(input));
+  await screen.findByText('Identity check failed: document expired');
+  fireEvent.change(screen.getByLabelText('Search by expert or job'), {
+    target: { value: 'Linus' },
+  });
+  await waitFor(() =>
+    expect(
+      calls.some((c) => (c.input as { search?: string } | undefined)?.search === 'Linus'),
+    ).toBe(true),
+  );
 });

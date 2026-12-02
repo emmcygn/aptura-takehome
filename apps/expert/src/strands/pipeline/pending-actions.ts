@@ -21,13 +21,29 @@ export type Sources = {
   payout?: { status: string; waitingOn: string | null };
   /** `stale`: never set, or last confirmed more than 30 days ago. */
   availability?: { stale: boolean };
+  /** The guided setup at `/welcome` (`onboarding.status`). */
+  setup?: { complete: boolean };
 };
+
+/** The API says `'none'` when there is nothing to do, such as when no job needs the check. */
+const hasAction = (nextAction: string | null) => nextAction !== null && nextAction !== 'none';
 
 /** Whether the person still has to start or carry on with this check. */
 function isOpen({ state, nextAction, canContinue }: Kind): boolean {
-  if (state === 'open' || state === 'waiting') return canContinue && nextAction !== null;
-  if (state === 'starting' || state === 'none' || state === 'expired') return nextAction !== null;
+  if (state === 'open' || state === 'waiting') return canContinue && hasAction(nextAction);
+  if (state === 'starting' || state === 'none' || state === 'expired') return hasAction(nextAction);
   return false;
+}
+
+/**
+ * Only when a job they are working towards requires it (the API then offers Start or Continue),
+ * and they have no approved check that is still valid. An approved one reads as `current`, a
+ * lapsed one as `expired`, a refused one waits for our team.
+ */
+function needsIdentity(identity: Kind): boolean {
+  if (identity.state === 'current' || identity.state === 'rejected') return false;
+  if (identity.nextAction === 'start') return true;
+  return identity.nextAction === 'continue' && identity.canContinue;
 }
 
 /**
@@ -62,14 +78,18 @@ export function buildActions(sources: Sources): PendingAction[] {
       href: details ? '/profile' : '/onboarding',
     });
   }
-  if (proof !== undefined && isOpen(proof.identity)) {
+  if (proof !== undefined && needsIdentity(proof.identity)) {
+    const expired = proof.identity.state === 'expired';
+    const carryOn = proof.identity.nextAction === 'continue';
     actions.push({
       id: 'identity',
-      title: 'Check your identity',
-      text: 'A quick check keeps your data and your pay protected.',
-      button: 'Start check',
-      label: 'Start your identity check',
-      href: '/onboarding',
+      title: 'Verify your identity',
+      text: expired
+        ? 'Your last identity check has expired. Check again to keep working on your project.'
+        : 'Your project needs a quick identity check. It keeps your data and your pay protected.',
+      button: carryOn ? 'Continue check' : 'Start check',
+      label: carryOn ? 'Continue your identity check' : 'Start your identity check',
+      href: '/profile/id-check',
     });
   }
   for (const invite of sources.invitations ?? []) {
@@ -106,6 +126,21 @@ export function buildActions(sources: Sources): PendingAction[] {
       href: `/applications/${application.id}`,
     });
   }
+  // Just finished the guided setup, with nothing started yet: the next step is a first project.
+  if (
+    sources.setup?.complete === true &&
+    sources.applications !== undefined &&
+    sources.applications.length === 0
+  ) {
+    actions.push({
+      id: 'first-project',
+      title: 'Apply to your first project',
+      text: 'Pick one that fits your week. Then a short quiz, an identity check, your bank details, and your offer and terms.',
+      button: 'See projects',
+      label: 'See projects you can apply to',
+      href: '/opportunities',
+    });
+  }
   const payout = sources.payout;
   if (
     payout !== undefined &&
@@ -131,7 +166,7 @@ export function buildActions(sources: Sources): PendingAction[] {
       text: 'We use it to suggest you for projects. Confirm it or change it in a minute.',
       button: 'Update',
       label: 'Update your availability',
-      href: '/profile#availability',
+      href: '/profile/availability',
       confirm: 'availability',
     });
   }

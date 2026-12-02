@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { pageFields } from '../../core/paging.js';
 import { AppError } from '../../core/errors/app-error.js';
 import { expertProcedure, opsProcedure, router } from '../../trpc.js';
 import { jobQuizDraftInput } from './job-quiz-content.js';
@@ -12,6 +13,8 @@ import {
 import type { getPracticePage, updatePractice } from './practice.js';
 import { practiceAnswers } from './practice-quiz.js';
 import { listHeldResults, releaseHeldResult } from './held-results.js';
+import { listExtraTimeRequests, requestExtraTime } from './extra-time-request.js';
+import { extraTimeView } from './api-types.js';
 import { archiveAssessment, listLibrary, reuseAssessment } from './library.js';
 import { deliveryRouter } from './router-delivery.js';
 
@@ -63,9 +66,22 @@ export const assessmentsRouter = router({
       .input(z.strictObject({ assessmentId: id }))
       .mutation(({ ctx, input }) => archiveAssessment(ctx, ctx.user.id, input.assessmentId)),
   }),
+  /**
+   * Extra time (compliance C8). An expert asks from the Start page; ops sees open requests in the
+   * header alert. Deciding is not built yet: ops sets it up with the expert directly.
+   */
+  extraTime: router({
+    request: expertProcedure
+      .input(z.strictObject({ assessmentId: id, requestId: id }))
+      .output(extraTimeView)
+      .mutation(({ ctx, input }) => requestExtraTime(ctx, ctx.user.id, input)),
+    requests: opsProcedure.query(({ ctx }) => listExtraTimeRequests(ctx.db)),
+  }),
   /** Ops: results held for review (hold_results_for_review) and their release. */
   heldResults: router({
-    list: opsProcedure.query(({ ctx }) => listHeldResults(ctx.db)),
+    list: opsProcedure
+      .input(z.strictObject(pageFields(25)).optional())
+      .query(({ ctx, input }) => listHeldResults(ctx.db, input)),
     release: opsProcedure
       .input(
         z.strictObject({

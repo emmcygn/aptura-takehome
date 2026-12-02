@@ -22,6 +22,15 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/** `system.providerModes` in tests: every provider is the built-in practice one. */
+export const PRACTICE_MODES = {
+  payouts: 'practice',
+  identity: 'practice',
+  esign: 'practice',
+  sourcing: 'practice',
+  sequences: 'practice',
+} as const;
+
 export function network(respond: (path: string, input: unknown) => Reply | Promise<Reply>) {
   const fetch = vi.fn(async (resource: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(resource), location.origin);
@@ -37,6 +46,8 @@ export function network(respond: (path: string, input: unknown) => Reply | Promi
     const path = url.pathname.slice('/api/trpc/'.length);
     const raw = init.body ?? url.searchParams.get('input');
     const input: unknown = typeof raw === 'string' ? JSON.parse(raw) : undefined;
+    // Every page may read which providers are stand-ins; here they all are.
+    if (path === 'system.providerModes') return wireReply(path, { data: PRACTICE_MODES });
     return wireReply(path, await respond(path, input));
   });
   vi.stubGlobal('fetch', fetch);

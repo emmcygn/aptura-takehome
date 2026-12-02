@@ -83,8 +83,10 @@ describe('a hand-in whose reply was lost', () => {
         .mockRejectedValueOnce(new Error('offline'))
         .mockRejectedValueOnce(failure(status, code, reason));
       click('Submit revision 7');
+      click('Hand in');
       await later(0);
       click('Submit revision 7');
+      click('Hand in');
       await later(0);
       expect(screen.getByRole('alert')).toHaveTextContent(
         /could not confirm whether your answers/i,
@@ -101,6 +103,7 @@ describe('a hand-in whose reply was lost', () => {
     await later(0);
     delivery.submit.mutate.mockRejectedValueOnce(failure(403, 'FORBIDDEN', 'wrong_site'));
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     expect(screen.getByRole('alert')).toHaveTextContent(/hand-in request was refused/i);
   });
@@ -119,8 +122,10 @@ describe('a hand-in whose reply was lost', () => {
       ),
     );
     click('Submit revision 7');
+    click('Hand in');
     await later(15_000);
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     const alert = screen.getByRole('alert');
     expect(alert).not.toHaveTextContent(/were not handed in/i);

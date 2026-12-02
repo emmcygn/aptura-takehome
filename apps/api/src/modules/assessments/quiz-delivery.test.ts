@@ -694,12 +694,13 @@ describe('starting', () => {
     const opsBrowser = await signIn(ops, 'ops');
     await changesNothing(async () => {
       const ask = { assessmentId: step.assessmentId, requestId: newId() };
-      for (const path of [
-        'assessments.extraTime.request',
-        'assessments.delivery.requestExtraTime',
-      ]) {
-        expect((await browser.mutate('expert', path, ask)).error?.data.reason).toBe('not_found');
-      }
+      // Asking once time is approved returns what is saved, and saves nothing.
+      expect((await browser.mutate('expert', 'assessments.extraTime.request', ask)).data).toEqual({
+        status: 'approved',
+        percent: 50,
+      });
+      const old = await browser.mutate('expert', 'assessments.delivery.requestExtraTime', ask);
+      expect(old.error?.data.reason).toBe('not_found');
       const decide = { adjustmentId: newId(), requestId: newId() };
       const decided = await opsBrowser.mutate('ops', 'assessments.extraTime.decide', decide);
       expect(decided.error?.data.reason).toBe('not_found');
@@ -708,6 +709,59 @@ describe('starting', () => {
         expect(result.error?.data.reason).toBe('not_found');
       }
     });
+  });
+
+  // Compliance C8: the request is saved with no reason, ops is alerted, and nothing is granted.
+  it('records an extra-time request once, and lists it for ops', async () => {
+    const step = await makeStep();
+    const browser = await signIn(step.expert);
+    const ask = { assessmentId: step.assessmentId, requestId: newId() };
+    const first = await browser.mutate('expert', 'assessments.extraTime.request', ask);
+    expect(first.error).toBeUndefined();
+    expect(first.data).toEqual({ status: 'requested', percent: null });
+    // The same request again, and a new one while it is open, save nothing more.
+    await browser.mutate('expert', 'assessments.extraTime.request', ask);
+    await browser.mutate('expert', 'assessments.extraTime.request', {
+      ...ask,
+      requestId: newId(),
+    });
+    const rows = await database.db
+      .select()
+      .from(assessmentAdjustments)
+      .where(eq(assessmentAdjustments.expertId, step.expert.id));
+    expect(rows).toMatchObject([
+      { assessmentId: step.assessmentId, status: 'requested', percent: null, decidedBy: null },
+    ]);
+    const [saved] = await database.db
+      .select({ type: events.type, payload: events.payload })
+      .from(events)
+      .where(eq(events.subjectId, rows[0]?.id ?? ''));
+    expect(saved).toEqual({
+      type: 'assessment_adjustment.requested',
+      payload: { assessmentId: step.assessmentId },
+    });
+    // Start shows it, and the time limit is unchanged.
+    const api = quiz(browser, step.stepId);
+    expect((await api.getStart()).data?.assessment).toMatchObject({
+      timeLimitWithExtraSeconds: 900,
+      extraTime: { status: 'requested', percent: null },
+    });
+
+    const opsBrowser = await signIn(await insertAccount(database.db, 'ops'), 'ops');
+    const listed = await opsBrowser.query<{ expertId: string }[]>(
+      'ops',
+      'assessments.extraTime.requests',
+    );
+    expect(listed.data).toEqual(
+      expect.arrayContaining([expect.objectContaining({ expertId: step.expert.id })]),
+    );
+    expect((await browser.query('expert', 'assessments.extraTime.requests')).error).toBeDefined();
+    // An assessment the expert was never asked to take is not found.
+    const stranger = await browser.mutate('expert', 'assessments.extraTime.request', {
+      assessmentId: newId(),
+      requestId: newId(),
+    });
+    expect(stranger.error?.data.reason).toBe('not_found');
   });
 
   it('does not start a version it cannot show', async () => {
@@ -3670,18 +3724,33 @@ describe('My assessments', () => {
 // Review comment (/assessments/:id/result): a toggle at quiz creation so live scoring does not
 // appear and results wait for a manual review. The server must hold the result, not just the page.
 describe('a quiz that holds results for review', () => {
-  it('saves no pass or fail at hand-in, says so, and lets ops release it', async () => {
+  // Compliance C6: only a fail waits for a person. A pass is shared at once.
+  it('shares a pass at once, with no review', async () => {
     const step = await makeStep({ rules: { holdResultsForReview: true } });
     const { api, attemptId } = await begin(step);
     await api.save(attemptId, 0, RIGHT);
+    expect((await api.submit(attemptId, 1)).data?.attempt.state).toBe('passed');
+    expect(await readAttempt(attemptId)).toMatchObject({ status: 'graded', passed: true });
+    expect(await readDecisions(attemptId)).toMatchObject([{ source: 'answer_key', passed: true }]);
+    // The expert sees their score against the pass mark once it is decided.
+    expect((await api.result(attemptId)).data?.marks).toEqual({
+      percent: 100,
+      passMark: expect.any(Number),
+    });
+  });
+
+  it('saves no pass or fail for a fail at hand-in, says so, and lets ops release it', async () => {
+    const step = await makeStep({ rules: { holdResultsForReview: true } });
+    const { api, attemptId } = await begin(step);
+    await api.save(attemptId, 0, WRONG);
     const submitted = await api.submit(attemptId, 1);
     expect(submitted.data?.attempt.state).toBe('waiting');
-    expect(submitted.raw).not.toMatch(/"passed":true|"state":"passed"/);
+    expect(submitted.raw).not.toMatch(/"passed":(true|false)|"state":"(not_)?passed"/);
 
     expect(await readAttempt(attemptId)).toMatchObject({
       status: 'submitted',
       awaiting: 'ops',
-      autoScore: 100,
+      autoScore: 0,
       finalScore: null,
       passed: null,
     });
@@ -3691,6 +3760,7 @@ describe('a quiz that holds results for review', () => {
     expect(result).toMatchObject({
       attempt: { state: 'waiting' },
       passed: null,
+      marks: null,
       next: 'ops',
       retryAt: null,
       heldForReview: true,
@@ -3698,15 +3768,16 @@ describe('a quiz that holds results for review', () => {
 
     const ops = await insertAccount(database.db, 'ops');
     const opsBrowser = await signIn(ops, 'ops');
-    const held = await opsBrowser.query<{ attemptId: string; suggestedPass: boolean }[]>(
-      'ops',
-      'assessments.heldResults.list',
+    const held = await opsBrowser.query<{
+      items: { attemptId: string; suggestedPass: boolean }[];
+      total: { count: number; exact: boolean };
+    }>('ops', 'assessments.heldResults.list');
+    expect(held.data?.items).toEqual(
+      expect.arrayContaining([expect.objectContaining({ attemptId, suggestedPass: false })]),
     );
-    expect(held.data).toEqual(
-      expect.arrayContaining([expect.objectContaining({ attemptId, suggestedPass: true })]),
-    );
+    expect(held.data?.total).toEqual({ count: held.data?.items.length, exact: true });
     // How much they answered, for the ops queue.
-    const mine = (held.data as unknown as Record<string, unknown>[]).find(
+    const mine = (held.data?.items as unknown as Record<string, unknown>[]).find(
       (row) => row['attemptId'] === attemptId,
     );
     expect(mine?.['questions']).toEqual(expect.any(Number));
@@ -3738,7 +3809,7 @@ describe('a quiz that holds results for review', () => {
 
     expect(await readAttempt(attemptId)).toMatchObject({
       status: 'graded',
-      finalScore: 100,
+      finalScore: 0,
       passed: true,
       reviewedBy: ops.id,
     });
@@ -3754,6 +3825,35 @@ describe('a quiz that holds results for review', () => {
       attempt: { state: 'passed' },
       passed: true,
     });
+  });
+
+  // Compliance C63: a fail is the decision that closes an application, so it needs a reason.
+  it('refuses to release a fail without a note of at least 10 characters', async () => {
+    const step = await makeStep({ rules: { holdResultsForReview: true } });
+    const { api, attemptId } = await begin(step);
+    await api.save(attemptId, 0, WRONG);
+    await api.submit(attemptId, 1);
+    const opsBrowser = await signIn(await insertAccount(database.db, 'ops'), 'ops');
+    for (const note of [undefined, '', 'too short']) {
+      const refused = await opsBrowser.mutate('ops', 'assessments.heldResults.release', {
+        attemptId,
+        requestId: newId(),
+        passed: false,
+        ...(note === undefined ? {} : { note }),
+      });
+      expect(refused.error?.data.reason).toBe('note_required');
+    }
+    expect(await readDecisions(attemptId)).toEqual([]);
+    const released = await opsBrowser.mutate('ops', 'assessments.heldResults.release', {
+      attemptId,
+      requestId: newId(),
+      passed: false,
+      note: 'Answers 1 and 2 are both wrong.',
+    });
+    expect(released.data).toEqual({ attemptId, passed: false });
+    expect(await readDecisions(attemptId)).toMatchObject([
+      { source: 'review', passed: false, internalNote: 'Answers 1 and 2 are both wrong.' },
+    ]);
   });
 
   it('keeps live scoring for a quiz without the setting', async () => {

@@ -65,7 +65,10 @@ function ExpertQuality({ expertId }: { expertId: string }) {
           )}
         </>
       )}
-      <p className="text-ink-muted">Ops only. The expert never sees a tier or a review note.</p>
+      <p className="text-ink-muted">
+        Ops only in the app. Tiers and review notes are part of the expert&apos;s record and are
+        disclosed if they ask for their data.
+      </p>
     </Card>
   );
 }

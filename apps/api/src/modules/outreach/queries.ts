@@ -8,7 +8,17 @@ import {
   type Db,
 } from '@aptura/db';
 import { prospectDisplayId } from '@aptura/domain';
-import { and, asc, desc, eq, ilike, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm';
+import {
+  cappedCount,
+  clampLimit,
+  containsPattern,
+  keysetAfter,
+  keysetKey,
+  keysetOrder,
+  toPage,
+  type Keyset,
+} from '../../core/paging.js';
 import { clusterIds, clusterRecords, resolveRoot } from './identity.js';
 
 /** Ops only. Every read here returns personal data about people who never signed up. */
@@ -38,13 +48,20 @@ async function sourcesByRoot(db: Db, rootIds: readonly string[]) {
   return byRoot;
 }
 
-async function openPairRoots(db: Db): Promise<Set<string>> {
+/** The people on this page who are in an open review pair. Reads only pairs touching them. */
+async function openPairRoots(db: Db, rootIds: readonly string[]): Promise<Set<string>> {
+  if (rootIds.length === 0) return new Set();
+  const ids = sql.join(
+    rootIds.map((rootId) => sql`${rootId}::uuid`),
+    sql`, `,
+  );
   const rows = await db.execute<{ a: string; b: string }>(sql`
     SELECT coalesce(pa.merged_into, pa.id) AS a, coalesce(pb.merged_into, pb.id) AS b
     FROM ${prospectReviewPairs} rp
     JOIN ${prospects} pa ON pa.id = rp.prospect_a
     JOIN ${prospects} pb ON pb.id = rp.prospect_b
-    WHERE rp.status = 'open'`);
+    WHERE rp.status = 'open'
+      AND (coalesce(pa.merged_into, pa.id) IN (${ids}) OR coalesce(pb.merged_into, pb.id) IN (${ids}))`);
   const roots = new Set<string>();
   for (const { a, b } of rows) {
     if (a === b) continue;
@@ -54,11 +71,35 @@ async function openPairRoots(db: Db): Promise<Set<string>> {
   return roots;
 }
 
+/** Newest first. Backed by `prospects_live_first_seen_idx`. */
+const PROSPECT_ORDER: Keyset = {
+  sort: prospects.firstSeenAt,
+  cast: 'timestamptz',
+  id: prospects.id,
+  direction: 'desc',
+};
+
+/**
+ * Ops: one page of people (not merged-away IDs), newest first. The name search uses the
+ * trigram index on `display_name`. The first page also carries the matching total and the
+ * merged-ID count, both capped at `COUNT_CAP`.
+ */
 export async function listProspects(
   db: Db,
-  input: { search?: string; status?: string; limit: number },
+  input: {
+    search?: string | undefined;
+    status?: string | undefined;
+    limit?: number;
+    cursor?: string | undefined;
+  },
 ) {
+  const limit = clampLimit(input.limit);
   const search = input.search?.trim();
+  const matching = and(
+    isNull(prospects.mergedInto),
+    search ? ilike(prospects.displayName, containsPattern(search)) : undefined,
+    input.status ? eq(prospects.status, input.status as 'new') : undefined,
+  );
   const rows = await db
     .select({
       id: prospects.id,
@@ -69,32 +110,39 @@ export async function listProspects(
       firstSeenAt: prospects.firstSeenAt,
       expertUserId: prospects.expertUserId,
       erasedAt: prospects.erasedAt,
+      pageKey: keysetKey(PROSPECT_ORDER),
       mergedCount: sql<number>`(SELECT count(*)::int FROM ${prospects} m WHERE m.merged_into = "prospects"."id")`,
     })
     .from(prospects)
-    .where(
-      and(
-        isNull(prospects.mergedInto),
-        search ? ilike(prospects.displayName, `%${search.replace(/[%_\\]/g, '\\$&')}%`) : sql`true`,
-        input.status ? eq(prospects.status, input.status as 'new') : sql`true`,
-      ),
-    )
-    .orderBy(desc(prospects.firstSeenAt), desc(prospects.id))
-    .limit(input.limit);
-  const sources = await sourcesByRoot(
-    db,
-    rows.map(({ id }) => id),
-  );
-  const flagged = await openPairRoots(db);
-  const [totals] = await db
-    .select({
-      live: sql<number>`count(*) FILTER (WHERE merged_into IS NULL)::int`,
-      merged: sql<number>`count(*) FILTER (WHERE merged_into IS NOT NULL)::int`,
-    })
-    .from(prospects);
+    .where(and(matching, keysetAfter(PROSPECT_ORDER, input.cursor)))
+    .orderBy(...keysetOrder(PROSPECT_ORDER))
+    .limit(limit + 1);
+  const page = toPage(rows, limit, (row) => [row.pageKey, row.id]);
+  const ids = page.items.map(({ id }) => id);
+  const sources = await sourcesByRoot(db, ids);
+  const flagged = await openPairRoots(db, ids);
+  const first = input.cursor === undefined;
   return {
-    totals: { people: totals?.live ?? 0, mergedIds: totals?.merged ?? 0 },
-    items: rows.map((row) => {
+    nextCursor: page.nextCursor,
+    total: first
+      ? await cappedCount(
+          db,
+          db
+            .select({ one: sql`1` })
+            .from(prospects)
+            .where(matching),
+        )
+      : null,
+    mergedIds: first
+      ? await cappedCount(
+          db,
+          db
+            .select({ one: sql`1` })
+            .from(prospects)
+            .where(isNotNull(prospects.mergedInto)),
+        )
+      : null,
+    items: page.items.map((row) => {
       const chips = sources.get(row.id) ?? [];
       return {
         id: row.id,
@@ -304,9 +352,32 @@ export async function listReviewPairs(db: Db) {
   }));
 }
 
-export async function listEnrollments(db: Db) {
+const ENROLLMENT_ORDER: Keyset = {
+  sort: outreachEnrollments.createdAt,
+  cast: 'timestamptz',
+  id: outreachEnrollments.id,
+  direction: 'desc',
+};
+
+/** Ops: invites sent, newest first, 50 at a time. Search matches the person's name. */
+export async function listEnrollments(
+  db: Db,
+  input: {
+    cursor?: string | undefined;
+    limit?: number;
+    search?: string | undefined;
+    state?: string | undefined;
+  } = {},
+) {
+  const limit = clampLimit(input.limit);
+  const search = input.search?.trim();
+  const matching = and(
+    search ? ilike(prospects.displayName, containsPattern(search)) : undefined,
+    input.state ? eq(outreachEnrollments.state, input.state as 'queued') : undefined,
+  );
   const rows = await db
     .select({
+      pageKey: keysetKey(ENROLLMENT_ORDER),
       id: outreachEnrollments.id,
       prospectId: outreachEnrollments.prospectId,
       name: prospects.displayName,
@@ -319,14 +390,30 @@ export async function listEnrollments(db: Db) {
     })
     .from(outreachEnrollments)
     .innerJoin(prospects, eq(prospects.id, outreachEnrollments.prospectId))
-    .orderBy(desc(outreachEnrollments.createdAt), desc(outreachEnrollments.id))
-    .limit(100);
-  return rows.map((row) => ({
-    ...row,
-    displayId: prospectDisplayId(row.prospectId),
-    sentAt: iso(row.sentAt),
-    createdAt: row.createdAt.toISOString(),
-  }));
+    .where(and(matching, keysetAfter(ENROLLMENT_ORDER, input.cursor)))
+    .orderBy(...keysetOrder(ENROLLMENT_ORDER))
+    .limit(limit + 1);
+  const page = toPage(rows, limit, (row) => [row.pageKey, row.id]);
+  return {
+    items: page.items.map(({ pageKey: _pageKey, ...row }) => ({
+      ...row,
+      displayId: prospectDisplayId(row.prospectId),
+      sentAt: iso(row.sentAt),
+      createdAt: row.createdAt.toISOString(),
+    })),
+    nextCursor: page.nextCursor,
+    total:
+      input.cursor === undefined
+        ? await cappedCount(
+            db,
+            db
+              .select({ one: sql`1` })
+              .from(outreachEnrollments)
+              .innerJoin(prospects, eq(prospects.id, outreachEnrollments.prospectId))
+              .where(matching),
+          )
+        : null,
+  };
 }
 
 /** For the ops expert record: where this expert came from. */

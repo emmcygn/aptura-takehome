@@ -2,6 +2,7 @@ import {
   assignmentQualityReviews,
   assignmentWorkSamples,
   events as eventRows,
+  notes,
   notifications,
   projectAssignments,
   projects,
@@ -10,7 +11,7 @@ import {
   type Db,
 } from '@aptura/db';
 import { seed } from '@aptura/db/seed';
-import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { createTestApp, insertAccount, TestBrowser } from '../../testing/app.js';
 import { useTestDatabase } from '../../testing/database.js';
@@ -91,8 +92,22 @@ describe('the demo seed', () => {
       'do_not_restaff',
       'provisional',
     ] as const) {
-      expect(roster.counts[tier]).toBeGreaterThan(0);
+      expect(roster.counts?.[tier]).toBeGreaterThan(0);
+      // The tier filter runs in SQL and agrees with the counts.
+      const only = await listRoster({ db }, { tier, limit: 100 });
+      expect(only.rows.every((row) => row.tier.tier === tier)).toBe(true);
+      expect(only.total?.count).toBe(roster.counts?.[tier]);
     }
+    // Two at a time: every review once, highest score first.
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await listRoster({ db }, { limit: 2, cursor });
+      seen.push(...page.rows.map((row) => row.assignmentId));
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor !== undefined);
+    expect(new Set(seen).size).toBe(seen.length);
+    expect(seen.length).toBe(roster.total?.count);
   });
 
   it('is repeat-safe', async () => {
@@ -187,8 +202,9 @@ describe('ops review → tier → re-staff list → invite', () => {
     });
     // Says why in plain words, never the tier name an expert must not see.
     const reasons = (sent[0]?.data as { vars: { fitReasons?: string[] } }).vars.fitReasons ?? [];
-    expect(reasons.join(' ')).toContain(`your work on ${DEMO_QUALITY_PROJECT}`);
-    expect(reasons.join(' ')).not.toMatch(/Re-staff|Eligible|Provisional|tier/i);
+    // Compliance C60: neutral facts, no rating claims, no tier name.
+    expect(reasons.join(' ')).toContain(`you worked with us on ${DEMO_QUALITY_PROJECT}`);
+    expect(reasons.join(' ')).not.toMatch(/Re-staff|Eligible|Provisional|tier|rated|strongest/i);
     expect(
       (await listRestaff({ db }, trialsId)).rows.find((r) => r.expertId === mirela)?.invited,
     ).toBe(true);
@@ -243,12 +259,42 @@ describe('override', () => {
     ).rejects.toMatchObject({ reason: 'compliance_breach' });
   });
 
+  // Compliance C5: a breach is never one click. It needs a reason code and a note.
+  it('refuses a new compliance breach without a reason and a note', async () => {
+    const assignmentId = await assignmentOf('tamsin.vale@example.com');
+    for (const breach of [
+      undefined,
+      { reason: 'shared_client_material' as const, note: 'too short' },
+    ]) {
+      await expect(
+        submitReview({ db }, opsId, { assignmentId, scores: [], complianceBreach: true, breach }),
+      ).rejects.toMatchObject({ reason: 'breach_reason_required' });
+    }
+    const [row] = await db
+      .select({ breach: assignmentQualityReviews.complianceBreach })
+      .from(assignmentQualityReviews)
+      .where(eq(assignmentQualityReviews.assignmentId, assignmentId));
+    expect(row?.breach).not.toBe(true);
+    // Through the API the reason must be one of the codes.
+    const browser = new TestBrowser(target);
+    await browser.signIn('ops', 'olivia.park@aptura.test', PASSWORD);
+    const bad = await browser.mutate('ops', 'quality.submitReview', {
+      assignmentId,
+      scores: [],
+      complianceBreach: true,
+      breach: { reason: 'looked_wrong', note: 'Shared the client deck on LinkedIn.' },
+    });
+    expect(bad.status).toBe(400);
+  });
+
   it('turns a review into do not re-staff when ops records a compliance breach', async () => {
     const assignmentId = await assignmentOf('tamsin.vale@example.com');
+    const expertId = await idOf('tamsin.vale@example.com');
     const result = await submitReview({ db }, opsId, {
       assignmentId,
       scores: [],
       complianceBreach: true,
+      breach: { reason: 'shared_client_material', note: 'Shared the client deck on LinkedIn.' },
     });
     expect(result.tier.tier).toBe('do_not_restaff');
     const [row] = await db
@@ -256,15 +302,44 @@ describe('override', () => {
       .from(assignmentQualityReviews)
       .where(eq(assignmentQualityReviews.assignmentId, assignmentId));
     expect(row?.breach).toBe(true);
+    // The note is on the expert's record; the event carries only the code.
+    const saved = await db
+      .select({ body: notes.body, author: notes.authorUserId })
+      .from(notes)
+      .where(eq(notes.expertId, expertId));
+    expect(saved).toContainEqual({
+      body: 'Compliance breach (shared client material): Shared the client deck on LinkedIn.',
+      author: opsId,
+    });
+    const [event] = await db
+      .select({ payload: eventRows.payload })
+      .from(eventRows)
+      .where(
+        and(eq(eventRows.subjectId, assignmentId), eq(eventRows.type, 'quality_review.submitted')),
+      )
+      .orderBy(desc(eventRows.occurredAt))
+      .limit(1);
+    expect(event?.payload).toMatchObject({
+      complianceBreach: true,
+      breachReason: 'shared_client_material',
+    });
+    expect(JSON.stringify(event?.payload)).not.toMatch(/LinkedIn/);
+    // Saving the review again keeps the breach without asking twice.
+    await expect(
+      submitReview({ db }, opsId, { assignmentId, scores: [], complianceBreach: true }),
+    ).resolves.toMatchObject({ tier: { tier: 'do_not_restaff' } });
   });
 });
 
 describe('eval suite', () => {
-  it('trusts the fake judge on the made-up samples (κ ≥ 0.6) and shows the disagreements', async () => {
+  // Compliance C9: κ ≥ 0.6 on 17 labels is provisional, not trusted.
+  it('calls the fake judge provisional on the made-up samples and shows the disagreements', async () => {
     const result = await runEvalSuite(new FakeAssessor());
     expect(result.labels).toBe(17);
     expect(result.kappa).toBeGreaterThanOrEqual(0.6);
-    expect(result.trusted).toBe(true);
+    expect(result.trusted).toBe(false);
+    expect(result.provisional).toBe(true);
+    expect(result.badge).toBe('Provisional (17 of 200 labels)');
     expect(result.enoughLabels).toBe(false);
     expect(result.rows.some(({ agree }) => !agree)).toBe(true);
   });

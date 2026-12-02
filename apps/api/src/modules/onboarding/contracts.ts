@@ -96,16 +96,23 @@ const refuse = (reason: string, message: string) =>
   new AppError({ code: 'PRECONDITION_FAILED', reason, message });
 
 const templateMissing = () =>
-  refuse('template_missing', 'The agreement is not ready yet. Contact the team.');
+  refuse(
+    'template_missing',
+    'The agreement is not ready yet. Contact the team at experts@aptura.example.',
+  );
 
 const detailsMissing = () =>
   refuse('steps_unfinished', 'Add your legal name and country before you sign.');
 
-const needsTeam = () => refuse('step_locked', 'You can’t start this again. Contact the team.');
+const needsTeam = () =>
+  refuse('step_locked', 'You can’t start this again. Contact the team at experts@aptura.example.');
 
 /** The agreement's text, or the signer's name or email, can't be used. */
 const textRefused = () =>
-  refuse('agreement_text_refused', 'We can’t prepare your agreement. Contact the team.');
+  refuse(
+    'agreement_text_refused',
+    'We can’t prepare your agreement. Contact the team at experts@aptura.example.',
+  );
 
 const termsOutOfDate = () =>
   staleState('Your agreement is out of date. Review the new one before you sign.');

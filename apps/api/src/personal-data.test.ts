@@ -1,3 +1,4 @@
+import { CURRENT_PRIVACY_VERSION, CURRENT_TERMS_VERSION } from '@aptura/domain';
 import {
   eraseExpertPersonalData,
   events,
@@ -84,6 +85,8 @@ it.each([
     email: `${newId()}@example.test`,
     password: TEST_PASSWORD,
     fullName: 'Personal Canary',
+    termsVersion: CURRENT_TERMS_VERSION,
+    privacyVersion: CURRENT_PRIVACY_VERSION,
   });
   const token = ctx.http.setToken.mock.calls.at(0)?.at(0);
   if (typeof token !== 'string') throw new Error('Missing session cookie');
@@ -273,6 +276,8 @@ it.each(['before', 'after'] as const)(
           email: `${newId()}@example.test`,
           password: TEST_PASSWORD,
           fullName: 'New Expert',
+          termsVersion: CURRENT_TERMS_VERSION,
+          privacyVersion: CURRENT_PRIVACY_VERSION,
         },
       ),
     );

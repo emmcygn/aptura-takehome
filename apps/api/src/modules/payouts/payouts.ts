@@ -26,6 +26,14 @@ import type { PayoutFailureCode, PayoutPayment } from '@aptura/ports';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { sendTemplatedEmail } from '../../core/email/send-templated-email.js';
 import { AppError } from '../../core/errors/app-error.js';
+import {
+  clampLimit,
+  keysetAfter,
+  keysetKey,
+  keysetOrder,
+  toPage,
+  type Keyset,
+} from '../../core/paging.js';
 import type { JobContext } from '../../core/jobs/handler.js';
 import { enqueueInTx } from '../../core/jobs/outbox.js';
 import { recordModuleEvent } from '../../core/events/record-event.js';
@@ -610,6 +618,8 @@ async function settle(
             currency: paid.currency,
             invoiceNumber: paid.invoiceNumber,
             invoiceUrl: new URL(`/payments/${payout.invoiceId}`, ctx.env.EXPERT_APP_URL).href,
+            // Only the practice provider exists today (`provider.ts`): say so in the email.
+            practice: payoutProvider(ctx).provider === 'fake',
           },
           dedupeKey: `payout.sent:${payout.id}`,
         });
@@ -671,6 +681,40 @@ export function myPayments(db: Db, expertId: string) {
     .where(eq(expertInvoices.expertUserId, expertId))
     .orderBy(sql`${expertInvoices.issuedAt} DESC`, sql`${expertInvoices.id} DESC`)
     .limit(200);
+}
+
+const PAYMENT_ORDER: Keyset = {
+  sort: expertInvoices.issuedAt,
+  cast: 'timestamptz',
+  id: expertInvoices.id,
+  direction: 'desc',
+};
+
+/**
+ * The expert's own invoices and payouts, newest first, 20 at a time (Payments page). Backed by
+ * `expert_invoices_expert_idx`.
+ */
+export async function myPaymentsPage(
+  db: Db,
+  expertId: string,
+  input: { cursor?: string | undefined; limit?: number } = {},
+) {
+  const limit = clampLimit(input.limit, 20);
+  const rows = await db
+    .select({ ...invoiceColumns, pageKey: keysetKey(PAYMENT_ORDER) })
+    .from(expertInvoices)
+    .innerJoin(payouts, eq(payouts.invoiceId, expertInvoices.id))
+    .innerJoin(projectAssignments, eq(projectAssignments.id, expertInvoices.assignmentId))
+    .innerJoin(projects, eq(projects.id, projectAssignments.projectId))
+    .where(and(eq(expertInvoices.expertUserId, expertId), keysetAfter(PAYMENT_ORDER, input.cursor)))
+    .orderBy(...keysetOrder(PAYMENT_ORDER))
+    .limit(limit + 1);
+  return toPage(
+    rows,
+    limit,
+    (row) => [row.pageKey, row.invoiceId],
+    ({ pageKey: _pageKey, ...row }) => row,
+  );
 }
 
 /** One invoice, for its printable page. Experts may read only their own. */

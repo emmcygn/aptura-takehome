@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { pageFields } from '../../core/paging.js';
 import { AppError } from '../../core/errors/app-error.js';
 import { rateLimitNetwork } from '../../core/http/client-ip.js';
 import { checkRequestDeadline } from '../../core/http/deadline.js';
@@ -6,7 +7,11 @@ import { enqueueInTx } from '../../core/jobs/outbox.js';
 import { consumeRateLimit } from '../../core/rate-limit.js';
 import { retryableTransaction } from '../../core/transaction.js';
 import { expertProcedure, opsProcedure, publicProcedure, router } from '../../trpc.js';
-import { lockExpertsForPersonalData, PROSPECT_STATUSES } from '@aptura/db';
+import {
+  lockExpertsForPersonalData,
+  OUTREACH_ENROLLMENT_STATES,
+  PROSPECT_STATUSES,
+} from '@aptura/db';
 import { parseProspectCsv } from './csv.js';
 import { createSource, decideReview, importRecords, markAllUnchecked } from './identity.js';
 import {
@@ -77,9 +82,8 @@ export const outreachRouter = router({
   prospects: opsProcedure
     .input(
       z.strictObject({
-        search: z.string().max(100).optional(),
+        ...pageFields(50),
         status: z.enum(PROSPECT_STATUSES).optional(),
-        limit: z.int().min(1).max(500).default(300),
       }),
     )
     .query(({ ctx, input }) => listProspects(ctx.db, input)),
@@ -160,7 +164,13 @@ export const outreachRouter = router({
       return startOutreach(ctx.db, { ...input, actorUserId: ctx.user.id });
     }),
 
-  enrollments: opsProcedure.query(({ ctx }) => listEnrollments(ctx.db)),
+  enrollments: opsProcedure
+    .input(
+      z
+        .strictObject({ ...pageFields(50), state: z.enum(OUTREACH_ENROLLMENT_STATES).optional() })
+        .optional(),
+    )
+    .query(({ ctx, input }) => listEnrollments(ctx.db, input)),
 
   /** For the ops expert record. */
   expertSourcing: opsProcedure

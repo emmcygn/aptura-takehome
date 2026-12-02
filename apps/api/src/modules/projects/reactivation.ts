@@ -1,6 +1,16 @@
 import type { Db } from '@aptura/db';
 import { isUnavailableSql, readAvailabilityMap } from '../../core/expert-availability.js';
 import { sql } from 'drizzle-orm';
+import {
+  cappedCount,
+  clampLimit,
+  keysetAfter,
+  keysetKey,
+  keysetOrder,
+  toPage,
+  type Keyset,
+  type Total,
+} from '../../core/paging.js';
 import { readProjectOutreach } from '../../core/email/project-outreach.js';
 import type { Context } from '../../context.js';
 import { sendInvitations, type InviteOutcome, type Pay } from './invitations.js';
@@ -25,6 +35,8 @@ export interface DormantExpert {
   pendingInvite: boolean;
   /** Newest decided identity check is approved and inside its reuse window (IDENTITY_VALID_DAYS). */
   idVerified: boolean;
+  /** Who did the passing check, e.g. `stripe_identity` or `fake` (compliance C32). */
+  idProvider: string | null;
   /** When either Bring back or the re-staff list emailed them about the chosen project, in the last 7 days. */
   contactedAt: Date | null;
   /** What they told us about when they can work. "Not available right now" never shows here. */
@@ -53,6 +65,7 @@ interface Row extends Record<string, unknown> {
   matches: number | null;
   pending: boolean;
   id_verified: boolean;
+  id_provider: string | null;
 }
 
 /** Same rule as `readIdentityProof`: the newest decided check is approved and has not expired. */
@@ -61,11 +74,17 @@ const ID_VERIFIED = sql`COALESCE((SELECT iv.status = 'approved'
   FROM identity_verifications iv
   WHERE iv.expert_id = u.id AND iv.status IN ('approved', 'rejected') AND iv.completed_at IS NOT NULL
   ORDER BY iv.completed_at DESC, iv.id DESC LIMIT 1), false)`;
+/** The provider of that same newest decided check. */
+const ID_PROVIDER = sql`(SELECT iv.provider
+  FROM identity_verifications iv
+  WHERE iv.expert_id = u.id AND iv.status IN ('approved', 'rejected') AND iv.completed_at IS NOT NULL
+  ORDER BY iv.completed_at DESC, iv.id DESC LIMIT 1)`;
 
 /**
  * Experts who worked well with us before and have not been on a project for `inactiveDays`.
- * "Well" means at least one finished stint and no removal. A quality tier, when there is one,
- * ranks the list, and `do_not_restaff` keeps someone off it.
+ * "Well" means at least one finished stint and no removal. Pages of 50 come longest out of work
+ * first; within a page a quality tier, when there is one, ranks the rows, and `do_not_restaff`
+ * keeps someone off it (so a page can be a little short).
  */
 export async function listDormantExperts(
   db: Db,
@@ -76,21 +95,28 @@ export async function listDormantExperts(
     keyword,
     expertIds,
     identityVerified,
+    cursor,
+    limit: wanted,
   }: {
     inactiveDays: number;
     projectId?: string | undefined;
     fromProjectIds?: readonly string[] | undefined;
     keyword?: string | undefined;
-    /** Only these people. Reactivate uses it so the 200-row cap never drops someone ops chose. */
+    /** Only these people (all of them, unpaged). Reactivate uses it to recheck its picks. */
     expertIds?: readonly string[] | undefined;
     /** True keeps only people with an approved, unexpired identity check. */
     identityVerified?: boolean | undefined;
+    /** From the previous page's `nextCursor`. */
+    cursor?: string | undefined;
+    /** Rows per page: 50 by default, at most 100. */
+    limit?: number | undefined;
   },
-): Promise<{ experts: DormantExpert[] }> {
+): Promise<{ experts: DormantExpert[]; nextCursor: string | null; total: Total | null }> {
+  const limit = expertIds === undefined ? clampLimit(wanted, 50) : Math.max(expertIds.length, 1);
   const from = fromProjectIds ?? [];
   const term = (keyword ?? '').trim();
   const pattern = `%${term.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-  const rows = await db.execute<Row>(sql`
+  const grouped = sql`
     SELECT u.id AS expert_id, u.full_name,
       max(coalesce(a.ended_at, a.assigned_at)) AS last_active,
       (count(*) FILTER (WHERE a.status = 'completed'))::int AS completed,
@@ -113,7 +139,8 @@ export async function listDormantExperts(
           : sql`EXISTS (SELECT 1 FROM project_invitations i WHERE i.expert_id = u.id
               AND i.project_id = ${projectId} AND i.status = 'pending' AND i.expires_at > now())`
       } AS pending,
-      ${ID_VERIFIED} AS id_verified
+      ${ID_VERIFIED} AS id_verified,
+      ${ID_PROVIDER} AS id_provider
     FROM users u
     JOIN expert_profiles ep ON ep.user_id = u.id
     JOIN project_assignments a ON a.expert_id = u.id
@@ -154,9 +181,27 @@ export async function listDormantExperts(
       AND count(*) FILTER (WHERE a.status = 'active') = 0
       AND count(*) FILTER (WHERE a.status = 'removed') = 0
       AND max(coalesce(a.ended_at, a.assigned_at)) <= now() - make_interval(days => ${inactiveDays})
-    LIMIT 200
+  `;
+  // Longest out of work first, so a page boundary never moves when the ranking below changes.
+  const order: Keyset = {
+    sort: sql.raw('d.last_active'),
+    cast: 'timestamptz',
+    id: sql.raw('d.expert_id'),
+    direction: 'asc',
+  };
+  const after = keysetAfter(order, cursor);
+  const rows = await db.execute<Row & { page_key: string }>(sql`
+    SELECT d.*, ${keysetKey(order)} AS page_key FROM (${grouped}) d
+    ${after === undefined ? sql`` : sql`WHERE ${after}`}
+    ORDER BY ${sql.join(keysetOrder(order), sql`, `)}
+    LIMIT ${limit + 1}
   `);
-  const list = [...rows];
+  const page = toPage([...rows], limit, (row) => [row.page_key, row.expert_id]);
+  const list = page.items;
+  const total =
+    cursor === undefined && expertIds === undefined
+      ? await cappedCount(db, sql`SELECT 1 FROM (${grouped}) d`)
+      : null;
   const tiers = await readQualityTiers(
     db,
     list.map((row) => row.expert_id),
@@ -186,6 +231,7 @@ export async function listDormantExperts(
       matchCount: row.matches,
       pendingInvite: row.pending,
       idVerified: row.id_verified,
+      idProvider: row.id_verified ? row.id_provider : null,
       contactedAt: contacted.get(row.expert_id) ?? null,
       availability: {
         status: availability.get(row.expert_id)?.status ?? 'available',
@@ -202,7 +248,7 @@ export async function listDormantExperts(
         a.lastActiveAt.getTime() - b.lastActiveAt.getTime() ||
         a.expertId.localeCompare(b.expertId),
     );
-  return { experts };
+  return { experts, nextCursor: page.nextCursor, total };
 }
 
 /** Sends the reactivation email to the chosen people, and only if they are still on the list. */

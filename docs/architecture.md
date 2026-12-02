@@ -334,6 +334,19 @@ fuzzy score; a conflicting NPI never merges), sends first-touch outreach through
 the worker and links the prospect to the expert at sign-up. Ops pages live in
 `apps/ops/src/strands/sourcing`. [Outbound sourcing](outbound.md)
 
+- Imports queue at most one background dedup job a minute (`enqueueDedup`:
+  dedupe key `outreach.resolve_identities:<minute>`, payload the minute's
+  start). The job (`runDedupJob`) takes the merge lock with
+  `pg_try_advisory_xact_lock`: if another pass holds it, it changes nothing.
+  It works in chunks of 100, loops until a chunk finds nothing unchecked, and
+  stops starting chunks after 40 s. `prospects.dedup_checked_at IS NULL` is
+  the cursor (no migration). No record is missed: out of time, it queues a
+  follow-up keyed on its job ID; a minute's job also queues one sweep for that
+  minute 5 s after it ends, which checks imports that arrived after the job
+  ran and found its key taken (the gap that made round 3 revert d7af858); a
+  sweep that finds the lock busy retries 5 s later. "Run dedup now" and the
+  seed still use the blocking lock.
+
 ## Payouts
 
 The `payouts` module pays experts through a `PayoutPort` shaped like Trolley's API (recipient,

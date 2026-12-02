@@ -66,6 +66,7 @@ it('submits exactly the revision on the page and opens the result', async () => 
   });
   open();
   await user.click(await screen.findByRole('button', { name: 'Submit revision 7' }));
+  await user.click(await screen.findByRole('button', { name: 'Hand in' }));
   expect(delivery.submit.mutate).toHaveBeenCalledWith(
     { attemptId: ATTEMPT, revision: 7 },
     expect.anything(),
@@ -86,6 +87,7 @@ it('loads the new answers and asks for another look after a stale submit', async
   });
   open();
   await user.click(await screen.findByRole('button', { name: 'Submit revision 7' }));
+  await user.click(await screen.findByRole('button', { name: 'Hand in' }));
   expect(await screen.findByRole('alert')).toHaveTextContent(/Check the answers below again/);
   expect(screen.getByText('Red')).toBeInTheDocument();
   expect(screen.getByText('Rock')).toBeInTheDocument();
@@ -105,8 +107,10 @@ it('sends the same revision again after a lost submit reply', async () => {
   });
   open();
   await user.click(await screen.findByRole('button', { name: 'Submit revision 7' }));
+  await user.click(await screen.findByRole('button', { name: 'Hand in' }));
   expect(await screen.findByRole('alert')).toHaveTextContent(/safe to repeat/);
   await user.click(screen.getByRole('button', { name: 'Submit revision 7' }));
+  await user.click(screen.getByRole('button', { name: 'Hand in' }));
   await waitFor(() => expect(navigation.go).toHaveBeenCalled());
   expect(delivery.submit.mutate.mock.calls.map(([input]) => input)).toEqual([
     { attemptId: ATTEMPT, revision: 7 },
@@ -121,6 +125,7 @@ it('says plainly when the server refused the hand-in', async () => {
   );
   open();
   await user.click(await screen.findByRole('button', { name: 'Submit revision 7' }));
+  await user.click(await screen.findByRole('button', { name: 'Hand in' }));
   const alert = await screen.findByRole('alert');
   // Only this request is known to have been refused, so that is all it says.
   expect(alert).toHaveTextContent(/hand-in request was refused/);

@@ -5,7 +5,6 @@ import { usePrivateApi } from '../../router';
 import { AccessGate, detailsKey, privateQuery, useAccess } from './access';
 import { CvUpload } from './cv-upload';
 import { DetailsForm } from './details-form';
-import { AvailabilityCard, ContactPreferencesCard } from './relationship-cards';
 
 function cvStatus(cv: { state: 'none' | 'ready' | 'unavailable'; uploadedAt: string | null }) {
   if (cv.state === 'ready') {
@@ -52,16 +51,6 @@ function SavedDetails() {
       <Card title="Personal details" headingLevel={3}>
         <DetailsForm onSaved={refresh} />
       </Card>
-      <div id="availability" className="scroll-mt-4">
-        <Card title="Availability" headingLevel={3}>
-          <AvailabilityCard />
-        </Card>
-      </div>
-      <div id="contact-preferences" className="scroll-mt-4">
-        <Card title="Contact preferences" headingLevel={3}>
-          <ContactPreferencesCard />
-        </Card>
-      </div>
     </>
   );
 }

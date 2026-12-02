@@ -9,16 +9,7 @@ type LoadPage = () => Promise<PageModule>;
 type Definition = {
   path: `/${string}`;
   title: string;
-  navOrder?: number;
-  /** Puts the menu item under a heading. Routes don't change. */
-  navGroup?: NavGroup;
-  /** A shorter menu label than the page title, when the group heading already says it. */
-  navLabel?: string;
 };
-
-/** Menu groups, in the order they appear after the ungrouped items. */
-export const NAV_GROUPS = ['Sourcing', 'Internal tools'] as const;
-export type NavGroup = (typeof NAV_GROUPS)[number];
 
 type LoadBadge = () => Promise<{ default: ComponentType<BadgeProps> }>;
 

@@ -8,36 +8,45 @@ import {
   formatAmount,
   formatDate,
   Loading,
-  PracticeNotice,
 } from '@aptura/ui';
-import { useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery } from '@tanstack/react-query';
 import { describeProblem } from '../../problems';
+import { ProviderNotice } from '../../provider-modes';
 import { usePrivateApi } from '../../router';
 import { paymentsKey, PAYOUT_LABELS, PAYOUT_TONES, type Payment } from './payout-api';
 import { WhileYouWaitCard } from './while-you-wait';
 
-/** Self-billing invoices and the payouts for them. Refreshes while one is on its way. */
+/** Practice invoices and the payouts for them. Refreshes while one is on its way. */
 export default function PaymentsPage() {
   const scope = usePrivateApi();
-  const payments = useQuery({
-    ...scope.query(paymentsKey, (rpc, signal) =>
-      rpc.payouts.myPayments.query(undefined, { signal }),
-    ),
+  // 20 at a time, newest first. While a payout is on its way, the loaded pages refresh.
+  const payments = useInfiniteQuery({
+    queryKey: paymentsKey,
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam, signal }) =>
+      scope.rpc.payouts.myPayments.query(
+        pageParam === undefined ? undefined : { cursor: pageParam },
+        { signal },
+      ),
+    getNextPageParam: (page) => page.nextCursor ?? undefined,
     refetchInterval: (query) =>
-      query.state.data?.some(
-        ({ payoutStatus }) => payoutStatus === 'queued' || payoutStatus === 'processing',
+      query.state.data?.pages.some((page) =>
+        page.items.some(
+          ({ payoutStatus }) => payoutStatus === 'queued' || payoutStatus === 'processing',
+        ),
       )
         ? 2_000
         : false,
   });
+  const rows = payments.data?.pages.flatMap((page) => page.items);
   return (
     <div className="flex w-full min-w-0 max-w-3xl flex-col gap-5">
-      <PracticeNotice lead="Practice provider: no real money moves.">
+      <ProviderNotice kind="payouts" lead="Practice provider: no real money moves.">
         This demo pays a made-up account. In production, our payout provider sends your pay and
         keeps your bank details, so we never see them.
-      </PracticeNotice>
+      </ProviderNotice>
       <WhileYouWaitCard />
-      {payments.data === undefined ? (
+      {rows === undefined ? (
         payments.isError ? (
           <ErrorState
             title="Could not load your payments"
@@ -49,17 +58,24 @@ export default function PaymentsPage() {
             <CardSkeleton />
           </Loading>
         )
-      ) : payments.data.length === 0 ? (
+      ) : rows.length === 0 ? (
         <EmptyState
           title="No payments yet"
-          description="When the team approves your work, we write the invoice for you and pay it automatically."
+          description="When the team approves your work, we write the invoice for you and pay it after the required checks."
           titleAs="p"
         />
       ) : (
         <Card title="Invoices and payouts">
           <DataTable<Payment>
-            label="Your self-billing invoices"
-            rows={payments.data}
+            label="Your invoices"
+            rows={rows}
+            loadMore={{
+              hasMore: payments.hasNextPage,
+              loading: payments.isFetchingNextPage,
+              onLoadMore: () => void payments.fetchNextPage(),
+              summary: `Showing ${rows.length}`,
+              label: 'Show older payments',
+            }}
             getRowId={(row) => row.invoiceId}
             getRowLabel={(row) => row.number}
             getRowHref={(row) => `/payments/${row.invoiceId}`}

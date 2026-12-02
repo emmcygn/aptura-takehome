@@ -87,6 +87,23 @@ export const applications = pgTable(
     check('applications_decided_at_check', sql`status <> 'declined' OR decided_at IS NOT NULL`),
     index('applications_job_pipeline_idx').on(t.jobId, t.status, t.statusChangedAt),
     index('applications_status_queue_idx').on(t.status, t.statusChangedAt),
+    // Experts in review: every application, newest change first.
+    index('applications_review_order_idx').on(
+      t.statusChangedAt.desc().nullsFirst(),
+      t.id.desc().nullsFirst(),
+    ),
+    // The stuck board: open applications, longest wait first.
+    index('applications_board_idx')
+      .on(t.statusChangedAt, t.id)
+      .where(
+        sql`status IN ('draft', 'submitted', 'in_assessment', 'passed', 'offered', 'onboarding', 'ready', 'staffed', 'declined')`,
+      ),
+    // An expert's own applications, newest first.
+    index('applications_expert_created_idx').on(
+      t.expertId,
+      t.createdAt.desc().nullsFirst(),
+      t.id.desc().nullsFirst(),
+    ),
     index('applications_decided_by_idx')
       .on(t.decidedBy)
       .where(sql`decided_by IS NOT NULL`),

@@ -1,3 +1,4 @@
+import { PRIVACY_VERSIONS, TERMS_VERSIONS } from '@aptura/domain';
 import { z } from 'zod';
 import { publicProcedure, requireSite, router } from '../../trpc.js';
 import { accountEmail, emailAddress } from './email.js';
@@ -14,6 +15,9 @@ export const authRouter = router({
         email: accountEmail,
         password: z.string().min(12).max(MAX_PASSWORD),
         fullName: z.string().trim().min(1).max(200),
+        /** The wording the expert agreed to. The service refuses any but the current versions. */
+        termsVersion: z.enum(TERMS_VERSIONS),
+        privacyVersion: z.enum(PRIVACY_VERSIONS),
       }),
     )
     .mutation(async ({ ctx, input }) => {

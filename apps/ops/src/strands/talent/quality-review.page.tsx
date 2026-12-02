@@ -1,6 +1,7 @@
 import {
   ActionRow,
   Badge,
+  Input,
   Button,
   Card,
   Checkbox,
@@ -35,6 +36,20 @@ export default function QualityReviewPage({ params }: PageProps) {
 }
 
 const SCORE_OPTIONS = [1, 2, 3, 4, 5].map((n) => ({ value: String(n), label: `${n} / 5` }));
+
+/** Why a breach was marked (compliance C5). Mirrors `BREACH_REASONS` in the API. */
+const BREACH_REASONS = [
+  { value: 'shared_client_material', label: 'Shared client material' },
+  { value: 'undisclosed_conflict', label: 'Undisclosed conflict of interest' },
+  { value: 'mnpi_disclosure', label: 'Disclosed material non-public information' },
+  {
+    value: 'misrepresented_identity_or_credentials',
+    label: 'Misrepresented identity or credentials',
+  },
+  { value: 'other', label: 'Other' },
+] as const;
+type BreachReason = (typeof BREACH_REASONS)[number]['value'];
+const BREACH_NOTE_MIN = 10;
 
 function Review({ assignmentId }: { assignmentId: string }) {
   const scope = usePrivateApi();
@@ -142,6 +157,15 @@ function ReviewView({ data, onSaved }: { data: QualityReview; onSaved: () => unk
           Cohen&apos;s κ {data.agreement.kappa.toFixed(2)} on {data.agreement.labels} labels (AI
           pass against a human score of 3 or more).
         </p>
+        <p>
+          <Badge
+            tone={
+              data.agreement.trusted ? 'success' : data.agreement.provisional ? 'warning' : 'danger'
+            }
+          >
+            {data.agreement.badge}
+          </Badge>
+        </p>
         <p className={data.agreement.trusted ? '' : 'font-medium'}>{data.agreement.summary}</p>
         <p>
           <TextLink href="/quality/eval">See the eval suite</TextLink>
@@ -159,16 +183,38 @@ function ReviewForm({ data, onSaved }: { data: QualityReview; onSaved: () => unk
   const toast = useToast();
   const [scores, setScores] = useState<Record<string, string>>({});
   const [breach, setBreach] = useState(data.complianceBreach);
+  const [breachReason, setBreachReason] = useState<BreachReason | ''>('');
+  const [breachNote, setBreachNote] = useState('');
+  const [evidence, setEvidence] = useState('');
+  const [breachProblem, setBreachProblem] = useState<string | null>(null);
+  // Only a new breach asks why. One already on the record stays as it is.
+  const newBreach = breach && !data.complianceBreach;
 
   async function save() {
     const chosen = Object.entries(scores)
       .filter(([, value]) => value !== '')
       .map(([sampleId, value]) => ({ sampleId, score: Number(value) }));
+    if (newBreach && (breachReason === '' || breachNote.trim().length < BREACH_NOTE_MIN)) {
+      setBreachProblem(
+        `Choose a reason and say what happened, in at least ${BREACH_NOTE_MIN} characters.`,
+      );
+      return;
+    }
+    setBreachProblem(null);
     try {
       const result = await scope.rpc.quality.submitReview.mutate({
         assignmentId: data.assignmentId,
         scores: chosen,
         complianceBreach: breach,
+        ...(newBreach && breachReason !== ''
+          ? {
+              breach: {
+                reason: breachReason,
+                note: breachNote.trim(),
+                ...(evidence.trim() === '' ? {} : { evidenceUrl: evidence.trim() }),
+              },
+            }
+          : {}),
       });
       toast({ tone: 'success', title: `Review saved. Tier: ${result.tier.label}` });
       setScores({});
@@ -231,10 +277,49 @@ function ReviewForm({ data, onSaved }: { data: QualityReview; onSaved: () => unk
       </ul>
       <Checkbox
         label="Compliance breach"
-        hint="For example sharing client material. Always means do not re-staff."
+        hint="For example sharing client material. Always means do not re-staff, so it needs a reason and a note."
         checked={breach}
-        onCheckedChange={setBreach}
+        onCheckedChange={(checked) => {
+          setBreach(checked);
+          setBreachProblem(null);
+        }}
       />
+      {newBreach && (
+        <div className="flex min-w-0 flex-col gap-3 border-l-2 border-line pl-3">
+          <Field label="Breach reason" required>
+            <Select
+              placeholder="Choose a reason"
+              options={[...BREACH_REASONS]}
+              value={breachReason}
+              onChange={(event) => setBreachReason(event.target.value as BreachReason)}
+            />
+          </Field>
+          <Field
+            label="What happened"
+            required
+            hint={`At least ${BREACH_NOTE_MIN} characters. Saved as a note on the expert's record. Experts aren't shown it in the app, but notes are disclosed if they ask for their data, so stick to facts.`}
+          >
+            <Textarea
+              rows={3}
+              maxLength={2000}
+              value={breachNote}
+              onChange={(event) => setBreachNote(event.target.value)}
+            />
+          </Field>
+          <Field label="Evidence link" optional hint="A link to where the evidence is kept.">
+            <Input
+              type="url"
+              value={evidence}
+              onChange={(event) => setEvidence(event.target.value)}
+            />
+          </Field>
+        </div>
+      )}
+      {breachProblem && (
+        <p role="alert" className="font-medium text-danger">
+          {breachProblem}
+        </p>
+      )}
       <div>
         <Button variant="primary" loadingLabel="Saving…" onClick={save}>
           Save review
@@ -279,8 +364,8 @@ function OverrideForm({ data, onSaved }: { data: QualityReview; onSaved: () => u
     <Card className="flex min-w-0 flex-col gap-3">
       <h2 className="font-heading text-xl">Override the tier</h2>
       <p className="text-ink-muted">
-        A person can overrule the rules. Every override is logged with who and why. The note is
-        never shown to the expert.
+        A person can overrule the rules. Every override is logged with who and why. The expert
+        isn&apos;t shown the note in the app, but it is disclosed if they ask for their data.
       </p>
       <Field label="Tier">
         <Select

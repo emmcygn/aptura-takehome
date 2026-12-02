@@ -131,6 +131,7 @@ it('does not pass an old hand-in reply to the queue of a page opened after the r
     }),
   );
   fireEvent.click(screen.getByRole('button', { name: 'Submit revision 2' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Hand in' }));
   await later(0);
   await act(
     async () =>
