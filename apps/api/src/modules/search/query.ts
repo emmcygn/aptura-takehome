@@ -3,6 +3,8 @@ import {
   expertProfiles,
   POOL_STATUSES,
   profileFields,
+  QUALITY_TIERS,
+  readExpertQualityTiers,
   projectAssignments,
   projects,
   rankedAssessmentResultsSql,
@@ -13,6 +15,7 @@ import {
 } from '@aptura/db';
 import { and, asc, desc, eq, exists, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
+import { pastPerformanceReason, TIER_LABELS } from '@aptura/domain';
 import { checkRequestDeadline } from '../../core/http/deadline.js';
 import { displayTerm } from '../../talent/display.js';
 import { sharedTags, type ClaimField, type SharedTag } from '../../talent/shared.js';
@@ -52,6 +55,8 @@ export const searchRequestSchema = z
       match,
     }),
     includeBlocked: z.boolean(),
+    /** Only people whose quality tier in force is one of these. Left out or empty: no filter. */
+    tiers: z.array(z.enum(QUALITY_TIERS)).max(QUALITY_TIERS.length).refine(distinct).optional(),
     limit: z.int().min(1).max(50),
     cursor: z.string().min(1).max(1024).optional(),
   })
@@ -62,7 +67,7 @@ export const searchRequestSchema = z
 export type SearchInput = Omit<z.infer<typeof searchRequestSchema>, 'cursor'>;
 
 export interface SearchReason {
-  filter: 'skill' | 'field' | 'score' | 'project';
+  filter: 'skill' | 'field' | 'score' | 'project' | 'quality';
   label: string;
   detail: string;
 }
@@ -268,6 +273,36 @@ async function matchProjects(
   );
 }
 
+/** People whose tier in force is one of `tiers`, with the reason ops sees. */
+async function matchTiers(
+  tx: Tx,
+  tiers: readonly (typeof QUALITY_TIERS)[number][],
+  rows: readonly SearchRow[],
+): Promise<Matches> {
+  const found = await readExpertQualityTiers(
+    tx,
+    rows.map(({ expertId }) => expertId),
+  );
+  const matches: Matches = new Map();
+  for (const { expertId } of rows) {
+    const entry = found.get(expertId);
+    if (entry === undefined || !tiers.includes(entry.tier)) continue;
+    matches.set(expertId, [
+      {
+        filter: 'quality',
+        label: TIER_LABELS[entry.tier],
+        detail: pastPerformanceReason({
+          tier: entry.tier,
+          projectName: entry.projectName,
+          score: entry.composite,
+          tasks: entry.tasks,
+        }),
+      },
+    ]);
+  }
+  return matches;
+}
+
 type SavedPass = {
   expert_id: string;
   assessment_id: string;
@@ -402,6 +437,10 @@ export async function findMatches(
   if (rows.length > 0 && input.projects.ids.length > 0) {
     checkRequestDeadline(work.deadline);
     rows = keepMatches(rows, await matchProjects(tx, input, rows));
+  }
+  if (rows.length > 0 && input.tiers !== undefined && input.tiers.length > 0) {
+    checkRequestDeadline(work.deadline);
+    rows = keepMatches(rows, await matchTiers(tx, input.tiers, rows));
   }
   if (rows.length === 0 || input.score === null) return { rows, stopped: false, checkedTo: null };
   checkRequestDeadline(work.deadline);

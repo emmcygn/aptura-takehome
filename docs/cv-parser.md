@@ -54,6 +54,7 @@ CV can quote its own hidden instructions. That's why the expert has to decide.
 | `CV_PARSING` unset or `off`                       | Jobs finish without reading anything. Saved results are hidden.          |
 | `CV_PARSING=demo`                                 | Matches words from our list, with no model. Labelled "Demo suggestions". |
 | `CV_PARSING=anthropic` + `LLM_PROVIDER=anthropic` | Sends CV text to Claude. It also needs `ANTHROPIC_API_KEY`.              |
+| `CV_PARSING=claude`                               | Demo only: a small Claude model, with demo suggestions as a fallback.    |
 
 Use the same settings for the API and worker. `LLM_PROVIDER` is still `fake` by
 default outside production. **Production refuses demo mode, and won't start with
@@ -154,3 +155,17 @@ unset CV_EVAL_API_KEY
 It asks you to type the exact number of calls and maximum cost. It won't run
 without a terminal, and never uses an env file, `ANTHROPIC_API_KEY` or a
 saved login.
+
+## Claude eval
+
+`CV_PARSING=claude` is described in [architecture.md](architecture.md#claude-cv-reader-for-the-demo-cv_parsingclaude).
+Its eval scores precision and recall of skills and fields, and years of experience, on the same ten
+made-up CVs, after our checks. `pnpm cv:eval` prints the plan and the demo reader's scores, and sends
+nothing. A paid run is at most 20 calls to `claude-haiku-5-5` for **$0.04**. The person running it
+sets the key for that one command:
+
+```bash
+read -rs "CV_EVAL_API_KEY?Key: " && export CV_EVAL_API_KEY   # zsh
+pnpm cv:eval --paid
+unset CV_EVAL_API_KEY
+```

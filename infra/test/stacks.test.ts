@@ -1035,6 +1035,13 @@ describe('infrastructure (dev defaults)', () => {
       // Off when unset. Production never turns on CV parsing or the short AWS demo switch.
       'CV_PARSING',
       'DEMO_DEPLOYMENT_ID',
+      // Email stays on SMTP in production. Resend is only for the short AWS demo, behind
+      // its safety redirect (docs/email.md).
+      'EMAIL_TRANSPORT',
+      'RESEND_API_KEY',
+      'EMAIL_REDIRECT_TO',
+      // The fake AI quality assessor is the default; production never turns on the Claude one.
+      'QUALITY_ASSESSOR',
     ]);
 
     function containerNames(template: Template, family: string): Set<string> {
@@ -1116,5 +1123,66 @@ describe('infrastructure (prod)', () => {
 
   it('refuses an unknown stage', () => {
     expect(() => configFor({ stage: 'qa' })).toThrow(/stage/);
+  });
+});
+
+describe('task counts and the demo switch', () => {
+  const services = (context: Record<string, unknown>) =>
+    Object.values(synth(context).services.findResources('AWS::ECS::Service')).map((s) =>
+      asJson(s['Properties']),
+    );
+  const targets = (context: Record<string, unknown>) =>
+    Object.values(
+      synth(context).services.findResources('AWS::ApplicationAutoScaling::ScalableTarget'),
+    ).map((t) => asJson(t['Properties'])['MinCapacity']);
+
+  it('starts one api and one worker outside prod, two api tasks in prod', () => {
+    expect(
+      services({})
+        .map((s) => s['DesiredCount'])
+        .sort(),
+    ).toEqual([1, 1]);
+    expect(targets({}).sort()).toEqual([1, 1]);
+    expect(targets(prodContext).sort()).toEqual([1, 2]);
+  });
+
+  it('can start with no tasks so a first deploy migrates before rollout', () => {
+    const context = { stage: 'staging', apiMinTasks: '0', workerMinTasks: 0 };
+    expect(services(context).map((s) => s['DesiredCount'])).toEqual([0, 0]);
+    expect(targets(context)).toEqual([0, 0]);
+  });
+
+  it('refuses a task count outside 0 to 10', () => {
+    expect(() => configFor({ apiMinTasks: '-1' })).toThrow(/apiMinTasks/);
+    expect(() => configFor({ workerMinTasks: 'two' })).toThrow(/workerMinTasks/);
+    expect(() => configFor({ apiMinTasks: 11 })).toThrow(/apiMinTasks/);
+  });
+
+  it('sets DEMO_DEPLOYMENT_ID only when asked, and never in prod', () => {
+    const env = (context: Record<string, unknown>) =>
+      Object.values(synth(context).services.findResources('AWS::ECS::TaskDefinition')).flatMap(
+        (t) =>
+          (asJson(t['Properties'])['ContainerDefinitions'] as Json[])
+            .filter((c) => c['Name'] === 'api' || c['Name'] === 'worker')
+            .map((c) => (c['Environment'] as Json[]).map((e) => e['Name'])),
+      );
+    for (const names of env({})) expect(names).not.toContain('DEMO_DEPLOYMENT_ID');
+    const id = 'a'.repeat(64);
+    for (const names of env({ stage: 'staging', demoDeploymentId: id })) {
+      expect(names).toContain('DEMO_DEPLOYMENT_ID');
+    }
+    expect(() => configFor({ ...prodContext, demoDeploymentId: id })).toThrow(/demoDeploymentId/);
+  });
+});
+
+describe('database credentials', () => {
+  it('generates an alphanumeric password Secrets Manager can actually create', () => {
+    const { data } = synth({});
+    data.hasResourceProperties('AWS::SecretsManager::Secret', {
+      GenerateSecretString: Match.objectLike({
+        GenerateStringKey: 'password',
+        ExcludePunctuation: true,
+      }),
+    });
   });
 });

@@ -13,7 +13,7 @@ import { FakeLlm } from './adapters/fake-llm.js';
 import { MemoryFakeStateStore, type FakeStateStore } from './adapters/fake-state.js';
 import { FakeTranscription } from './adapters/fake-transcription.js';
 import { S3BlobStore } from './adapters/s3-blob.js';
-import { SmtpEmail } from './adapters/smtp-email.js';
+import { createEmailPort } from './adapters/redirect-email.js';
 import { SqsQueue } from './adapters/sqs-queue.js';
 import type { BlobStore } from './blob.js';
 import type { EmailPort } from './email.js';
@@ -180,7 +180,7 @@ export interface ContainerOptions {
   logger?: Logger;
 }
 
-/** Wires every port from env: real S3/SQS/SMTP, and the provider-selected adapters. */
+/** Wires every port from env: real S3/SQS, SMTP or Resend email, and the provider-selected adapters. */
 export function buildContainer(env: Env, opts: ContainerOptions = {}): Ports {
   if (env.NODE_ENV === 'production') {
     // Report invalid provider configuration before initializing any factory.
@@ -227,7 +227,7 @@ export function buildContainer(env: Env, opts: ContainerOptions = {}): Ports {
     identity: resolveAdapter('identity', ctx),
     esign: resolveAdapter('esign', ctx),
     transcription: resolveAdapter('transcription', ctx),
-    email: new SmtpEmail(env),
+    email: createEmailPort(env),
     dedupe,
   };
 }

@@ -42,7 +42,7 @@ import {
   unknownTerm,
 } from '../picker.js';
 import { canonicalTag, isKnownTerm } from '../../../talent/taxonomy/index.js';
-import { cvMode, PARSER_VERSIONS } from './reader.js';
+import { cvMode, isModelVersion } from './reader.js';
 
 /*
  * The expert's private review of what was read from their CV. Nothing is on
@@ -203,7 +203,7 @@ export function readCvReview({ db, env }: Deps, userId: string): Promise<CvRevie
     }
     if (parse.status !== 'ready') return empty('out_of_date');
 
-    const isDemo = parse.parserVersion !== PARSER_VERSIONS.anthropic;
+    const isDemo = parse.parserVersion === null || !isModelVersion(parse.parserVersion);
     const coverage = coverageSchema.safeParse(parse.coverage);
     const isPartial = !coverage.success || coverage.data.partial;
     const profile = parseResult(parse.result);

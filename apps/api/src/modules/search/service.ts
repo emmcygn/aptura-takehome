@@ -1,3 +1,4 @@
+import { QUALITY_TIER_ORDER, TIER_LABELS } from '@aptura/domain';
 import { sql } from 'drizzle-orm';
 import type { Context } from '../../context.js';
 import { checkRequestDeadline } from '../../core/http/deadline.js';
@@ -80,6 +81,12 @@ export function runSearch(
   }, snapshot);
 }
 
+/** Quality tiers ops can filter by, best first. */
+const tierOptions = QUALITY_TIER_ORDER.map((value) => ({ value, label: TIER_LABELS[value] }));
+
 export function readOptions({ db }: Pick<Deps, 'db'>) {
-  return db.transaction(async (tx) => ({ ...termOptions, ...(await loadOptions(tx)) }), snapshot);
+  return db.transaction(
+    async (tx) => ({ ...termOptions, ...(await loadOptions(tx)), tiers: tierOptions }),
+    snapshot,
+  );
 }

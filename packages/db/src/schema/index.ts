@@ -22,3 +22,6 @@ export * from './recovery-leases.js';
 export * from './pipeline.js';
 export * from './assessment-delivery.js';
 export * from './talent.js';
+export * from './outreach.js';
+export * from './payouts.js';
+export * from './quality.js';

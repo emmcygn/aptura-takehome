@@ -9,7 +9,9 @@ import {
 } from '@aptura/ui';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
+import type { PageProps } from '../../pages';
 import { usePrivateApi } from '../../router';
+import { PageSlot } from '../../slots';
 import { AccessGate, privateQuery } from './access';
 import { applicationsKey, nextText, problemText } from './application-text';
 import { useRefreshOnFocus } from './use-refresh';
@@ -115,9 +117,10 @@ function ApplicationsPage({
   );
 }
 
-export default function Page() {
+export default function Page({ params }: PageProps) {
   return (
     <div className="flex w-full min-w-0 max-w-2xl flex-col gap-5">
+      <PageSlot name="applications" params={params} />
       {/* One gate for every page of the list, so losing access on any of them hides them all. */}
       <AccessGate
         title="Could not load your applications"

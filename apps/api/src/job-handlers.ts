@@ -17,8 +17,11 @@ import { handlers as jobs } from './modules/jobs/handlers.js';
 import { handlers as matching } from './modules/matching/handlers.js';
 import { handlers as notifications } from './modules/notifications/handlers.js';
 import { handlers as onboarding } from './modules/onboarding/handlers.js';
+import { handlers as outreach } from './modules/outreach/handlers.js';
+import { handlers as payouts } from './modules/payouts/handlers.js';
 import { handlers as profiles } from './modules/profiles/handlers.js';
 import { handlers as projects } from './modules/projects/handlers.js';
+import { handlers as quality } from './modules/quality/handlers.js';
 import { handlers as search } from './modules/search/handlers.js';
 import { handlers as staffing } from './modules/staffing/handlers.js';
 import { jobRegistry, moduleJobs } from './registry.js';
@@ -33,8 +36,11 @@ const moduleHandlers = {
   matching,
   notifications,
   onboarding,
+  outreach,
+  payouts,
   profiles,
   projects,
+  quality,
   search,
   staffing,
 } satisfies Record<keyof typeof moduleJobs, Handlers>;

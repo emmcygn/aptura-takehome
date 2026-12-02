@@ -43,6 +43,17 @@ const envSchema = z
 
     SMTP_URL: z.string().min(1),
     EMAIL_FROM: z.string().min(1),
+    /**
+     * `smtp` (default) sends through SMTP_URL, which is Mailpit locally. `resend` sends through
+     * Resend's API with RESEND_API_KEY, and only with EMAIL_REDIRECT_TO set (docs/email.md).
+     */
+    EMAIL_TRANSPORT: z.preprocess(emptyToUndefined, z.enum(['smtp', 'resend']).default('smtp')),
+    RESEND_API_KEY: optionalString,
+    /**
+     * When set, every email goes to this one address, whoever it was for. The original
+     * recipient is shown, masked, in the subject and body. Required with `resend`.
+     */
+    EMAIL_REDIRECT_TO: z.preprocess(emptyToUndefined, z.email().optional()),
 
     API_URL: appUrl,
     EXPERT_APP_URL: appUrl,
@@ -55,9 +66,22 @@ const envSchema = z
     ANTHROPIC_API_KEY: optionalString,
     /**
      * Reading CVs. Off unless set. `demo` makes labelled demo suggestions and
-     * calls nothing. `anthropic` sends CV text to Claude.
+     * calls nothing. `anthropic` sends CV text to Claude through `LLM_PROVIDER`.
+     * `claude` sends only made-up demo CVs to a small, cheap Claude model with
+     * `ANTHROPIC_API_KEY`, and falls back to the demo reader without a key or
+     * on any failure. In production it's only for the short AWS demo.
      */
-    CV_PARSING: z.preprocess(emptyToUndefined, z.enum(['off', 'demo', 'anthropic']).optional()),
+    CV_PARSING: z.preprocess(
+      emptyToUndefined,
+      z.enum(['off', 'demo', 'anthropic', 'claude']).optional(),
+    ),
+    /**
+     * The AI assessor that grades expert work for the quality module. `fake`
+     * (the default) scores from text features and calls nothing. `claude`
+     * sends made-up work samples to a small Claude model with
+     * `ANTHROPIC_API_KEY`. Never on the AWS demo.
+     */
+    QUALITY_ASSESSOR: z.preprocess(emptyToUndefined, z.enum(['fake', 'claude']).default('fake')),
     EMBEDDING_PROVIDER: z.string().min(1),
     IDENTITY_PROVIDER: z.string().min(1),
     ESIGN_PROVIDER: z.string().min(1),
@@ -71,6 +95,23 @@ const envSchema = z
     DEMO_DEPLOYMENT_ID: optionalString,
   })
   .superRefine((env, ctx) => {
+    if (env.EMAIL_TRANSPORT === 'resend') {
+      // The safety redirect: Resend never starts without one inbox to send everything to.
+      if (env.EMAIL_REDIRECT_TO === undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['EMAIL_REDIRECT_TO'],
+          message: 'is required when EMAIL_TRANSPORT=resend',
+        });
+      }
+      if (env.RESEND_API_KEY === undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['RESEND_API_KEY'],
+          message: 'is required when EMAIL_TRANSPORT=resend',
+        });
+      }
+    }
     if (env.LLM_PROVIDER === 'anthropic' && env.ANTHROPIC_API_KEY === undefined) {
       ctx.addIssue({
         code: 'custom',
@@ -94,6 +135,17 @@ const envSchema = z
           message: problems.join('; '),
         });
       }
+    }
+    if (
+      env.CV_PARSING === 'claude' &&
+      env.NODE_ENV === 'production' &&
+      env.DEMO_DEPLOYMENT_ID === undefined
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['CV_PARSING'],
+        message: 'can only be claude in production on the short AWS demo',
+      });
     }
     if (env.CV_PARSING === 'demo' && env.NODE_ENV === 'production') {
       ctx.addIssue({

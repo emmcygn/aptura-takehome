@@ -8,8 +8,10 @@ and the corresponding pages in the two apps.
 | Owner               | API modules                                                             | App folder under `src/strands` |
 | ------------------- | ----------------------------------------------------------------------- | ------------------------------ |
 | Pipeline            | `jobs`, `applications`, `onboarding`, `projects`, `staffing`, `experts` | `pipeline`                     |
-| Talent intelligence | `profiles`, `matching`, `search`                                        | `talent`                       |
+| Talent intelligence | `profiles`, `matching`, `search`, `quality`                             | `talent`                       |
 | Assessments         | `assessments`, `notifications`, `integrity`                             | `assessments`                  |
+| Outbound sourcing   | `outreach`                                                              | `sourcing`                     |
+| Payouts             | `payouts`                                                               | `payouts`                      |
 
 Foundation owns API core and composition, the worker, both app shells,
 shared packages, local services, infrastructure and the browser runner.
@@ -110,6 +112,13 @@ index and explicit delete behavior. Never edit SQL that has been applied.
 Regenerate only your unpublished migration after another one lands. Follow
 the [database guide](packages/db/README.md#adding-tables-feature-teams) for
 custom SQL and the [migration guide](docs/data-model.md#migrations) for rollout.
+
+## Rerunning the demo
+
+To rerun part of the demo, move applications back with `pnpm demo:reset` instead of wiping the
+database or editing rows by hand. Run it without `--yes` first and read the plan. Use
+`pnpm demo:reset --all-demo --yes` to put every seeded journey back. See
+[Resetting the demo](docs/demo-run.md#resetting-the-demo).
 
 ## Checks and pull requests
 

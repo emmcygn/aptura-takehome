@@ -76,6 +76,27 @@ One person can be the expert while another is ops. Use made-up details only.
 8. **Expert:** open **Projects** to see the same terms. **Ops:** use **Search**
    to look through the whole pool for another project.
 
+### Create a project, invite experts, bring people back
+
+Everything here is made-up data. Invite emails go to Mailpit at
+`http://localhost:8025` (or to your own inbox when `EMAIL_DEV_REDIRECT_TO` is set).
+
+1. **Ops:** open **Projects**, choose **New project** and fill in a made-up client,
+   skills and fields (pick from the list), dates and people needed. Start it as
+   **Active**. The seed also has a draft, **Medical device safety review**.
+2. **Ops:** on the project page choose **Add a job**, create the job and publish it.
+3. **Ops:** under **Invite experts**, tick people from **Ranked for this project** or
+   use **Search the pool**, set the pay and choose **Send invites**. Clicking Send
+   twice never sends two emails. The **Invitations** table shows pending, accepted,
+   declined or expired, and whether the person opened the link.
+4. **Expert:** open the email link (or **Projects**). Choose **Accept**, which opens
+   the job where **Apply with saved profile** or **Start application** continues as
+   normal, or choose **Decline**. An invite expires after 14 days.
+5. **Ops:** open **Bring back**, pick an active project, and see people who finished
+   work with us and have been away for N days. If the quality module has rated them,
+   the best tier comes first. Select people and send the bring-back email. The
+   counts below show sent, link opened, accepted and applied again.
+
 ## What works today
 
 - **Main journey:** publish a job, apply with a CV, take a quiz, get an offer,
@@ -111,7 +132,10 @@ These aren't finished:
 - an expert list page and full event history, notification delivery and
   duplicate-account checks
 
-Unfinished ops pages aren't in the menu. A live AWS deployment isn't included.
+Unfinished ops pages aren't in the menu. The hosted demo runs on AWS at
+https://app.apturademo.emmanuelcuyugan.com (experts) and
+https://ops.apturademo.emmanuelcuyugan.com (ops, IP allow-list), with made-up data only
+([production-shaped deploy](docs/deploy-production.md)).
 The [architecture note](docs/architecture.md) covers the AWS plan, data model
 and what we'd do next.
 
@@ -198,6 +222,35 @@ It also saves the seeded contracts' signed PDFs and never replaces a different
 file. Nothing else may write to that storage during setup. `pnpm db:seed` alone
 doesn't save CVs or PDFs.
 Other objects, queued jobs and Mailpit messages stay in place.
+
+### Resetting the demo
+
+To rerun part of the demo, move an application back instead of wiping the
+database. `pnpm demo:reset` prints its plan and saves nothing until you add
+`--yes`. It runs in one transaction, and only on a local database or the
+approved AWS demo. You can leave `pnpm dev` running.
+
+```sh
+# One stage back (stages: start, draft, in_assessment, assessed, passed,
+# offered, onboarding, identity, ready, staffed)
+pnpm demo:reset --email hugo.almeida@example.com --back 1 --yes
+# Back to a named stage. Add --job "<job ID or exact title>" if the expert has several applications.
+pnpm demo:reset --email hugo.almeida@example.com --to offered --yes
+# As far back as possible: no application, and no CV or details if nothing else uses them
+pnpm demo:reset --email dana.demo.e2e@example.com --to start --yes
+# Every seeded journey back to its seeded stage. New experts, applications and jobs stay.
+pnpm demo:reset --all-demo --yes
+# The same, and also remove the experts, applications and jobs made since the seed
+pnpm demo:reset --all-demo --include-new --yes
+```
+
+Each step back removes exactly what that stage saved: quiz attempts and marks,
+identity checks, contracts and their signed-PDF records, offers and accepted
+offer text, assignments, and their events and queued jobs. Some things stay, and
+the output says so: sent email records, the PDF and CV bytes in storage, and the
+project's staffing counter. The single-server stack that `infra/demo/scripts/live.sh reset`
+targeted is torn down; on the hosted demo, run the API image's `node demo-reset.js` as a one-off ECS task (not yet tried there), the
+way [the production deploy note](docs/deploy-production.md) runs `demo-seed.js`.
 
 Run `pnpm dev:down` when done. Postgres and MinIO use named volumes.
 **Before updating container images**, drain the local queues and save any

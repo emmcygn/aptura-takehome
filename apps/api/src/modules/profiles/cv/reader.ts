@@ -3,18 +3,28 @@ import type { Env } from '@aptura/config';
 import type { LlmPort } from '@aptura/ports';
 import { findTerms, TERMS } from '../../../talent/taxonomy/index.js';
 import type { ParsedProfile } from '../../../talent/types.js';
+import type { ClaudeCvReader, FallbackWarning } from './claude.js';
 import { checkOutput, cvOutputSchema, type CvOutput } from './output.js';
 import { MAX_QUOTE } from './text.js';
 
-export type CvMode = 'demo' | 'anthropic';
+export type CvMode = 'demo' | 'anthropic' | 'claude';
 
 /**
  * Null means off, which is the default. It checks the provider and environment
- * again, in case these settings didn't come from `loadEnv`.
+ * again, in case these settings didn't come from `loadEnv`. In production,
+ * `claude` only works on the short AWS demo.
  */
-export function cvMode(env: Pick<Env, 'CV_PARSING' | 'LLM_PROVIDER' | 'NODE_ENV'>): CvMode | null {
+export function cvMode(
+  env: Pick<Env, 'CV_PARSING' | 'LLM_PROVIDER' | 'NODE_ENV' | 'DEMO_DEPLOYMENT_ID'>,
+): CvMode | null {
   if (env.CV_PARSING === 'demo' && env.NODE_ENV !== 'production') return 'demo';
   if (env.CV_PARSING === 'anthropic' && env.LLM_PROVIDER === 'anthropic') return 'anthropic';
+  if (
+    env.CV_PARSING === 'claude' &&
+    (env.NODE_ENV !== 'production' || env.DEMO_DEPLOYMENT_ID !== undefined)
+  ) {
+    return 'claude';
+  }
   return null;
 }
 
@@ -22,7 +32,12 @@ export function cvMode(env: Pick<Env, 'CV_PARSING' | 'LLM_PROVIDER' | 'NODE_ENV'
 export const PARSER_VERSIONS = {
   demo: 'demo-v1',
   anthropic: 'claude-opus-5-5-v1',
+  claude: 'claude-haiku-5-5-v1',
 } as const satisfies Record<CvMode, string>;
+
+/** Results from a model. Anything else, including a `claude` fallback, is labelled "Demo suggestions". */
+export const isModelVersion = (version: string): boolean =>
+  version === PARSER_VERSIONS.anthropic || version === PARSER_VERSIONS.claude;
 
 const labels = (kind: 'skill' | 'domain') =>
   TERMS.filter((term) => term.kind === kind)
@@ -73,8 +88,12 @@ export function demoOutput(text: string): CvOutput {
   };
 }
 
-/** Both kinds of reader go through the same checks. Never call this in a transaction. */
-export async function readCv(llm: LlmPort, mode: CvMode, text: string): Promise<ParsedProfile> {
+/** Both of these readers go through the same checks. Never call this in a transaction. */
+export async function readCv(
+  llm: LlmPort,
+  mode: Exclude<CvMode, 'claude'>,
+  text: string,
+): Promise<ParsedProfile> {
   const output =
     mode === 'demo'
       ? demoOutput(text)
@@ -85,4 +104,17 @@ export async function readCv(llm: LlmPort, mode: CvMode, text: string): Promise<
           schema: cvOutputSchema,
         });
   return checkOutput(output, text);
+}
+
+/**
+ * `claude` mode, through the same checks. It never throws: on any failure it
+ * uses the demo reader, and the version says so.
+ */
+export async function readClaudeCv(
+  reader: ClaudeCvReader,
+  warn: FallbackWarning,
+  text: string,
+): Promise<{ profile: ParsedProfile; version: string }> {
+  const { output, version } = await reader.read(text, warn);
+  return { profile: checkOutput(output, text), version };
 }

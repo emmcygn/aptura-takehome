@@ -25,6 +25,7 @@ export const emptyDraft = (): FilterDraft => ({
   test: '',
   minimum: '',
   includeBlocked: false,
+  tiers: [],
 });
 
 const countOf = ({ skills, domains, projects }: FilterDraft) =>
@@ -32,7 +33,9 @@ const countOf = ({ skills, domains, projects }: FilterDraft) =>
 
 /** What to send, or what to fix first. */
 export function toFilters(draft: FilterDraft): SearchFilters | { error: string } {
-  const { test, minimum, ...filters } = draft;
+  const { test, minimum, tiers, ...rest } = draft;
+  // No tier filter is sent as no field, so older requests look the same.
+  const filters = tiers === undefined || tiers.length === 0 ? rest : { ...rest, tiers };
   if (test === '') return { ...filters, score: null };
   const typed = minimum.trim();
   const score = /^\d{1,3}(\.\d{1,2})?$/.test(typed) ? Number(typed) : -1;
@@ -213,6 +216,21 @@ export function SearchFiltersForm({
           />
         </Field>
       </section>
+
+      <Field
+        label="Re-staff tier"
+        hint="From the newest quality review. Ops only: experts never see their tier."
+      >
+        <Select
+          placeholder="Any tier, or not reviewed"
+          options={options.tiers.map(({ value, label }) => ({ value, label }))}
+          value={draft.tiers?.[0] ?? ''}
+          onChange={(event) => {
+            const value = options.tiers.find((tier) => tier.value === event.target.value)?.value;
+            change({ tiers: value === undefined ? [] : [value] });
+          }}
+        />
+      </Field>
 
       <Checkbox
         label="Include people who are blocked"

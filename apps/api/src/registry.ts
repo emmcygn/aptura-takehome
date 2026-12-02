@@ -18,10 +18,16 @@ import { events as notificationsEvents } from './modules/notifications/events.js
 import { jobs as notificationsJobs } from './modules/notifications/jobs.js';
 import { events as onboardingEvents } from './modules/onboarding/events.js';
 import { jobs as onboardingJobs } from './modules/onboarding/jobs.js';
+import { events as outreachEvents } from './modules/outreach/events.js';
+import { jobs as outreachJobs } from './modules/outreach/jobs.js';
+import { events as payoutsEvents } from './modules/payouts/events.js';
+import { jobs as payoutsJobs } from './modules/payouts/jobs.js';
 import { events as profilesEvents } from './modules/profiles/events.js';
 import { jobs as profilesJobs } from './modules/profiles/jobs.js';
 import { events as projectsEvents } from './modules/projects/events.js';
 import { jobs as projectsJobs } from './modules/projects/jobs.js';
+import { events as qualityEvents } from './modules/quality/events.js';
+import { jobs as qualityJobs } from './modules/quality/jobs.js';
 import { events as searchEvents } from './modules/search/events.js';
 import { jobs as searchJobs } from './modules/search/jobs.js';
 import { events as staffingEvents } from './modules/staffing/events.js';
@@ -42,8 +48,11 @@ const eventParts = [
   matchingEvents,
   notificationsEvents,
   onboardingEvents,
+  outreachEvents,
+  payoutsEvents,
   profilesEvents,
   projectsEvents,
+  qualityEvents,
   searchEvents,
   staffingEvents,
 ] as const;
@@ -57,8 +66,11 @@ export const moduleJobs = {
   matching: matchingJobs,
   notifications: notificationsJobs,
   onboarding: onboardingJobs,
+  outreach: outreachJobs,
+  payouts: payoutsJobs,
   profiles: profilesJobs,
   projects: projectsJobs,
+  quality: qualityJobs,
   search: searchJobs,
   staffing: staffingJobs,
 } as const;

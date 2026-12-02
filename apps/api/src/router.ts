@@ -9,8 +9,11 @@ import { jobsRouter } from './modules/jobs/index.js';
 import { matchingRouter } from './modules/matching/index.js';
 import { notificationsRouter } from './modules/notifications/index.js';
 import { onboardingRouter } from './modules/onboarding/index.js';
+import { outreachRouter } from './modules/outreach/index.js';
+import { payoutsRouter } from './modules/payouts/index.js';
 import { profilesRouter } from './modules/profiles/index.js';
 import { projectsRouter } from './modules/projects/index.js';
+import { qualityRouter } from './modules/quality/index.js';
 import { searchRouter } from './modules/search/index.js';
 import { staffingRouter } from './modules/staffing/index.js';
 import { router } from './trpc.js';
@@ -33,11 +36,18 @@ export const appRouter = router({
   profiles: profilesRouter,
   matching: matchingRouter,
   search: searchRouter,
+  quality: qualityRouter,
 
   // Strand 3
   assessments: assessmentsRouter,
   notifications: notificationsRouter,
   integrity: integrityRouter,
+
+  // Outbound sourcing
+  outreach: outreachRouter,
+
+  // Payouts
+  payouts: payoutsRouter,
 });
 
 export type AppRouter = typeof appRouter;

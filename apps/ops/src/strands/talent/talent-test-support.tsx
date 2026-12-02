@@ -154,12 +154,15 @@ export async function expectNoAccess(app: OpenApp, hidden: readonly string[]) {
   expect(screen.queryByRole('dialog')).toBeNull();
   const client = queryClient(app);
   expect(client.getQueryCache().findAll({ queryKey: ['talent'] })).toEqual([]);
-  const before = app.requests();
+  // The /projects page also shows the pipeline strand's own table (`projects.opsList`),
+  // which has its own error state. Only talent data must stop loading here.
+  const talentRequests = () => app.requests().filter((name) => name !== 'projects.opsList');
+  const before = talentRequests();
   await act(async () => {
     window.dispatchEvent(new Event('online'));
     await client.refetchQueries();
   });
-  expect(app.requests()).toEqual(before);
+  expect(talentRequests()).toEqual(before);
 }
 
 export function deferred<T>() {

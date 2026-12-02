@@ -65,6 +65,9 @@ export class ServicesStack extends Stack {
       IDENTITY_PROVIDER: config.identityProvider,
       ESIGN_PROVIDER: config.esignProvider,
       TRANSCRIPTION_PROVIDER: config.transcriptionProvider,
+      ...(config.demoDeploymentId === undefined
+        ? {}
+        : { DEMO_DEPLOYMENT_ID: config.demoDeploymentId }),
     };
     const secrets: Record<string, ecs.Secret> = {
       DATABASE_URL: ecs.Secret.fromSecretsManager(data.databaseUrlSecret),
@@ -235,6 +238,7 @@ export class ServicesStack extends Stack {
       ...rollout,
       cluster: this.cluster,
       taskDefinition: apiTask,
+      desiredCount: config.apiMinTasks,
       securityGroups: [network.apiSecurityGroup],
       healthCheckGracePeriod: Duration.seconds(120),
     });
@@ -242,6 +246,7 @@ export class ServicesStack extends Stack {
       ...rollout,
       cluster: this.cluster,
       taskDefinition: workerTask,
+      desiredCount: config.workerMinTasks,
       securityGroups: [network.workerSecurityGroup],
     });
 
@@ -299,7 +304,7 @@ export class ServicesStack extends Stack {
 
     // ---- Autoscaling
     const apiScaling = this.apiService.autoScaleTaskCount({
-      minCapacity: prod ? 2 : 1,
+      minCapacity: config.apiMinTasks,
       maxCapacity: 10,
     });
     apiScaling.scaleOnCpuUtilization('Cpu', {
@@ -309,7 +314,7 @@ export class ServicesStack extends Stack {
     });
 
     const workerScaling = this.workerService.autoScaleTaskCount({
-      minCapacity: 1,
+      minCapacity: config.workerMinTasks,
       maxCapacity: 10,
     });
     workerScaling.scaleOnMetric('QueueDepth', {

@@ -36,6 +36,10 @@ const options: SearchOptions = {
     { id: PROJECT_B, name: 'Second project' },
   ],
   more: { assessments: false, projects: false },
+  tiers: [
+    { value: 'restaff_priority', label: 'Re-staff priority' },
+    { value: 'eligible', label: 'Eligible' },
+  ],
 };
 
 const person = (over: Record<string, unknown> = {}) => ({

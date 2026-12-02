@@ -293,7 +293,7 @@ describe('change set check', () => {
     ['replacement', plan(change('Modify', 'AWS::EC2::Instance', 'True'))],
     ['possible replacement', plan(change('Modify', 'AWS::EC2::Instance', 'Conditional'))],
     ['an import', plan(change('Import', 'AWS::S3::Bucket'))],
-    ['an unapproved service', plan(change('Add', 'AWS::EC2::NatGateway'))],
+    ['an unapproved service', plan(change('Add', 'AWS::RDS::DBInstance'))],
     ['an unknown change', plan({ Type: 'Hook' })],
     ['another stack', { ...plan(), StackName: 'aptura-prod-data' }],
     ['a failed plan', { ...plan(), Status: 'FAILED' }],
@@ -458,16 +458,38 @@ describe('demo banner', () => {
 describe('live deploy script', () => {
   const script = join(root, 'infra/demo/scripts/live.sh');
   const account = '1'.repeat(12);
-  function live(args: string[], aws = '') {
+  // A real pseudo-terminal, for the hidden key prompt. It stops the script after ten seconds.
+  const terminal = `
+import os, pty, signal, sys
+answers = sys.stdin.buffer.read()
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[1], sys.argv[1:])
+signal.signal(signal.SIGALRM, lambda *_: os.kill(pid, signal.SIGKILL))
+signal.alarm(10)
+os.write(fd, answers)
+while True:
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    sys.stdout.buffer.write(chunk)
+_, status = os.waitpid(pid, 0)
+sys.stdout.flush()
+sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 99)
+`;
+  function live(args: string[], aws = '', typed?: string) {
     const dir = mkdtempSync(join(tmpdir(), 'aptura-demo-live-'));
     try {
       mkdirSync(join(dir, 'bin'));
       writeFileSync(
         join(dir, 'bin/aws'),
-        `#!/bin/bash\necho "$*" >> "${dir}/calls"\ncase "$*" in\n"sts get-caller-identity"*) echo ${account};;\n${aws}\nesac\n`,
+        `#!/bin/bash\necho "$*" >> "${dir}/calls"\ncase "$*" in\n"sts get-caller-identity"*) echo ${account};;\n*put-parameter*) f="\${4#file://}"; cp "$f" "${dir}/stored"; cat "$f" >> "${dir}/stored-all";;\n${aws}\nesac\n`,
         { mode: 0o755 },
       );
-      for (const name of ['docker', 'curl', 'lockf']) {
+      for (const name of ['docker', 'curl', 'lockf', 'sleep']) {
         writeFileSync(
           join(dir, 'bin', name),
           `#!/bin/bash\necho "${name} $*" >> "${dir}/calls"\n`,
@@ -476,31 +498,50 @@ describe('live deploy script', () => {
           },
         );
       }
-      const result = spawnSync('/bin/bash', [script, ...args], {
-        encoding: 'utf8',
-        timeout: 20_000,
-        env: {
-          PATH: `${dir}/bin:${dirname(process.execPath)}:/usr/bin:/bin`,
-          APTURA_LOCK_DIR: join(dir, 'no-lock'),
-          AWS_CONFIG_FILE: '/dev/null',
-          AWS_SHARED_CREDENTIALS_FILE: '/dev/null',
-          AWS_EC2_METADATA_DISABLED: 'true',
+      const command = ['/bin/bash', script, ...args];
+      const result = spawnSync(
+        typed === undefined ? (command[0] ?? '/bin/bash') : 'python3',
+        typed === undefined ? command.slice(1) : ['-I', '-c', terminal, ...command],
+        {
+          encoding: 'utf8',
+          timeout: 20_000,
+          ...(typed === undefined ? {} : { input: typed }),
+          env: {
+            PATH: `${dir}/bin:${dirname(process.execPath)}:/usr/bin:/bin`,
+            APTURA_LOCK_DIR: join(dir, 'no-lock'),
+            AWS_CONFIG_FILE: '/dev/null',
+            AWS_SHARED_CREDENTIALS_FILE: '/dev/null',
+            AWS_EC2_METADATA_DISABLED: 'true',
+          },
         },
-      });
+      );
       const calls = existsSync(join(dir, 'calls')) ? readFileSync(join(dir, 'calls'), 'utf8') : '';
-      return { status: result.status, output: result.stdout + result.stderr, calls };
+      const stored = existsSync(join(dir, 'stored'))
+        ? readFileSync(join(dir, 'stored'), 'utf8')
+        : '';
+      const storedAll = existsSync(join(dir, 'stored-all'))
+        ? readFileSync(join(dir, 'stored-all'), 'utf8')
+        : '';
+      return {
+        status: result.status,
+        output: result.stdout + result.stderr,
+        calls,
+        stored,
+        storedAll,
+      };
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   }
   const changes = /create-|delete-|execute-|put-|update-|modify-|stop-instances|\bs3 rm\b/;
 
-  it('estimates 48 hours under $8 without calling AWS', () => {
+  it('estimates 48 hours, NAT gateway included, under $12 without calling AWS', () => {
     const result = live(['estimate', '--region', 'us-east-1']);
     expect(result).toMatchObject({ status: 0, calls: '' });
     const total = /Estimated total for 48 hours:\s+\$(\d+\.\d+)/.exec(result.output)?.[1];
-    expect(Number(total)).toBeGreaterThan(5);
-    expect(Number(total)).toBeLessThanOrEqual(8);
+    expect(result.output).toMatch(/NAT gateway, 48 h:\s+\$2\.16/);
+    expect(Number(total)).toBeGreaterThan(8);
+    expect(Number(total)).toBeLessThanOrEqual(12);
   });
 
   it.each([['us-east-1; id'], ['eu-west-2']])('refuses region %s before calling AWS', (region) => {
@@ -510,6 +551,8 @@ describe('live deploy script', () => {
   it.each([
     'budget',
     'access',
+    'claude-key',
+    'resend-key',
     'deploy',
     'update',
     'images',
@@ -520,6 +563,63 @@ describe('live deploy script', () => {
   ])('%s changes nothing without its exact phrase', (command) => {
     const result = live([command, '--region', 'us-east-1', '--confirm', 'yes']);
     expect(result).toMatchObject({ status: 5, calls: '' });
+  });
+
+  it('seed --reset needs its own phrase, and --reset goes only with seed', () => {
+    const plain = live([
+      'seed',
+      '--region',
+      'us-east-1',
+      '--reset',
+      '--confirm',
+      'seed aptura-demo-app',
+    ]);
+    expect(plain).toMatchObject({ status: 5, calls: '' });
+    const other = live(['release', '--region', 'us-east-1', '--reset', '--confirm', 'x']);
+    expect(other).toMatchObject({ status: 2, calls: '' });
+  });
+
+  describe('reset', () => {
+    const stack = `*"--query Stacks[0].Tags"*) echo '[{"Key":"project","Value":"aptura-demo"}]';;
+*ServerId*) echo i-0abc;;
+*"send-command"*) for a in "$@"; do case $a in file://*) cat "\${a#file://}" >> "$(dirname "$0")/../calls";; esac; done; echo command-1;;
+*"--query Status"*) echo Success;;
+*StandardOutputContent*) echo 'demo:reset: DRY RUN. Nothing was saved.';;`;
+
+    it('needs its phrase only when the arguments include --yes', () => {
+      const applied = live(['reset', '--region', 'us-east-1', '--', '--all-demo', '--yes']);
+      expect(applied).toMatchObject({ status: 5, calls: '' });
+      expect(applied.output).toContain('--confirm "reset aptura-demo-app"');
+      const dry = live(['reset', '--region', 'us-east-1', '--', '--all-demo'], stack);
+      expect(dry.status, dry.output).toBe(0);
+      expect(dry.output).toContain('DRY RUN');
+    });
+
+    it('sends demo-reset.sh with the arguments as base64 of a JSON list', () => {
+      const args = ['--email', 'hugo.almeida@example.com', '--job', "A job, it's long", '--yes'];
+      const result = live(
+        ['reset', '--region', 'us-east-1', '--confirm', 'reset aptura-demo-app', '--', ...args],
+        stack,
+      );
+      expect(result.status, result.output).toBe(0);
+      expect(result.calls).toContain('send-command --document-name AWS-RunShellScript');
+      expect(result.calls).not.toMatch(/aptura-demo-release/);
+      const sent = /^\{"commands".*$/m.exec(result.calls)?.[0] ?? '{}';
+      const [install, chmod, run] = (JSON.parse(sent) as { commands: string[] }).commands;
+      expect(install).toMatch(/base64 -d > \/opt\/aptura\/demo-reset\.sh$/);
+      expect(chmod).toBe('chmod 0700 /opt/aptura/demo-reset.sh');
+      const encoded =
+        /^\/opt\/aptura\/demo-reset\.sh '([A-Za-z0-9+/=]+)'$/.exec(run ?? '')?.[1] ?? '';
+      expect(JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'))).toEqual(args);
+    });
+
+    it.each([
+      [['reset', '--region', 'us-east-1']],
+      [['reset', '--region', 'us-east-1', '--', '']],
+      [['status', '--region', 'us-east-1', '--', '--all-demo']],
+    ])('refuses %j before calling AWS', (args) => {
+      expect(live(args)).toMatchObject({ status: 2, calls: '' });
+    });
   });
 
   const tagged = `*"describe-stacks --stack-name aptura-demo-app --query Stacks[0].Tags"*) echo '[{"Key":"project","Value":"aptura-demo"}]';;
@@ -560,11 +660,15 @@ describe('live deploy script', () => {
 
   it('update refuses a direct change that could recreate another resource', () => {
     const result = update([
-      change('ReleaseDocument', 'AWS::SSM::Document', 'Conditional', [
+      change('Subnet', 'AWS::EC2::Subnet', 'Conditional', [
         {
           Evaluation: 'Static',
           ChangeSource: 'DirectModification',
-          Target: { Attribute: 'Properties', Name: 'Content', RequiresRecreation: 'Conditionally' },
+          Target: {
+            Attribute: 'Properties',
+            Name: 'CidrBlock',
+            RequiresRecreation: 'Conditionally',
+          },
         },
       ]),
     ]);
@@ -572,10 +676,64 @@ describe('live deploy script', () => {
     expect(result.calls).not.toContain('cloudformation execute-change-set');
   });
 
-  it('update refuses removing anything but the reviewer store', () => {
-    const result = update([change('Backups', 'AWS::S3::Bucket', '', [], 'Remove')]);
+  it.each([
+    ['Server', 'AWS::EC2::Instance', 'UserData', 'Never'],
+    ['Server', 'AWS::EC2::Instance', 'ImageId', 'Always'],
+    ['ServerSecurityGroup', 'AWS::EC2::SecurityGroup', 'GroupDescription', 'Always'],
+  ])('update refuses a direct change to %s (%s.%s)', (id, type, name, recreation) => {
+    const result = update([
+      change(id, type, 'False', [
+        {
+          Evaluation: 'Static',
+          ChangeSource: 'DirectModification',
+          Target: { Attribute: 'Properties', Name: name, RequiresRecreation: recreation },
+        },
+      ]),
+    ]);
     expect(result.status).toBe(7);
     expect(result.calls).not.toContain('cloudformation execute-change-set');
+  });
+
+  it('update swaps the Claude-only egress for the NAT gateway, with in-place group, role and document edits', () => {
+    const direct = (name: string, recreation = 'Never') => ({
+      Evaluation: 'Static',
+      ChangeSource: 'DirectModification',
+      Target: { Attribute: 'Properties', Name: name, RequiresRecreation: recreation },
+    });
+    const result = update([
+      change('PublicSubnet', 'AWS::EC2::Subnet', '', [], 'Add'),
+      change('NatAddress', 'AWS::EC2::EIP', '', [], 'Add'),
+      change('NatGateway', 'AWS::EC2::NatGateway', '', [], 'Add'),
+      change('ServerInternetRoute', 'AWS::EC2::Route', '', [], 'Add'),
+      change('ClaudeRoute1', 'AWS::EC2::Route', '', [], 'Remove'),
+      change('ClaudeRoute2', 'AWS::EC2::Route', '', [], 'Remove'),
+      change('ServerAddress', 'AWS::EC2::EIP', '', [], 'Remove'),
+      change('ServerAddressAssociation', 'AWS::EC2::EIPAssociation', '', [], 'Remove'),
+      change('ServerSecurityGroup', 'AWS::EC2::SecurityGroup', 'False', [
+        direct('SecurityGroupEgress'),
+      ]),
+      change('ServerRole', 'AWS::IAM::Role', 'False', [direct('Policies')]),
+      change('ReleaseDocument', 'AWS::SSM::Document', 'Conditional', [
+        direct('Content', 'Conditionally'),
+      ]),
+    ]);
+    expect(result.status).toBe(0);
+    expect(result.calls).toContain('cloudformation execute-change-set');
+  });
+
+  it('update refuses removing anything but the reviewer store and the retired egress', () => {
+    for (const removed of [
+      change('Backups', 'AWS::S3::Bucket', '', [], 'Remove'),
+      change('NatGateway', 'AWS::EC2::NatGateway', '', [], 'Remove'),
+      change('Routes', 'AWS::EC2::RouteTable', '', [], 'Remove'),
+    ]) {
+      const result = update([removed]);
+      expect(result.status).toBe(7);
+      expect(result.calls).not.toContain('cloudformation execute-change-set');
+    }
+    // A retired name replaced in place is still a replacement, so it is still refused.
+    const replaced = update([change('ServerAddress', 'AWS::EC2::EIP', 'True', [], 'Modify')]);
+    expect(replaced.status).toBe(7);
   });
 
   it('update applies the site-login removal with its dynamic re-checks', () => {
@@ -600,6 +758,102 @@ describe('live deploy script', () => {
     ]);
     expect(result.status).toBe(0);
     expect(result.calls).toContain('cloudformation execute-change-set');
+  });
+
+  const claudeKey = ['claude-key', '--region', 'us-east-1', '--confirm'];
+  const claudePhrase = 'store the Claude key in /aptura-demo/anthropic-api-key';
+  const fakeKey = 'sk-ant-test-' + 'x'.repeat(30);
+
+  it('claude-key refuses to run without a terminal, before it calls AWS', () => {
+    const result = live([...claudeKey, claudePhrase]);
+    expect(result).toMatchObject({ status: 2, calls: '' });
+  });
+
+  it('claude-key stores the typed key as a SecureString and never prints it', () => {
+    const result = live(
+      [...claudeKey, claudePhrase],
+      '*get-parameter*) exit 254;;',
+      `${fakeKey}\n`,
+    );
+    expect(result.status).toBe(0);
+    expect(result.output).toContain('Stored the SecureString /aptura-demo/anthropic-api-key');
+    expect(JSON.parse(result.stored)).toEqual({
+      Name: '/aptura-demo/anthropic-api-key',
+      Value: fakeKey,
+      Type: 'SecureString',
+      Tier: 'Standard',
+      Tags: [{ Key: 'project', Value: 'aptura-demo' }],
+    });
+    // The terminal echoes what the test types before the hidden prompt starts, so check
+    // only what the script printed from the prompt on.
+    const printed = result.output.split('Claude API key (hidden): ')[1] ?? '';
+    expect(printed).toContain('Stored');
+    expect(printed + result.calls).not.toContain(fakeKey);
+    expect(result.calls).not.toContain('--with-decryption');
+  });
+
+  it('claude-key replaces an existing key, and refuses one that looks wrong', () => {
+    const replaced = live(
+      [...claudeKey, claudePhrase],
+      '*get-parameter*) echo /aptura-demo/anthropic-api-key;;',
+      `${fakeKey}\n`,
+    );
+    expect(replaced.status).toBe(0);
+    expect(JSON.parse(replaced.stored)).toMatchObject({ Overwrite: true, Value: fakeKey });
+    const wrong = live([...claudeKey, claudePhrase], '', 'not a key; id\n');
+    expect(wrong.status).toBe(2);
+    expect(wrong.calls).not.toContain('put-parameter');
+  });
+
+  const resendKey = ['resend-key', '--region', 'us-east-1', '--confirm'];
+  const resendPhrase = 'store the Resend key in /aptura-demo/resend-api-key';
+  const fakeResend = 're_test_' + 'y'.repeat(30);
+  const inbox = 'someone@example.com';
+
+  it('resend-key refuses to run without a terminal, before it calls AWS', () => {
+    expect(live([...resendKey, resendPhrase])).toMatchObject({ status: 2, calls: '' });
+  });
+
+  it('resend-key stores the key and redirect inbox as SecureStrings and prints neither', () => {
+    const result = live(
+      [...resendKey, resendPhrase],
+      '*get-parameter*) exit 254;;',
+      `${fakeResend}\n${inbox}\n`,
+    );
+    expect(result.status).toBe(0);
+    expect(result.storedAll).toContain('"Name": "/aptura-demo/resend-api-key"');
+    expect(result.storedAll).toContain(`"Value": "${fakeResend}"`);
+    expect(result.storedAll).toContain('"Name": "/aptura-demo/email-redirect-to"');
+    expect(result.storedAll).toContain(`"Value": "${inbox}"`);
+    expect(result.storedAll.match(/"Type": "SecureString"/g)).toHaveLength(2);
+    const printed = result.output.split('Inbox that receives every demo email (hidden): ')[1] ?? '';
+    expect(printed).toContain('Stored');
+    expect(printed + result.calls).not.toContain(fakeResend);
+    expect(printed + result.calls).not.toContain(inbox);
+  });
+
+  it('resend-key keeps an existing key when Enter is pressed, and stores only the inbox', () => {
+    const result = live(
+      [...resendKey, resendPhrase],
+      `*"get-parameter --name /aptura-demo/resend-api-key"*) echo /aptura-demo/resend-api-key;;
+*get-parameter*) exit 254;;`,
+      `\n${inbox}\n`,
+    );
+    expect(result.status).toBe(0);
+    expect(result.storedAll).not.toContain('/aptura-demo/resend-api-key');
+    expect(result.storedAll).toContain('"Name": "/aptura-demo/email-redirect-to"');
+    const none = live([...resendKey, resendPhrase], '*get-parameter*) exit 254;;', `\n${inbox}\n`);
+    expect(none.status).toBe(2);
+    expect(none.calls).not.toContain('put-parameter');
+  });
+
+  it('resend-key refuses a key or inbox that looks wrong, before storing anything', () => {
+    const badKey = live([...resendKey, resendPhrase], '', `sk-not-resend\n${inbox}\n`);
+    expect(badKey.status).toBe(2);
+    expect(badKey.calls).not.toContain('put-parameter');
+    const badInbox = live([...resendKey, resendPhrase], '', `${fakeResend}\nnot an inbox; id\n`);
+    expect(badInbox.status).toBe(2);
+    expect(badInbox.calls).not.toContain('put-parameter');
   });
 
   it('teardown refuses a stack without the demo tag and changes nothing', () => {
@@ -632,6 +886,9 @@ describe('live deploy script', () => {
       's3 rm --only-show-errors --recursive s3://bucket-one',
       'cloudformation delete-stack --stack-name stack-id',
       'ssm delete-parameter --name /aptura-demo/seed-password',
+      'ssm delete-parameter --name /aptura-demo/anthropic-api-key',
+      'ssm delete-parameter --name /aptura-demo/resend-api-key',
+      'ssm delete-parameter --name /aptura-demo/email-redirect-to',
       'budgets delete-budget',
     ];
     const at = steps.map((step) => result.calls.indexOf(step));

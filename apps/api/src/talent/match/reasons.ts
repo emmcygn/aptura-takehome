@@ -129,5 +129,17 @@ function reason(
 
 /** Titles only change the wording. Points come from the match, as before. */
 export function toReasons(match: MatchScore, titles: AssessmentTitles = {}): RankReason[] {
-  return [...match.contributions, ...match.gaps].map((entry) => reason(entry, titles));
+  const reasons = [...match.contributions, ...match.gaps].map((entry) => reason(entry, titles));
+  const past = match.pastPerformance;
+  if (past !== undefined && past !== null) {
+    reasons.push({
+      label: 'Past performance',
+      detail:
+        past.boost > 0
+          ? `${past.reason}. Ranked ${past.boost} points higher; the score shown is unchanged.`
+          : past.reason,
+      weight: past.boost,
+    });
+  }
+  return reasons;
 }

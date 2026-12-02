@@ -8,9 +8,21 @@ export interface EmailMessage {
   text: string;
   /** Optional bracketed Message-ID for tracing. Reusing it does not prevent duplicates. */
   messageId?: string;
+  /**
+   * Extra headers, such as `List-Unsubscribe` and `List-Unsubscribe-Post` (RFC 8058).
+   * Names are header tokens; neither may hold line breaks or override a standard header.
+   */
+  headers?: Readonly<Record<string, string>>;
+  /**
+   * The same for every try of one send. Resend uses it to drop a repeat within 24 hours.
+   * SMTP ignores it.
+   */
+  idempotencyKey?: string;
 }
 
 type SmtpFailureReason = 'smtp_rejected' | 'connection_failed' | 'timeout' | 'smtp_failure';
+/** An HTTP email API refused (4xx), limited (429) or failed (5xx) the request. */
+type HttpFailureReason = 'provider_rejected' | 'rate_limited' | 'provider_error';
 
 /**
  * SMTP results rely on the configured server sending one final reply after
@@ -19,8 +31,12 @@ type SmtpFailureReason = 'smtp_rejected' | 'connection_failed' | 'timeout' | 'sm
  */
 export type EmailSendResult =
   /** The server accepted the message for processing. Delivery is separate. */
-  | { status: 'accepted' }
-  | { status: 'not_accepted'; retryable: boolean; reason: 'invalid_message' | SmtpFailureReason }
+  | { status: 'accepted'; /** The provider's ID, where it gives one. */ providerId?: string }
+  | {
+      status: 'not_accepted';
+      retryable: boolean;
+      reason: 'invalid_message' | SmtpFailureReason | HttpFailureReason;
+    }
   | {
       status: 'unknown';
       retryable: false;
@@ -32,6 +48,40 @@ export interface EmailPort {
 }
 
 const headerControl = /[\p{Cc}\p{Zl}\p{Zp}]/u;
+const headerName = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,76}$/;
+/** Headers a caller may not set: the adapter owns these. */
+const reservedHeaders = new Set([
+  'from',
+  'to',
+  'cc',
+  'bcc',
+  'reply-to',
+  'subject',
+  'date',
+  'message-id',
+  'sender',
+  'return-path',
+  'content-type',
+  'content-transfer-encoding',
+  'mime-version',
+]);
+
+function validHeaders(headers: unknown): boolean {
+  if (headers === undefined) return true;
+  if (typeof headers !== 'object' || headers === null || Array.isArray(headers)) return false;
+  const entries = Object.entries(headers);
+  return (
+    entries.length <= 10 &&
+    entries.every(
+      ([name, value]) =>
+        headerName.test(name) &&
+        !reservedHeaders.has(name.toLowerCase()) &&
+        typeof value === 'string' &&
+        value.length <= 998 &&
+        !headerControl.test(value),
+    )
+  );
+}
 const dotAtomPart = /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+$/;
 const domainLiteral = /^\[[!-Z^-~]*\]$/;
 
@@ -74,7 +124,11 @@ export function isValidEmailMessage(message: EmailMessage): boolean {
     typeof message.subject !== 'string' ||
     headerControl.test(message.subject) ||
     typeof message.text !== 'string' ||
-    typeof message.html !== 'string'
+    typeof message.html !== 'string' ||
+    !validHeaders(message.headers) ||
+    (message.idempotencyKey !== undefined &&
+      (typeof message.idempotencyKey !== 'string' ||
+        !/^[\x21-\x7e]{1,256}$/.test(message.idempotencyKey)))
   ) {
     return false;
   }

@@ -17,6 +17,45 @@ describe('loadEnv', () => {
     expect(env.SEED_PASSWORD).toBeTruthy();
   });
 
+  it('sends through SMTP unless told otherwise, with no redirect', () => {
+    const env = loadEnv(example);
+    expect(env.EMAIL_TRANSPORT).toBe('smtp');
+    expect(env.EMAIL_REDIRECT_TO).toBeUndefined();
+  });
+
+  it('refuses Resend without the redirect inbox, in every mode', () => {
+    for (const NODE_ENV of ['development', 'test', 'production']) {
+      const resend = { ...example, NODE_ENV, EMAIL_TRANSPORT: 'resend', RESEND_API_KEY: 're_k' };
+      expect(() => loadEnv(resend)).toThrow(/EMAIL_REDIRECT_TO: is required/);
+      expect(() => loadEnv({ ...resend, EMAIL_REDIRECT_TO: '' })).toThrow(/EMAIL_REDIRECT_TO/);
+    }
+  });
+
+  it('refuses Resend without a key, and never puts the key in the error', () => {
+    const resend = {
+      ...example,
+      EMAIL_TRANSPORT: 'resend',
+      EMAIL_REDIRECT_TO: 'not an address',
+      RESEND_API_KEY: 're_secret_value',
+    };
+    expect(() => loadEnv(resend)).toThrow(/EMAIL_REDIRECT_TO/);
+    expect(() => loadEnv(resend)).not.toThrow(/re_secret_value|not an address/);
+    expect(() =>
+      loadEnv({ ...resend, EMAIL_REDIRECT_TO: 'someone@example.com', RESEND_API_KEY: '' }),
+    ).toThrow(/RESEND_API_KEY: is required/);
+  });
+
+  it('accepts Resend with a key and the redirect inbox', () => {
+    const env = loadEnv({
+      ...example,
+      EMAIL_TRANSPORT: 'resend',
+      RESEND_API_KEY: 're_k',
+      EMAIL_REDIRECT_TO: 'someone@example.com',
+    });
+    expect(env.EMAIL_TRANSPORT).toBe('resend');
+    expect(env.EMAIL_REDIRECT_TO).toBe('someone@example.com');
+  });
+
   it('treats empty optional values as unset', () => {
     const env = loadEnv({ ...example, ANTHROPIC_API_KEY: '', S3_ENDPOINT: '' });
 
@@ -57,6 +96,15 @@ describe('loadEnv', () => {
       /CV_PARSING: cannot be demo in production/,
     );
     expect(() => loadEnv({ ...example, CV_PARSING: 'yes' })).toThrow(/CV_PARSING/);
+  });
+
+  it('allows the claude CV reader without a provider or key, but not in real production', () => {
+    expect(loadEnv({ ...example, CV_PARSING: 'claude' }).CV_PARSING).toBe('claude');
+    const keyed = loadEnv({ ...example, CV_PARSING: 'claude', ANTHROPIC_API_KEY: 'sk-test' });
+    expect(keyed.LLM_PROVIDER).toBe('fake');
+    expect(() => loadEnv({ ...example, NODE_ENV: 'production', CV_PARSING: 'claude' })).toThrow(
+      /CV_PARSING: can only be claude in production on the short AWS demo/,
+    );
   });
 
   it('accepts any LLM_PROVIDER name (adapters are registered at startup)', () => {

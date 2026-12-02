@@ -94,13 +94,32 @@ function NewJob() {
       />
     );
   }
+  // Coming from a project page, the job starts under that project.
+  const fromProject = new URLSearchParams(window.location.search).get('projectId') ?? '';
+  const preset = options.data.projects.find(
+    (project) => project.id === fromProject && project.selectable,
+  );
+  const initial: JobFormValues | null =
+    preset === undefined
+      ? null
+      : {
+          title: '',
+          description: '',
+          projectId: preset.id,
+          requirements: [],
+          skills: [],
+          domains: [],
+          pay: null,
+          assessmentIds: [],
+          estimates: { cv: 3, details: 5, identity: 5, contract: 10 },
+        };
   return (
     <div className="flex flex-col gap-4">
       <p className="text-ink-muted">
         A new job starts as a draft. Experts cannot see it until you publish it.
       </p>
       <JobForm
-        initial={null}
+        initial={initial}
         projects={options.data.projects}
         quizzes={options.data.quizzes}
         chosenQuizzes={new Map()}

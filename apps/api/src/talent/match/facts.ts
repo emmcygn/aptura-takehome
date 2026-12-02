@@ -22,6 +22,15 @@ export interface MatchResultFact {
   decidedAt: string;
 }
 
+/** The expert's quality tier in force, from their newest reviewed assignment. Ops only. */
+export interface QualityFact {
+  tier: 'restaff_priority' | 'eligible' | 'needs_review' | 'do_not_restaff' | 'provisional';
+  projectName: string;
+  /** 0–100. */
+  composite: number;
+  tasks: number;
+}
+
 export interface ExpertFacts {
   expertId: string;
   accountActive: boolean;
@@ -35,6 +44,8 @@ export interface ExpertFacts {
   years: Sourced<number> | null;
   results: MatchResultFact[];
   stints: ProjectStint[];
+  /** Absent or null: never reviewed, so no effect. */
+  quality?: QualityFact | null;
 }
 
 export interface ProjectFacts {

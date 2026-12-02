@@ -182,6 +182,7 @@ function checkLabel(
       }
       if (key === 'account') return 'The account is active.';
       if (key === 'pool') return 'Pool status is active';
+      if (key === 'past_performance') return 'Past performance allows re-staffing.';
       return 'Not already on this project.';
     case 'account_inactive':
       return 'The account isn’t active.';
@@ -195,6 +196,8 @@ function checkLabel(
       return hours === null
         ? `There aren’t enough hours available for ranking. This project needs at least ${minimum} a week.`
         : `${hours} hours available for ranking each week. This project needs at least ${minimum}.`;
+    case 'do_not_restaff':
+      return 'Past performance: do not re-staff. See the Quality page.';
     case 'hours_unknown':
       return minimum === null
         ? 'Hours available for ranking aren’t known, and this project has no minimum.'

@@ -134,14 +134,53 @@ NGINX
   systemctl restart nginx
 }
 
+# The CV reader calls Claude only with the owner's key, stored by hand as a SecureString.
+# Without it the reader shows demo suggestions, so a missing key never stops a release.
+# The value goes only into the env file, never into output.
+claude_key() {
+  local name value
+  name=$(jq -r '.anthropicKeyParameter // empty' "$state/config.json")
+  [[ -n $name ]] || return 0
+  value=$(aws ssm get-parameter --with-decryption --name "$name" \
+    --query Parameter.Value --output text 2>/dev/null) || {
+    echo 'no Claude key parameter, so CV suggestions use demo mode' >&2
+    return 0
+  }
+  if [[ ! $value =~ ^[A-Za-z0-9_-]{20,200}$ ]]; then
+    echo 'the Claude key has an unexpected format, so CV suggestions use demo mode' >&2
+    return 0
+  fi
+  printf 'ANTHROPIC_API_KEY=%s\n' "$value"
+}
+
+# Email goes through Resend only with the owner's key and the one inbox all email is
+# redirected to, both SecureStrings. Otherwise it stays unsent. Neither is ever printed.
+param() {
+  local name
+  name=$(jq -r ".$1 // empty" "$state/config.json")
+  [[ -n $name ]] && aws ssm get-parameter --with-decryption --name "$name" \
+    --query Parameter.Value --output text 2>/dev/null
+}
+resend_env() {
+  local k r
+  k=$(param resendKeyParameter) && r=$(param emailRedirectParameter) &&
+    [[ $k =~ ^re_[A-Za-z0-9_]{10,200}$ && $r =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] ||
+    { echo 'no usable Resend key and redirect inbox, so email stays unsent' >&2; return 0; }
+  printf 'EMAIL_TRANSPORT=resend\nRESEND_API_KEY=%s\nEMAIL_REDIRECT_TO=%s\n' "$k" "$r"
+}
+
 write_env() {
-  local expert_url ops_url bucket queue id
+  local expert_url ops_url bucket queue id key resend from=demo@example.invalid
   expert_url=$(config expertUrl)
   ops_url=$(config opsUrl)
   bucket=$(config uploadsBucket)
   queue=$(config queueUrl)
   # Ties demo mode to this exact deployment. packages/config/src/demo.ts checks it.
   id=$(printf '%s\n' "$expert_url" "$ops_url" "$bucket" "$queue" | sha256sum | cut -d' ' -f1)
+  key=$(claude_key)
+  resend=$(resend_env)
+  # Without a verified domain, Resend sends only from its own address.
+  [[ -z $resend ]] || from='Aptura demo <onboarding@resend.dev>'
   cat >"$state/app.env" <<ENV
 NODE_ENV=production
 DEMO_DEPLOYMENT_ID=$id
@@ -151,7 +190,7 @@ S3_BUCKET=$bucket
 SQS_REGION=$AWS_DEFAULT_REGION
 SQS_QUEUE_URL=$queue
 SMTP_URL=smtps://mail.invalid:465
-EMAIL_FROM=demo@example.invalid
+EMAIL_FROM=$from
 API_URL=$expert_url/api
 EXPERT_APP_URL=$expert_url
 OPS_APP_URL=$ops_url
@@ -162,9 +201,12 @@ EMBEDDING_PROVIDER=fake
 IDENTITY_PROVIDER=fake
 ESIGN_PROVIDER=fake
 TRANSCRIPTION_PROVIDER=fake
+CV_PARSING=claude
 AWS_CONFIG_FILE=/aws/config
 AWS_EC2_METADATA_DISABLED=true
 ENV
+  if [[ -n $key ]]; then printf '%s\n' "$key" >>"$state/app.env"; fi
+  if [[ -n $resend ]]; then printf '%s\n' "$resend" >>"$state/app.env"; fi
 }
 
 start() {
@@ -220,7 +262,9 @@ if [[ $action == seed ]]; then
   password=$(aws ssm get-parameter --with-decryption --name "$(config seedPasswordParameter)" \
     --query Parameter.Value --output text)
   [[ $password =~ ^[A-Za-z0-9]{24,}$ ]] || fail 12 'the seed password has an unexpected format'
-  sed 's/^SEED_PASSWORD=.*/SEED_PASSWORD='"$password"'/' "$state/app.env" >"$state/seed.env"
+  sed -e 's/^SEED_PASSWORD=.*/SEED_PASSWORD='"$password"'/' -e '/^ANTHROPIC_API_KEY=/d' \
+    -e '/^RESEND_API_KEY=/d' -e '/^EMAIL_TRANSPORT=/d' -e '/^EMAIL_REDIRECT_TO=/d' \
+    "$state/app.env" >"$state/seed.env"
   status=0
   docker run --rm --name aptura-demo-seed --network aptura-demo --memory 768m \
     --cap-drop ALL --security-opt no-new-privileges --env-file "$state/seed.env" \
@@ -260,11 +304,42 @@ rm -f "$backup"
 # back only after this release works. Anything except 0 also blocks an app rollback.
 rm -f "$state/previous"
 echo unknown >"$state/last-migrations"
+# The migrate container's output with secrets taken out, so a failed release says why in
+# the SSM error output (live.sh prints it). It removes the value of every secret-like
+# app.env setting and every server secret, then anything shaped like a credential.
+# Plain settings such as CV_PARSING stay readable: they are often the reason.
+redact() {
+  local text line value
+  text=$(cat)
+  while IFS= read -r line; do
+    value=${line#*=}
+    if [[ ${line%%=*} =~ (KEY|SECRET|PASSWORD|TOKEN|DATABASE_URL|REDIRECT_TO) && -n $value ]]; then
+      text=${text//"$value"/[redacted]}
+    fi
+  done <"$state/app.env"
+  for value in "$state"/secrets/*; do
+    [[ -s $value ]] || continue
+    value=$(cat "$value")
+    text=${text//"$value"/[redacted]}
+  done
+  printf '%s\n' "$text" | sed -E \
+    -e 's#(://)[^/@[:space:]]+@#\1[redacted]@#g' \
+    -e 's#sk-ant-[A-Za-z0-9_-]+#[redacted]#g' \
+    -e 's#re_[A-Za-z0-9_]{8,}#[redacted]#g' \
+    -e 's#[0-9a-f]{32,}#[redacted]#g'
+}
+migrate_log=$state/migrate.log
 if ! output=$(docker run --rm --name aptura-demo-migrate --network aptura-demo --memory 512m \
   --cap-drop ALL --security-opt no-new-privileges --env-file "$state/app.env" \
-  "$api_image" node migrate.js); then
+  "$api_image" node migrate.js 2>"$migrate_log"); then
+  {
+    echo 'migrate output (last 50 lines, secrets redacted):'
+    { printf '%s\n' "$output"; cat "$migrate_log"; } | tail -n 50 | redact
+  } >&2
+  rm -f "$migrate_log"
   fail 20 'migration failed: the app stays stopped. Follow the guide before doing anything else'
 fi
+rm -f "$migrate_log"
 applied=$(jq -er '.applied | numbers' <<<"$output")
 echo "$applied" >"$state/last-migrations"
 

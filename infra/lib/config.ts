@@ -35,6 +35,16 @@ export interface InfraConfig {
   identityProvider: string;
   esignProvider: string;
   transcriptionProvider: string;
+
+  /** Minimum (and starting) api task count. 0 lets a first deploy migrate before any task starts. */
+  apiMinTasks: number;
+  /** Minimum (and starting) worker task count. */
+  workerMinTasks: number;
+  /**
+   * `DEMO_DEPLOYMENT_ID` for a short-lived non-prod stack running the built-in
+   * fakes and the made-up seed (packages/config/src/demo.ts). Refused in prod.
+   */
+  demoDeploymentId: string | undefined;
 }
 
 export const PLACEHOLDER_CERT_ARN =
@@ -51,6 +61,16 @@ const str = (read: ContextReader, key: string, fallback: string): string => {
 // unregistered so synth can run offline and startup names the missing setting.
 const provider = (read: ContextReader, key: string): string =>
   str(read, key, '').trim() || 'unconfigured';
+
+const count = (read: ContextReader, key: string, fallback: number): number => {
+  const value = read(key);
+  if (value === undefined || value === '') return fallback;
+  const parsed = typeof value === 'number' ? value : Number(String(value).trim());
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 10) {
+    throw new Error(`context "${key}" must be a whole number from 0 to 10`);
+  }
+  return parsed;
+};
 
 const strList = (read: ContextReader, key: string): string[] => {
   const value = read(key);
@@ -70,6 +90,7 @@ export function loadConfig(read: ContextReader): InfraConfig {
   }
   const emailDomain = str(read, 'emailDomain', 'example.com');
   const alertEmail = str(read, 'alertEmail', '');
+  const demoDeploymentId = str(read, 'demoDeploymentId', '');
 
   const config: InfraConfig = {
     stage,
@@ -90,6 +111,9 @@ export function loadConfig(read: ContextReader): InfraConfig {
     identityProvider: provider(read, 'identityProvider'),
     esignProvider: provider(read, 'esignProvider'),
     transcriptionProvider: provider(read, 'transcriptionProvider'),
+    apiMinTasks: count(read, 'apiMinTasks', stage === 'prod' ? 2 : 1),
+    workerMinTasks: count(read, 'workerMinTasks', 1),
+    demoDeploymentId: demoDeploymentId === '' ? undefined : demoDeploymentId,
   };
   assertDeployable(config);
   return config;
@@ -98,6 +122,9 @@ export function loadConfig(read: ContextReader): InfraConfig {
 /** A prod stack with placeholder certs or example.com domains must not synth. */
 function assertDeployable(config: InfraConfig): void {
   if (config.stage !== 'prod') return;
+  if (config.demoDeploymentId !== undefined) {
+    throw new Error('stage=prod never runs the demo: remove context "demoDeploymentId"');
+  }
   const problems: string[] = [];
   if (config.albCertificateArn === PLACEHOLDER_CERT_ARN) problems.push('albCertificateArn');
   if (config.cloudfrontCertificateArn === PLACEHOLDER_CERT_ARN) {

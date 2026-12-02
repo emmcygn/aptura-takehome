@@ -16,6 +16,7 @@
     "db:seed": "pnpm --filter @aptura/db run db:seed",
     "db:url": "node --import tsx scripts/db-url.mjs",
     "db:reset": "pnpm --filter @aptura/db run db:reset",
+    "demo:reset": "pnpm --filter @aptura/api exec tsx src/demo-reset.ts",
     "lint": "eslint .",
     "typecheck": "pnpm -r --if-present run typecheck && tsc -p e2e/tsconfig.json",
     "test": "pnpm -r --if-present run test && pnpm test:e2e:unit",
@@ -25,7 +26,8 @@
     "build": "pnpm -r --if-present run build",
     "infra:synth": "pnpm --filter @aptura/infra run synth",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "cv:eval": "pnpm --filter @aptura/api run cv:eval"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

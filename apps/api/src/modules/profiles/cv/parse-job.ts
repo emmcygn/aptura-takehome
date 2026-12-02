@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { Env } from '@aptura/config';
 import {
   cvParses,
   cvWorkGrants,
@@ -20,9 +21,10 @@ import { enqueueInTx } from '../../../core/jobs/outbox.js';
 import type { AppLogger } from '../../../core/logger.js';
 import { retryableTransaction } from '../../../core/transaction.js';
 import type { Coverage, ParsedProfile } from '../../../talent/types.js';
+import { claudeCvReaderFor, logFallback, type ClaudeCvReader } from './claude.js';
 import { ExtractBusyError, extractCvText } from './extract.js';
 import { CV_LIMITS } from './limits.js';
-import { PARSER_VERSIONS, readCv, type CvMode } from './reader.js';
+import { PARSER_VERSIONS, readClaudeCv, readCv, type CvMode } from './reader.js';
 
 /*
  * Reads one CV. There are three parts, and only the first and last use the
@@ -271,6 +273,7 @@ export function claimParse(db: Db, input: CvFile): Promise<Claim | null> {
 /** Never throws because of what's in the CV, and never puts any of it in an error. */
 async function read(
   { blob, llm }: Pick<Ports, 'blob' | 'llm'>,
+  claude: { reader: ClaudeCvReader; log: AppLogger },
   claim: Claim,
   mode: CvMode,
 ): Promise<Outcome> {
@@ -298,8 +301,16 @@ async function read(
       return { kind, code: extracted.code };
     }
     const { text, coverage } = extracted;
-    const profile = await readCv(llm, mode, text);
-    return { kind: 'ready', text, coverage, profile, version: PARSER_VERSIONS[mode] };
+    const { profile, version } =
+      mode === 'claude'
+        ? await readClaudeCv(
+            claude.reader,
+            // Only the parse ID and a fixed code. Never the CV, the reply or an error.
+            logFallback(claude.log, claim.parseId),
+            text,
+          )
+        : { profile: await readCv(llm, mode, text), version: PARSER_VERSIONS[mode] };
+    return { kind: 'ready', text, coverage, profile, version };
   } catch (error) {
     const isTemporary =
       error instanceof ExtractBusyError ||
@@ -400,13 +411,21 @@ export function finishParse(db: Db, claim: Claim, outcome: Outcome): Promise<boo
 
 /** Handles one `profile.parse` job. It's safe to repeat, and late jobs are harmless. */
 export async function parseCv(
-  deps: { db: Db; ports: Pick<Ports, 'blob' | 'llm'>; log: AppLogger },
+  deps: {
+    db: Db;
+    ports: Pick<Ports, 'blob' | 'llm'>;
+    log: AppLogger;
+    env?: Pick<Env, 'ANTHROPIC_API_KEY'>;
+    /** Tests pass their own. Otherwise there's one for each process. */
+    claude?: ClaudeCvReader;
+  },
   input: CvFile,
   mode: CvMode,
 ): Promise<void> {
   const claim = await claimParse(deps.db, input);
   if (claim === null) return;
-  const outcome = await read(deps.ports, claim, mode);
+  const reader = deps.claude ?? claudeCvReaderFor(deps.env ?? { ANTHROPIC_API_KEY: undefined });
+  const outcome = await read(deps.ports, { reader, log: deps.log }, claim, mode);
   const saved = await finishParse(deps.db, claim, outcome);
   deps.log.info(
     {

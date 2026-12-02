@@ -64,6 +64,13 @@ describe('demo deployment switch', () => {
     expect(isApprovedDemo(loadEnv({ ...demo, DEMO_DEPLOYMENT_ID: '' }) as never)).toBe(false);
   });
 
+  it('allows the claude CV reader, with or without its key, and nothing else', () => {
+    expect(isApprovedDemo(loadEnv({ ...demo, CV_PARSING: 'claude' }))).toBe(true);
+    const withKey = loadEnv({ ...demo, CV_PARSING: 'claude', ANTHROPIC_API_KEY: 'sk-test' });
+    expect(isApprovedDemo(withKey)).toBe(true);
+    expect(isApprovedDemo({ ...withKey, CV_PARSING: 'off' })).toBe(false);
+  });
+
   it.each<[string, Record<string, string | undefined>]>([
     ['development', { NODE_ENV: 'development' }],
     ['test', { NODE_ENV: 'test' }],
@@ -78,12 +85,49 @@ describe('demo deployment switch', () => {
     ['a queue endpoint', { SQS_ENDPOINT: 'http://localhost:9324' }],
     ['static storage keys', { S3_ACCESS_KEY_ID: 'a', S3_SECRET_ACCESS_KEY: 'b' }],
     ['CV parsing', { CV_PARSING: 'anthropic' }],
+    ['demo CV parsing', { CV_PARSING: 'demo' }],
+    ['the Claude quality assessor', { QUALITY_ASSESSOR: 'claude' }],
+    ['an API key without the claude CV reader', { CV_PARSING: 'off', ANTHROPIC_API_KEY: 'k' }],
+    ['a Resend key without Resend', { RESEND_API_KEY: 're_k' }],
     ['an HTTP site', { EXPERT_APP_URL: expert.replace('https', 'http') }],
     ['a site that is not CloudFront', { OPS_APP_URL: 'https://ops.example.com' }],
+    ['a bare demo domain', { OPS_APP_URL: 'https://demo.example.org' }],
+    ['a demo subdomain with a port', { OPS_APP_URL: 'https://ops.demo.example.org:8443' }],
+    ['a label that only starts with demo', { OPS_APP_URL: 'https://ops.demos.example.org' }],
+    ['a demo label with a hyphen', { OPS_APP_URL: 'https://ops.demo-x.example.org' }],
+    ['a nested demo label', { OPS_APP_URL: 'https://a.ops.demo.example.org' }],
     ['the same site twice', { OPS_APP_URL: expert }],
     ['another API address', { API_URL: `${ops}/api` }],
   ])('refuses to start with %s', (_name, change) => {
     expect(() => loadEnv({ ...demo, ...change })).toThrow(/DEMO_DEPLOYMENT_ID/);
+  });
+
+  it('allows Resend on the demo only with the redirect inbox', () => {
+    const resend = {
+      ...demo,
+      EMAIL_TRANSPORT: 'resend',
+      RESEND_API_KEY: 're_k',
+      EMAIL_REDIRECT_TO: 'someone@example.com',
+    };
+    expect(isApprovedDemo(loadEnv(resend))).toBe(true);
+    expect(() => loadEnv({ ...resend, EMAIL_REDIRECT_TO: '' })).toThrow(/EMAIL_REDIRECT_TO/);
+    expect(isApprovedDemo({ ...loadEnv(resend), EMAIL_REDIRECT_TO: undefined })).toBe(false);
+  });
+
+  it.each(['demo', 'apturademo'])('accepts two sites under %s. when the ID matches', (label) => {
+    const sites = {
+      EXPERT_APP_URL: `https://app.${label}.example.org`,
+      OPS_APP_URL: `https://ops.${label}.example.org`,
+      S3_BUCKET: bucket,
+      SQS_QUEUE_URL: queue,
+    };
+    const env = loadEnv({
+      ...demo,
+      ...sites,
+      API_URL: `${sites.EXPERT_APP_URL}/api`,
+      DEMO_DEPLOYMENT_ID: demoDeploymentId(sites),
+    });
+    expect(isApprovedDemo(env)).toBe(true);
   });
 
   it('never trusts an object that skipped loadEnv', () => {

@@ -1,5 +1,11 @@
 # Short AWS demo: setup, release and cleanup
 
+> **Torn down on 2026-12-02.** The single-server stack `aptura-demo-app` and its
+> `*.cloudfront.net` sites no longer exist. The hosted copy now runs the CDK stacks on
+> https://app.apturademo.emmanuelcuyugan.com and https://ops.apturademo.emmanuelcuyugan.com.
+> See [deploy-production.md](deploy-production.md). This page stays as the record of how the
+> single-server demo worked.
+
 > **DO NOT RUN WITHOUT APPROVAL.** This hasn't been run on AWS or GitHub. All 10 release gates are
 > closed, so the template can't be built and the bootstrap script and workflow refuse to continue. The
 > code tests don't prove that AWS, Docker, HTTPS, the app, CI/CD, restore or rollback works.
@@ -14,11 +20,27 @@ AWS sign-in. It replaces the domain-name HTTPS options below with a private serv
 [CloudFront VPC origin](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html).
 **The GitHub path below hasn't been updated for this design and stays blocked.**
 
-- **Network:** one subnet with no public addresses and no route to the internet. The internet
-  gateway only marks the VPC as reachable for VPC origins, which AWS requires. The server's security
-  group allows only HTTP on port 80 from CloudFront's origin-facing prefix list. **CloudFront to the
-  server is plain HTTP inside AWS's private network.** AWS's page doesn't document that link as
-  encrypted.
+- **Network:** one subnet. The internet gateway marks the VPC as reachable for VPC origins, which
+  AWS requires. The server's security group allows in only HTTP on port 80 from CloudFront's
+  origin-facing prefix list, and allows out only TCP 443. **CloudFront to the server is plain HTTP
+  inside AWS's private network.** AWS's page doesn't document that link as encrypted.
+- **Outbound (NAT gateway):** the server has no public address. Its subnet's only internet route
+  is `0.0.0.0/0` to one NAT gateway (`NatGateway`), which sits alone in a small public subnet
+  (`PublicSubnet`, `10.42.0.64/28`) whose only route out is the internet gateway. The NAT gateway
+  has the stack's one Elastic IP (`NatAddress`) and accepts no connections from the internet. The
+  security group still allows out only TCP 443, so the server can make HTTPS calls (Claude, Resend)
+  and nothing else. The API is still reachable only through the CloudFront VPC origin.
+  - **Why not an allowlist:** this replaced routes to Claude's published ranges plus an Elastic IP
+    on the server. Resend's API (`api.resend.com`) sits behind Cloudflare and publishes no IP
+    ranges, so routing its current addresses would break whenever Cloudflare moves it, and those
+    addresses serve other Cloudflare sites anyway. **Trade-off:** the server can now reach any
+    HTTPS host, not just Claude, which is broader than before; the cost is $2.40 more for 48 hours.
+    A tighter design (an egress proxy or AWS Network Firewall with an SNI allowlist for
+    `api.anthropic.com` and `api.resend.com`) costs far more and isn't built.
+  - `live.sh update` may remove exactly the old pieces (`ClaudeRoute1`, `ClaudeRoute2`,
+    `ServerAddress`, `ServerAddressAssociation`), and still refuses any other removal or a
+    replacement. Claude calls fail for the minute between removing the old routes and the NAT
+    route taking over, then fall back to demo suggestions.
 - **Site check:** each distribution sets `X-Aptura-Edge: expert` or `ops` on its origin request,
   replacing any viewer copy. nginx accepts only those two values, and refuses anything else with 403.
   The viewer-request function also removes any browser `Authorization` header. There are no shared
@@ -40,13 +62,17 @@ AWS sign-in. It replaces the domain-name HTTPS options below with a private serv
 - **Demo switch:** `DEMO_DEPLOYMENT_ID` (`packages/config/src/demo.ts`). The release script works out
   its value. The two built pages also get a "Demo: use made-up data only" banner and `noindex`.
 
-**Estimate for 48 hours in `us-east-1`:** about **$5.99**. That's $2.01 for `t3.medium`, $3.36 for 7
-endpoints, $0.11 for the disk, $0.01 for images and $0.50 for unchecked small charges. There's no
-public IPv4 address, NAT, load balancer, Secrets Manager or CloudWatch log. I used $0.01 per hour for
+**Estimate for 48 hours in `us-east-1`:** about **$8.44**. That's $2.01 for `t3.medium`, $3.36 for 7
+endpoints, $0.11 for the disk, $0.01 for images, $2.16 for the
+[NAT gateway](https://aws.amazon.com/vpc/pricing/) ($0.045 an hour), $0.05 for about 1 GB of NAT
+data ($0.045 per GB), $0.24 for its Elastic IP ($0.005 an hour) and $0.50 for unchecked small
+charges. There's no load balancer, Secrets Manager or CloudWatch log. I used $0.01 per hour for
 each interface endpoint, from [AWS's `us-east-1` example](https://aws.amazon.com/privatelink/pricing/),
-plus $0.01 per GB processed. `live.sh` stops if its estimate goes over $8. If the demo is left
-running, it costs about **$3.00 a day**, so it reaches $10 in about 3.3 days. The server stops once at
-deploy time plus 48 hours, but the endpoints keep costing about $1.68 a day until teardown.
+plus $0.01 per GB processed. `live.sh` stops if its estimate goes over $12, well under the $30
+budget for 48 hours. If the demo is left running, it costs about **$3.94 a day**, so it reaches $30
+in about 7.6 days. The server stops once at deploy time plus 48 hours, but the endpoints, the NAT
+gateway and its address keep costing about $2.94 a day until teardown. Recheck the NAT price before
+deploying; I didn't confirm it on the day.
 
 Run these in order from the repo root. Each one that changes AWS needs its exact phrase:
 
@@ -62,6 +88,9 @@ bash infra/demo/scripts/live.sh update --region us-east-1 --confirm "update aptu
 bash infra/demo/scripts/live.sh images --region us-east-1 --confirm "push demo images"
 bash infra/demo/scripts/live.sh release --region us-east-1 --confirm "release aptura-demo-app"
 bash infra/demo/scripts/live.sh seed --region us-east-1 --confirm "seed aptura-demo-app"
+# To reseed a demo that already has data: back up, drop and recreate only the `public` and
+# `drizzle` schemas on the demo server (infra/demo/host/reseed.sh), re-release the running app, seed.
+bash infra/demo/scripts/live.sh seed --reset --region us-east-1 --confirm "reset and seed aptura-demo-app"
 bash infra/demo/scripts/live.sh sites --region us-east-1 --confirm "publish aptura-demo-app sites"
 bash infra/demo/scripts/live.sh smoke --region us-east-1
 # Teardown, by the time in infra/demo/.demo-deploy.local:
@@ -69,9 +98,53 @@ bash infra/demo/scripts/live.sh plan-teardown --region us-east-1
 bash infra/demo/scripts/live.sh teardown --region us-east-1 --confirm "delete aptura-demo-app and all its data"
 ```
 
+### Claude CV suggestions (optional, made-up CVs only)
+
+Each release sets `CV_PARSING=claude` and reads the SecureString
+`/aptura-demo/anthropic-api-key` (default KMS key). If it's there, the worker sends each uploaded
+CV's text to `claude-haiku-5-5`. If it's missing or doesn't look like a key, the release still works
+and experts see labelled demo suggestions. The value goes only into the server's env file, never into
+output or the seed run. **Upload only made-up CVs.**
+
+```sh
+# DO NOT RUN WITHOUT APPROVAL. Stores or replaces the key from a hidden prompt, then uses it.
+bash infra/demo/scripts/live.sh claude-key --region us-east-1 --confirm "store the Claude key in /aptura-demo/anthropic-api-key"
+bash infra/demo/scripts/live.sh release --region us-east-1 --confirm "release aptura-demo-app"
+```
+
+You can also create the parameter by hand in the console. A stack made before this change needs
+`update` first, so the server role may read it. Teardown deletes it.
+
+**Cost:** about $0.001 a CV, and at most about $4 for the 1,000 calls one worker process may make
+before it stops calling Claude. Set a spend limit on the Anthropic key as well.
+
+**Network:** the worker reaches `api.anthropic.com` through the NAT gateway above.
+
+### Email through Resend (optional, one inbox only)
+
+Each release reads two SecureStrings: `/aptura-demo/resend-api-key` and
+`/aptura-demo/email-redirect-to`. With both, the server sets `EMAIL_TRANSPORT=resend`,
+`EMAIL_REDIRECT_TO` and `EMAIL_FROM=Aptura demo <onboarding@resend.dev>`, so **every email goes to
+that one inbox**, whoever it's addressed to, with the original recipient shown masked in the subject
+and body. Without either, or if one looks wrong, email stays unsent as before and the release still
+works. Neither value reaches output or the seed run. See `docs/email.md`.
+
+```sh
+# DO NOT RUN WITHOUT APPROVAL. Hidden prompts. Press Enter at the key prompt to keep the stored key.
+bash infra/demo/scripts/live.sh resend-key --region us-east-1 --confirm "store the Resend key in /aptura-demo/resend-api-key"
+bash infra/demo/scripts/live.sh release --region us-east-1 --confirm "release aptura-demo-app"
+```
+
+A stack made before this change needs `update` first, for the NAT gateway and so the server role may
+read both parameters. Teardown deletes both.
+
 `update` reuses all four existing CloudFormation parameter values, including the instance type and
-stop time. It prints the change set and refuses it before execution if it could replace or remove any
-resource other than the CloudFront function or reviewer key-value store. A no-change result is safe.
+stop time. It prints the change set and refuses it before execution if it would remove any resource
+other than the CloudFront function, the reviewer key-value store or the retired Claude-only egress
+(two routes and the server's Elastic IP), replace anything, or make a direct
+change that could recreate a resource. New resources are fine. Direct in-place edits are allowed only
+on the security groups, the IAM roles and the release document (which updates as a new version). A
+no-change result is safe.
 Set `{ siteLogin: true }` in the `createDemoStack` caller to restore the optional browser login; the
 blocked GitHub template caller does this explicitly. The live caller deliberately uses the default
 `false`.
@@ -80,7 +153,8 @@ The budget has no alert, because no email address was given. It can't stop spend
 details go only to `infra/demo/.demo-access.local.md`, which Git ignores. `deploy` writes the deploy,
 stop and teardown times to `infra/demo/.demo-deploy.local`. Teardown stops the server, turns off its
 termination protection, and empties the four tagged buckets. It then deletes the stack and the
-SecureString parameter `/aptura-demo/seed-password`, and finally the budget. The image repositories
+SecureString parameters `/aptura-demo/seed-password` and `/aptura-demo/anthropic-api-key`, and finally
+the budget. The image repositories
 empty themselves when the stack deletes them.
 
 ### Continuous release from GitHub
@@ -231,7 +305,8 @@ Each release takes a lock, stops the app, saves a backup and migrates once as ow
 start the new app. Migrations also use their own database lock. The final grants must cover tables
 added by later migrations.
 
-**If a migration fails, the app stays stopped.** Files before the failed one can already be saved.
+**If a migration fails, the app stays stopped.** The release (exit 20) prints the last 50 lines of the migrate
+container's output, with secret settings, server secrets and credential-shaped strings redacted. Files before the failed one can already be saved.
 A file marked `no-transaction` can be partly saved too. Don't roll back the app, edit migration
 history or rerun without database-owner approval. Fix it with a reviewed migration, or restore the
 backup with the matching app version. Restoring loses later database changes, and S3 and the queue
