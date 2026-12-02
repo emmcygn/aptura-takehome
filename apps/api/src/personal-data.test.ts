@@ -9,7 +9,8 @@ import {
   uploadObjects,
   type Db,
 } from '@aptura/db';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
+import { seedProspects } from './modules/outreach/demo.js';
 import { cleanUpUploads } from './core/upload-cleanup.js';
 import { expect, it, vi } from 'vitest';
 import type { Context } from './context.js';
@@ -382,4 +383,17 @@ it('leaves a filed PDF to the file tombstone workflow even with a due cleanup re
   await ctx.ports.blob.put(key, Buffer.from('x'), 'application/pdf');
   await expect(cleanUpFakePdfs(db, ctx.ports.blob, new AbortController().signal)).resolves.toBe(0);
   expect(await ctx.ports.blob.head(key)).toMatchObject({ sizeBytes: 1 });
+});
+
+it('keeps prospect names and emails out of outreach event payloads', async () => {
+  const db = database.db;
+  await seedProspects(db);
+  const rows = await db
+    .select({ payload: events.payload })
+    .from(events)
+    .where(sql`split_part(${events.type}, '.', 1) IN ('prospect', 'prospect_source')`);
+  expect(rows.length).toBeGreaterThan(5);
+  for (const { payload } of rows) {
+    expect(JSON.stringify(payload)).not.toMatch(/@|Ortiz|Chen|Price|example/);
+  }
 });

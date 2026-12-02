@@ -340,7 +340,7 @@ it('keeps an app path and its simple query and fragment', () => {
 
 it('adds a protected detail page, retries a render failure', async () => {
   let attempts = 0;
-  const definition = definePage({ path: '/projects/$id', title: 'Project details' });
+  const definition = definePage({ path: '/reports/$id', title: 'Project details' });
   const modules = {
     './strands/pipeline/detail.page.tsx': async () => ({
       default: ({ params }: { params: Readonly<Record<string, string | undefined>> }) => {
@@ -360,7 +360,7 @@ it('adds a protected detail page, retries a render failure', async () => {
       ? { ...page, loadBadge: async () => ({ default: ProjectCount }) }
       : page,
   );
-  const router = createAppRouter(createMemoryHistory({ initialEntries: ['/projects/123'] }), [
+  const router = createAppRouter(createMemoryHistory({ initialEntries: ['/reports/123'] }), [
     ...menu,
     ...pages,
   ]);
@@ -377,8 +377,8 @@ it('identifies missing files and duplicate paths, including equivalent parameter
   const first = './strands/pipeline/detail.route.ts';
   const second = './strands/pipeline/other.route.ts';
   const load = async () => ({ default: () => null });
-  const route = definePage({ path: '/projects/$id', title: 'Detail' });
-  const other = definePage({ path: '/projects/$slug', title: 'Another detail' });
+  const route = definePage({ path: '/reports/$id', title: 'Detail' });
+  const other = definePage({ path: '/reports/$slug', title: 'Another detail' });
   expect(() => collectPages({ [first]: route }, {})).toThrow(
     /Missing page file.*detail\.page\.tsx/,
   );
@@ -444,20 +444,20 @@ it('has no operations sign-up page', async () => {
 });
 
 it('keeps the menu and offers manual reload when a page chunk is unavailable', async () => {
-  const definition = definePage({ path: '/projects/$id', title: 'Project details' });
+  const definition = definePage({ path: '/reports/$id', title: 'Project details' });
   const pages = collectPages(
     { './strands/pipeline/detail.route.ts': definition },
     { './strands/pipeline/detail.page.tsx': () => Promise.reject(new Error('stale chunk')) },
   );
   network(() => ({ data: { user: account } }));
-  const router = createAppRouter(createMemoryHistory({ initialEntries: ['/projects/updated'] }), [
+  const router = createAppRouter(createMemoryHistory({ initialEntries: ['/reports/updated'] }), [
     ...strandPages,
     ...pages,
   ]);
   render(<App router={router} />, { onCaughtError: () => undefined });
   expect(await screen.findByText(/could not download this page/i)).toBeVisible();
   expect(screen.getByRole('button', { name: 'Reload app' })).toBeVisible();
-  expect(router.state.location.pathname).toBe('/projects/updated');
+  expect(router.state.location.pathname).toBe('/reports/updated');
   fireEvent.click(screen.getByRole('link', { name: homeTitle }));
   expect(await screen.findByRole('heading', { name: homeTitle, level: 1 })).toBeVisible();
 });

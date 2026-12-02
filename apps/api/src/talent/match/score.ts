@@ -10,6 +10,7 @@ import type {
   StintOutcome,
 } from './facts.js';
 import { checkNumber } from './numeric.js';
+import { pastPerformanceBoost, pastPerformanceReason } from '@aptura/domain';
 
 export type Credit = (required: string, held: string, kind: 'skill' | 'domain') => 0 | 0.5 | 1;
 
@@ -74,6 +75,8 @@ export type Contribution = {
 export interface MatchScore {
   expertId: string;
   score: number;
+  /** Ops-only ranking reason from the quality tier. It moves the order, never the score shown. */
+  pastPerformance?: { reason: string; boost: number } | null;
   parts: ScorePart[];
   contributions: Contribution[];
   gaps: Contribution[];
@@ -468,14 +471,29 @@ export function createScorer(credit: Credit): {
           maxPoints,
         };
       });
+      const quality = expert.quality ?? null;
+      const boost = quality === null ? 0 : pastPerformanceBoost(quality.tier);
       return {
         expertId: expert.expertId,
         score: totalTenths / 10,
+        ...(quality === null
+          ? {}
+          : {
+              pastPerformance: {
+                reason: pastPerformanceReason({
+                  tier: quality.tier,
+                  projectName: quality.projectName,
+                  score: quality.composite,
+                  tasks: quality.tasks,
+                }),
+                boost: boost === 'exclude' ? 0 : boost,
+              },
+            }),
         parts,
         contributions,
         gaps,
         order: {
-          total: nanos / 1e9,
+          total: nanos / 1e9 + (boost === 'exclude' ? 0 : boost),
           skills: calculations[0].value,
           pastScores: calculations[3].value,
           tie: createHash('sha256').update(`${project.projectId}:${expert.expertId}`).digest('hex'),

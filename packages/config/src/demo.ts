@@ -25,10 +25,20 @@ export type DemoEnv = Pick<
   | 'S3_SECRET_ACCESS_KEY'
   | 'ANTHROPIC_API_KEY'
   | 'CV_PARSING'
+  | 'EMAIL_TRANSPORT'
+  | 'RESEND_API_KEY'
+  | 'EMAIL_REDIRECT_TO'
+  | 'QUALITY_ASSESSOR'
   | (typeof PROVIDERS)[number]
 >;
 
 const CLOUDFRONT_SITE = /^https:\/\/d[a-z0-9]+\.cloudfront\.net$/;
+/**
+ * A custom domain kept for demos: exactly one label under a subdomain whose name
+ * is or ends in `demo`, e.g. `https://app.apturademo.example.org`. The
+ * deployment ID still pins the exact URLs.
+ */
+const DEMO_SUBDOMAIN_SITE = /^https:\/\/[a-z0-9-]+\.[a-z0-9]*demo\.(?:[a-z0-9-]+\.)+[a-z]{2,}$/;
 
 /**
  * Ties demo mode to one deployment: its two sites, bucket and queue. It isn't a
@@ -54,8 +64,19 @@ export function demoProblems(env: DemoEnv): string[] {
   for (const name of PROVIDERS) {
     if (env[name] !== 'fake') problems.push(`needs ${name}=fake`);
   }
+  // The key is only for the CV reader's `claude` mode, which falls back to demo
+  // suggestions without it. Nothing else on the demo may call Claude.
+  if (env.ANTHROPIC_API_KEY !== undefined && env.CV_PARSING !== 'claude') {
+    problems.push('needs ANTHROPIC_API_KEY unset unless CV_PARSING=claude');
+  }
+  // Resend only ever sends to the one redirect inbox (env.ts refuses it without one).
+  if (env.RESEND_API_KEY !== undefined && env.EMAIL_TRANSPORT !== 'resend') {
+    problems.push('needs RESEND_API_KEY unset unless EMAIL_TRANSPORT=resend');
+  }
+  if (env.EMAIL_TRANSPORT === 'resend' && env.EMAIL_REDIRECT_TO === undefined) {
+    problems.push('needs EMAIL_REDIRECT_TO with EMAIL_TRANSPORT=resend');
+  }
   for (const name of [
-    'ANTHROPIC_API_KEY',
     'S3_ENDPOINT',
     'SQS_ENDPOINT',
     'S3_ACCESS_KEY_ID',
@@ -63,10 +84,13 @@ export function demoProblems(env: DemoEnv): string[] {
   ] as const) {
     if (env[name] !== undefined) problems.push(`needs ${name} unset`);
   }
-  if (env.CV_PARSING !== undefined && env.CV_PARSING !== 'off')
-    problems.push('needs CV_PARSING off');
+  if (env.CV_PARSING !== undefined && env.CV_PARSING !== 'off' && env.CV_PARSING !== 'claude')
+    problems.push('needs CV_PARSING off or claude');
+  if (env.QUALITY_ASSESSOR === 'claude') problems.push('needs QUALITY_ASSESSOR=fake');
   for (const name of ['EXPERT_APP_URL', 'OPS_APP_URL'] as const) {
-    if (!CLOUDFRONT_SITE.test(env[name])) problems.push(`needs ${name} to be a CloudFront site`);
+    if (!CLOUDFRONT_SITE.test(env[name]) && !DEMO_SUBDOMAIN_SITE.test(env[name])) {
+      problems.push(`needs ${name} to be a CloudFront site or a demo subdomain`);
+    }
   }
   if (env.EXPERT_APP_URL === env.OPS_APP_URL) problems.push('needs two different sites');
   if (env.API_URL !== `${env.EXPERT_APP_URL}/api`)

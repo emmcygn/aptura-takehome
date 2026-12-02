@@ -11,7 +11,7 @@ import { describe, expect, it } from 'vitest';
 import { EDGE_FUNCTION, edgeFunctionCode } from '../lib/demo/edge.js';
 import { GATES, releaseBlockers } from '../lib/demo/gates.js';
 import { ALLOWED_TYPES } from '../lib/demo/plan-gate.js';
-import { createDemoStack, INTERFACE_ENDPOINTS } from '../lib/demo/stack.js';
+import { createDemoStack, INTERFACE_ENDPOINTS, RETIRED_EGRESS } from '../lib/demo/stack.js';
 
 type Json = Record<string, unknown>;
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -27,12 +27,12 @@ const props = (type: string): Json[] =>
 const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : [value]);
 
 describe('demo stack', () => {
-  it('uses only the approved resource types, with no NAT, load balancer or database service', () => {
+  it('uses only the approved resource types, with no load balancer or database service', () => {
     const types = [...new Set(Object.values(json.Resources).map((item) => String(item['Type'])))];
     expect(types.sort()).toEqual(
       [...ALLOWED_TYPES].filter((type) => type !== 'AWS::CloudFront::KeyValueStore').sort(),
     );
-    for (const banned of ['NatGateway', 'LoadBalancer', 'RDS', 'ECS', 'EIP', 'Lambda']) {
+    for (const banned of ['LoadBalancer', 'RDS', 'ECS', 'Lambda']) {
       expect(types.join()).not.toContain(banned);
     }
   });
@@ -85,12 +85,48 @@ describe('demo stack', () => {
     });
   });
 
-  it('gives the subnet no public addresses and no route to the internet', () => {
-    expect(props('AWS::EC2::Subnet')).toEqual([
-      expect.objectContaining({ MapPublicIpOnLaunch: false }),
+  it('sends the server out only through one NAT gateway, and gives it no public address', () => {
+    const subnets = template.findResources('AWS::EC2::Subnet');
+    expect(Object.keys(subnets).sort()).toEqual(['PublicSubnet', 'Subnet']);
+    for (const subnet of Object.values(subnets)) {
+      expect(subnet['Properties']).toMatchObject({ MapPublicIpOnLaunch: false });
+    }
+    const routes = template.findResources('AWS::EC2::Route');
+    expect(Object.keys(routes).sort()).toEqual(['PublicInternetRoute', 'ServerInternetRoute']);
+    // The server's subnet reaches the internet only through the NAT gateway.
+    expect(routes['ServerInternetRoute']?.['Properties']).toEqual({
+      RouteTableId: { Ref: 'Routes' },
+      DestinationCidrBlock: '0.0.0.0/0',
+      NatGatewayId: { Ref: 'NatGateway' },
+    });
+    // Only the NAT gateway's subnet routes to the internet gateway.
+    expect(routes['PublicInternetRoute']?.['Properties']).toEqual({
+      RouteTableId: { Ref: 'PublicRoutes' },
+      DestinationCidrBlock: '0.0.0.0/0',
+      GatewayId: { Ref: 'Gateway' },
+    });
+    template.hasResourceProperties('AWS::EC2::SubnetRouteTableAssociation', {
+      SubnetId: { Ref: 'PublicSubnet' },
+      RouteTableId: { Ref: 'PublicRoutes' },
+    });
+    expect(props('AWS::EC2::NatGateway')).toEqual([
+      expect.objectContaining({
+        SubnetId: { Ref: 'PublicSubnet' },
+        AllocationId: { 'Fn::GetAtt': ['NatAddress', 'AllocationId'] },
+        ConnectivityType: 'public',
+      }),
     ]);
-    expect(template.findResources('AWS::EC2::Route')).toEqual({});
-    expect(template.findResources('AWS::EC2::NatGateway')).toEqual({});
+    // The NAT gateway's address is the only one, and nothing attaches an address to the server.
+    expect(Object.keys(template.findResources('AWS::EC2::EIP'))).toEqual(['NatAddress']);
+    expect(template.findResources('AWS::EC2::EIPAssociation')).toEqual({});
+    for (const id of RETIRED_EGRESS) expect(json.Resources).not.toHaveProperty(id);
+    const instance = props('AWS::EC2::Instance')[0] ?? {};
+    expect(JSON.stringify(instance)).not.toMatch(/AssociatePublicIpAddress"?:\s*true/);
+  });
+
+  it('lets the server read the Resend key and redirect address', () => {
+    expect(text).toContain('parameter/aptura-demo/resend-api-key');
+    expect(text).toContain('parameter/aptura-demo/email-redirect-to');
   });
 
   it('reaches AWS only through the 7 named endpoints and the free S3 gateway', () => {
@@ -140,6 +176,18 @@ describe('demo stack', () => {
       }),
     ]);
     expect(template.findResources('AWS::EC2::SecurityGroupIngress')).toEqual({});
+    const server = groups.find(([id]) => id.startsWith('ServerSecurityGroup'))?.[1][
+      'Properties'
+    ] as Json;
+    expect(server['SecurityGroupEgress']).toEqual([
+      expect.objectContaining({
+        IpProtocol: 'tcp',
+        FromPort: 443,
+        ToPort: 443,
+        CidrIp: '0.0.0.0/0',
+      }),
+    ]);
+    expect(template.findResources('AWS::EC2::SecurityGroupEgress')).toEqual({});
   });
 
   it('keeps every bucket private, encrypted and TLS-only, and expires its data', () => {
@@ -270,6 +318,7 @@ describe('demo stack', () => {
       Object.entries(roles).find(([id]) => id.startsWith('ServerRole')),
     );
     expect(server).toContain('parameter/aptura-demo/seed-password');
+    expect(server).toContain('parameter/aptura-demo/anthropic-api-key');
   });
 
   it('encrypts queues, refuses plain HTTP and sends failed jobs to the dead-letter queue', () => {
@@ -323,6 +372,85 @@ describe('demo stack', () => {
     for (const name of ['ApiDigest', 'WorkerDigest', 'PostgresDigest']) {
       expect(parameters[name]?.['allowedPattern']).toBe('^sha256:[0-9a-f]{64}$');
     }
+  });
+});
+
+describe('demo reset', () => {
+  const host = join(root, 'infra/demo/host');
+  const current = `sha256:${'a'.repeat(64)}`;
+  const encode = (args: unknown) => Buffer.from(JSON.stringify(args)).toString('base64');
+
+  function reset(args: string[], files: Record<string, string> = {}, image = true) {
+    const dir = mkdtempSync(join(tmpdir(), 'aptura-demo-reset-'));
+    try {
+      const state = join(dir, 'state');
+      mkdirSync(join(dir, 'bin'));
+      mkdirSync(state);
+      writeFileSync(
+        join(state, 'config.json'),
+        JSON.stringify({ apiRepository: 'registry.test/api' }),
+      );
+      for (const [name, value] of Object.entries(files)) writeFileSync(join(state, name), value);
+      const mocks: Record<string, string> = {
+        docker: `case "$*" in "image inspect"*) ${image ? 'exit 0' : 'exit 1'};; esac`,
+        flock: 'exit 0',
+      };
+      for (const [name, body] of Object.entries(mocks)) {
+        writeFileSync(
+          join(dir, 'bin', name),
+          `#!/bin/bash\necho "${name} $*" >> "${dir}/calls"\n${body}\n`,
+          { mode: 0o755 },
+        );
+      }
+      const result = spawnSync('/bin/bash', [join(host, 'demo-reset.sh'), ...args], {
+        encoding: 'utf8',
+        env: { PATH: `${dir}/bin:/usr/bin:/bin`, APTURA_STATE: state },
+      });
+      const calls = existsSync(join(dir, 'calls')) ? readFileSync(join(dir, 'calls'), 'utf8') : '';
+      return { status: result.status, output: result.stdout + result.stderr, calls };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const ready = {
+    current: `${current} ${current}\n`,
+    seeded: 'yes\n',
+    'app.env': 'NODE_ENV=production\n',
+  };
+
+  it('runs demo-reset.js with the running app image and each argument kept whole', () => {
+    const result = reset(
+      [encode(['--email', 'a b@example.com', '--job', "Ops' job", '--back', '1'])],
+      ready,
+    );
+    expect(result.status, result.output).toBe(0);
+    expect(result.calls).toContain(
+      `docker run --rm --name aptura-demo-reset --network aptura-demo --memory 512m --cap-drop ALL`,
+    );
+    expect(result.calls).toContain(
+      `registry.test/api@${current} node demo-reset.js --email a b@example.com --job Ops' job --back 1`,
+    );
+  });
+
+  it.each([
+    ['no argument', []],
+    ['two arguments', [encode(['--all-demo']), 'x']],
+    ['text that is not base64', ['--all-demo; id']],
+    ['an empty list', [encode([])]],
+    ['a line break', [encode(['--email', 'a@example.com\n--yes'])]],
+    ['an object', [encode({ email: 'a@example.com' })]],
+  ])('refuses %s before running anything', (_, args) => {
+    expect(reset(args, ready)).toMatchObject({ status: 2, calls: '' });
+  });
+
+  it('refuses before the demo is released and seeded, or without the running image', () => {
+    const args = [encode(['--all-demo'])];
+    const early = reset(args, { current: ready.current, 'app.env': ready['app.env'] });
+    expect(early.status).toBe(11);
+    expect(early.calls).not.toContain('docker');
+    const missing = reset(args, ready, false);
+    expect(missing.status).toBe(12);
+    expect(missing.calls).not.toContain('docker run');
   });
 });
 
@@ -469,9 +597,12 @@ describe('release gates', () => {
 
 describe('server scripts', () => {
   const host = join(root, 'infra/demo/host');
-  it.each(['install.sh', 'release.sh', 'credentials.sh'])('%s is valid bash', (name) => {
-    execFileSync('/bin/bash', ['-n', join(host, name)]);
-  });
+  it.each(['install.sh', 'release.sh', 'credentials.sh', 'reseed.sh', 'demo-reset.sh'])(
+    '%s is valid bash',
+    (name) => {
+      execFileSync('/bin/bash', ['-n', join(host, name)]);
+    },
+  );
 
   const older = `sha256:${'a'.repeat(64)}`;
   const next = `sha256:${'b'.repeat(64)}`;
@@ -489,6 +620,11 @@ describe('server scripts', () => {
     postgres?: boolean;
     volume?: boolean;
     systemId?: string;
+    /** The Claude key parameter's value, or null when it's missing. */
+    claudeKey?: string | null;
+    /** The Resend key and redirect parameters' values, or null when missing. */
+    resendKey?: string | null;
+    redirect?: string | null;
   }
 
   function run(options: Run) {
@@ -511,12 +647,21 @@ describe('server scripts', () => {
           workerRepository: 'registry.test/worker',
           postgresRepository: 'registry.test/postgres',
           seedPasswordParameter: '/aptura-demo/seed-password',
+          anthropicKeyParameter: '/aptura-demo/anthropic-api-key',
+          resendKeyParameter: '/aptura-demo/resend-api-key',
+          emailRedirectParameter: '/aptura-demo/email-redirect-to',
         }),
       );
       for (const [name, value] of Object.entries(options.files ?? {})) write(name, value);
       if (options.postgres ?? false) writeFileSync(join(dir, 'pg-exists'), '');
       const mocks: Record<string, string> = {
-        aws: `case "$*" in *get-parameter*) echo ${seedPassword};; *) echo ok;; esac`,
+        aws: `case "$*" in
+  *anthropic-api-key*) ${options.claudeKey == null ? 'echo ParameterNotFound >&2; exit 254' : `echo '${options.claudeKey}'`};;
+  *resend-api-key*) ${options.resendKey == null ? 'echo ParameterNotFound >&2; exit 254' : `echo '${options.resendKey}'`};;
+  *email-redirect-to*) ${options.redirect == null ? 'echo ParameterNotFound >&2; exit 254' : `echo '${options.redirect}'`};;
+  *get-parameter*) echo ${seedPassword};;
+  *) echo ok;;
+esac`,
         docker: `case "$*" in
   "inspect -f"*) if [ -e "${dir}/unhealthy" ]; then echo unhealthy; else echo healthy; fi;;
   "inspect aptura-demo-postgres") [ -e "${dir}/pg-exists" ];;
@@ -524,6 +669,7 @@ describe('server scripts', () => {
   "run "*"--name aptura-demo-postgres"*) touch "${dir}/pg-exists";;
   "exec "*system_identifier*) echo ${options.systemId ?? '123'};;
   "exec -i "*) cat >/dev/null;;
+  "run "*demo-seed.js*) cp "${state}/seed.env" "${dir}/seed-env-copy";;
   "run "*migrate.js*) ${options.migrate ?? 'echo \'{"applied":0}\''};;
   "run "*${options.broken ?? 'none'}*) touch "${dir}/unhealthy";;
   "run "*) rm -f "${dir}/unhealthy";;
@@ -570,6 +716,8 @@ esac`,
         seeded: existsSync(join(state, 'seeded')),
         leftover: ['seed.env', 'backup.dump'].filter((name) => existsSync(join(state, name))),
         proxy: read(join(dir, 'nginx.conf')),
+        env: read(join(state, 'app.env')),
+        seedEnv: read(join(dir, 'seed-env-copy')),
       };
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -615,6 +763,85 @@ esac`,
     expect(result.proxy).not.toMatch(/listen 443|ssl/);
   });
 
+  const claudeKey = 'sk-ant-test-' + 'k'.repeat(30);
+  const resendKey = 're_test_' + 'r'.repeat(30);
+  const inbox = 'someone@example.com';
+
+  it('switches email to Resend only with both the key and the redirect inbox', () => {
+    const without = run({ postgres: true, files: released });
+    expect(without.status).toBe(0);
+    expect(without.env).not.toMatch(/EMAIL_TRANSPORT|RESEND_API_KEY|EMAIL_REDIRECT_TO/);
+    expect(without.env).toContain('\nEMAIL_FROM=demo@example.invalid\n');
+
+    const keyOnly = run({ postgres: true, files: released, resendKey });
+    expect(keyOnly.env).not.toMatch(/EMAIL_TRANSPORT|RESEND_API_KEY/);
+    expect(keyOnly.output).toContain(
+      'no usable Resend key and redirect inbox, so email stays unsent',
+    );
+
+    const both = run({ postgres: true, files: released, resendKey, redirect: inbox });
+    expect(both.status).toBe(0);
+    expect(both.env).toContain('\nEMAIL_TRANSPORT=resend\n');
+    expect(both.env).toContain(`\nRESEND_API_KEY=${resendKey}\n`);
+    expect(both.env).toContain(`\nEMAIL_REDIRECT_TO=${inbox}\n`);
+    expect(both.env).toContain('\nEMAIL_FROM=Aptura demo <onboarding@resend.dev>\n');
+    expect(both.output).not.toContain(resendKey);
+    expect(both.output).not.toContain(inbox);
+
+    const odd = run({
+      postgres: true,
+      files: released,
+      resendKey: 'bad key\nNODE_ENV=x',
+      redirect: inbox,
+    });
+    expect(odd.env).not.toMatch(/EMAIL_TRANSPORT|bad key/);
+    const oddInbox = run({ postgres: true, files: released, resendKey, redirect: 'x\nNODE_ENV=y' });
+    expect(oddInbox.env).not.toMatch(/EMAIL_TRANSPORT|NODE_ENV=y/);
+  }, 30_000);
+
+  it('keeps the Resend key and redirect out of the seed run', () => {
+    const files = { ...released, 'last-migrations': '0\n' };
+    const result = run({
+      postgres: true,
+      files,
+      resendKey,
+      redirect: inbox,
+      args: ['seed', next, next, pgImage],
+    });
+    expect(result.status).toBe(0);
+    expect(result.seedEnv).not.toMatch(/RESEND_API_KEY|EMAIL_TRANSPORT|EMAIL_REDIRECT_TO/);
+  });
+
+  it('turns on the claude CV reader, and adds the key only when its parameter exists', () => {
+    const without = run({ postgres: true, files: released });
+    expect(without.status).toBe(0);
+    expect(without.env).toContain('\nCV_PARSING=claude\n');
+    expect(without.env).toContain('\nLLM_PROVIDER=fake\n');
+    expect(without.env).not.toContain('ANTHROPIC_API_KEY');
+    expect(without.output).toContain('CV suggestions use demo mode');
+
+    const keyed = run({ postgres: true, files: released, claudeKey });
+    expect(keyed.status).toBe(0);
+    expect(keyed.env).toContain(`\nANTHROPIC_API_KEY=${claudeKey}\n`);
+    expect(keyed.calls).toContain(
+      'aws ssm get-parameter --with-decryption --name /aptura-demo/anthropic-api-key',
+    );
+    expect(keyed.output).not.toContain(claudeKey);
+
+    const odd = run({ postgres: true, files: released, claudeKey: 'bad key\nNODE_ENV=x' });
+    expect(odd.status).toBe(0);
+    expect(odd.env).not.toContain('ANTHROPIC_API_KEY');
+    expect(odd.env).not.toContain('bad key');
+  }, 20_000);
+
+  it('keeps the Claude key out of the seed run', () => {
+    const files = { ...released, 'last-migrations': '0\n' };
+    const result = run({ postgres: true, files, claudeKey, args: ['seed', next, next, pgImage] });
+    expect(result.status).toBe(0);
+    expect(result.seedEnv).toContain('CV_PARSING=claude');
+    expect(result.seedEnv).not.toContain('ANTHROPIC_API_KEY');
+  });
+
   it('refuses a leftover database volume it did not create', () => {
     const result = run({ volume: true });
     expect(result.status).toBe(10);
@@ -637,6 +864,29 @@ esac`,
     const result = run({ postgres: true, files: released, migrate: 'exit 1' });
     expect(result).toMatchObject({ status: 20, previous: '' });
     expect(result.calls).not.toContain('--name aptura-demo-api');
+  });
+
+  it('prints the last 50 lines of a failed migration, with secrets redacted', () => {
+    const key = 'sk-ant-test-' + 'q'.repeat(30);
+    const secret = 'f'.repeat(64);
+    const result = run({
+      postgres: true,
+      files: released,
+      claudeKey: key,
+      migrate: [
+        'for i in $(seq 1 60); do echo "noise $i"; done',
+        `echo "Invalid demo config: CV_PARSING=claude; key ${key}; db postgres://aptura:${secret}@db:5432" >&2`,
+        'exit 1',
+      ].join('; '),
+    });
+    expect(result.status).toBe(20);
+    expect(result.output).toContain('migrate output (last 50 lines, secrets redacted):');
+    expect(result.output).toContain('Invalid demo config: CV_PARSING=claude; key [redacted]');
+    expect(result.output).toContain('postgres://[redacted]@db:5432');
+    expect(result.output).toMatch(/^noise 12$/m);
+    expect(result.output).not.toMatch(/^noise 11$/m);
+    expect(result.output).not.toContain(key);
+    expect(result.output).not.toContain(secret);
   });
 
   it('restarts the older app if no migration ran, and forgets the unsafe rollback', () => {

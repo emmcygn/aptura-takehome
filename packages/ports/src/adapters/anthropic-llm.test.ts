@@ -99,6 +99,24 @@ describe('AnthropicLlm', () => {
     expect(usage).toEqual([{ inputTokens: 12, outputTokens: 34 }]);
   });
 
+  it('uses the model and output limit it is given', async () => {
+    const sent: RequestInit[] = [];
+    const llm = new AnthropicLlm({
+      apiKey: KEY,
+      model: 'claude-haiku-5-5',
+      maxOutputTokens: 2_048,
+      fetch: (async (_url: unknown, init?: RequestInit) => {
+        sent.push(init ?? {});
+        return new Response(JSON.stringify(message()), {
+          headers: { 'content-type': 'application/json' },
+        });
+      }) as typeof globalThis.fetch,
+    });
+    await llm.generateObject({ purpose: 'test', system: 'Rules', prompt: SECRET, schema });
+    const body = JSON.parse(sent[0]?.body as string) as Record<string, unknown>;
+    expect(body).toMatchObject({ model: 'claude-haiku-5-5', max_tokens: 2_048 });
+  });
+
   it('ignores environment settings that could redirect or log a CV', async () => {
     vi.stubEnv('ANTHROPIC_BASE_URL', 'https://elsewhere.example.com');
     vi.stubEnv('ANTHROPIC_LOG', 'debug');

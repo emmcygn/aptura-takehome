@@ -460,7 +460,8 @@ describe('newest assessment decisions', () => {
       executes.mockClear();
       const rows = await loadRows(tx, scope, experts, 0);
       expect([selects.mock.calls.length, executes.mock.calls.length]).toEqual(counts);
-      expect(counts).toEqual([4, 0]);
+      // One raw read for quality tiers (past performance), the same for any batch size.
+      expect(counts).toEqual([4, 1]);
       expect(
         rows.map((row) => row.reasons.some(({ detail }) => detail === '90 out of 100 (passed)')),
       ).toEqual(expected);

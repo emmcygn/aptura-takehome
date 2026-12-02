@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-import { formatPay, payDefaultFromListing, type JobPay, type OfferPay } from './index.js';
+import {
+  formatAmount,
+  formatPay,
+  payDefaultFromListing,
+  type JobPay,
+  type OfferPay,
+} from './index.js';
 
 const offer = { currency: 'GBP', rateMinor: 4_500, rateUnit: 'hour' } satisfies OfferPay;
 const listing = {
@@ -262,5 +268,19 @@ describe('payDefaultFromListing', () => {
 
   it('returns null for an unrated listing', () => {
     expect(payDefaultFromListing(null)).toBeNull();
+  });
+});
+
+describe('formatAmount', () => {
+  it('formats one amount in minor units, with pence only when there are any', () => {
+    expect(formatAmount(125_050, 'GBP')).toBe('£1,250.50');
+    expect(formatAmount(120_000, 'usd')).toBe('US$1,200');
+    expect(formatAmount(5_000, 'JPY')).toBe('JP¥5,000');
+  });
+
+  it('refuses a negative, fractional or unsafe amount', () => {
+    for (const amount of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => formatAmount(amount, 'GBP')).toThrow(RangeError);
+    }
   });
 });

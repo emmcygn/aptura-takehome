@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { gzipSync } from 'node:zlib';
 import {
   Aws,
   BootstraplessSynthesizer,
@@ -28,6 +29,28 @@ export const DEMO_STACK_NAME = 'aptura-demo-app';
 export const RELEASE_DOCUMENT = 'aptura-demo-release';
 /** Created by `live.sh access` before the stack, because CloudFormation can't make SecureStrings. */
 export const SEED_PASSWORD_PARAMETER = '/aptura-demo/seed-password';
+/**
+ * Optional. The owner stores it by hand (or with `live.sh claude-key`) as a
+ * SecureString with the default key. With it, the CV reader calls Claude;
+ * without it, the server still starts and shows demo suggestions.
+ */
+export const ANTHROPIC_KEY_PARAMETER = '/aptura-demo/anthropic-api-key';
+/**
+ * Optional, both stored with `live.sh resend-key` as SecureStrings. With both, every email
+ * goes through Resend to the one redirect inbox. Without either, email stays unsent as before.
+ */
+export const RESEND_KEY_PARAMETER = '/aptura-demo/resend-api-key';
+export const EMAIL_REDIRECT_PARAMETER = '/aptura-demo/email-redirect-to';
+/**
+ * Logical IDs of the old Claude-only egress (two routes and a server Elastic IP). The NAT
+ * gateway replaces them, so `live.sh update` may remove exactly these.
+ */
+export const RETIRED_EGRESS = [
+  'ClaudeRoute1',
+  'ClaudeRoute2',
+  'ServerAddress',
+  'ServerAddressAssociation',
+] as const;
 /** Every interface endpoint the private server needs. S3 uses the free gateway endpoint. */
 export const INTERFACE_ENDPOINTS = [
   'ssm',
@@ -48,8 +71,9 @@ const allow = (actions: string[], resources: string[], conditions?: Record<strin
 /**
  * One private server and two CloudFront sites for a short demo. It isn't production
  * hosting. It shares nothing with the other stacks and uses no CDK assets or lookups.
- * CloudFront reaches the server through a VPC origin, so the server has no public
- * address and no route to the internet. AWS services are reached through endpoints.
+ * CloudFront reaches the server through a VPC origin. AWS services are reached through
+ * endpoints. The server has no public address. Its outbound HTTPS (Claude, Resend) goes
+ * through one NAT gateway in a separate public subnet.
  */
 export function createDemoStack(app: App, options: { siteLogin?: boolean } = {}): Stack {
   const siteLogin = options.siteLogin ?? false;
@@ -79,8 +103,10 @@ export function createDemoStack(app: App, options: { siteLogin?: boolean } = {})
     description: 'UTC time to stop the server once, such as 2026-12-04T18:00:00',
   }).valueAsString;
 
-  // ---- Network. The gateway only marks the VPC as reachable for CloudFront's
-  // VPC origin; no route uses it, so nothing in the subnet can reach the internet.
+  // ---- Network. The gateway marks the VPC as reachable for CloudFront's VPC origin and
+  // serves the NAT gateway's public subnet. The server's private subnet sends internet
+  // traffic only to the NAT gateway, which accepts no connections from the internet. The
+  // security group lets only HTTPS out and only CloudFront in.
   const vpc = new ec2.CfnVPC(stack, 'Vpc', {
     cidrBlock: '10.42.0.0/24',
     enableDnsHostnames: true,
@@ -102,6 +128,35 @@ export function createDemoStack(app: App, options: { siteLogin?: boolean } = {})
     subnetId: subnet.ref,
     routeTableId: routes.ref,
   });
+  // The NAT gateway lives alone in a public subnet whose only route out is the gateway.
+  const publicSubnet = new ec2.CfnSubnet(stack, 'PublicSubnet', {
+    vpcId: vpc.ref,
+    cidrBlock: '10.42.0.64/28',
+    availabilityZone: Fn.select(0, Fn.getAzs()),
+    mapPublicIpOnLaunch: false,
+  });
+  const publicRoutes = new ec2.CfnRouteTable(stack, 'PublicRoutes', { vpcId: vpc.ref });
+  new ec2.CfnSubnetRouteTableAssociation(stack, 'PublicSubnetRoutes', {
+    subnetId: publicSubnet.ref,
+    routeTableId: publicRoutes.ref,
+  });
+  new ec2.CfnRoute(stack, 'PublicInternetRoute', {
+    routeTableId: publicRoutes.ref,
+    destinationCidrBlock: '0.0.0.0/0',
+    gatewayId: gateway.ref,
+  }).addResourceDependency(attachment);
+  const natAddress = new ec2.CfnEIP(stack, 'NatAddress', { domain: 'vpc' });
+  natAddress.addResourceDependency(attachment);
+  const nat = new ec2.CfnNatGateway(stack, 'NatGateway', {
+    subnetId: publicSubnet.ref,
+    allocationId: natAddress.attrAllocationId,
+    connectivityType: 'public',
+  });
+  new ec2.CfnRoute(stack, 'ServerInternetRoute', {
+    routeTableId: routes.ref,
+    destinationCidrBlock: '0.0.0.0/0',
+    natGatewayId: nat.ref,
+  });
   const serverGroup = new ec2.CfnSecurityGroup(stack, 'ServerSecurityGroup', {
     vpcId: vpc.ref,
     groupDescription: 'Demo server: HTTP from CloudFront VPC origins only',
@@ -112,6 +167,16 @@ export function createDemoStack(app: App, options: { siteLogin?: boolean } = {})
         fromPort: 80,
         toPort: 80,
         sourcePrefixListId: prefixList,
+      },
+    ],
+    // Replaces the default allow-all. The endpoints, S3, Claude and Resend are all HTTPS.
+    securityGroupEgress: [
+      {
+        description: 'HTTPS out only',
+        ipProtocol: 'tcp',
+        fromPort: 443,
+        toPort: 443,
+        cidrIp: '0.0.0.0/0',
       },
     ],
   });
@@ -247,6 +312,14 @@ export function createDemoStack(app: App, options: { siteLogin?: boolean } = {})
           resource: 'parameter',
           resourceName: SEED_PASSWORD_PARAMETER.slice(1),
         }),
+        stack.formatArn({
+          service: 'ssm',
+          resource: 'parameter',
+          resourceName: ANTHROPIC_KEY_PARAMETER.slice(1),
+        }),
+        ...[RESEND_KEY_PARAMETER, EMAIL_REDIRECT_PARAMETER].map((name) =>
+          stack.formatArn({ service: 'ssm', resource: 'parameter', resourceName: name.slice(1) }),
+        ),
       ],
     ),
     allow(['s3:GetObject', 's3:PutObject'], [backups.arnForObjects('*')]),
@@ -400,9 +473,13 @@ export function createDemoStack(app: App, options: { siteLogin?: boolean } = {})
     workerRoleArn: workerRole.roleArn,
     seedRoleArn: seedRole.roleArn,
     seedPasswordParameter: SEED_PASSWORD_PARAMETER,
+    anthropicKeyParameter: ANTHROPIC_KEY_PARAMETER,
+    resendKeyParameter: RESEND_KEY_PARAMETER,
+    emailRedirectParameter: EMAIL_REDIRECT_PARAMETER,
   });
+  // Compressed, so the scripts fit in a template sent inline (51,200 bytes).
   const install = (name: string) =>
-    `printf %s '${Buffer.from(hostFile(name)).toString('base64')}' | base64 -d > /opt/aptura/${name}`;
+    `printf %s '${gzipSync(hostFile(name), { level: 9 }).toString('base64')}' | base64 -d | gunzip > /opt/aptura/${name}`;
   const digest = { type: 'String', allowedPattern: '^sha256:[0-9a-f]{64}$' };
   new ssm.CfnDocument(stack, 'ReleaseDocument', {
     name: RELEASE_DOCUMENT,

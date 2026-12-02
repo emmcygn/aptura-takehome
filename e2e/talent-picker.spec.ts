@@ -52,7 +52,11 @@ test('only a skill the expert adds reaches ops, and removing it hides it again',
   const ops = await context.newPage();
   await signIn(ops, 'ops');
   await ops.getByRole('link', { name: 'Projects', exact: true }).click();
-  await ops.getByRole('link', { name: PROJECT, exact: true }).click();
+  // The Projects page also lists the project in W5's table; use the ranking link.
+  await ops
+    .getByRole('region', { name: 'Ranked experts by project' })
+    .getByRole('link', { name: PROJECT, exact: true })
+    .click();
   await expect(ops.getByRole('heading', { name: `Matches: ${PROJECT}` })).toBeVisible();
   const row = rowFor(ops, 'Ines Castillo');
   const why = row.getByRole('button', { name: 'Why? for Ines Castillo' });

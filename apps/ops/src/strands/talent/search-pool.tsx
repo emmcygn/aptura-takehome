@@ -318,6 +318,7 @@ const FILTER_WORDS: Record<SearchRow['reasons'][number]['filter'], string> = {
   field: 'Field',
   score: 'Past score',
   project: 'Past project',
+  quality: 'Past performance',
 };
 
 function ResultCard({ row }: { row: SearchRow }) {

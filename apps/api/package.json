@@ -13,7 +13,9 @@
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.frontend.json",
     "test": "vitest run",
     "dev": "tsx watch --clear-screen=false --include \"src/core/files/{verify-upload-worker,check-upload,check-pdf}.ts\" src/main.ts",
-    "build": "node build.mjs"
+    "build": "node build.mjs",
+    "cv:eval": "NODE_ENV=test node --import tsx src/modules/profiles/cv/eval/claude-eval.ts",
+    "email:test": "node --import tsx src/modules/notifications/send-test-email.ts"
   },
   "devDependencies": {
     "@aws-sdk/client-sqs": "3.1181.0",

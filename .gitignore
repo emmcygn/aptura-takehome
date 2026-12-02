@@ -9,3 +9,6 @@ test-results
 *.tsbuildinfo
 .DS_Store
 .claude/worktrees/
+
+# Local CDK context for a deployed stage (holds account-specific ARNs)
+infra/cdk.context.json

@@ -105,6 +105,15 @@ export class DataStack extends Stack {
     // ---- Secrets
     const dbSecret = this.database.secret;
     if (dbSecret === undefined) throw new Error('RDS generated credentials are required');
+    // The exclusions above remove every punctuation character, and Secrets Manager
+    // requires each included type by default, so it refused to generate a password.
+    // Turning punctuation off as a type keeps the same alphabet and lets it generate.
+    // `database.secret` is the attachment; the generated secret is the `Secret` child.
+    const generated = this.database.node.findChild('Secret').node.defaultChild;
+    (generated as secretsmanager.CfnSecret).addPropertyOverride(
+      'GenerateSecretString.ExcludePunctuation',
+      true,
+    );
     this.databaseUrlSecret = new secretsmanager.Secret(this, 'DatabaseUrlSecret', {
       secretName: `${prefix}/database-url`,
       description: 'DATABASE_URL built from the RDS credentials secret',

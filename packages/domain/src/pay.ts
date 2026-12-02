@@ -163,6 +163,15 @@ export function formatPay(pay: JobPay | OfferPay | null, locale = 'en-GB'): stri
   return `${formatAmounts(amounts, currency, locale)} ${label}`;
 }
 
+/** One amount in integer ISO minor units, such as a payout: `formatAmount(12000, 'GBP')` is `£120`. */
+export function formatAmount(amountMinor: number, currency: string, locale = 'en-GB'): string {
+  if (locale !== 'en-GB' && locale !== 'en-US') {
+    throw new RangeError('Unsupported pay locale. Use en-GB or en-US.');
+  }
+  validateAmount(amountMinor);
+  return formatAmounts([amountMinor], currency, locale);
+}
+
 /** Seed from the advertised minimum. A maximum alone leaves the offer amount open. */
 export function payDefaultFromListing(pay: JobPay | null): PayDefault | null {
   if (pay === null) return null;

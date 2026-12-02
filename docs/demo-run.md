@@ -294,6 +294,63 @@ This uses a practice signing provider.
 Keiko Tanaka's seeded assignment says its terms weren't saved. That's older made-up data, not part of
 this run. Never add an assignment directly to the database.
 
+## Resetting the demo
+
+Use `pnpm demo:reset` to rerun part of this guide without wiping the database. It prints its plan
+and saves nothing until you add `--yes`. It runs in one transaction, refuses production and any
+database that isn't on this machine, and leaves `pnpm dev` running.
+
+| To rerun                         | Command                                                               |
+| -------------------------------- | --------------------------------------------------------------------- |
+| The last step for one expert     | `pnpm demo:reset --email hugo.almeida@example.com --back 1 --yes`     |
+| From a named step                | `pnpm demo:reset --email hugo.almeida@example.com --to offered --yes` |
+| Steps 3 to 10 for the new expert | `pnpm demo:reset --email dana.demo.e2e@example.com --to start --yes`  |
+| Hugo, Grace and the seeded story | `pnpm demo:reset --all-demo --yes`                                    |
+| The same, and remove new people  | `pnpm demo:reset --all-demo --include-new --yes`                      |
+| Any of these on the hosted demo  | `node demo-reset.js --all-demo` as a one-off ECS task (see below)     |
+
+Stages, earliest first: `start` (signed up, no application), `draft`, `in_assessment` (submitted),
+`assessed` (quiz started or handed in), `passed`, `offered`, `onboarding` (offer accepted),
+`identity` (identity check done), `ready` (MSA signed), `staffed`. Add
+`--job "<job ID or exact title>"` when the expert has more than one application.
+
+What each step back removes:
+
+| Back from       | Removes                                                                               |
+| --------------- | ------------------------------------------------------------------------------------- |
+| `staffed`       | The assignment and its saved terms. The consent it used is active again.              |
+| `ready`         | The contract, its signed-PDF record, provider work and practice-signing state.        |
+| `identity`      | Identity checks started after the offer was accepted, and their provider work.        |
+| `onboarding`    | The consent and accepted offer text. The offer is unanswered again.                   |
+| `offered`       | The offer.                                                                            |
+| `passed`        | The pass decision.                                                                    |
+| `assessed`      | Quiz attempts, marks, start receipts and quiz results. The quiz step opens again.     |
+| `in_assessment` | The submission. The application is a draft again.                                     |
+| `draft`         | The application. With no other application left, the CV, CV readings and details too. |
+| `declined`      | An offer decline (back to `offered`), or a decline after the quiz.                    |
+
+Every step also removes the events that drove that stage, their in-app notifications and their
+unfinished queued jobs. **These stay, and the output says so:** sent email records (an email can't
+be unsent), CV and signed PDF bytes in storage, and the project's staffing counter. A seeded quiz
+attempt that was answered during the demo keeps its answers. `--all-demo` also keeps new quizzes,
+projects, ops accounts and sign-in history; `pnpm db:reset` removes those.
+
+**Hosted demo:** https://app.apturademo.emmanuelcuyugan.com (experts) and
+https://ops.apturademo.emmanuelcuyugan.com (ops). The single-server stack below
+(`aptura-demo-app`) is torn down, so `live.sh reset` no longer has a target. On the hosted
+stack, run the API image's `node demo-reset.js` as a one-off ECS task (not yet tried there),
+the way `docs/deploy-production.md` runs `demo-seed.js`. The old instructions stay for reference.
+
+**On the old single-server AWS demo:** `live.sh reset` runs the same command on the server through SSM, with the
+running app's image, sent through AWS-RunShellScript like `seed --reset`. It needs an image built
+after this command was added (`live.sh images`, then `release`). Unlike `seed --reset`, it keeps
+the database. A dry run needs no phrase. With `--yes`, add `--confirm "reset aptura-demo-app"`:
+
+```sh
+infra/demo/scripts/live.sh reset --region us-east-1 -- --email hugo.almeida@example.com --back 1
+infra/demo/scripts/live.sh reset --region us-east-1 --confirm "reset aptura-demo-app" -- --all-demo --yes
+```
+
 ## Record the run
 
 For each step, write down the commit, time, page address, what both roles saw, and whether it passed.

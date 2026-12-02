@@ -670,6 +670,7 @@ export class SmtpEmail implements EmailPort {
         html: message.html,
         text: message.text,
         messageId: message.messageId,
+        ...(message.headers === undefined ? {} : { headers: { ...message.headers } }),
         disableUrlAccess: true,
         disableFileAccess: true,
       }).compile();

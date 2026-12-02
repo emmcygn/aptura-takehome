@@ -7,6 +7,7 @@ import {
   projectAssignments,
   projectMatchRules,
   projects,
+  readExpertQualityTiers,
   readNewestAssessmentDecisions,
   users,
   type Tx,
@@ -342,6 +343,8 @@ export async function loadCandidates(
     results.set(expertId, list);
   }
 
+  const quality = await readExpertQualityTiers(tx, ids);
+
   return people.map((person): Candidate => {
     const { expertId, name } = person;
     const saved = fields.get(expertId) ?? [];
@@ -366,6 +369,17 @@ export async function loadCandidates(
         // No rule can use years yet, so they're never read.
         years: null,
         results: results.get(expertId) ?? [],
+        quality: (() => {
+          const entry = quality.get(expertId);
+          return entry === undefined
+            ? null
+            : {
+                tier: entry.tier,
+                projectName: entry.projectName,
+                composite: entry.composite,
+                tasks: entry.tasks,
+              };
+        })(),
         stints: work.flatMap(({ id, projectId, status, reason, at, skills, domains }) => {
           const outcome =
             status === 'removed'

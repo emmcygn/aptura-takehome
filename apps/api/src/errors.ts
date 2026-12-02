@@ -16,8 +16,11 @@ import { constraintErrors as jobs } from './modules/jobs/errors.js';
 import { constraintErrors as matching } from './modules/matching/errors.js';
 import { constraintErrors as notifications } from './modules/notifications/errors.js';
 import { constraintErrors as onboarding } from './modules/onboarding/errors.js';
+import { constraintErrors as outreach } from './modules/outreach/errors.js';
+import { constraintErrors as payouts } from './modules/payouts/errors.js';
 import { constraintErrors as profiles } from './modules/profiles/errors.js';
 import { constraintErrors as projects } from './modules/projects/errors.js';
+import { constraintErrors as quality } from './modules/quality/errors.js';
 import { constraintErrors as search } from './modules/search/errors.js';
 import { constraintErrors as staffing } from './modules/staffing/errors.js';
 
@@ -38,8 +41,11 @@ const byConstraint = mergeUnique<ConstraintError>('constraint error', [
   matching,
   notifications,
   onboarding,
+  outreach,
+  payouts,
   profiles,
   projects,
+  quality,
   search,
   staffing,
 ]);

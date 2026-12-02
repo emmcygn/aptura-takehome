@@ -27,8 +27,11 @@ it('bundles the domain entry point for browsers with only domain runtime code', 
 
   expect(Object.keys(metafile.inputs).sort(), 'Domain browser build inputs').toEqual([
     'src/application-status.ts',
+    'src/identity-match.ts',
     'src/index.ts',
     'src/pay.ts',
+    'src/payouts.ts',
+    'src/quality.ts',
     'src/steps.ts',
     'src/stuck.ts',
   ]);

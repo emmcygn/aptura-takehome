@@ -9,8 +9,11 @@ import { hooks as jobs } from '../modules/jobs/hooks.js';
 import { hooks as matching } from '../modules/matching/hooks.js';
 import { hooks as notifications } from '../modules/notifications/hooks.js';
 import { hooks as onboarding } from '../modules/onboarding/hooks.js';
+import { hooks as outreach } from '../modules/outreach/hooks.js';
+import { hooks as payouts } from '../modules/payouts/hooks.js';
 import { hooks as profiles } from '../modules/profiles/hooks.js';
 import { hooks as projects } from '../modules/projects/hooks.js';
+import { hooks as quality } from '../modules/quality/hooks.js';
 import { hooks as search } from '../modules/search/hooks.js';
 import { hooks as staffing } from '../modules/staffing/hooks.js';
 import { OBJECT_CLEANUP_SCHEDULE, objectCleanupRun } from './cleanup.js';
@@ -32,8 +35,11 @@ const modules = {
   matching,
   notifications,
   onboarding,
+  outreach,
+  payouts,
   profiles,
   projects,
+  quality,
   search,
   staffing,
 } satisfies Record<keyof typeof moduleJobs, ModuleHooks>;

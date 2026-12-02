@@ -21,9 +21,11 @@ import {
 
 // Event writes only need the queue fingerprint. Keeping that seam narrow also
 // keeps this database test independent of optional production provider SDKs.
-vi.mock('@aptura/ports', async () => {
+vi.mock('@aptura/ports', async (importOriginal) => {
   const { createHash } = await import('node:crypto');
   return {
+    // Keep the real exports (such as PAYOUT_FAILURE_CODES); only the fingerprint is fixed.
+    ...(await importOriginal<Record<string, unknown>>()),
     jobFingerprint: (name: string, payload: unknown, ...options: unknown[]) =>
       createHash('sha256')
         .update(JSON.stringify([name, payload, ...options]))

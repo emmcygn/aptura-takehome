@@ -1,0 +1,136 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`email templates > assessment.result > renders a plain-text version that matches its snapshot 1`] = `
+"Subject: You passed the assessment for Protocol deviation reviewer
+
+Hi Lena,
+
+Good news: you passed. Your application moves on to review, and we will be in touch about next steps.
+
+Score: 92 / 100
+
+View your application: http://localhost:5173/applications/00000000-0000-4000-8000-000000000001
+
+--
+
+Aptura connects experts with paid project work.
+
+Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
+`;
+
+exports[`email templates > expert.reactivation > renders a plain-text version that matches its snapshot 1`] = `
+"Subject: A new project matches your past work
+
+Hi Lena,
+
+Your work on Clinical evidence review stood out, and a new project, Oncology trial protocol review, needs the same skills.
+
+Pay: £95 per hour
+
+See the project: http://localhost:5173/projects
+
+--
+
+Aptura connects experts with paid project work.
+
+Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
+`;
+
+exports[`email templates > expert.welcome > renders a plain-text version that matches its snapshot 1`] = `
+"Subject: Welcome to Aptura
+
+Welcome, Lena.
+
+Your account is ready. Add your CV and skills, and we will match you to paid projects that need them.
+
+Finish your profile: http://localhost:5173/profile
+
+--
+
+Aptura connects experts with paid project work.
+
+Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
+`;
+
+exports[`email templates > offer.sent > renders a plain-text version that matches its snapshot 1`] = `
+"Subject: Your offer for Protocol deviation reviewer
+
+Hi Lena,
+
+We'd like you to join this project. Review the offer, then sign the contract to confirm.
+
+Role: Protocol deviation reviewer
+Project: Oncology trial protocol review
+Pay: £95 per hour
+Reply by: 9 December 2026
+
+Review offer and contract: http://localhost:5173/offers/00000000-0000-4000-8000-000000000002
+
+--
+
+Aptura connects experts with paid project work.
+
+Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
+`;
+
+exports[`email templates > outreach.first_touch > renders a plain-text version that matches its snapshot 1`] = `
+"Subject: Lena, paid expert work that fits your background
+
+Hi Lena,
+
+We found your work as a medical oncologist and think you'd be a strong fit for Aptura's paid expert projects.
+
+Projects are short and remote, and pay is agreed before you start. Joining takes about ten minutes.
+
+See projects and join: http://localhost:5173/sign-up?invite=SAMPLE-TOKEN
+
+--
+
+Aptura connects experts with paid project work.
+
+You're getting this because a public source lists your expertise. We won't email you again if you unsubscribe:
+
+http://localhost:4000/unsubscribe/SAMPLE-TOKEN
+
+Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
+`;
+
+exports[`email templates > payout.sent > renders a plain-text version that matches its snapshot 1`] = `
+"Subject: You've been paid £1,250.50
+
+Hi Lena,
+
+Your approved work has been paid. It can take a few working days to reach your account.
+
+Amount: £1,250.50
+Self-billing invoice: APT-SB-2026-0001
+
+View invoice: http://localhost:5173/payments/invoices/APT-SB-2026-0001
+
+--
+
+Aptura connects experts with paid project work.
+
+Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
+`;
+
+exports[`email templates > project.invited > renders a plain-text version that matches its snapshot 1`] = `
+"Subject: You're invited to Oncology trial protocol review
+
+Hi Lena,
+
+We'd like you on Oncology trial protocol review.
+
+> Your review notes on the last trial were the clearest we had.
+
+Pay: £95 per hour
+Reply by: 16 December 2026
+
+Accept or decline: http://localhost:5173/projects
+
+--
+
+Aptura connects experts with paid project work.
+
+Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
+`;

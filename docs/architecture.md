@@ -50,7 +50,11 @@ flowchart LR
 
 ## AWS target
 
-**Nothing is deployed for this application.** The AWS resources below are
+**A short-lived copy of these stacks runs on made-up data** at
+https://app.apturademo.emmanuelcuyugan.com (experts) and
+https://ops.apturademo.emmanuelcuyugan.com (ops, IP allow-list) until
+2026-12-04T09:34Z, with staging sizing and demo mode on. See
+[deploy-production.md](deploy-production.md). The AWS resources below are
 defined in [CDK](../infra/lib) and the repository has API and worker Dockerfiles.
 The opt-in [adapter contract tests](testing-against-aws.md) use separate test
 resources.
@@ -105,6 +109,13 @@ and staffing history. Object storage holds bytes. Postgres stores file ownership
 upload reservations, CV attachment history and links to the submitted CV.
 Events retain a structured audit history. See the
 [full schema and invariants](data-model.md).
+
+The `quality` module (talent strand) reviews each finished assignment, scores
+it with the pure rules in `packages/domain/src/quality.ts`, and gives a re-staff
+tier that matching, pool search and the re-staff list read through
+`readExpertQualityTiers`. An AI assessor port grades work; the default is an
+offline fake, and `QUALITY_ASSESSOR=claude` is refused on the AWS demo. Tiers are
+ops-only. [Quality rubric](quality-rubric.md)
 
 Postgres is the source of truth for both apps and the worker. State changes,
 their events and required jobs can commit together. Database constraints guard
@@ -168,6 +179,26 @@ keep required history and signed PDF holds. Cleanup after commit will use
 tombstones and check outstanding upload grants. See
 [erasure and retention](data-model.md#deletion-erasure-and-retention).
 
+### Claude CV reader for the demo (`CV_PARSING=claude`)
+
+**Made-up CVs only.** This mode sends a CV's cleaned text to `claude-haiku-5-5`
+for skills, fields, years of experience and a short introduction, in the same
+shape as the demo reader. It uses structured output, `low` effort, 2,048 output
+tokens, a 15-second timeout and one retry for temporary errors. Only terms in
+our taxonomy are kept, under their own names, and the quote checks in
+[cv-parser.md](cv-parser.md) still apply. Without `ANTHROPIC_API_KEY`, after any
+failure, or after 1,000 calls in one process, it uses the demo reader instead.
+Those results are labelled "Demo suggestions", and the log line has only the
+parse ID, the model and a fixed reason code. It doesn't need `LLM_PROVIDER`.
+Production allows it only on the short AWS demo (`DEMO_DEPLOYMENT_ID`).
+
+- **Enable locally:** `CV_PARSING=claude` and `ANTHROPIC_API_KEY` in your shell.
+- **Cost:** $0.10 / $0.50 per million input / output tokens (the claude-api
+  skill's price table, 2026-11-03). A typical CV costs well under $0.001, and
+  the worst case is about $0.004, so 1,000 calls stay under about $4.
+- **Eval:** `pnpm cv:eval` prints the plan (at most $0.04) and the demo reader's
+  scores. See [cv-parser.md](cv-parser.md#claude-eval) for a paid run.
+
 ## Scaling, cost and trade-offs
 
 - One database and shared TypeScript contracts simplify deployment, changes
@@ -210,6 +241,39 @@ the new HTML up last. Follow the cache invalidation sequence.
 [Database release procedure](data-model.md#running-migrations-on-aws)
 and [web release procedure](../infra/README.md)
 
+## Projects, invitations and bringing people back
+
+`projectsRouter` (module `projects`) lets ops create, edit and move a project through
+draft, active, paused, completed and archived. Skills and fields are checked against the
+taxonomy, so a typo cannot reach matching. There is no budget field because `projects`
+has no such column and this work adds no migration.
+
+An invitation is a `project_invitations` row. Its ID is derived from the project, the
+expert and a key the page makes for each click on Send, so the same click never inserts or
+emails twice, and the existing "one pending invitation per project and expert" index stops
+a second click with a new key. The row, the `project_invitation.sent` event and the email
+are written in one transaction. The email is queued through the shared
+`sendTemplatedEmail` (`apps/api/src/core/email/`, the one email path every module uses) with
+the dedupe key `project_invitation.sent:<id>`, and the worker's `email.send` sends it after
+commit. See [email](email.md).
+
+The link in the email opens the expert **Projects** page, which lists only the signed-in
+expert's own invitations (`projects.myInvitations` filters on the session's user, and
+answering someone else's invitation looks like "not found"). **Accept** marks the
+invitation accepted and opens the project's published job, where the normal apply or
+one-click apply runs. **Decline** is recorded. A pending invitation past its date reads
+as expired and cannot be accepted. The terms an invitation carries are frozen by a
+database trigger.
+
+**Bring back** (`projects.dormant`) lists experts with at least one completed stint, no
+active or removed stint, and no activity for N days, with their best passing quiz score.
+`quality-adapter.ts` reads each person's tier in force through the quality module's shared
+`readExpertQualityTiers` (the same reading matching, search and the Quality pages use),
+ranks `restaff_priority` first and drops `do_not_restaff`. People never reviewed have no tier. Sending uses the `expert.reactivation` email and also records an
+invitation, so accepting works the same way. The report counts sent, link opened
+(`project_invitation.opened` events), accepted, and applied again (an application to a
+job in that project after the invitation).
+
 ## Job quizzes
 
 Operations can build one multiple-choice quiz for a job. `job_quizzes` links the job to a
@@ -219,6 +283,22 @@ library assessment step; publishing a later version becomes the version used for
 attempts without changing attempts already started. Experts receive only the browser-safe
 question projection, and the API grades saved answers and queues the existing pipeline
 reconciliation work.
+
+## Outbound sourcing
+
+The `outreach` module gives every sourced person a stable prospect ID, merges
+duplicates in the `outreach.resolve_identities` worker job (exact keys, then a
+fuzzy score; a conflicting NPI never merges), sends first-touch outreach through
+the worker and links the prospect to the expert at sign-up. Ops pages live in
+`apps/ops/src/strands/sourcing`. [Outbound sourcing](outbound.md)
+
+## Payouts
+
+The `payouts` module pays experts through a `PayoutPort` shaped like Trolley's API (recipient,
+hosted payout-method page, invoice, payment). Marking work complete writes a numbered
+self-billing invoice and a queued payout in one transaction; worker jobs call the provider with
+idempotency keys, settle the payment and send the "you've been paid" email. Only a practice
+provider exists here, and we never hold bank details. See [payouts](payouts.md).
 
 ## Known limits
 
@@ -265,10 +345,9 @@ reconciliation work.
    application stages shown on both sides, a managed list of rejection reasons,
    where each expert came from, reviewer scorecards with a recommendation, and a
    history timeline on the ops expert page. None of these is built yet.
-6. A short-lived hosted demo is prepared but not deployed: one EC2 server behind
-   CloudFront with a private (VPC) origin, S3 and SQS, a demo switch that's off by
-   default and tied to that one deployment, and a teardown script. It's estimated
-   at about $6 for 48 hours.
+6. The single-server hosted demo (one EC2 server behind CloudFront, about $6 for
+   48 hours) was replaced by a 48-hour run of the CDK stacks themselves on
+   `apturademo.emmanuelcuyugan.com`. See [deploy-production.md](deploy-production.md).
 
 ## Technology choices
 

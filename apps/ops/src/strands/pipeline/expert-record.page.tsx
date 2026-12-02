@@ -15,6 +15,7 @@ import { AccessBoundary, watchAccess } from '../../access';
 import type { PageProps } from '../../pages';
 import { describeProblem } from '../../problems';
 import { usePrivateApi } from '../../router';
+import { PageSlot } from '../../slots';
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const reasons = [
@@ -112,6 +113,8 @@ function ExpertRecord({ expertId }: { expertId: string }) {
           <dd>{data.profile.weeklyHoursAvailable ?? 'Not given'}</dd>
         </dl>
       </Card>
+
+      <PageSlot name="expert-record" params={{ expertId }} />
 
       <Card className="flex flex-col gap-2">
         <h2 className="font-heading text-xl">Skills and fields</h2>

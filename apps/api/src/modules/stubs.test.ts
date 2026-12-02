@@ -104,6 +104,12 @@ describe('job handlers', () => {
       'assessment.mark_attempt': () => Promise.resolve(),
       'pipeline.reconcile_attempt': () => Promise.resolve(),
       'pipeline.cleanup_provider': () => Promise.resolve(),
+      'outreach.resolve_identities': () => Promise.resolve(),
+      'outreach.deliver_email': () => Promise.resolve(),
+      'payouts.send_payout': () => Promise.resolve(),
+      'payouts.check_payout': () => Promise.resolve(),
+      'email.send': () => Promise.resolve(),
+      'quality.recompute_review': () => Promise.resolve(),
     });
     handlers = buildJobHandlers(target.deps, [failing]);
 
@@ -279,6 +285,12 @@ describe('legacy profile.parse deliveries', () => {
           'assessment.mark_attempt': () => Promise.resolve(),
           'pipeline.reconcile_attempt': () => Promise.resolve(),
           'pipeline.cleanup_provider': () => Promise.resolve(),
+          'outreach.resolve_identities': () => Promise.resolve(),
+          'outreach.deliver_email': () => Promise.resolve(),
+          'payouts.send_payout': () => Promise.resolve(),
+          'payouts.check_payout': () => Promise.resolve(),
+          'email.send': () => Promise.resolve(),
+          'quality.recompute_review': () => Promise.resolve(),
           'profile.parse': handler,
         }),
       ]);

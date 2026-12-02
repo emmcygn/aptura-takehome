@@ -19,6 +19,10 @@ export interface LlmUsage {
 
 export interface AnthropicLlmOptions {
   apiKey: string | undefined;
+  /** Defaults to `ANTHROPIC_MODEL`. The CV reader's `claude` mode picks a cheaper one. */
+  model?: string;
+  /** Includes thinking. Defaults to `ANTHROPIC_MAX_OUTPUT_TOKENS`. */
+  maxOutputTokens?: number;
   timeoutMs?: number;
   /** Token counts only. Called for every reply that has them, even a refusal. */
   onUsage?: (usage: LlmUsage) => void;
@@ -40,11 +44,15 @@ export interface AnthropicLlmOptions {
 export class AnthropicLlm implements LlmPort {
   private readonly client: Anthropic;
   private readonly timeoutMs: number;
+  private readonly model: string;
+  private readonly maxOutputTokens: number;
   private readonly onUsage: ((usage: LlmUsage) => void) | undefined;
 
-  constructor({ apiKey, timeoutMs, onUsage, fetch }: AnthropicLlmOptions) {
+  constructor({ apiKey, model, maxOutputTokens, timeoutMs, onUsage, fetch }: AnthropicLlmOptions) {
     if (apiKey === undefined || apiKey === '') throw new Error('ANTHROPIC_API_KEY is required');
     this.timeoutMs = timeoutMs ?? ANTHROPIC_TIMEOUT_MS;
+    this.model = model ?? ANTHROPIC_MODEL;
+    this.maxOutputTokens = maxOutputTokens ?? ANTHROPIC_MAX_OUTPUT_TOKENS;
     this.onUsage = onUsage;
     // Set everything here that an environment variable could change. Otherwise
     // one could send a CV somewhere else, or put it in a log or a trace. With
@@ -76,8 +84,8 @@ export class AnthropicLlm implements LlmPort {
     try {
       const request = this.client.messages.create(
         {
-          model: ANTHROPIC_MODEL,
-          max_tokens: ANTHROPIC_MAX_OUTPUT_TOKENS,
+          model: this.model,
+          max_tokens: this.maxOutputTokens,
           system: a.system,
           messages: [{ role: 'user', content: a.prompt }],
           thinking: { type: 'adaptive' },

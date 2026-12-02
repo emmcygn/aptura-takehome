@@ -6,7 +6,19 @@
 # prints or saves credentials, and never prints the account number. Commands that
 # change AWS need their exact --confirm phrase.
 #
-# Usage: live.sh <command> --region <region> [--confirm "<phrase>"]
+# Usage: live.sh <command> --region <region> [--confirm "<phrase>"] [--reset]
+#        live.sh reset --region us-east-1 [--confirm "reset aptura-demo-app"] -- <pnpm demo:reset arguments>
+#
+# `reset` runs `pnpm demo:reset` on the server, through SSM, with the running app's
+# image. Without --yes among its arguments it only prints the plan and needs no phrase.
+# It sends infra/demo/host/demo-reset.sh through AWS-RunShellScript, like `seed --reset`,
+# and needs an app image built after demo:reset was added (`images`, then `release`).
+#
+# Two different resets:
+# - `seed --reset` drops and recreates the demo schema, then seeds it fresh
+#   (infra/demo/host/reseed.sh).
+# - `reset -- <args>` walks demo applications back a stage, keeping the database
+#   (infra/demo/host/demo-reset.sh, `pnpm demo:reset`).
 set -euo pipefail
 umask 077
 export AWS_PAGER=''
@@ -17,6 +29,11 @@ root=$(cd "$demo/../.." && pwd)
 stack=aptura-demo-app
 budget=aptura-demo-10usd
 parameter=/aptura-demo/seed-password
+# Optional. The CV reader uses it with CV_PARSING=claude, and shows demo suggestions without it.
+claude_parameter=/aptura-demo/anthropic-api-key
+# Optional. With both, every email goes through Resend to the one redirect inbox.
+resend_parameter=/aptura-demo/resend-api-key
+redirect_parameter=/aptura-demo/email-redirect-to
 access_file=$demo/.demo-access.local.md
 deploy_file=$demo/.demo-deploy.local
 images_file=$demo/.demo-images.local
@@ -34,15 +51,21 @@ command=${1:-}
 shift || true
 region=''
 confirm=''
+reset=false
+reset_args=()
 while [[ $# -gt 0 ]]; do
   case $1 in
     --region) region=${2:-}; shift 2 ;;
     --confirm) confirm=${2:-}; shift 2 ;;
+    --reset) reset=true; shift ;;
+    --) shift; reset_args=("$@"); break ;;
     *) stop 2 "unknown argument" ;;
   esac
 done
-[[ $command =~ ^(estimate|plan-teardown|check|budget|access|deploy|update|images|release|seed|sites|smoke|status|teardown)$ ]] ||
-  stop 2 'usage: live.sh estimate|plan-teardown|check|budget|access|deploy|update|images|release|seed|sites|smoke|status|teardown --region <region> [--confirm "<phrase>"]'
+[[ $command =~ ^(estimate|plan-teardown|check|budget|access|claude-key|resend-key|deploy|update|images|release|seed|reset|sites|smoke|status|teardown)$ ]] ||
+  stop 2 'usage: live.sh estimate|plan-teardown|check|budget|access|claude-key|resend-key|deploy|update|images|release|seed|reset|sites|smoke|status|teardown --region <region> [--confirm "<phrase>"] [--reset] [-- <demo:reset arguments>]'
+[[ $reset == false || $command == seed ]] || stop 2 '--reset only goes with seed.'
+[[ $command == reset || ${#reset_args[@]} -eq 0 ]] || stop 2 'Only reset takes arguments after --.'
 [[ $region == us-east-1 ]] || stop 2 'This demo is priced and tested for --region us-east-1 only.'
 export AWS_REGION=$region AWS_DEFAULT_REGION=$region
 
@@ -84,15 +107,19 @@ synth() {
 
 # One place for the 48-hour estimate, in US cents, from the prices in docs/demo-deploy.md.
 estimate() {
-  local server=201 endpoints=336 disk=11 images=1 parameters=0 cloudfront=0 margin=50
-  local total=$((server + endpoints + disk + images + parameters + cloudfront + margin))
+  local server=201 endpoints=336 disk=11 images=1 nat=216 nat_data=5 address=24 parameters=0
+  local cloudfront=0 margin=50
+  local total=$((server + endpoints + disk + images + nat + nat_data + address + parameters + cloudfront + margin))
   printf 'Server (c7i-flex.large or t3.medium), 48 h: $%d.%02d\n' $((server / 100)) $((server % 100))
   printf '7 interface endpoints, 48 h:         $%d.%02d\n' $((endpoints / 100)) $((endpoints % 100))
   printf '20 GB encrypted disk, 48 h:          $%d.%02d\n' $((disk / 100)) $((disk % 100))
   printf 'Images (about 1.5 GB), 48 h:         $%d.%02d\n' $((images / 100)) $((images % 100))
+  printf 'NAT gateway, 48 h:                   $%d.%02d\n' $((nat / 100)) $((nat % 100))
+  printf 'NAT data (about 1 GB):               $%d.%02d\n' $((nat_data / 100)) $((nat_data % 100))
+  printf 'NAT public IPv4 address, 48 h:       $%d.%02d\n' $((address / 100)) $((address % 100))
   printf 'Margin for unchecked small charges:  $%d.%02d\n' $((margin / 100)) $((margin % 100))
   printf 'Estimated total for 48 hours:        $%d.%02d\n' $((total / 100)) $((total % 100))
-  ((total <= 800)) || stop 7 "The estimate is over \$8. Nothing changed."
+  ((total <= 1200)) || stop 7 "The estimate is over \$12. Nothing changed."
 }
 
 case $command in
@@ -106,7 +133,8 @@ case $command in
     synth "$template"
     echo "Teardown deletes stack $stack, which holds:"
     jq -r '.Resources | to_entries[] | "  \(.value.Type)  \(.key)"' "$template" | sort
-    echo "It also deletes the SSM parameter $parameter and the budget $budget."
+    echo "It also deletes the SSM parameters $parameter, $claude_parameter, $resend_parameter and"
+    echo "$redirect_parameter, and the budget $budget."
     echo 'It empties the four buckets first. The image repositories empty themselves.'
     rm -f "$template"
     ;;
@@ -169,6 +197,77 @@ TEXT
     chmod 0600 "$access_file"
     unset seed_password
     echo "Wrote $access_file and the SecureString parameter $parameter."
+    ;;
+
+  claude-key)
+    # Stores or replaces the Claude key for the CV reader. Made-up CVs only. The key
+    # is typed at a hidden prompt, and never goes on a command line, into output or
+    # into a file that stays. The next release puts it in the server's env file.
+    require "store the Claude key in $claude_parameter"
+    [[ -t 0 ]] || stop 2 'Run this in a terminal, so the key can be typed at a hidden prompt.'
+    signed_in
+    read -rs -p 'Claude API key (hidden): ' key
+    echo
+    [[ $key =~ ^[A-Za-z0-9_-]{20,200}$ ]] || { unset key; stop 2 'That does not look like an API key. Nothing changed.'; }
+    if aws ssm get-parameter --name "$claude_parameter" --query Parameter.Name --output text >/dev/null 2>&1; then
+      fields='{Name: $name, Value: ., Type: "SecureString", Overwrite: true}'
+    else
+      fields='{Name: $name, Value: ., Type: "SecureString", Tier: "Standard",
+        Tags: [{Key: "project", Value: "aptura-demo"}]}'
+    fi
+    input=$(mktemp)
+    # printf is a shell builtin, so the key never appears in a process list.
+    printf '%s' "$key" | jq -Rs --arg name "$claude_parameter" "$fields" >"$input"
+    unset key
+    status=0
+    aws ssm put-parameter --cli-input-json "file://$input" >/dev/null || status=$?
+    rm -f "$input"
+    ((status == 0)) || stop 6 'Could not store the key. Nothing else changed.'
+    echo "Stored the SecureString $claude_parameter. Run release to use it."
+    ;;
+
+  resend-key)
+    # Stores or replaces the Resend key and the one inbox every email is redirected to.
+    # Both are typed at hidden prompts and never go on a command line, into output or into
+    # a file that stays. The next release switches email to Resend when both are present.
+    require "store the Resend key in $resend_parameter"
+    [[ -t 0 ]] || stop 2 'Run this in a terminal, so the key can be typed at a hidden prompt.'
+    signed_in
+    read -rs -p 'Resend API key (hidden, Enter keeps the stored one): ' key
+    echo
+    if [[ -z $key ]]; then
+      aws ssm get-parameter --name "$resend_parameter" --query Parameter.Name --output text >/dev/null 2>&1 ||
+        stop 2 "There is no stored key in $resend_parameter. Nothing changed."
+    elif [[ ! $key =~ ^re_[A-Za-z0-9_]{10,200}$ ]]; then
+      unset key
+      stop 2 'That does not look like a Resend key. Nothing changed.'
+    fi
+    read -rs -p 'Inbox that receives every demo email (hidden): ' redirect
+    echo
+    [[ $redirect =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] ||
+      { unset key redirect; stop 2 'That does not look like an email address. Nothing changed.'; }
+    store() {
+      local name=$1 value=$2 fields input status=0
+      if aws ssm get-parameter --name "$name" --query Parameter.Name --output text >/dev/null 2>&1; then
+        fields='{Name: $name, Value: ., Type: "SecureString", Overwrite: true}'
+      else
+        fields='{Name: $name, Value: ., Type: "SecureString", Tier: "Standard",
+          Tags: [{Key: "project", Value: "aptura-demo"}]}'
+      fi
+      input=$(mktemp)
+      # printf is a shell builtin, so the value never appears in a process list.
+      printf '%s' "$value" | jq -Rs --arg name "$name" "$fields" >"$input"
+      aws ssm put-parameter --cli-input-json "file://$input" >/dev/null || status=$?
+      rm -f "$input"
+      return $status
+    }
+    if [[ -n $key ]]; then
+      store "$resend_parameter" "$key" || { unset key redirect; stop 6 'Could not store the key. Nothing else changed.'; }
+    fi
+    unset key
+    store "$redirect_parameter" "$redirect" || { unset redirect; stop 6 'Stored the key, but not the redirect address. Email stays unsent.'; }
+    unset redirect
+    echo "Stored $resend_parameter and $redirect_parameter. Run release to use them."
     ;;
 
   deploy)
@@ -244,13 +343,26 @@ TEXT
     jq -r '.Changes[]?.ResourceChange | [.Action, .Replacement // "", .ResourceType, .LogicalResourceId] | @tsv' "$changes"
     # Changing the function makes CloudFormation re-check everything that reads the
     # distributions' attributes. Those show as Dynamic and can say Conditional, but the
-    # template for them is unchanged. Only a direct (Static) change to another resource
-    # that could recreate it, or any removal of another resource, is refused.
-    if jq -e 'any(.Changes[]?.ResourceChange;
-      (.ResourceType != "AWS::CloudFront::Function" and .ResourceType != "AWS::CloudFront::KeyValueStore") and
-      (.Action == "Remove" or .Replacement == "True" or
-        any(.Details[]?; .Evaluation == "Static" and
-          ((.Target.RequiresRecreation // "Never") != "Never" or .ChangeSource == "DirectModification"))))' \
+    # template for them is unchanged. Adding resources is fine. Refused: removing any
+    # resource but the edge function and store or the retired Claude-only egress (two
+    # routes and the server's Elastic IP, replaced by the NAT gateway), any replacement, and
+    # any direct (Static)
+    # change that could recreate a resource. A direct in-place edit is allowed only on the
+    # security groups, the IAM roles, and the release document, which CloudFormation
+    # updates with a new version (UpdateMethod NewVersion) instead of replacing it.
+    if jq -e '
+      def edge: .ResourceType == "AWS::CloudFront::Function" or .ResourceType == "AWS::CloudFront::KeyValueStore";
+      def retired: .Action == "Remove" and
+        (.LogicalResourceId as $id | ["ClaudeRoute1", "ClaudeRoute2", "ServerAddress", "ServerAddressAssociation"] | index($id) != null);
+      def document: .ResourceType == "AWS::SSM::Document";
+      def in_place: .ResourceType as $type |
+        ["AWS::EC2::SecurityGroup", "AWS::IAM::Role", "AWS::SSM::Document"] | index($type) != null;
+      any(.Changes[]?.ResourceChange; (edge | not) and (retired | not) and
+        (.Action == "Remove" or .Replacement == "True" or
+          (. as $change | any(.Details[]?; .Evaluation == "Static" and
+            ((.Target.RequiresRecreation // "Never") == "Always" or
+              ((.Target.RequiresRecreation // "Never") == "Conditionally" and ($change | document | not)) or
+              (.ChangeSource == "DirectModification" and ($change | in_place | not)))))))' \
       "$changes" >/dev/null; then
       aws cloudformation delete-change-set --stack-name "$stack" --change-set-name "$change_set"
       rm -f "$changes"
@@ -294,22 +406,109 @@ TEXT
     ;;
 
   release | seed)
-    require "$command $stack"
+    if [[ $reset == true ]]; then
+      require "reset and seed $stack"
+    else
+      require "$command $stack"
+    fi
     signed_in
     check_stack
-    api='' worker='' postgres=''
-    # shellcheck disable=SC1090
-    source "$images_file"
     instance=$(output ServerId)
-    id=$(aws ssm send-command --document-name aptura-demo-release --instance-ids "$instance" \
-      --parameters "Action=$command,ApiDigest=$api,WorkerDigest=$worker,PostgresDigest=$postgres" \
+    # Waits for one SSM command and prints its output. Fails unless it succeeded.
+    wait_for() {
+      local id=$1 status
+      for _ in {1..170}; do
+        sleep 10
+        status=$(aws ssm get-command-invocation --command-id "$id" --instance-id "$instance" \
+          --query Status --output text 2>/dev/null) || continue
+        case $status in
+          Success)
+            aws ssm get-command-invocation --command-id "$id" --instance-id "$instance" \
+              --query StandardOutputContent --output text
+            return 0
+            ;;
+          Pending | InProgress | Delayed) ;;
+          *) break ;;
+        esac
+      done
+      aws ssm get-command-invocation --command-id "$id" --instance-id "$instance" \
+        --query '{Status: Status, Code: ResponseCode, Output: StandardOutputContent, Error: StandardErrorContent}' >&2
+      return 1
+    }
+    run_document() {
+      local id
+      id=$(aws ssm send-command --document-name aptura-demo-release --instance-ids "$instance" \
+        --parameters "Action=$1,ApiDigest=$api,WorkerDigest=$worker,PostgresDigest=$postgres" \
+        --query Command.CommandId --output text)
+      wait_for "$id" >/dev/null || exit 1
+      echo "$1 finished"
+    }
+    api='' worker='' postgres=''
+    digests_ok() {
+      [[ $api =~ ^sha256:[0-9a-f]{64}$ && $worker =~ ^sha256:[0-9a-f]{64}$ && $postgres =~ ^sha256:[0-9a-f]{64}$ ]]
+    }
+    if [[ $reset == true ]]; then
+      # Re-release and seed the app that is running now, not an older local image list.
+      postgres=$(aws ecr describe-images --repository-name aptura-demo/postgres \
+        --query 'sort_by(imageDetails, &imagePushedAt)[-1].imageDigest' --output text)
+      [[ $postgres =~ ^sha256:[0-9a-f]{64}$ ]] || stop 6 'Could not find the postgres image. Nothing changed.'
+      parameters=$(mktemp)
+      jq -n --arg script "$(base64 <"$demo/host/reseed.sh" | tr -d '\n')" \
+        '{commands: ["printf %s \($script | @sh) | base64 -d > /opt/aptura/reseed.sh",
+          "chmod 0700 /opt/aptura/reseed.sh", "/opt/aptura/reseed.sh"]}' >"$parameters"
+      id=$(aws ssm send-command --document-name AWS-RunShellScript --instance-ids "$instance" \
+        --comment 'aptura demo database reset' --parameters "file://$parameters" \
+        --query Command.CommandId --output text)
+      rm -f "$parameters"
+      result=$(wait_for "$id") || stop 1 'The reset failed. The seed did not run.'
+      read -r _ api worker < <(grep "^digests " <<<"$result") || true
+      digests_ok || stop 6 'The reset did not report the running digests. The seed did not run.'
+      echo "reset finished"
+      run_document release
+    else
+      # shellcheck disable=SC1090
+      source "$images_file"
+    fi
+    digests_ok || stop 6 'The image digests are missing or malformed.'
+    run_document "$command"
+    ;;
+
+  reset)
+    ((${#reset_args[@]} > 0)) ||
+      stop 2 'usage: live.sh reset --region us-east-1 [--confirm "reset aptura-demo-app"] -- --all-demo [--yes]'
+    applying=0
+    for arg in "${reset_args[@]}"; do
+      [[ $arg != *$'\n'* && $arg != *$'\r'* && -n $arg ]] || stop 2 'Reset arguments must be one-line values.'
+      [[ $arg != --yes ]] || applying=1
+    done
+    # A dry run changes nothing, so only an applied reset needs the phrase.
+    ((applying == 0)) || require "reset $stack"
+    signed_in
+    check_stack
+    # The arguments go as base64 of a JSON list, so nothing in them reaches a shell.
+    # demo-reset.sh checks the list again on the server.
+    encoded=$(jq -cn '$ARGS.positional' --args -- "${reset_args[@]}" | base64 | tr -d '\n')
+    ((${#encoded} <= 4096)) || stop 2 'The reset arguments are too long.'
+    instance=$(output ServerId)
+    parameters=$(mktemp)
+    jq -cn --arg script "$(base64 <"$demo/host/demo-reset.sh" | tr -d '\n')" --arg args "$encoded" \
+      '{commands: ["printf %s \($script | @sh) | base64 -d > /opt/aptura/demo-reset.sh",
+        "chmod 0700 /opt/aptura/demo-reset.sh", "/opt/aptura/demo-reset.sh \($args | @sh)"]}' \
+      >"$parameters"
+    id=$(aws ssm send-command --document-name AWS-RunShellScript --instance-ids "$instance" \
+      --comment 'aptura demo:reset' --parameters "file://$parameters" \
       --query Command.CommandId --output text)
-    for _ in {1..170}; do
-      sleep 10
+    rm -f "$parameters"
+    for _ in {1..60}; do
+      sleep 5
       status=$(aws ssm get-command-invocation --command-id "$id" --instance-id "$instance" \
         --query Status --output text 2>/dev/null) || continue
       case $status in
-        Success) echo "$command finished"; exit 0 ;;
+        Success)
+          aws ssm get-command-invocation --command-id "$id" --instance-id "$instance" \
+            --query StandardOutputContent --output text
+          exit 0
+          ;;
         Pending | InProgress | Delayed) ;;
         *) break ;;
       esac
@@ -437,6 +636,9 @@ TEXT
       echo "No stack $stack."
     fi
     aws ssm delete-parameter --name "$parameter" 2>/dev/null && echo "Deleted $parameter." || true
+    aws ssm delete-parameter --name "$claude_parameter" 2>/dev/null && echo "Deleted $claude_parameter." || true
+    aws ssm delete-parameter --name "$resend_parameter" 2>/dev/null && echo "Deleted $resend_parameter." || true
+    aws ssm delete-parameter --name "$redirect_parameter" 2>/dev/null && echo "Deleted $redirect_parameter." || true
     account=$(aws sts get-caller-identity --query Account --output text)
     aws budgets delete-budget --account-id "$account" --budget-name "$budget" 2>/dev/null &&
       echo "Deleted budget $budget." || true

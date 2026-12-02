@@ -72,6 +72,8 @@ it.each(['expert', 'ops'] as const)(
     for (const [path, procedure] of Object.entries(appRouter._def.procedures)) {
       // These start, end or check a sign-in, so there may be no account yet.
       if (path.startsWith('auth.')) continue;
+      // The public unsubscribe link in outreach emails needs no account.
+      if (path === 'outreach.unsubscribe') continue;
       const { type } = (procedure as { _def: { type: string } })._def;
       const call = type === 'query' ? browser.query.bind(browser) : browser.mutate.bind(browser);
       // An empty input is wrong for most routes. The account is checked first.

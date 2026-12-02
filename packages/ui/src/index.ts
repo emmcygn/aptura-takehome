@@ -83,8 +83,10 @@ export {
   type Instant,
 } from './format.js';
 export {
+  formatAmount,
   formatPay,
   payDefaultFromListing,
+  payoutMethodSummary,
   type JobPay,
   type OfferPay,
   type PayDefault,

@@ -16,6 +16,7 @@ import { usePrivateApi } from '../../router';
 import { PageSlot } from '../../slots';
 import { isGone, problemText } from './application-text';
 import { readMyAssignments, type Cursor, type Terms } from './my-assignments-api';
+import { InvitationsSection } from './invitations-section';
 import { useRefreshOnFocus } from './use-refresh';
 
 const assignmentsKey = ['pipeline', 'my-assignments'] as const;
@@ -119,6 +120,7 @@ export default function Page({ params }: PageProps) {
   return (
     <>
       <div className="flex w-full min-w-0 max-w-2xl flex-col gap-5">
+        <InvitationsSection />
         {revoked ? (
           <ErrorState
             title="Could not load your projects"

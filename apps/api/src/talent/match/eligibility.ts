@@ -2,7 +2,7 @@ import type { ExpertFacts, ProjectFacts } from './facts.js';
 import { checkNumber } from './numeric.js';
 
 export type MatchGroup = 'ranked' | 'needs_checking' | 'excluded';
-export type CheckKey = 'account' | 'pool' | 'already_assigned' | 'hours';
+export type CheckKey = 'account' | 'pool' | 'already_assigned' | 'hours' | 'past_performance';
 export type CheckDetail =
   | 'ok'
   | 'account_inactive'
@@ -10,7 +10,8 @@ export type CheckDetail =
   | 'already_assigned'
   | 'no_free_hours'
   | 'below_min_hours'
-  | 'hours_unknown';
+  | 'hours_unknown'
+  | 'do_not_restaff';
 
 interface Check {
   key: CheckKey;
@@ -75,6 +76,16 @@ export function checkEligibility(
     binaryCheck('pool', expert.poolActive, 'pool_inactive'),
     binaryCheck('already_assigned', !expert.assignedHere, 'already_assigned'),
     checkHours(hours, upperLimit, minimum),
+    // Only for someone with a quality review, so nobody else's checks change.
+    ...(expert.quality === undefined || expert.quality === null
+      ? []
+      : [
+          binaryCheck(
+            'past_performance',
+            expert.quality.tier !== 'do_not_restaff',
+            'do_not_restaff',
+          ),
+        ]),
   ];
   const group = checks.some((check) => check.state === 'fail')
     ? 'excluded'

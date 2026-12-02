@@ -17,6 +17,13 @@ export { MemoryQueue, type MemoryQueueOptions } from './adapters/memory-queue.js
 export { SqsQueue, type SqsQueueOptions } from './adapters/sqs-queue.js';
 export { SmtpEmail, type SmtpEmailTimeouts } from './adapters/smtp-email.js';
 export { MemoryEmail, type SentEmail } from './adapters/memory-email.js';
+export { ResendEmail, RESEND_API_URL, type ResendEmailOptions } from './adapters/resend-email.js';
+export {
+  createEmailPort,
+  maskAddress,
+  RedirectEmail,
+  redirectMessage,
+} from './adapters/redirect-email.js';
 export { FakeLlm } from './adapters/fake-llm.js';
 export {
   ANTHROPIC_MAX_OUTPUT_TOKENS,
@@ -46,3 +53,12 @@ export {
   type FakeStateStore,
   type FakePdfClaim,
 } from './adapters/fake-state.js';
+export * from './payouts.js';
+export {
+  FAKE_RETURNED_HOLDER,
+  FakePayouts,
+  MemoryFakePayoutStore,
+  type FakePayoutEntry,
+  type FakePayoutKind,
+  type FakePayoutStore,
+} from './adapters/fake-payouts.js';

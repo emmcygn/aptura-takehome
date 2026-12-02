@@ -42,6 +42,8 @@ import { describeProblem } from './problems';
 import { contractedSearch, safeReturnPath } from './return-path';
 import { createSession, useSession, type Session } from './session';
 import { DENSITY, HOME, PRODUCT } from './site';
+import { hasInvite, rememberInvite, WELCOME } from './invite';
+import { Unsubscribe } from './unsubscribe';
 import { BadgeSource, NotificationsSlot } from './slots';
 import type { ApiScope } from './trpc';
 import { hasUnsavedWork } from './unsaved-work';
@@ -176,7 +178,10 @@ function AuthPage({ mode }: { mode: 'sign-in' | 'sign-up' }) {
   const returnTo = safeReturnPath(
     useSearch({ strict: false, select: (search) => search.returnTo }),
   );
-  if (status.state === 'ready') return <Replace to={returnTo ?? HOME} />;
+  // An outreach invite link: keep the token for /welcome, which links the new account.
+  const invite: unknown = useSearch({ strict: false, select: (search) => search.invite });
+  const invited = (mode === 'sign-up' && rememberInvite(invite)) || hasInvite();
+  if (status.state === 'ready') return <Replace to={returnTo ?? (invited ? WELCOME : HOME)} />;
   return (
     <UiProvider density={DENSITY} linkComponent={AppLink}>
       <main className="mx-auto flex w-full max-w-md flex-col gap-stack px-4 pt-16 pb-10 sm:pt-24">
@@ -534,6 +539,17 @@ export function createAppRouter(history?: RouterHistory, pages: readonly Page[] 
       },
       privateLayout,
     ),
+    createPageRoute(
+      {
+        path: '/fake/payouts/$ref',
+        title: 'Practice payout setup',
+        load: () =>
+          import('./strands/payouts/fake-payouts').then(({ FakePayoutSetup }) => ({
+            default: FakePayoutSetup,
+          })),
+      },
+      privateLayout,
+    ),
     createRoute({ getParentRoute: () => privateLayout, path: '$', component: NotFound }),
   ]);
   const routeTree = root.addChildren([
@@ -547,6 +563,7 @@ export function createAppRouter(history?: RouterHistory, pages: readonly Page[] 
       path: '/sign-up',
       component: () => <AuthPage mode="sign-up" />,
     }),
+    createRoute({ getParentRoute: () => root, path: '/unsubscribe', component: Unsubscribe }),
     privateRoutes,
   ]);
   return createRouter({
