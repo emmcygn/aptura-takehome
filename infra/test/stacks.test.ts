@@ -860,6 +860,9 @@ describe('infrastructure (dev defaults)', () => {
         '/index.html',
         '/robots.txt',
         '/favicon.ico',
+        // The logo files in public/brand (sign-in, header and emails).
+        '/brand/aptura-mark.png',
+        '/brand/aptura-mark.svg',
         '/assets/',
         '/assets/missing',
         '/assets/missing.js',
