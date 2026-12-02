@@ -312,6 +312,21 @@ function forgetCalls() {
   }
 }
 
+/**
+ * Built in a function of its own. On Node 22, a suspended async test can keep values it made
+ * before `await` (here, the reply) until it ends, so they would look held by the page.
+ */
+function answerLate() {
+  unanswered[0]!.resolve(
+    mark('late reply', {
+      ...result({}, { state: 'waiting' }),
+      outcome: 'submitted',
+      progress: attempt().progress,
+    }),
+  );
+  unanswered = [];
+}
+
 describe('while a request goes unanswered', () => {
   it('this way of checking sees an object that a waiting function holds', async () => {
     const hold = async (value: object) => {
@@ -339,14 +354,7 @@ describe('while a request goes unanswered', () => {
 
         // Its answer comes at last. Nothing hears it, and nothing is kept from it.
         navigation.go.mockClear();
-        unanswered[0]!.resolve(
-          mark('late reply', {
-            ...result({}, { state: 'waiting' }),
-            outcome: 'submitted',
-            progress: attempt().progress,
-          }),
-        );
-        unanswered = [];
+        answerLate();
         expect(await stillHeld()).toEqual([]);
         expect(navigation.go).not.toHaveBeenCalled();
         expect(box.textContent).toBe('');

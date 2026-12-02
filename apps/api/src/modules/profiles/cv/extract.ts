@@ -67,7 +67,7 @@ async function runThread(
     {
       // It never gets our environment, so it can't read a key or a database URL.
       env: {},
-      execArgv: isSource ? ['--import', 'tsx'] : [],
+      execArgv: isSource ? ['--import', new URL('./load-tsx.mjs', import.meta.url).href] : [],
       // pdf.js can print warnings about a file. Don't let them reach our logs.
       stdout: true,
       stderr: true,

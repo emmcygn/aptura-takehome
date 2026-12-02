@@ -552,6 +552,28 @@ async function recover(options: { db?: Db; access?: AssessmentAccess; limit?: nu
   }
 }
 
+/**
+ * Recovery handles every attempt in the database. Before a test checks that a
+ * pass changes nothing, make each attempt left by earlier tests due now and
+ * recover it, so none can fall due during the check. The second pass starts
+ * from the beginning if the first one finished a saved position.
+ */
+async function recoverEverything() {
+  const old = sql`clock_timestamp() - interval '2 minutes'`;
+  await database.db
+    .update(assessmentAttempts)
+    .set({ dueAt: sql`least(${assessmentAttempts.dueAt}, ${old})` })
+    .where(eq(assessmentAttempts.status, 'in_progress'));
+  await database.db
+    .update(assessmentAttempts)
+    .set({ endedAt: sql`least(${assessmentAttempts.endedAt}, ${old})` })
+    .where(
+      and(eq(assessmentAttempts.status, 'submitted'), eq(assessmentAttempts.awaiting, 'system')),
+    );
+  await recover({ limit: 10_000 });
+  await recover({ limit: 10_000 });
+}
+
 const mark = async (
   attemptId: string,
   tryNumber: number,
@@ -2011,7 +2033,7 @@ type DueRun = (db: Db) => Promise<object | null | undefined>;
 /** The first call closes it once. The second must be seen waiting, and must agree. */
 async function raceDue(first: DueCall, second: DueCall) {
   // Recovery handles every overdue attempt, so leave it only this one.
-  if (first === 'recovery' || second === 'recovery') await recover();
+  if (first === 'recovery' || second === 'recovery') await recoverEverything();
   const due = await beginDue(true);
   const { attemptId, step } = due;
   const run = (name: DueCall): DueRun => dueCalls[name](due);
@@ -2824,7 +2846,7 @@ describe('locks, clocks and retries', () => {
   );
 
   it('never changes a saved access_ended ending, even after access comes back', async () => {
-    await recover();
+    await recoverEverything();
     const due = await beginDue(true);
     const { api, attemptId, saveId, step } = due;
     const setPool = (poolStatus: 'active' | 'blocked') =>

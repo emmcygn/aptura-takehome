@@ -182,14 +182,47 @@ export async function withTimeout<T>(
   parent?: AbortSignal,
 ) {
   const options = requestOptions(parent);
-  const expired = new Promise<never>((_, reject) => {
-    options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+  const outcome = settleOnce<T>();
+  options.signal.addEventListener('abort', () => outcome.reject(options.signal.reason), {
+    once: true,
   });
   try {
-    return await Promise.race([call({ signal: options.signal }), expired]);
+    follow(call({ signal: options.signal }), outcome);
+    return await outcome.promise;
   } finally {
     options.done();
   }
+}
+
+/*
+ * Not `Promise.race`. A call can go unanswered for ever, and whatever waits on it stays in memory.
+ * With a race, that is the race's outcome. When the outcome is an abort, its reason's stack can
+ * hold the page's closures, and so the page's data. Here the call only reaches `settleOnce`, which
+ * lets go of its promise once it has settled. These are functions of their own so that the call's
+ * handlers can't reach `withTimeout`'s variables, such as the signal and its reason.
+ */
+function settleOnce<T>() {
+  let link: { resolve: (value: T) => void; reject: (reason: unknown) => void } | null = null;
+  const promise = new Promise<T>((resolve, reject) => {
+    link = { resolve, reject };
+  });
+  const take = () => {
+    const current = link;
+    link = null;
+    return current;
+  };
+  return {
+    promise,
+    resolve: (value: T) => take()?.resolve(value),
+    reject: (reason: unknown) => take()?.reject(reason),
+  };
+}
+
+function follow<T>(
+  call: Promise<T>,
+  outcome: { resolve: (value: T) => void; reject: (reason: unknown) => void },
+) {
+  call.then(outcome.resolve, outcome.reject);
 }
 
 export type Sent<T> =

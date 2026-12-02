@@ -74,14 +74,14 @@ jobs:
               services: false,
               run: 'pnpm --filter @aptura/expert exec vitest run --shard=2/2',
             }
-          - name: db and ports
+          - name: db, ports and worker
             services: true
-            run: pnpm --filter @aptura/db --filter @aptura/ports run test
+            run: pnpm --filter @aptura/db --filter @aptura/ports --filter @aptura/worker run test
           - name: ops, ui and the rest
             services: false
             run: >-
               pnpm --filter @aptura/ops --filter @aptura/ui --filter @aptura/domain
-              --filter @aptura/config --filter @aptura/worker --filter @aptura/infra run test
+              --filter @aptura/config --filter @aptura/infra run test
               && pnpm test:e2e:unit
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5

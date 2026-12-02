@@ -86,7 +86,7 @@ synth() {
 estimate() {
   local server=201 endpoints=336 disk=11 images=1 parameters=0 cloudfront=0 margin=50
   local total=$((server + endpoints + disk + images + parameters + cloudfront + margin))
-  printf 'Server t3.medium, 48 h:              $%d.%02d\n' $((server / 100)) $((server % 100))
+  printf 'Server (c7i-flex.large or t3.medium), 48 h: $%d.%02d\n' $((server / 100)) $((server % 100))
   printf '7 interface endpoints, 48 h:         $%d.%02d\n' $((endpoints / 100)) $((endpoints % 100))
   printf '20 GB encrypted disk, 48 h:          $%d.%02d\n' $((disk / 100)) $((disk % 100))
   printf 'Images (about 1.5 GB), 48 h:         $%d.%02d\n' $((images / 100)) $((images % 100))
@@ -134,9 +134,15 @@ case $command in
     require 'create demo access'
     signed_in
     [[ ! -e $access_file ]] || stop 4 "$access_file already exists. Nothing changed."
-    random() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "$1"; }
+    # Read a fixed amount first. Cutting off an endless pipe trips pipefail (exit 141).
+    random() {
+      local chars
+      chars=$(head -c 1024 /dev/urandom | LC_ALL=C tr -dc "${2:-A-Za-z0-9}")
+      ((${#chars} >= $1)) || stop 6 'Could not make a random value.'
+      printf '%s' "${chars:0:$1}"
+    }
     seed_password=$(random 32)
-    reviewer="reviewer-$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 8)"
+    reviewer="reviewer-$(random 8 'a-z0-9')"
     reviewer_password=$(random 40)
     input=$(mktemp)
     jq -n --arg name "$parameter" --arg value "$seed_password" \
@@ -197,7 +203,7 @@ TEXT
       --change-set-type CREATE --template-body "file://$template" --capabilities CAPABILITY_IAM \
       --tags Key=project,Value=aptura-demo --parameters \
       "ParameterKey=AmiId,ParameterValue=$ami" \
-      "ParameterKey=InstanceType,ParameterValue=t3.medium" \
+      "ParameterKey=InstanceType,ParameterValue=${DEMO_INSTANCE_TYPE:-c7i-flex.large}" \
       "ParameterKey=CloudFrontPrefixListId,ParameterValue=$prefix" \
       "ParameterKey=StopAt,ParameterValue=$stop_at" >/dev/null
     rm -f "$template"
@@ -271,7 +277,8 @@ TEXT
     require "publish $stack sites"
     signed_in
     check_stack
-    [[ -s $access_file ]] || stop 4 'Run access first.'
+    # GitHub's release job has no sign-in file. It publishes the pages and leaves the login alone.
+    [[ -s $access_file || ${GITHUB_ACTIONS:-} == true ]] || stop 4 'Run access first.'
     for app in expert ops; do
       (cd "$root" && heavy pnpm --filter "@aptura/$app" run build >/dev/null)
     done
@@ -287,6 +294,10 @@ TEXT
         --content-type 'text/html; charset=utf-8' --cache-control 'no-store'
       rm -rf "$dist"
     done
+    if [[ ! -s $access_file ]]; then
+      echo 'Published both sites. No sign-in file, so the reviewer login is unchanged.'
+      exit 0
+    fi
     login=$(sed -n 's/^- User: //p;s/^- Password: //p' "$access_file" | paste -sd: -)
     reviewer=${login%%:*}
     hash=$(printf '%s' "$login" | shasum -a 256 | cut -d' ' -f1)
@@ -301,19 +312,29 @@ TEXT
   smoke)
     signed_in
     check_stack
-    login=$(sed -n 's/^- User: //p;s/^- Password: //p' "$access_file" | paste -sd: -)
+    # Without the sign-in file (GitHub's release job), only the login wall is checked.
+    login=''
+    [[ ! -s $access_file ]] ||
+      login=$(sed -n 's/^- User: //p;s/^- Password: //p' "$access_file" | paste -sd: -)
     failed=0
     for site in Expert Ops; do
       url=$(output "${site}Url")
       for path in / /api/trpc/auth.me; do
         plain=$(curl -sS -o /dev/null -w '%{http_code}' "$url$path")
+        if [[ -z $login ]]; then
+          echo "$site $path: without login $plain"
+          [[ $plain == 401 ]] || failed=1
+          continue
+        fi
         signed=$(printf 'user = "%s"\n' "$login" | curl -sS -o /dev/null -w '%{http_code}' --config - "$url$path")
         echo "$site $path: without login $plain, with login $signed"
         [[ $plain == 401 && $signed == 200 ]] || failed=1
       done
-      printf 'user = "%s"\n' "$login" | curl -sS --config - "$url/" | grep -q 'Demo: use made-up data only' ||
+      [[ -z $login ]] ||
+        printf 'user = "%s"\n' "$login" | curl -sS --config - "$url/" | grep -q 'Demo: use made-up data only' ||
         { echo "$site: no demo banner"; failed=1; }
     done
+    [[ -n $login ]] || echo 'No sign-in file: checked the login wall only, not the signed-in pages.'
     unset login
     echo "Expert: $(output ExpertUrl)"
     echo "Ops:    $(output OpsUrl)"

@@ -67,6 +67,43 @@ termination protection, and empties the four tagged buckets. It then deletes the
 SecureString parameter `/aptura-demo/seed-password`, and finally the budget. The image repositories
 empty themselves when the stack deletes them.
 
+### Continuous release from GitHub
+
+**DO NOT RUN WITHOUT APPROVAL.** `.github/workflows/release-demo.yml` updates the running demo. It
+never creates, changes or deletes the stack, so `deploy`, `access`, `seed` and `teardown` stay on
+this Mac.
+
+- **Trigger:** each `ci` run that passes for a push to `main`, or **Run workflow** on `main`. It checks
+  out the exact commit `ci` passed, then runs `live.sh images`, `release` and `sites`, invalidates
+  both distributions, and runs `live.sh smoke`. One release runs at a time, and none is cancelled.
+- **No stack, no release:** after teardown, or while the stack is mid-change, the job skips with a
+  notice and changes nothing.
+- **What it can't do:** it has no sign-in file, so it leaves the reviewer login alone, and its smoke
+  test checks only that both sites refuse people without a login. The server's own release checks
+  still run. Run `live.sh smoke` here for the signed-in check.
+- **Its AWS access** is one role from `infra/demo/github-release-role.template.json`. Only that
+  workflow file on `main` in this repo can use it. It can read the stack's outputs, push to the three
+  `aptura-demo/*` image repos, run `aptura-demo-release` on the tagged demo server, upload to the two
+  site buckets and invalidate the two tagged distributions. Nothing else.
+
+One-time setup, from this Mac (changes AWS and GitHub):
+
+```sh
+# DO NOT RUN WITHOUT APPROVAL. Add ExistingProviderArn=<arn> if the account already has GitHub's provider.
+aws cloudformation deploy --region us-east-1 --stack-name aptura-demo-github-release \
+  --template-file infra/demo/github-release-role.template.json \
+  --capabilities CAPABILITY_NAMED_IAM --tags project=aptura-demo
+gh variable set AWS_REGION --body us-east-1
+gh variable set AWS_RELEASE_ENABLED --body true
+gh secret set AWS_RELEASE_ROLE_ARN --body "$(aws cloudformation describe-stacks --region us-east-1 \
+  --stack-name aptura-demo-github-release --query "Stacks[0].Outputs[?OutputKey=='ReleaseRoleArn'].OutputValue | [0]" --output text)"
+```
+
+**Turn it off:** `gh variable delete AWS_RELEASE_ENABLED` (the job then skips), or delete the
+workflow file. Delete the role stack with
+`aws cloudformation delete-stack --region us-east-1 --stack-name aptura-demo-github-release`. A
+provider it created is kept; delete it in IAM if nothing else uses it.
+
 ## How it fits together
 
 ```mermaid

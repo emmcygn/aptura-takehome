@@ -1,0 +1,199 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "One role that lets release-demo.yml on main push images, release the server and publish the sites of the running aptura-demo-app stack. It can't create, change or delete the stack. DO NOT RUN WITHOUT APPROVAL.",
+  "Parameters": {
+    "ExistingProviderArn": {
+      "Type": "String",
+      "Default": "",
+      "Description": "The account's existing GitHub sign-in provider, or empty to create one",
+      "AllowedPattern": "^$|^arn:aws:iam::[0-9]{12}:oidc-provider/token\\.actions\\.githubusercontent\\.com$"
+    }
+  },
+  "Conditions": {
+    "CreateProvider": {
+      "Fn::Equals": [
+        {
+          "Ref": "ExistingProviderArn"
+        },
+        ""
+      ]
+    }
+  },
+  "Resources": {
+    "GitHubProvider": {
+      "Type": "AWS::IAM::OIDCProvider",
+      "Condition": "CreateProvider",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "Url": "https://token.actions.githubusercontent.com",
+        "ClientIdList": ["sts.amazonaws.com"],
+        "Tags": [
+          {
+            "Key": "project",
+            "Value": "aptura-demo"
+          }
+        ]
+      }
+    },
+    "ReleaseRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": "aptura-demo-github-release",
+        "Description": "release-demo.yml on main: images, server release and sites for aptura-demo-app",
+        "MaxSessionDuration": 3600,
+        "Tags": [
+          {
+            "Key": "project",
+            "Value": "aptura-demo"
+          }
+        ],
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Federated": {
+                  "Fn::If": [
+                    "CreateProvider",
+                    {
+                      "Ref": "GitHubProvider"
+                    },
+                    {
+                      "Ref": "ExistingProviderArn"
+                    }
+                  ]
+                }
+              },
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Condition": {
+                "StringEquals": {
+                  "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+                  "token.actions.githubusercontent.com:sub": [
+                    "repo:emmcygn/aptura-takehome:ref:refs/heads/main",
+                    "repo:emmcygn@148863794/aptura-takehome@1478130921:ref:refs/heads/main"
+                  ],
+                  "token.actions.githubusercontent.com:repository_id": "1478130921",
+                  "token.actions.githubusercontent.com:repository_owner_id": "148863794",
+                  "token.actions.githubusercontent.com:ref": "refs/heads/main",
+                  "token.actions.githubusercontent.com:workflow": "release-demo",
+                  "token.actions.githubusercontent.com:job_workflow_ref": "emmcygn/aptura-takehome/.github/workflows/release-demo.yml@refs/heads/main"
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "release",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "ReadStackOutputs",
+                  "Effect": "Allow",
+                  "Action": ["cloudformation:DescribeStacks"],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/aptura-demo-app/*"
+                  }
+                },
+                {
+                  "Sid": "RegistrySignIn",
+                  "Effect": "Allow",
+                  "Action": ["ecr:GetAuthorizationToken"],
+                  "Resource": "*"
+                },
+                {
+                  "Sid": "PushImages",
+                  "Effect": "Allow",
+                  "Action": [
+                    "ecr:BatchCheckLayerAvailability",
+                    "ecr:BatchGetImage",
+                    "ecr:CompleteLayerUpload",
+                    "ecr:DescribeImages",
+                    "ecr:InitiateLayerUpload",
+                    "ecr:PutImage",
+                    "ecr:UploadLayerPart"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/aptura-demo/api"
+                    },
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/aptura-demo/worker"
+                    },
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/aptura-demo/postgres"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "RunReleaseDocument",
+                  "Effect": "Allow",
+                  "Action": ["ssm:SendCommand"],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/aptura-demo-release"
+                  }
+                },
+                {
+                  "Sid": "OnTheDemoServerOnly",
+                  "Effect": "Allow",
+                  "Action": ["ssm:SendCommand"],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "ssm:resourceTag/project": "aptura-demo"
+                    }
+                  }
+                },
+                {
+                  "Sid": "ReadReleaseResult",
+                  "Effect": "Allow",
+                  "Action": ["ssm:GetCommandInvocation"],
+                  "Resource": "*"
+                },
+                {
+                  "Sid": "UploadSites",
+                  "Effect": "Allow",
+                  "Action": ["s3:PutObject"],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:s3:::aptura-demo-app-expertsite*/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:s3:::aptura-demo-app-opssite*/*"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "InvalidateSites",
+                  "Effect": "Allow",
+                  "Action": ["cloudfront:CreateInvalidation"],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/project": "aptura-demo"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "Outputs": {
+    "ReleaseRoleArn": {
+      "Description": "Set this as the AWS_RELEASE_ROLE_ARN repository variable",
+      "Value": {
+        "Fn::GetAtt": ["ReleaseRole", "Arn"]
+      }
+    }
+  }
+}
