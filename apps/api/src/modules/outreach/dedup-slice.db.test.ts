@@ -159,6 +159,132 @@ describe('the time-boxed dedup run', () => {
       jobId: 'job-2',
     } as unknown as JobContext);
     expect(await unchecked()).toBe(0);
+    // The handler's payload is a minute, so it also queued that minute's sweep.
+    expect(await dedupJobs()).toHaveLength(2);
+  });
+});
+
+/** Runs queued dedup jobs the way the worker would, oldest first, until none is left. */
+async function drain(options: { chunk?: number; now?: () => number } = {}) {
+  const done = new Set<string>();
+  for (let runs = 0; runs < 500; runs++) {
+    const next = (await dedupJobs()).find(({ id }) => !done.has(id));
+    if (next === undefined) return runs;
+    done.add(next.id);
+    const { requestedAt } = next.payload as { requestedAt: string };
+    // The sweep's delay is in the past for the test: `at` is far after every minute.
+    await runDedupJob(
+      { db, log: silentLogger, jobId: next.id },
+      { ...options, requestedAt: new Date(requestedAt), at: () => new Date('2100-01-01') },
+    );
+  }
+  throw new Error('dedup jobs never ran out');
+}
+
+const person = (i: number) => ({
+  sourceKey: `p${i}`,
+  fullName: `Scale Person ${i}`,
+  email: `scale.person.${i}@example.com`,
+  employer: `Employer ${i % 37}`,
+  title: 'Analyst',
+  domains: ['finance'],
+});
+
+async function importAs(label: string, rows: ReturnType<typeof person>[], minute: Date) {
+  await db.transaction(async (tx) => {
+    const sourceId = await createSource(tx, { kind: 'conference_list', label, createdBy: null });
+    await importRecords(tx, { sourceId, rows, actor: null });
+    await enqueueDedup(tx, minute);
+  });
+}
+
+describe('no record is missed', () => {
+  it('dedups 300 imports in one minute through one job, its follow-ups and its sweep', async () => {
+    await db.delete(outboxMessages);
+    await runDedupSlice(db);
+    const minute = new Date('2026-12-02T11:00:00.000Z');
+    const people = Array.from({ length: 150 }, (_, i) => person(i));
+    // The same 150 people from two sources: 300 imports, 150 exact-email merges due. (Kept small:
+    // 1,000 imports took over 10 minutes in CI with the fuzzy scorer.)
+    await importAs('Scale list A', people.slice(0, 75), minute);
+    await importAs('Scale list B', people.slice(75), minute);
+    await importAs('Scale list C', people, minute);
     expect(await dedupJobs()).toHaveLength(1);
+    expect(await unchecked()).toBe(300);
+
+    let clock = 0;
+    const runs = await drain({ chunk: 30, now: () => (clock += 50_000) });
+    expect(runs).toBeGreaterThan(2);
+    expect(await unchecked()).toBe(0);
+    // Every exact-email pair was merged: no two live prospects share an address. (The
+    // fuzzy score may also merge a few look-alike made-up names, so live can be under 500.)
+    const [counts] = await db.execute<{ live: number; emails: number }>(
+      sql`SELECT count(*)::int AS live, count(DISTINCT primary_email)::int AS emails
+          FROM prospects
+          WHERE merged_into IS NULL AND erased_at IS NULL AND display_name LIKE 'Scale Person %'`,
+    );
+    expect(counts!.live).toBe(counts!.emails);
+    expect(counts!.live).toBeLessThanOrEqual(150);
+    expect(counts!.live).toBeGreaterThan(120);
+  }, 600_000);
+
+  it("merges a record imported after its minute's job already ran", async () => {
+    await db.delete(outboxMessages);
+    const minute = new Date('2026-12-02T12:00:00.000Z');
+    await importAs('Late list A', [person(9_001)], minute);
+    const [job] = await dedupJobs();
+    await runDedupJob(
+      { db, log: silentLogger, jobId: job!.id },
+      { requestedAt: minute, at: () => new Date(minute.getTime() + 10_000) },
+    );
+    expect(await unchecked()).toBe(0);
+
+    // Same minute, after the job finished: its key is taken, so no new job is queued.
+    await importAs('Late list B', [person(9_001)], new Date(minute.getTime() + 30_000));
+    expect(await unchecked()).toBe(1);
+    const jobs = await dedupJobs();
+    // The minute's job and the sweep it queued for 65 s after the minute started.
+    expect(jobs).toHaveLength(2);
+    const [sweep] = await db
+      .select({ at: outboxMessages.availableAt })
+      .from(outboxMessages)
+      .where(sql`${outboxMessages.id} <> ${job!.id}`);
+    expect(sweep).toBeDefined();
+
+    await db.delete(outboxMessages).where(eq(outboxMessages.id, job!.id));
+    await drain();
+    expect(await unchecked()).toBe(0);
+    const [late] = await db.execute<{ live: number }>(
+      sql`SELECT count(*)::int AS live FROM prospects
+          WHERE merged_into IS NULL AND primary_email = 'scale.person.9001@example.com'`,
+    );
+    expect(late?.live).toBe(1);
+  });
+
+  it('a busy sweep changes nothing and tries again a few seconds later', async () => {
+    await db.delete(outboxMessages);
+    await importAs('Busy list', [person(9_100)], new Date('2026-12-02T13:00:00.000Z'));
+    await db.delete(outboxMessages);
+    const before = await unchecked();
+    let release!: () => void;
+    let locked!: () => void;
+    const held = new Promise<void>((resolve) => (locked = resolve));
+    const holder = db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(${MERGE_LOCK})`);
+      locked();
+      await new Promise<void>((resolve) => (release = resolve));
+    });
+    await held;
+    try {
+      const result = await runDedupJob({ db, log: silentLogger, jobId: 'sweep-1' });
+      expect(result).toMatchObject({ busy: true, checked: 0, merged: 0 });
+      expect(await unchecked()).toBe(before);
+      expect(await dedupJobs()).toHaveLength(1);
+    } finally {
+      release();
+      await holder;
+    }
+    await drain();
+    expect(await unchecked()).toBe(0);
   });
 });
