@@ -20,7 +20,7 @@ const SPA_REWRITE = String.raw`function handler(event) {
   var request = event.request;
   var uri = request.uri;
   if ((request.method !== 'GET' && request.method !== 'HEAD') || !uri.startsWith('/') ||
-      uri.startsWith('/assets/') || uri.startsWith('/api/') ||
+      uri.startsWith('/assets/') || uri.startsWith('/api/') || uri.startsWith('/brand/') ||
       uri === '/index.html' || uri === '/favicon.ico' || uri === '/robots.txt') {
     return request;
   }
