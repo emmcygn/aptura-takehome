@@ -693,8 +693,8 @@
       },
       "indexes": {},
       "foreignKeys": {
-        "expert_contact_preferences_expert_id_expert_profiles_user_id_fk": {
-          "name": "expert_contact_preferences_expert_id_expert_profiles_user_id_fk",
+        "expert_contact_preferences_expert_fk": {
+          "name": "expert_contact_preferences_expert_fk",
           "tableFrom": "expert_contact_preferences",
           "tableTo": "expert_profiles",
           "columnsFrom": [
