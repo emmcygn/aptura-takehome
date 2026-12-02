@@ -71,7 +71,7 @@ export async function insertApplication(db: Db | Tx, jobId: string) {
   return applicationId;
 }
 
-export function jobInput(projectId: string, overrides: Partial<JobInput> = {}): JobInput {
+export function jobInput(projectId: string | null, overrides: Partial<JobInput> = {}): JobInput {
   return {
     title: 'Senior analyst',
     description: 'Review evidence and write up findings.',

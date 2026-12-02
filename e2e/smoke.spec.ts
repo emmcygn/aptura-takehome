@@ -28,6 +28,8 @@ const apps = {
     pages: [
       ['/jobs', 'Jobs'],
       ['/applicants', 'Applicants'],
+      ['/onboarding', 'Who is stuck'],
+      ['/assessments', 'Assessments'],
       ['/projects', 'Projects'],
       ['/search', 'Search'],
     ],

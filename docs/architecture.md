@@ -274,6 +274,28 @@ invitation, so accepting works the same way. The report counts sent, link opened
 (`project_invitation.opened` events), accepted, and applied again (an application to a
 job in that project after the invitation).
 
+## Who is stuck
+
+`onboarding.stuckBoard` (ops only, `apps/api/src/modules/onboarding/stuck-board.ts`) lists every
+application that is still moving, grouped into seven stages: applied, assessment, identity, offer,
+contract, ready and staffed. It saves nothing. Each row's stage, plain-English reason and days in
+stage are derived from rows that already exist: `applications.status_changed_at`, the open
+assessment step and attempt, the latest offer, the latest identity check and the latest MSA
+contract. `classify()` is a pure function with one reason code per case, so each reason is tested
+alone. Filters (project, stage, days) run on the server; the per-stage counts ignore the stage
+filter so the tabs always add up.
+
+Actions reuse what exists. **Send reminder** (`onboarding.nudgeExpert`) re-reads the row, then
+queues the `expert.nudge` email through the shared `sendTemplatedEmail`. The dedupe key is
+`stuck.nudge:<application>:<reason>:<UTC day>`, so a double click, or a second ops user, queues
+one email. Other buttons link to the offer form, the application review, the expert record and
+the project page. **Move back a stage** runs `demo:reset --back 1` for one application
+(`onboarding.moveBackOneStage`, needs `confirm: true`) and only on a database on this machine.
+The page sits inside `AccessBoundary`, and its queries live under `['pipeline', 'stuck']`, a key
+`watchAccess` clears when access is refused. Seeded data has no application in onboarding, by
+design (its agreement text must be real), so the identity and contract rows appear once someone
+accepts an offer in the walkthrough.
+
 ## Job quizzes
 
 Operations can build one multiple-choice quiz for a job. `job_quizzes` links the job to a
@@ -283,6 +305,19 @@ library assessment step; publishing a later version becomes the version used for
 attempts without changing attempts already started. Experts receive only the browser-safe
 question projection, and the API grades saved answers and queues the existing pipeline
 reconciliation work.
+
+## Evergreen jobs and the assessment library
+
+A job with `projectId IS NULL` is an evergreen "talent pool" job: always open, publishable
+without a project, and badged "Always open: talent pool" in ops. Applicants onboard as usual and
+count as ready people for ranking and search, but staffing, offers' consent and assignment all
+join on `jobs.project_id`, so an evergreen application can never be assigned directly: ops invites
+the person to a real project instead. `assessments.library.list|reuse|archive`
+(`modules/assessments/library.ts`, ops only) reads counts and rules for every assessment and never
+returns a question or answer. Reuse adds a `job_steps` row pointing at the same assessment, so
+attempts and versions are shared, not copied. Archive sets `assessments.status = 'archived'`: new
+jobs and reuse refuse it, while existing jobs and attempts keep it. The page sits inside
+`AccessBoundary` with queries under `['pipeline', 'assessments']`. No migration.
 
 ## Outbound sourcing
 

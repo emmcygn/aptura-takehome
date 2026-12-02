@@ -1,4 +1,5 @@
 import {
+  Badge,
   Button,
   ButtonLink,
   Card,
@@ -8,9 +9,12 @@ import {
   formatDate,
   formatDateTime,
   formatPay,
+  Field,
   Loading,
+  Select,
+  type BadgeTone,
 } from '@aptura/ui';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { AccessBoundary, watchAccess } from '../../access';
 import type { PageProps } from '../../pages';
@@ -24,6 +28,7 @@ import {
   readReadyExperts,
   type Cursor,
   type Expected,
+  type PreviewResult,
   type Refusal,
   type Saved,
   type Terms,
@@ -136,70 +141,230 @@ function ListState({
 
 const outOfDate = <p role="alert">We could not check for changes. This list may be out of date.</p>;
 
-function ReadyPage({
+type Readiness = 'can_assign' | 'saved' | 'needs_action' | 'not_eligible' | 'checking' | 'unknown';
+const READINESS: Record<Readiness, { label: string; tone: BadgeTone; rank: number }> = {
+  can_assign: { label: 'Can assign', tone: 'success', rank: 0 },
+  needs_action: { label: 'Waiting on them', tone: 'warning', rank: 1 },
+  not_eligible: { label: "Can't assign", tone: 'danger', rank: 2 },
+  saved: { label: 'Assigned', tone: 'info', rank: 3 },
+  checking: { label: 'Checking…', tone: 'neutral', rank: 4 },
+  unknown: { label: "Couldn't check", tone: 'neutral', rank: 5 },
+};
+
+type ReadyRow = {
+  expertId: string;
+  fullName: string;
+  jobTitle: string;
+  readiness: Readiness;
+  /** What is in the way, in words. Null when nothing is. */
+  detail: string | null;
+};
+
+function readinessOf(result: PreviewResult | undefined, failed: boolean) {
+  if (result === undefined)
+    return { readiness: failed ? 'unknown' : 'checking', detail: null } as const;
+  if (result.status === 'can_assign') return { readiness: 'can_assign', detail: null } as const;
+  if (result.status === 'saved') return { readiness: 'saved', detail: null } as const;
+  return {
+    readiness: result.status === 'not_eligible' ? 'not_eligible' : 'needs_action',
+    detail: refusalText(result),
+  } as const;
+}
+
+type ReadySort = { key: 'name' | 'job' | 'status'; direction: 'asc' | 'desc' };
+
+/** Filters and orders the ready people. Exported for tests. */
+export function viewReady(
+  rows: readonly ReadyRow[],
+  { status, sort }: { status: Readiness | ''; sort: ReadySort },
+): ReadyRow[] {
+  const sign = sort.direction === 'asc' ? 1 : -1;
+  const value = (row: ReadyRow) =>
+    sort.key === 'name'
+      ? row.fullName.toLowerCase()
+      : sort.key === 'job'
+        ? row.jobTitle.toLowerCase()
+        : READINESS[row.readiness].rank;
+  return rows
+    .filter((row) => status === '' || row.readiness === status)
+    .sort((a, b) => {
+      const left = value(a);
+      const right = value(b);
+      return left < right ? -sign : left > right ? sign : a.fullName.localeCompare(b.fullName);
+    });
+}
+
+/**
+ * Everyone ready for the project in one table. Each person is checked as soon as they load, so
+ * ops sees who can be assigned without opening each one; Review opens the terms to assign.
+ */
+function ReadyTable({
   projectId,
-  cursor,
   onGone,
   onReview,
-}: ListProps & { cursor: string | null; onReview: (expertId: string) => void }) {
-  const { query } = usePrivateApi();
-  const [showNext, setShowNext] = useState(false);
-  const page = useQuery(
-    query([...staffingKey(projectId), 'ready', cursor], (rpc, signal) =>
-      readReadyExperts(rpc, { projectId, cursor }, signal),
+  selected,
+}: ListProps & { onReview: (expertId: string) => void; selected: string | null }) {
+  const { rpc, query } = usePrivateApi();
+  const [status, setStatus] = useState<Readiness | ''>('');
+  const [sort, setSort] = useState<ReadySort>({ key: 'status', direction: 'asc' });
+  const pages = useInfiniteQuery({
+    queryKey: [...staffingKey(projectId), 'ready'],
+    initialPageParam: null as string | null,
+    queryFn: ({ pageParam, signal }) =>
+      readReadyExperts(rpc, { projectId, cursor: pageParam }, signal),
+    getNextPageParam: (page) => page.nextCursor,
+  });
+  const people = pages.data?.pages.flatMap(({ items }) => items) ?? [];
+  const checks = useQueries({
+    queries: people.map(({ expertId }) =>
+      query([...staffingKey(projectId), 'preview', expertId], (rpc, signal) =>
+        readPreview(rpc, { projectId, expertId }, signal),
+      ),
     ),
-  );
-  if (useGone(page.error, onGone)) return null;
-  if (page.data === undefined) {
-    return <ListState label="ready people" failed={page.isError} onRetry={() => page.refetch()} />;
+  });
+  const checkError = checks.find((check) => check.error !== null)?.error ?? null;
+  const goneList = useGone(pages.error, onGone);
+  const goneCheck = useGone(checkError, onGone);
+  if (goneList || goneCheck) return null;
+  if (pages.data === undefined) {
+    return (
+      <ListState label="ready people" failed={pages.isError} onRetry={() => pages.refetch()} />
+    );
   }
-  const { project, items, nextCursor } = page.data;
+  const project = pages.data.pages[0]?.project;
+  const rows: ReadyRow[] = people.map((person, index) => ({
+    ...person,
+    ...readinessOf(checks[index]?.data?.result, checks[index]?.isError ?? false),
+  }));
+  const shown = viewReady(rows, { status, sort });
+  const counts = new Map<Readiness, number>();
+  for (const row of rows) counts.set(row.readiness, (counts.get(row.readiness) ?? 0) + 1);
+  const headers: { key: ReadySort['key']; label: string }[] = [
+    { key: 'name', label: 'Expert' },
+    { key: 'job', label: 'Job' },
+    { key: 'status', label: 'Status' },
+  ];
   return (
     <div className="flex flex-col gap-4">
-      {page.isError && outOfDate}
-      {cursor === null && (
+      {pages.isError && outOfDate}
+      {project !== undefined && (
         <p className="wrap-anywhere">
           Project: {project.name} ({project.status})
         </p>
       )}
-      {items.length === 0 && cursor === null && (
+      {rows.length === 0 ? (
         <EmptyState
           title="No one is ready for this project yet."
           description="People appear here after they finish onboarding."
           titleAs="p"
         />
+      ) : (
+        <>
+          <div className="max-w-xs">
+            <Field label="Show">
+              <Select
+                value={status}
+                options={[
+                  { value: '', label: `Everyone (${rows.length})` },
+                  ...(Object.keys(READINESS) as Readiness[])
+                    .filter((key) => counts.has(key))
+                    .map((key) => ({
+                      value: key,
+                      label: `${READINESS[key].label} (${counts.get(key)})`,
+                    })),
+                ]}
+                onChange={(event) => setStatus(event.target.value as Readiness | '')}
+              />
+            </Field>
+          </div>
+          <div className="min-w-0 overflow-x-auto rounded-xl border border-line">
+            <table className="w-full min-w-[36rem] border-collapse text-left">
+              <caption className="sr-only">Ready people</caption>
+              <thead className="bg-subtle">
+                <tr className="border-b border-line">
+                  {headers.map(({ key, label }) => {
+                    const active = sort.key === key;
+                    return (
+                      <th
+                        key={key}
+                        scope="col"
+                        aria-sort={
+                          active ? (sort.direction === 'asc' ? 'ascending' : 'descending') : 'none'
+                        }
+                        className="px-cell-x py-cell-y text-label font-medium whitespace-nowrap text-ink-muted uppercase"
+                      >
+                        <button
+                          type="button"
+                          className="inline-flex items-center gap-1 rounded-sm uppercase hover:text-ink"
+                          onClick={() =>
+                            setSort({
+                              key,
+                              direction: active && sort.direction === 'asc' ? 'desc' : 'asc',
+                            })
+                          }
+                        >
+                          {label}
+                          <span aria-hidden="true" className={active ? 'text-ink' : 'opacity-40'}>
+                            {active ? (sort.direction === 'asc' ? '▲' : '▼') : '↕'}
+                          </span>
+                        </button>
+                      </th>
+                    );
+                  })}
+                  <th scope="col" className="px-cell-x py-cell-y">
+                    <span className="sr-only">Actions</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {shown.map((row) => (
+                  <tr
+                    key={row.expertId}
+                    aria-current={selected === row.expertId ? 'true' : undefined}
+                    className="border-b border-line-soft last:border-b-0 aria-[current=true]:bg-subtle"
+                  >
+                    <th scope="row" className="px-cell-x py-cell-y font-medium wrap-anywhere">
+                      {row.fullName}
+                    </th>
+                    <td className="px-cell-x py-cell-y wrap-anywhere">{row.jobTitle}</td>
+                    <td className="px-cell-x py-cell-y">
+                      <div className="flex flex-col gap-1">
+                        <Badge tone={READINESS[row.readiness].tone}>
+                          {READINESS[row.readiness].label}
+                        </Badge>
+                        {row.detail !== null && (
+                          <span className="text-sm text-ink-muted">{row.detail}</span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="px-cell-x py-cell-y text-right">
+                      <Button
+                        variant={row.readiness === 'can_assign' ? 'primary' : 'secondary'}
+                        aria-label={`Review ${row.fullName}`}
+                        onClick={() => onReview(row.expertId)}
+                      >
+                        {row.readiness === 'can_assign' ? 'Review and assign' : 'Review'}
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {shown.length === 0 && (
+            <p className="text-ink-muted">Nobody here has that status. Choose Everyone.</p>
+          )}
+        </>
       )}
-      <ul
-        role="list"
-        className="flex flex-col divide-y divide-line-soft rounded-xl border border-line empty:hidden"
-      >
-        {items.map(({ expertId, fullName, jobTitle }) => (
-          <li
-            key={expertId}
-            className="flex flex-wrap items-center justify-between gap-3 px-cell-x py-cell-y"
-          >
-            <span className="min-w-0 wrap-anywhere">
-              <strong>{fullName}</strong>, {jobTitle}
-            </span>
-            <Button aria-label={`Review ${fullName}`} onClick={() => onReview(expertId)}>
-              Review
-            </Button>
-          </li>
-        ))}
-      </ul>
-      {nextCursor !== null &&
-        (showNext ? (
-          <ReadyPage
-            projectId={projectId}
-            cursor={nextCursor}
-            onGone={onGone}
-            onReview={onReview}
-          />
-        ) : (
-          <Button className="self-start" onClick={() => setShowNext(true)}>
-            Show more ready people
-          </Button>
-        ))}
+      {pages.hasNextPage && (
+        <Button
+          className="self-start"
+          loading={pages.isFetchingNextPage}
+          onClick={() => void pages.fetchNextPage()}
+        >
+          Show more ready people
+        </Button>
+      )}
     </div>
   );
 }
@@ -443,7 +608,12 @@ function Staffing({ projectId, ranking }: { projectId: string; ranking: ReactNod
   return (
     <div className="flex min-w-0 flex-col gap-6">
       <Card title="Ready people" description="Review someone to check if they can be assigned now.">
-        <ReadyPage projectId={projectId} cursor={null} onGone={onGone} onReview={setSelected} />
+        <ReadyTable
+          projectId={projectId}
+          onGone={onGone}
+          onReview={setSelected}
+          selected={selected}
+        />
       </Card>
       {selected !== null && (
         <Review

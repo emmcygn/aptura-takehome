@@ -25,6 +25,7 @@ import {
 } from '@aptura/domain';
 import { and, asc, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import type { Context } from '../../context.js';
+import { readProjectOutreach } from '../../core/email/project-outreach.js';
 import { emailIdFor, sendTemplatedEmail } from '../../core/email/send-templated-email.js';
 import { AppError } from '../../core/errors/app-error.js';
 import { recordModuleEvent } from '../../core/events/record-event.js';
@@ -462,6 +463,11 @@ export async function listRestaff({ db }: Deps, projectId: string) {
               ),
             );
     const names = new Map(people.map(({ id, name }) => [id, name]));
+    const contacted = await readProjectOutreach(
+      tx,
+      projectId,
+      tiers.map(({ expertId }) => expertId),
+    );
     const rows = [];
     for (const entry of tiers) {
       const name = names.get(entry.expertId);
@@ -480,6 +486,8 @@ export async function listRestaff({ db }: Deps, projectId: string) {
           tasks: entry.tasks,
         }),
         invited: await alreadySent(tx, entry.expertId, restaffKey(projectId, entry.expertId)),
+        /** Either page emailed them about this project in the last 7 days. */
+        contactedAt: contacted.get(entry.expertId) ?? null,
       });
     }
     rows.sort(
@@ -539,12 +547,14 @@ export function inviteToProject(
       });
     }
     const dedupeKey = restaffKey(projectId, expertId);
-    if (await alreadySent(tx, expertId, dedupeKey)) return { invited: true, alreadyInvited: true };
+    if (await alreadySent(tx, expertId, dedupeKey)) {
+      return { invited: true, alreadyInvited: true, alreadyContactedAt: null };
+    }
     const [who] = await tx
       .select({ fullName: users.fullName })
       .from(users)
       .where(eq(users.id, expertId));
-    const { queued } = await sendTemplatedEmail(tx, {
+    const { queued, alreadyContactedAt } = await sendTemplatedEmail(tx, {
       to: { userId: expertId },
       template: 'expert.reactivation',
       vars: {
@@ -554,7 +564,12 @@ export function inviteToProject(
         inviteUrl: new URL('/projects', env.EXPERT_APP_URL).href,
       },
       dedupeKey,
+      // Bring back may have emailed them about this project in the last 7 days.
+      outreach: { projectId },
     });
+    if (alreadyContactedAt !== undefined) {
+      return { invited: false, alreadyInvited: false, alreadyContactedAt };
+    }
     if (queued) {
       await recordModuleEvent(tx, events, {
         actor: { id: actorId, role: 'ops' },
@@ -564,7 +579,7 @@ export function inviteToProject(
         payload: { expertId, fromAssignmentId: entry.assignmentId, tier: entry.tier },
       });
     }
-    return { invited: true, alreadyInvited: !queued };
+    return { invited: true, alreadyInvited: !queued, alreadyContactedAt: null };
   });
 }
 

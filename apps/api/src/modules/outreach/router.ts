@@ -24,6 +24,7 @@ import {
   listReviewPairs,
   listSources,
 } from './queries.js';
+import { intakeRouter } from './intake/router.js';
 import { agentBatch } from './seed-data.js';
 import { BASELINE_TEMPLATES, TEMPLATE_KEYS } from './templates.js';
 import type { ImportRow } from './identity.js';
@@ -67,6 +68,9 @@ async function importBatch(
 
 /** Outbound sourcing. Everything is ops-only except claiming an invite and unsubscribing. */
 export const outreachRouter = router({
+  /** The sourcing intake gateway (docs/intake.md). */
+  intake: intakeRouter,
+
   sources: opsProcedure.query(({ ctx }) => listSources(ctx.db)),
 
   prospects: opsProcedure

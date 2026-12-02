@@ -1,0 +1,42 @@
+[
+  {
+    "sourceRecordId": "webhook-sample",
+    "status": "quarantined",
+    "reasons": [
+      {
+        "code": "unknown_field",
+        "path": "favouriteColour"
+      },
+      {
+        "code": "email_invalid",
+        "path": "emails.0"
+      },
+      {
+        "code": "phone_invalid",
+        "path": "phones.0"
+      },
+      {
+        "code": "no_identifier",
+        "path": "emails"
+      }
+    ],
+    "held": {
+      "name": {
+        "given": "Hollis",
+        "family": "Example"
+      },
+      "emails": [
+        "hollis.example@"
+      ],
+      "phones": [
+        "call me maybe"
+      ],
+      "favouriteColour": "teal",
+      "consent": {
+        "lawfulBasis": "legitimate_interest"
+      }
+    },
+    "stripped": [],
+    "emailHashes": 0
+  }
+]

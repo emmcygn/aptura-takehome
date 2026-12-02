@@ -24,6 +24,7 @@ import { enqueueInTx } from '../../core/jobs/outbox.js';
 import { retryableTransaction } from '../../core/transaction.js';
 import { events } from './events.js';
 import { clusterIds, clusterRecords, resolveRoot } from './identity.js';
+import { purgeHeldIntake } from './intake/gate.js';
 import {
   firstName,
   latestTemplate,
@@ -580,6 +581,8 @@ export async function scrubProspect(tx: Tx, rootId: string): Promise<boolean> {
   const emails = await clusterEmails(tx, ids);
   if (root.primaryEmail !== null) emails.push(root.primaryEmail);
   await suppress(tx, rootId, 'erased', emails);
+  // The intake gateway may still hold a queued or quarantined copy of them.
+  await purgeHeldIntake(tx, emails.map(hashEmail));
   await tx
     .update(prospectSourceRecords)
     .set({

@@ -1,5 +1,6 @@
 import type { Db } from '@aptura/db';
 import { sql } from 'drizzle-orm';
+import { readProjectOutreach } from '../../core/email/project-outreach.js';
 import type { Context } from '../../context.js';
 import { sendInvitations, type InviteOutcome, type Pay } from './invitations.js';
 import { readQualityTiers, type QualityTierName } from './quality-adapter.js';
@@ -16,9 +17,13 @@ export interface DormantExpert {
   bestQuizScore: number | null;
   /** Null until the quality module has reviewed their work. */
   tier: QualityTierName | null;
+  /** The assignment whose quality review gave the tier; ops opens it at `/quality/reviews/:id`. */
+  qualityReviewId: string | null;
   /** Skills or fields they share with the chosen project. Null when no project is chosen. */
   matchCount: number | null;
   pendingInvite: boolean;
+  /** When either Bring back or the re-staff list emailed them about the chosen project, in the last 7 days. */
+  contactedAt: Date | null;
 }
 
 const TIER_RANK: Record<QualityTierName, number> = {
@@ -89,6 +94,14 @@ export async function listDormantExperts(
     db,
     list.map((row) => row.expert_id),
   );
+  const contacted =
+    projectId === undefined
+      ? new Map<string, Date>()
+      : await readProjectOutreach(
+          db,
+          projectId,
+          list.map((row) => row.expert_id),
+        );
   const experts = list
     .map((row): DormantExpert => ({
       expertId: row.expert_id,
@@ -97,9 +110,11 @@ export async function listDormantExperts(
       lastActiveAt: new Date(row.last_active),
       completedStints: row.completed,
       bestQuizScore: row.quiz === null ? null : Number(row.quiz),
-      tier: tiers.get(row.expert_id) ?? null,
+      tier: tiers.get(row.expert_id)?.tier ?? null,
+      qualityReviewId: tiers.get(row.expert_id)?.assignmentId ?? null,
       matchCount: row.matches,
       pendingInvite: row.pending,
+      contactedAt: contacted.get(row.expert_id) ?? null,
     }))
     .filter((expert) => expert.tier !== 'do_not_restaff')
     .sort(

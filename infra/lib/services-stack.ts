@@ -8,6 +8,7 @@ import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as kms from 'aws-cdk-lib/aws-kms';
 import * as logs from 'aws-cdk-lib/aws-logs';
+import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
 import type { Construct } from 'constructs';
@@ -75,11 +76,38 @@ export class ServicesStack extends Stack {
       SESSION_SECRET: ecs.Secret.fromSecretsManager(data.sessionSecret),
       SEED_PASSWORD: ecs.Secret.fromSecretsManager(data.seedPasswordSecret),
     };
+    // Demo only (config.ts requires demoDeploymentId). Placeholder keys fall back
+    // safely in packages/config/src/env.ts.
+    if (data.anthropicKeySecret !== undefined) {
+      environment['CV_PARSING'] = 'claude';
+      secrets['ANTHROPIC_API_KEY'] = ecs.Secret.fromSecretsManager(data.anthropicKeySecret);
+    }
+    if (data.resendKeySecret !== undefined && config.emailRedirectTo !== undefined) {
+      environment['EMAIL_TRANSPORT'] = 'resend';
+      environment['EMAIL_REDIRECT_TO'] = config.emailRedirectTo;
+      environment['EMAIL_FROM'] = config.resendFrom;
+      secrets['RESEND_API_KEY'] = ecs.Secret.fromSecretsManager(data.resendKeySecret);
+    }
     if (config.llmProvider === 'anthropic') {
       secrets['ANTHROPIC_API_KEY'] = ecs.Secret.fromSecretsManager(
         data.providerKeysSecret,
         'ANTHROPIC_API_KEY',
       );
+    }
+    // The quality module's Claude assessor (docs/quality-rubric.md). Ops runs it
+    // from the eval and rubric pages. Its key is a plain-text secret made by
+    // hand, so CDK never holds it; the execution role may read only that one.
+    if (config.qualityAssessor === 'claude') {
+      environment['QUALITY_ASSESSOR'] = 'claude';
+      if (secrets['ANTHROPIC_API_KEY'] === undefined) {
+        secrets['ANTHROPIC_API_KEY'] = ecs.Secret.fromSecretsManager(
+          secretsmanager.Secret.fromSecretNameV2(
+            this,
+            'QualityAssessorKey',
+            `aptura/${config.stage}/anthropic-api-key`,
+          ),
+        );
+      }
     }
 
     const objectArns = (prefixes: readonly string[]) =>

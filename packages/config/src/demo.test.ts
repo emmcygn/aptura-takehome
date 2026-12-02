@@ -71,6 +71,13 @@ describe('demo deployment switch', () => {
     expect(isApprovedDemo({ ...withKey, CV_PARSING: 'off' })).toBe(false);
   });
 
+  it('allows the Claude quality assessor, with or without its key', () => {
+    expect(isApprovedDemo(loadEnv({ ...demo, QUALITY_ASSESSOR: 'claude' }))).toBe(true);
+    const withKey = loadEnv({ ...demo, QUALITY_ASSESSOR: 'claude', ANTHROPIC_API_KEY: 'sk-test' });
+    expect(isApprovedDemo(withKey)).toBe(true);
+    expect(isApprovedDemo({ ...withKey, QUALITY_ASSESSOR: 'fake' })).toBe(false);
+  });
+
   it.each<[string, Record<string, string | undefined>]>([
     ['development', { NODE_ENV: 'development' }],
     ['test', { NODE_ENV: 'test' }],
@@ -86,8 +93,8 @@ describe('demo deployment switch', () => {
     ['static storage keys', { S3_ACCESS_KEY_ID: 'a', S3_SECRET_ACCESS_KEY: 'b' }],
     ['CV parsing', { CV_PARSING: 'anthropic' }],
     ['demo CV parsing', { CV_PARSING: 'demo' }],
-    ['the Claude quality assessor', { QUALITY_ASSESSOR: 'claude' }],
     ['an API key without the claude CV reader', { CV_PARSING: 'off', ANTHROPIC_API_KEY: 'k' }],
+    ['an API key with the fake assessor', { QUALITY_ASSESSOR: 'fake', ANTHROPIC_API_KEY: 'k' }],
     ['a Resend key without Resend', { RESEND_API_KEY: 're_k' }],
     ['an HTTP site', { EXPERT_APP_URL: expert.replace('https', 'http') }],
     ['a site that is not CloudFront', { OPS_APP_URL: 'https://ops.example.com' }],

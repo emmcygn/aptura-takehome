@@ -8,12 +8,14 @@ import { readExpertQualityTiers, type Db, type QualityTier } from '@aptura/db';
  */
 export type QualityTierName = QualityTier;
 
-/** Each expert's tier in force, from their newest reviewed assignment. */
+/** Each expert's tier in force, and the assignment whose quality review set it (the newest). */
 export async function readQualityTiers(
   db: Db,
   expertIds: readonly string[],
-): Promise<Map<string, QualityTierName>> {
+): Promise<Map<string, { tier: QualityTierName; assignmentId: string }>> {
   if (expertIds.length === 0) return new Map();
   const found = await db.transaction((tx) => readExpertQualityTiers(tx, expertIds));
-  return new Map([...found].map(([expertId, { tier }]) => [expertId, tier]));
+  return new Map(
+    [...found].map(([expertId, { tier, assignmentId }]) => [expertId, { tier, assignmentId }]),
+  );
 }

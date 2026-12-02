@@ -43,6 +43,8 @@ export interface ImportRow {
   employer?: string | null;
   title?: string | null;
   domains?: readonly string[];
+  /** The intake gateway's richer fields (job history, consent, provenance), saved under `raw.intake`. */
+  extra?: Readonly<Record<string, unknown>>;
 }
 
 /** Serializes merges: the dedup job and ops' manual merges never interleave. */
@@ -119,6 +121,7 @@ export async function importRecords(
       employer: clean(row.employer),
       title: clean(row.title),
       domains,
+      ...(row.extra === undefined ? {} : { intake: row.extra }),
     };
     const email = normalizeEmail(row.email);
     const title = clean(row.title);

@@ -24,6 +24,13 @@ export const SAMPLE_VARS: { [K in TemplateKey]: TemplateVars<K> } = {
     respondBy: '2026-12-09',
     offerUrl: 'http://localhost:5173/offers/00000000-0000-4000-8000-000000000002',
   },
+  'expert.nudge': {
+    firstName: 'Lena',
+    jobTitle: 'Protocol deviation reviewer',
+    message: 'Your identity check has not been finished yet.',
+    actionLabel: 'Finish onboarding',
+    actionUrl: 'http://localhost:5173/onboarding',
+  },
   'project.invited': {
     firstName: 'Lena',
     projectName: 'Oncology trial protocol review',

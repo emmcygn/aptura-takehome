@@ -1,0 +1,100 @@
+[
+  {
+    "sourceRecordId": "csv-001",
+    "status": "queued",
+    "candidate": {
+      "schemaVersion": 1,
+      "name": {
+        "full": "Adaeze Okafor, MD",
+        "given": "Adaeze",
+        "middle": null,
+        "family": "Okafor",
+        "prefix": null,
+        "suffix": "MD"
+      },
+      "emails": [
+        "adaeze.okafor@example.com"
+      ],
+      "phones": [
+        {
+          "e164": "+442079460018",
+          "extension": null
+        }
+      ],
+      "linkedinSlug": null,
+      "npi": "1555000003",
+      "orcid": null,
+      "jobs": [
+        {
+          "organization": "Harborview Clinical Research",
+          "title": "Cardiologist",
+          "start": "2021-06",
+          "end": null,
+          "current": true
+        }
+      ],
+      "credentials": [],
+      "location": {
+        "city": null,
+        "region": null,
+        "country": "GB"
+      },
+      "specialties": [
+        "cardiology",
+        "heart failure"
+      ],
+      "headline": null,
+      "notes": null,
+      "consent": {
+        "lawfulBasis": "legitimate_interest",
+        "consentGiven": null,
+        "capturedAt": null,
+        "noticeVersion": null
+      },
+      "provenance": {
+        "name": {
+          "from": "column:full_name",
+          "adapter": "csv@1",
+          "untrusted": false
+        },
+        "emails": {
+          "from": "column:emails",
+          "adapter": "csv@1",
+          "untrusted": false
+        },
+        "phones": {
+          "from": "column:phones",
+          "adapter": "csv@1",
+          "untrusted": false
+        },
+        "npi": {
+          "from": "column:npi",
+          "adapter": "csv@1",
+          "untrusted": false
+        },
+        "jobs": {
+          "from": "column:employer+title+start_date",
+          "adapter": "csv@1",
+          "untrusted": true
+        },
+        "location": {
+          "from": "column:city+region+country",
+          "adapter": "csv@1",
+          "untrusted": false
+        },
+        "specialties": {
+          "from": "column:specialties",
+          "adapter": "csv@1",
+          "untrusted": false
+        },
+        "consent": {
+          "from": "adapter-default",
+          "adapter": "csv@1",
+          "untrusted": false
+        }
+      }
+    },
+    "stripped": [],
+    "emailHashes": 1
+  }
+]

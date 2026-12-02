@@ -7,7 +7,7 @@ import {
 } from '@aptura/db';
 import { eq, inArray } from 'drizzle-orm';
 import type { ModuleHooks } from '../../core/hooks.js';
-import { seedQualityDemo } from './demo.js';
+import { seedQualityDemo, seedRubricDemo } from './demo.js';
 
 /*
  * Erasure: the quality tables hold what the expert wrote (`assignment_work_samples.output_text`),
@@ -45,6 +45,10 @@ export const hooks: ModuleHooks = {
     {
       name: 'quality.demo_reviews',
       bind: () => ({ afterCoreSeed: ({ db }) => seedQualityDemo(db) }),
+    },
+    {
+      name: 'quality.demo_rubrics',
+      bind: () => ({ afterCoreSeed: ({ db }) => seedRubricDemo(db) }),
     },
   ],
 };

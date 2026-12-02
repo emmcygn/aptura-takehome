@@ -144,6 +144,28 @@ export const TEMPLATES = {
       }),
   ),
 
+  /** A reminder from ops to an expert whose application has not moved. */
+  'expert.nudge': define(
+    z.object({
+      firstName: name,
+      jobTitle: title,
+      message: z.string().trim().min(1).max(300),
+      actionLabel: z.string().trim().min(1).max(60),
+      actionUrl: link,
+    }),
+    (v) =>
+      render({
+        subject: `A reminder about ${v.jobTitle}`,
+        preheader: v.message,
+        greeting: `Hi ${v.firstName},`,
+        blocks: [
+          { kind: 'text', text: v.message },
+          { kind: 'text', text: 'It only takes a few minutes, and we are here if you need help.' },
+        ],
+        action: { label: v.actionLabel, url: v.actionUrl },
+      }),
+  ),
+
   /** An invitation to a specific project, with its pay. */
   'project.invited': define(
     z.object({

@@ -573,7 +573,7 @@ describe('editing', () => {
     });
   });
 
-  it('never removes a project, and needs one for a new job', async () => {
+  it('never removes a project from a job that has one', async () => {
     const ops = await signInOps(database.db);
     const projectId = await insertProject(database.db, ops.ops.id);
     const { jobId } = await create(ops, jobInput(projectId));
@@ -584,12 +584,6 @@ describe('editing', () => {
     });
     expect(removed.error?.data.reason).toBe('project_unavailable');
     expect(await savedRows(jobId)).toEqual(before);
-
-    const created = await ops.browser.mutate('ops', 'jobs.create', {
-      ...jobInput(projectId),
-      projectId: null,
-    });
-    expect(created.error?.data.reason).toBe('invalid_input');
   });
 
   it('keeps at least one requirement or skill on a published job', async () => {
@@ -809,7 +803,7 @@ describe('publishing and closing', () => {
     });
   });
 
-  it('says a job can reopen when what stops it can be fixed, but not with no project', async () => {
+  it('says a job can reopen when what stops it can be fixed, and for an evergreen job too', async () => {
     const ops = await signInOps(database.db);
     const projectId = await insertProject(database.db, ops.ops.id);
     const { jobId } = await create(ops, jobInput(projectId, { requirements: [], skills: [] }));
@@ -819,7 +813,7 @@ describe('publishing and closing', () => {
     expect(fixable.canReopen).toBe(true);
 
     await database.db.update(jobs).set({ projectId: null }).where(eq(jobs.id, jobId));
-    expect((await read(ops, jobId)).canReopen).toBe(false);
+    expect((await read(ops, jobId)).canReopen).toBe(true);
   });
 });
 

@@ -165,40 +165,73 @@ export class WebStack extends Stack {
       });
     };
 
+    // ---- Expert: public, so no allow-list. Per-IP rate limit blocks; the AWS common
+    // rule set only counts for now (its body-size rules can reject legitimate API
+    // payloads, so review the counts before switching it to block).
+    const publicRules = (site: 'expert' | 'ops'): wafv2.CfnWebACL.RuleProperty[] => [
+      {
+        name: 'rate-limit-per-ip',
+        priority: 0,
+        action: { block: {} },
+        statement: { rateBasedStatement: { limit: 2000, aggregateKeyType: 'IP' } },
+        visibilityConfig: {
+          cloudWatchMetricsEnabled: true,
+          metricName: `aptura-${config.stage}-${site}-rate`,
+          sampledRequestsEnabled: false,
+        },
+      },
+      {
+        name: 'aws-common-rule-set',
+        priority: 1,
+        overrideAction: { count: {} },
+        statement: {
+          managedRuleGroupStatement: { vendorName: 'AWS', name: 'AWSManagedRulesCommonRuleSet' },
+        },
+        visibilityConfig: {
+          cloudWatchMetricsEnabled: true,
+          metricName: `aptura-${config.stage}-${site}-common`,
+          sampledRequestsEnabled: false,
+        },
+      },
+    ];
+
     // ---- Ops: IP allow-list. Default action is block, so an empty list means nobody gets in.
+    // `opsAccess=open` (demo only, refused in prod) lets every address in, behind the
+    // same rate limit and managed rules as the expert site; sign-in is then the gate.
+    // The IP set stays either way, so switching back is one context value.
     const allowedIps = new wafv2.CfnIPSet(this, 'OpsAllowedIps', {
       name: `aptura-${config.stage}-ops-allowed-ips`,
       scope: 'CLOUDFRONT',
       ipAddressVersion: 'IPV4',
       addresses: config.opsAllowedCidrs,
     });
+    const opsOpen = config.opsAccess === 'open';
     const opsAcl = new wafv2.CfnWebACL(this, 'OpsWebAcl', {
       name: `aptura-${config.stage}-ops`,
       scope: 'CLOUDFRONT',
-      defaultAction: { block: {} },
+      defaultAction: opsOpen ? { allow: {} } : { block: {} },
       visibilityConfig: {
         cloudWatchMetricsEnabled: true,
         metricName: `aptura-${config.stage}-ops`,
         sampledRequestsEnabled: false,
       },
-      rules: [
-        {
-          name: 'allow-listed-ips',
-          priority: 0,
-          action: { allow: {} },
-          statement: { ipSetReferenceStatement: { arn: allowedIps.attrArn } },
-          visibilityConfig: {
-            cloudWatchMetricsEnabled: true,
-            metricName: `aptura-${config.stage}-ops-allowed`,
-            sampledRequestsEnabled: false,
-          },
-        },
-      ],
+      rules: opsOpen
+        ? publicRules('ops')
+        : [
+            {
+              name: 'allow-listed-ips',
+              priority: 0,
+              action: { allow: {} },
+              statement: { ipSetReferenceStatement: { arn: allowedIps.attrArn } },
+              visibilityConfig: {
+                cloudWatchMetricsEnabled: true,
+                metricName: `aptura-${config.stage}-ops-allowed`,
+                sampledRequestsEnabled: false,
+              },
+            },
+          ],
     });
 
-    // ---- Expert: public, so no allow-list. Per-IP rate limit blocks; the AWS common
-    // rule set only counts for now (its body-size rules can reject legitimate API
-    // payloads, so review the counts before switching it to block).
     const expertAcl = new wafv2.CfnWebACL(this, 'ExpertWebAcl', {
       name: `aptura-${config.stage}-expert`,
       scope: 'CLOUDFRONT',
@@ -208,32 +241,7 @@ export class WebStack extends Stack {
         metricName: `aptura-${config.stage}-expert`,
         sampledRequestsEnabled: false,
       },
-      rules: [
-        {
-          name: 'rate-limit-per-ip',
-          priority: 0,
-          action: { block: {} },
-          statement: { rateBasedStatement: { limit: 2000, aggregateKeyType: 'IP' } },
-          visibilityConfig: {
-            cloudWatchMetricsEnabled: true,
-            metricName: `aptura-${config.stage}-expert-rate`,
-            sampledRequestsEnabled: false,
-          },
-        },
-        {
-          name: 'aws-common-rule-set',
-          priority: 1,
-          overrideAction: { count: {} },
-          statement: {
-            managedRuleGroupStatement: { vendorName: 'AWS', name: 'AWSManagedRulesCommonRuleSet' },
-          },
-          visibilityConfig: {
-            cloudWatchMetricsEnabled: true,
-            metricName: `aptura-${config.stage}-expert-common`,
-            sampledRequestsEnabled: false,
-          },
-        },
-      ],
+      rules: publicRules('expert'),
     });
 
     this.expertBucket = bucket('ExpertSiteBucket');

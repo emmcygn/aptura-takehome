@@ -18,6 +18,24 @@ Aptura connects experts with paid project work.
 Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
 `;
 
+exports[`email templates > expert.nudge > renders a plain-text version that matches its snapshot 1`] = `
+"Subject: A reminder about Protocol deviation reviewer
+
+Hi Lena,
+
+Your identity check has not been finished yet.
+
+It only takes a few minutes, and we are here if you need help.
+
+Finish onboarding: http://localhost:5173/onboarding
+
+--
+
+Aptura connects experts with paid project work.
+
+Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
+`;
+
 exports[`email templates > expert.reactivation > renders a plain-text version that matches its snapshot 1`] = `
 "Subject: A new project matches your past work
 

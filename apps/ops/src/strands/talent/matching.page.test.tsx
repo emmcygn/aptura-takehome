@@ -1672,6 +1672,34 @@ describe('losing access', () => {
       await expectNoAccess(app, ['Private project']);
     },
   );
+
+  it.each(refusals)(
+    "clears the pipeline strand's projects table by the same rule (%#)",
+    async (reply) => {
+      const table = {
+        id: PROJECT_A,
+        name: 'Private table project',
+        clientName: 'Private client',
+        status: 'active',
+        startsOn: null,
+        endsOn: null,
+        jobCount: 1,
+        activeCount: 0,
+        headcountTarget: null,
+        pendingInvites: 0,
+      };
+      const app = openApp('/projects', { 'projects.opsList': () => ({ projects: [table] }) });
+      expect(await screen.findByText('Private client')).toBeVisible();
+      app.handlers['projects.opsList'] = () => reply;
+      await act(() => queryClient(app).invalidateQueries({ queryKey: ['projects'] }));
+      await expectNoAccess(app, ['Private table project', 'Private client']);
+      expect(
+        queryClient(app)
+          .getQueryCache()
+          .findAll({ queryKey: ['projects'] }),
+      ).toEqual([]);
+    },
+  );
 });
 
 describe('losing access on the staffing page', () => {

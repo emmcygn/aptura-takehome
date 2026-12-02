@@ -1,0 +1,38 @@
+[
+  {
+    "sourceRecordId": "agent_batch-sample",
+    "status": "quarantined",
+    "reasons": [
+      {
+        "code": "unknown_field",
+        "path": "internalScore"
+      },
+      {
+        "code": "name_invalid",
+        "path": "name"
+      },
+      {
+        "code": "date_order",
+        "path": "jobs.0.end"
+      }
+    ],
+    "held": {
+      "fullName": "Rufus 3000",
+      "emails": [
+        "rufus@example.com"
+      ],
+      "positions": [
+        {
+          "org": "Elmstead Pharma",
+          "from": "2022",
+          "to": "2019"
+        }
+      ],
+      "evidenceUrl": "https://example.com/list",
+      "confidence": 0.4,
+      "internalScore": 97
+    },
+    "stripped": [],
+    "emailHashes": 1
+  }
+]

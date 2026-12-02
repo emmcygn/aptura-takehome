@@ -193,3 +193,4 @@ list for the next step (a follow-up button, reply detection).
 | Ops pages                                              | `apps/ops/src/strands/sourcing/`                                                 |
 | Expert sign-up link                                    | `apps/expert/src/invite.ts`, `apps/expert/src/strands/sourcing/welcome.page.tsx` |
 | Browser test                                           | `e2e/outbound.spec.ts`                                                           |
+| Intake gateway (any source → prospects)                | [intake.md](intake.md)                                                           |

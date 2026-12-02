@@ -25,7 +25,8 @@ export const estimatesSchema = z.strictObject({
 export const jobInputSchema = z.strictObject({
   title: z.string().trim().min(1).max(160),
   description: z.string().trim().min(1).max(10_000),
-  projectId: z.uuid(),
+  /** Null is an evergreen talent-pool job: always open, and never staffed directly. */
+  projectId: z.uuid().nullable(),
   requirements: z.array(requirement).max(20),
   skills: tags,
   domains: tags,
@@ -39,11 +40,10 @@ export const jobInputSchema = z.strictObject({
 export type JobInput = z.output<typeof jobInputSchema>;
 
 /**
- * An edit can also keep what an older job already has: no project, or pay that is
- * only a minimum. `updateJob` checks against the saved job that neither is new.
+ * An edit can also keep pay that is only a minimum, which an older job may have.
+ * `updateJob` checks against the saved job that it is not new.
  */
 export const jobUpdateInputSchema = jobInputSchema.extend({
-  projectId: z.uuid().nullable(),
   pay: editedJobPaySchema.nullable(),
 });
 export type JobUpdateInput = z.output<typeof jobUpdateInputSchema>;

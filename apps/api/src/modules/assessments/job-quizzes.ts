@@ -35,7 +35,7 @@ const failure = (
 ) => new AppError({ code, reason, message });
 const notFound = () => failure('NOT_FOUND', 'not_found', 'This job quiz is unavailable.');
 
-async function lockActor(tx: Tx, actorId: string) {
+export async function lockActor(tx: Tx, actorId: string) {
   await lockUserRows(tx, [], [], [actorId]);
   const [actor] = await tx
     .select({ role: users.role, status: users.status, anonymizedAt: users.anonymizedAt })
@@ -46,7 +46,7 @@ async function lockActor(tx: Tx, actorId: string) {
   }
 }
 
-async function lockJob(tx: Tx, actorId: string, jobId: string) {
+export async function lockJob(tx: Tx, actorId: string, jobId: string) {
   await lockActor(tx, actorId);
   const [job] = await tx.select().from(jobs).where(eq(jobs.id, jobId)).for('update');
   if (job === undefined) throw notFound();
@@ -61,7 +61,7 @@ async function readLink(tx: Db | Tx, jobId: string) {
   return row;
 }
 
-async function countApplications(tx: Tx, jobId: string) {
+export async function countApplications(tx: Tx, jobId: string) {
   const [row] = await tx
     .select({ count: sql<number>`count(*)::int` })
     .from(applications)
@@ -295,7 +295,7 @@ export function createJobQuizVersion(
   });
 }
 
-async function attachToJob(tx: Tx, jobId: string, assessmentId: string) {
+export async function attachToJob(tx: Tx, jobId: string, assessmentId: string) {
   const steps = await tx
     .select()
     .from(jobSteps)
@@ -347,6 +347,17 @@ export function publishJobQuiz(deps: Deps, actorId: string, jobId: string, versi
       passMark: Number(version.passScore),
       questions: draft.questions,
     };
+    const [owner] = await tx
+      .select({ status: assessments.status })
+      .from(assessments)
+      .where(eq(assessments.id, link.assessmentId));
+    if (owner?.status === 'archived') {
+      throw failure(
+        'CONFLICT',
+        'assessment_archived',
+        'This quiz is archived, so it cannot be published.',
+      );
+    }
     const issues = validateJobQuiz(input.questions);
     const content = toPublishedContent(input);
     if (content === null || issues.length > 0) {

@@ -1,5 +1,8 @@
 import {
   contactSuppressions,
+  INTAKE_SOURCES,
+  INTAKE_STATUSES,
+  intakeRecords,
   outreachEnrollments,
   PROSPECT_MERGE_RULES,
   prospectMerges,
@@ -35,6 +38,15 @@ export const events = withEventChecks(
       payload: { prospectId: f.id() },
     },
     'outreach_enrollment.sent': { subjectType: 'outreach_enrollment', payload: {} },
+    'intake_record.received': {
+      subjectType: 'intake_record',
+      payload: { source: f.enum(INTAKE_SOURCES), status: f.enum(INTAKE_STATUSES) },
+    },
+    'intake_record.replayed': {
+      subjectType: 'intake_record',
+      payload: { status: f.enum(INTAKE_STATUSES) },
+    },
+    'intake_record.imported': { subjectType: 'intake_record', payload: { prospectId: f.id() } },
   }),
   {
     'prospect_source.imported': async (tx, event) => {
@@ -91,6 +103,30 @@ export const events = withEventChecks(
         .from(outreachEnrollments)
         .where(eq(outreachEnrollments.id, event.subjectId));
       return row?.sentAt != null;
+    },
+    'intake_record.received': async (tx, event, { source }) => {
+      if (event.actor !== null && event.actor.role !== 'ops') return false;
+      const [row] = await tx
+        .select({ source: intakeRecords.source })
+        .from(intakeRecords)
+        .where(eq(intakeRecords.id, event.subjectId));
+      return row?.source === source;
+    },
+    'intake_record.replayed': async (tx, event) => {
+      if (event.actor?.role !== 'ops') return false;
+      const [row] = await tx
+        .select({ id: intakeRecords.id })
+        .from(intakeRecords)
+        .where(eq(intakeRecords.id, event.subjectId));
+      return row !== undefined;
+    },
+    'intake_record.imported': async (tx, event, { prospectId }) => {
+      if (event.actor !== null) return false;
+      const [row] = await tx
+        .select({ prospectId: intakeRecords.prospectId })
+        .from(intakeRecords)
+        .where(eq(intakeRecords.id, event.subjectId));
+      return row?.prospectId === prospectId;
     },
   },
 );

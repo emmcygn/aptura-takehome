@@ -336,4 +336,46 @@ describe('a new job', () => {
     });
     await waitFor(() => expect(screen.getByDisplayValue('Senior analyst')).toBeVisible());
   });
+  it('creates an evergreen talent-pool job with no project, and says it needs none', async () => {
+    network(() => ({ data: { user: account } }));
+    const created: unknown[] = [];
+    serve({
+      'jobs.opsOptions': () => ({
+        data: {
+          projects: [{ id: projectId, name: 'Trial review', status: 'active', selectable: true }],
+          quizzes: [],
+        },
+      }),
+      'jobs.create': (input) => {
+        created.push(input);
+        return { data: { jobId, revision: 1 } };
+      },
+      'jobs.opsGet': () => ({ data: jobData() }),
+    });
+    open('/jobs/new');
+    await screen.findByLabelText(/^Title/);
+    fireEvent.change(screen.getByLabelText(/^Title/), { target: { value: 'Clinical reviewers' } });
+    fireEvent.change(screen.getByLabelText(/^Description/), { target: { value: 'Always open.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create job' }));
+    expect(await screen.findByText(/Choose a project, or Always open/)).toBeVisible();
+    expect(created).toHaveLength(0);
+
+    fireEvent.change(screen.getByLabelText(/^Project/), { target: { value: 'talent-pool' } });
+    expect(screen.getByText(/You cannot staff them from here/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Create job' }));
+    await waitFor(() => expect(created).toHaveLength(1));
+    expect(created[0]).toMatchObject({ title: 'Clinical reviewers', projectId: null });
+  });
+
+  it('shows an Always open badge on an evergreen job', async () => {
+    network(() => ({ data: { user: account } }));
+    serve({
+      'jobs.opsGet': () => ({
+        data: jobData({ job: { ...jobData().job, projectId: null } }),
+      }),
+    });
+    open(`/jobs/${jobId}`);
+    await screen.findByDisplayValue('Senior analyst');
+    expect(screen.getByText('Always open: talent pool')).toBeVisible();
+  });
 });

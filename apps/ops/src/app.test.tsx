@@ -125,7 +125,7 @@ describe('session and navigation', () => {
       expect(heading).toHaveFocus();
     }
     // These aren't finished, so they aren't in the menu.
-    for (const name of ['Assessments', 'Onboarding', 'Experts']) {
+    for (const name of ['Onboarding', 'Experts']) {
       expect(screen.queryByRole('link', { name })).toBeNull();
     }
     screen.getByRole('link', { name: 'Skip to main content' }).focus();

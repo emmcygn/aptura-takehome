@@ -1,0 +1,68 @@
+[
+  {
+    "sourceRecordId": "linkedin:thaddeus-example-01",
+    "status": "queued",
+    "candidate": {
+      "schemaVersion": 1,
+      "name": {
+        "full": "Thaddeus Example",
+        "given": "Thaddeus",
+        "middle": null,
+        "family": "Example",
+        "prefix": null,
+        "suffix": null
+      },
+      "emails": [],
+      "phones": [],
+      "linkedinSlug": "thaddeus-example-01",
+      "npi": null,
+      "orcid": null,
+      "jobs": [
+        {
+          "organization": "Granite Peak Capital",
+          "title": "Partner",
+          "start": null,
+          "end": null,
+          "current": true
+        }
+      ],
+      "credentials": [],
+      "location": null,
+      "specialties": [],
+      "headline": null,
+      "notes": null,
+      "consent": {
+        "lawfulBasis": "legitimate_interest",
+        "consentGiven": null,
+        "capturedAt": null,
+        "noticeVersion": null
+      },
+      "provenance": {
+        "name": {
+          "from": "column:First Name+Last Name",
+          "adapter": "linkedin_export@1",
+          "untrusted": false
+        },
+        "linkedinSlug": {
+          "from": "column:URL",
+          "adapter": "linkedin_export@1",
+          "untrusted": false
+        },
+        "jobs": {
+          "from": "column:Company+Position",
+          "adapter": "linkedin_export@1",
+          "untrusted": true
+        },
+        "consent": {
+          "from": "adapter-default",
+          "adapter": "linkedin_export@1",
+          "untrusted": false
+        }
+      }
+    },
+    "stripped": [
+      "Tags"
+    ],
+    "emailHashes": 0
+  }
+]

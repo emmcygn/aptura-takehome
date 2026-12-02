@@ -12,6 +12,7 @@ import { trustCloudFrontAndLoadBalancer } from './core/http/client-ip.js';
 import { checkReadiness } from './core/http/readiness.js';
 import { isAllowedOrigin, siteOf } from './core/http/site.js';
 import { runWithRequestId } from './core/request-context.js';
+import { registerIntakeRoutes } from './modules/outreach/intake/http.js';
 import { appRouter, type AppRouter } from './router.js';
 
 declare module 'fastify' {
@@ -128,7 +129,16 @@ export function buildServer(deps: AppDeps): FastifyInstance {
     }
     const trpc = req.routeOptions.url === TRPC_ROUTE;
     const mediaType = req.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase();
-    if (hasBody && (!trpc || req.method !== 'POST' || mediaType !== 'application/json')) {
+    // Server-to-server routes (signed intake) take a raw JSON body; everything else is tRPC.
+    const serverJson =
+      req.routeOptions.config.calledByServers === true &&
+      req.method === 'POST' &&
+      mediaType === 'application/json';
+    if (
+      hasBody &&
+      !serverJson &&
+      (!trpc || req.method !== 'POST' || mediaType !== 'application/json')
+    ) {
       return reply
         .header('connection', 'close')
         .code(415)
@@ -225,6 +235,8 @@ export function buildServer(deps: AppDeps): FastifyInstance {
     const { ready, checks } = await checkReadiness(deps);
     return reply.code(ready ? 200 : 503).send({ ok: ready, checks });
   });
+
+  registerIntakeRoutes(app, deps);
 
   void app.register(fastifyTRPCPlugin, {
     prefix: '/api/trpc',

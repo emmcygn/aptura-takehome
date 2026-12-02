@@ -7,6 +7,7 @@ import {
   type PayoutPort,
 } from '@aptura/ports';
 import { and, eq, sql } from 'drizzle-orm';
+import { runAsDemo } from '../../core/demo.js';
 
 /**
  * The fake provider's own database, in `fake_payout_records`. A real adapter
@@ -97,12 +98,36 @@ export function payoutProvider(deps: { db: Db; env: Env }): PayoutPort & Partial
 export function fakeProvider(deps: { db: Db; env: Env }): FakePayouts {
   const cached = cache.get(deps.db);
   if (cached !== undefined && cached.settleMs === settleMs) return cached.port;
-  const port = new FakePayouts({
-    env: deps.env,
-    expertAppUrl: deps.env.EXPERT_APP_URL,
-    store: new PgFakePayoutStore(deps.db),
-    settleMs,
-  });
+  const port = asDemo(
+    deps.env,
+    runAsDemo(
+      deps.env,
+      () =>
+        new FakePayouts({
+          env: deps.env,
+          expertAppUrl: deps.env.EXPERT_APP_URL,
+          store: new PgFakePayoutStore(deps.db),
+          settleMs,
+        }),
+    ),
+  );
   cache.set(deps.db, { settleMs, port });
   return port;
+}
+
+/**
+ * The other fakes come through the ports container, which runs every call
+ * inside the checked demo. This one is built here, so it does the same: on the
+ * approved AWS demo each call runs as demo work; in real production the check
+ * still refuses, as before.
+ */
+function asDemo(env: Env, port: FakePayouts): FakePayouts {
+  return new Proxy(port, {
+    get(target, property, receiver) {
+      const value: unknown = Reflect.get(target, property, receiver);
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]): unknown =>
+        runAsDemo(env, () => Reflect.apply(value, target, args));
+    },
+  });
 }

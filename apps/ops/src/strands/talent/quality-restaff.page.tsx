@@ -1,4 +1,14 @@
-import { Button, Card, Field, Loading, Select, TextLink, TextSkeleton, useToast } from '@aptura/ui';
+import {
+  Button,
+  Card,
+  Field,
+  formatDate,
+  Loading,
+  Select,
+  TextLink,
+  TextSkeleton,
+  useToast,
+} from '@aptura/ui';
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import type { PageProps } from '../../pages';
@@ -78,10 +88,16 @@ function RestaffList({ projectId }: { projectId: string }) {
   async function invite(expertId: string, name: string) {
     try {
       const result = await scope.rpc.quality.invite.mutate({ projectId, expertId });
-      toast({
-        tone: 'success',
-        title: result.alreadyInvited ? `${name} was already invited` : `Invite sent to ${name}`,
-      });
+      toast(
+        result.alreadyContactedAt !== null
+          ? { tone: 'info', title: `${name}: ${contactedText(result.alreadyContactedAt)}` }
+          : {
+              tone: 'success',
+              title: result.alreadyInvited
+                ? `${name} was already invited`
+                : `Invite sent to ${name}`,
+            },
+      );
       await list.refetch();
     } catch (error) {
       toast({ tone: 'danger', title: describeProblem(error).message });
@@ -121,6 +137,8 @@ function RestaffList({ projectId }: { projectId: string }) {
                 <div>
                   {row.invited ? (
                     <span className="font-medium">Invited</span>
+                  ) : row.contactedAt !== null ? (
+                    <span className="font-medium">{contactedText(row.contactedAt)}</span>
                   ) : (
                     <Button
                       variant="primary"
@@ -138,4 +156,9 @@ function RestaffList({ projectId }: { projectId: string }) {
       )}
     </section>
   );
+}
+
+/** Bring back or this list already emailed them about this project in the last 7 days. */
+function contactedText(at: Date | string) {
+  return `Already contacted on ${formatDate(at, { timeZone: 'UTC' })}`;
 }

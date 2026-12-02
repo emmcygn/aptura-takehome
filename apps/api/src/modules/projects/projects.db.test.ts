@@ -196,6 +196,41 @@ describe('creating projects', () => {
     }>('ops', 'projects.opsGet', { projectId });
     expect(read.data?.project.name).toBe('Renamed');
     expect(read.data?.jobs.map((row) => row.id)).toEqual([job.data!.jobId]);
+    expect(read.data?.jobs[0]).toMatchObject({ rateMinMinor: null, rateCurrency: null });
+  });
+
+  it("returns each job's advertised pay so Bring back can start from it", async () => {
+    const ops = await setup();
+    const projectId = await insertProject(ops.db, ops.ops.id, 'active');
+    const job = await ops.browser.mutate<{ jobId: string }>('ops', 'jobs.create', {
+      title: 'Reviewer',
+      description: 'Review protocols.',
+      projectId,
+      requirements: ['A requirement'],
+      skills: [],
+      domains: [],
+      pay: null,
+      assessmentIds: [],
+      estimates: { cv: 3, details: 5, identity: 5, contract: 10 },
+    });
+    expect(job.error, JSON.stringify(job.error)).toBeUndefined();
+    await ops.db
+      .update(jobs)
+      .set({ rateMinMinor: 8000, rateMaxMinor: 12000, rateCurrency: 'USD', rateUnit: 'hour' })
+      .where(eq(jobs.id, job.data!.jobId));
+    const read = await ops.browser.query<{ jobs: Record<string, unknown>[] }>(
+      'ops',
+      'projects.opsGet',
+      { projectId },
+    );
+    expect(read.data?.jobs).toEqual([
+      expect.objectContaining({
+        rateMinMinor: 8000,
+        rateMaxMinor: 12000,
+        rateCurrency: 'USD',
+        rateUnit: 'hour',
+      }),
+    ]);
   });
 });
 
@@ -443,6 +478,7 @@ describe('bringing experts back', () => {
     expect(list.error, JSON.stringify(list.error)).toBeUndefined();
     expect(list.data?.experts.map((row) => row.expertId)).toEqual([away.id]);
     expect(list.data?.experts[0]?.tier).toBeNull();
+    expect(list.data?.experts[0]).toHaveProperty('qualityReviewId', null);
     const shorter = await ops.browser.query<{ experts: { expertId: string }[] }>(
       'ops',
       'projects.dormant',
@@ -487,8 +523,14 @@ describe('bringing experts back', () => {
     const ours = list.data?.experts.filter(({ expertId }) =>
       [ops.expert.id, flagged.id].includes(expertId),
     );
+    const reviewed = assignments.find(({ expertId }) => expertId === ops.expert.id)?.id;
     expect(ours).toEqual([
-      expect.objectContaining({ expertId: ops.expert.id, tier: 'restaff_priority' }),
+      expect.objectContaining({
+        expertId: ops.expert.id,
+        tier: 'restaff_priority',
+        // Bring back links the tier badge to this review.
+        qualityReviewId: reviewed,
+      }),
     ]);
     expect(list.data?.experts[0]?.expertId).toBe(ops.expert.id);
   });

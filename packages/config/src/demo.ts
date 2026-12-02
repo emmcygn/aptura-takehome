@@ -64,10 +64,17 @@ export function demoProblems(env: DemoEnv): string[] {
   for (const name of PROVIDERS) {
     if (env[name] !== 'fake') problems.push(`needs ${name}=fake`);
   }
-  // The key is only for the CV reader's `claude` mode, which falls back to demo
-  // suggestions without it. Nothing else on the demo may call Claude.
-  if (env.ANTHROPIC_API_KEY !== undefined && env.CV_PARSING !== 'claude') {
-    problems.push('needs ANTHROPIC_API_KEY unset unless CV_PARSING=claude');
+  // The key is only for the CV reader's `claude` mode and the quality module's
+  // Claude assessor. Both fall back to offline fakes without it, and both send
+  // only made-up demo text. Nothing else on the demo may call Claude.
+  if (
+    env.ANTHROPIC_API_KEY !== undefined &&
+    env.CV_PARSING !== 'claude' &&
+    env.QUALITY_ASSESSOR !== 'claude'
+  ) {
+    problems.push(
+      'needs ANTHROPIC_API_KEY unset unless CV_PARSING=claude or QUALITY_ASSESSOR=claude',
+    );
   }
   // Resend only ever sends to the one redirect inbox (env.ts refuses it without one).
   if (env.RESEND_API_KEY !== undefined && env.EMAIL_TRANSPORT !== 'resend') {
@@ -86,7 +93,6 @@ export function demoProblems(env: DemoEnv): string[] {
   }
   if (env.CV_PARSING !== undefined && env.CV_PARSING !== 'off' && env.CV_PARSING !== 'claude')
     problems.push('needs CV_PARSING off or claude');
-  if (env.QUALITY_ASSESSOR === 'claude') problems.push('needs QUALITY_ASSESSOR=fake');
   for (const name of ['EXPERT_APP_URL', 'OPS_APP_URL'] as const) {
     if (!CLOUDFRONT_SITE.test(env[name]) && !DEMO_SUBDOMAIN_SITE.test(env[name])) {
       problems.push(`needs ${name} to be a CloudFront site or a demo subdomain`);
