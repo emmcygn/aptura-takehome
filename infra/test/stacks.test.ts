@@ -1032,6 +1032,8 @@ describe('infrastructure (dev defaults)', () => {
       'SQS_ENDPOINT',
       'S3_ACCESS_KEY_ID',
       'S3_SECRET_ACCESS_KEY',
+      // Off when unset. Production never turns on CV parsing without a reviewed provider.
+      'CV_PARSING',
     ]);
 
     function containerNames(template: Template, family: string): Set<string> {
