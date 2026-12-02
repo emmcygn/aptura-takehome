@@ -96,7 +96,10 @@ describe('reading CV text', () => {
       const first = text(LINES.join('\n'));
       const second = text(LINES.join('\n'));
       await expect(text('a third')).rejects.toBeInstanceOf(ExtractBusyError);
-      await expect(Promise.all([first, second])).resolves.toMatchObject([{ ok: true }, { ok: true }]);
+      await expect(Promise.all([first, second])).resolves.toMatchObject([
+        { ok: true },
+        { ok: true },
+      ]);
 
       CV_EXTRACT_QUEUE.waitMs = 1;
       const slow = text(LINES.join('\n'));

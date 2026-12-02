@@ -58,11 +58,13 @@ describe('queueing the dedup job', () => {
   it('queues one job for 1,000 imports in the same minute, and a new one next minute', async () => {
     const minute = Date.parse('2026-12-02T10:15:00.000Z');
     await db.transaction(async (tx) => {
-      for (let i = 0; i < 1_000; i++) await enqueueDedup(tx, new Date(minute + (i * 59) % 60_000));
+      for (let i = 0; i < 1_000; i++)
+        await enqueueDedup(tx, new Date(minute + ((i * 59) % 60_000)));
     });
     expect(await dedupJobs()).toHaveLength(1);
     // Separate transactions, as each import has its own.
-    for (let i = 0; i < 5; i++) await db.transaction((tx) => enqueueDedup(tx, new Date(minute + i)));
+    for (let i = 0; i < 5; i++)
+      await db.transaction((tx) => enqueueDedup(tx, new Date(minute + i)));
     expect(await dedupJobs()).toHaveLength(1);
     await db.transaction((tx) => enqueueDedup(tx, new Date(minute + 60_000)));
     const jobs = await dedupJobs();
@@ -152,10 +154,10 @@ describe('the time-boxed dedup run', () => {
     expect(jobs[0]?.payload).toEqual({ requestedAt: new Date(0).toISOString() });
 
     // The registered handler is the same job with the real budget, and finishes the rest.
-    await handlers['outreach.resolve_identities']!(
-      { requestedAt: new Date().toISOString() },
-      { ...ctx, jobId: 'job-2' } as unknown as JobContext,
-    );
+    await handlers['outreach.resolve_identities']!({ requestedAt: new Date().toISOString() }, {
+      ...ctx,
+      jobId: 'job-2',
+    } as unknown as JobContext);
     expect(await unchecked()).toBe(0);
     expect(await dedupJobs()).toHaveLength(1);
   });

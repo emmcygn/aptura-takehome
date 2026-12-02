@@ -321,9 +321,7 @@ async function read(
     return { kind: 'ready', text, coverage, profile, version };
   } catch (error) {
     if (error instanceof ExtractBusyError) return { kind: 'busy' };
-    const isTemporary =
-      signal.aborted ||
-      (error instanceof LlmError && error.retryable);
+    const isTemporary = signal.aborted || (error instanceof LlmError && error.retryable);
     return { kind: isTemporary ? 'retry' : 'failed', code: 'unavailable' };
   }
 }
