@@ -1,3 +1,4 @@
+import { demoAllowed } from '../../core/demo.js';
 import {
   assessmentAttempts,
   assessmentAttemptCutoffSql,
@@ -227,7 +228,7 @@ async function readPage(
 }
 
 export function getPracticePage(deps: Deps, expertId: string, target: AssessmentTarget) {
-  if (deps.env.NODE_ENV === 'production') return Promise.reject(unavailableAttempt());
+  if (!demoAllowed(deps.env)) return Promise.reject(unavailableAttempt());
   return deps.db.transaction(
     async (tx) => {
       const [owner] = await tx
@@ -322,7 +323,7 @@ export async function startPractice(
   expertId: string,
   target: AssessmentTarget,
 ): Promise<PracticePage> {
-  if (deps.env.NODE_ENV === 'production') throw unavailableAttempt();
+  if (!demoAllowed(deps.env)) throw unavailableAttempt();
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       return await startPracticeOnce(deps, expertId, target);
@@ -536,7 +537,7 @@ export function updatePractice(
   attemptId: string,
   command: AttemptCommand,
 ) {
-  if (deps.env.NODE_ENV === 'production') return Promise.reject(unavailableAttempt());
+  if (!demoAllowed(deps.env)) return Promise.reject(unavailableAttempt());
   return retryableTransaction(deps.db, async (tx) => {
     const owner = await lockAttemptExpert(tx, expertId);
     if (owner?.status !== 'active' || owner.anonymizedAt !== null) throw unavailableAttempt();

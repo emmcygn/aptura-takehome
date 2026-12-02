@@ -1,11 +1,22 @@
 import type { PageProps } from '../../pages';
-import { PracticeStart, validPracticeId } from './start-step.practice';
+import { isUuid } from './format';
+import { LostAnswersNotice, Unavailable } from './parts';
+import { StartPanel } from './start-panel';
 
 export default function StartStep({ params }: PageProps) {
   const id = params['applicationStepId'];
-  return validPracticeId(id) ? (
-    <PracticeStart key={id} target={{ kind: 'application_step', applicationStepId: id }} />
-  ) : (
-    <p>This assessment is unavailable. Open the practice quiz from your application.</p>
+  // The same step written in capital or small letters is one step, one page, one gate.
+  return (
+    <>
+      <LostAnswersNotice />
+      {isUuid(id) ? (
+        <StartPanel
+          key={id.toLowerCase()}
+          target={{ kind: 'application_step', applicationStepId: id.toLowerCase() }}
+        />
+      ) : (
+        <Unavailable />
+      )}
+    </>
   );
 }

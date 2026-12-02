@@ -7,7 +7,13 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import { findSession, renewSession, SESSION_COOKIE_SECONDS } from './core/auth/sessions.js';
 import { checkRequestDeadline } from './core/http/deadline.js';
 import { storableIp } from './core/http/client-ip.js';
-import { isAllowedOrigin, sessionCookieName, siteOf, type Site } from './core/http/site.js';
+import {
+  ACCOUNT_HEADER,
+  isAllowedOrigin,
+  sessionCookieName,
+  siteOf,
+  type Site,
+} from './core/http/site.js';
 import type { AppDeps } from './deps.js';
 import { toTrpcError } from './errors.js';
 
@@ -31,6 +37,8 @@ export interface Context extends AppDeps {
   site: Site | null;
   /** There is a live session, but its role does not belong on this site. */
   wrongSite: boolean;
+  /** From `ACCOUNT_HEADER`. Undefined only if the request didn't send it. */
+  pageAccountId?: string | string[] | undefined;
   http: HttpSession;
   renewSession?: () => Promise<void>;
   deadline?: AbortSignal;
@@ -79,6 +87,7 @@ export async function createContext(
     requestId: req.id,
     site,
     wrongSite,
+    pageAccountId: req.headers[ACCOUNT_HEADER],
     http,
     deadline,
     ...(eligible

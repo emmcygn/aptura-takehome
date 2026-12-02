@@ -1,0 +1,12 @@
+{
+  "securityReview": null,
+  "costReview": null,
+  "demoMode": null,
+  "originTls": null,
+  "reviewerAccess": null,
+  "database": null,
+  "seeding": null,
+  "email": null,
+  "awsPermissions": null,
+  "serverRelease": null
+}

@@ -11,6 +11,12 @@ export type Site = UserRole;
 export const EDGE_HEADER = 'x-aptura-edge';
 /** Set by each app's development proxy. Ignored in production. */
 export const DEV_APP_HEADER = 'x-aptura-app';
+/**
+ * The account an app's page was using when it started a request. It never gives
+ * access or chooses an account. It can only get a request refused, if the
+ * cookie now belongs to someone else.
+ */
+export const ACCOUNT_HEADER = 'x-aptura-account';
 
 type Headers = Record<string, string | string[] | undefined>;
 type SiteEnv = Pick<Env, 'NODE_ENV' | 'EXPERT_APP_URL' | 'OPS_APP_URL'>;

@@ -239,12 +239,39 @@ and [web release procedure](../infra/README.md)
 
 ## What's next
 
-1. Wire and test the full two-role journey from job publication to staffing,
-   including failure recovery. **Before using real people's data,** finish every
-   module's erasure, its cleanup and recovery, and tests for late work. Then let
-   `eraseExpert` run.
-2. Integrate real identity and signing providers, verify email ownership and
-   provision separate least-privilege database roles before deployment.
-3. Rehearse a staging release, an alert-driven recovery and a restore.
-   Establish retention and recovery targets and measure load and cost before
-   opening access.
+1. **Before using real people's data,** finish erasure for every module, along
+   with its cleanup and recovery. Fix the timing bugs listed in the README, and
+   get independent reviews of access, signing and CV parsing.
+2. Test the Claude option in CV parsing with made-up CVs. Run PDF reading where
+   its memory and processor use can be limited, and decide how long to keep CV
+   text and suggestions.
+3. Finish the remaining ops pages, then add jobs with no project, project tests,
+   video interviews and written tests.
+4. Use real identity and signing providers, verify email addresses and set up
+   separate database roles with only the access they need. Finish the remaining
+   migration and database guards, then rehearse deployment, recovery and a
+   restore on AWS. Set retention and recovery targets, and measure load and cost.
+5. Borrow workflow ideas from Aptura's applicant tracking system (Ashby): named
+   application stages shown on both sides, a managed list of rejection reasons,
+   where each expert came from, reviewer scorecards with a recommendation, and a
+   history timeline on the ops expert page. None of these is built yet.
+6. A short-lived hosted demo is prepared but not deployed: one EC2 server behind
+   CloudFront with a private (VPC) origin, S3 and SQS, a demo switch that's off by
+   default and tied to that one deployment, and a teardown script. It's estimated
+   at about $6 for 48 hours.
+
+## Technology choices
+
+- **TypeScript** lets both apps check their API calls against the server's types.
+- **Postgres** keeps people, applications, offers and assignments consistent.
+  Changes that affect more than one can be saved in one transaction. pgvector
+  leaves room for related-term search, but current ranking and search use clear
+  rules.
+- **One API with separate modules** keeps shared rules in one place without the
+  extra work of running many services. The **SQS worker** handles slow work, so
+  requests don't have to wait for it.
+- **AWS** provides managed storage, queues and networking. Local setup uses the
+  same storage and queue code paths with compatible local services.
+- **Claude with structured outputs** is the optional CV reader. Our code checks
+  its quotes, and the expert decides what to add. It never decides who gets
+  hired, passed or assigned.

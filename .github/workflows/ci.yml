@@ -12,10 +12,77 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Every check runs in its own job at the same time, so the slowest job sets the
+# wall time. `check` at the end is the one required status: it passes only if
+# every job passed.
+
 jobs:
-  check:
+  static:
+    name: lint, format and types
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm format:check
+      - run: pnpm typecheck
+
+  test:
+    name: test (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The API suite is the slowest, so it's split four ways.
+          - {
+              name: api 1/4,
+              services: true,
+              run: 'pnpm --filter @aptura/api exec vitest run --shard=1/4',
+            }
+          - {
+              name: api 2/4,
+              services: true,
+              run: 'pnpm --filter @aptura/api exec vitest run --shard=2/4',
+            }
+          - {
+              name: api 3/4,
+              services: true,
+              run: 'pnpm --filter @aptura/api exec vitest run --shard=3/4',
+            }
+          - {
+              name: api 4/4,
+              services: true,
+              run: 'pnpm --filter @aptura/api exec vitest run --shard=4/4',
+            }
+          - {
+              name: expert 1/2,
+              services: false,
+              run: 'pnpm --filter @aptura/expert exec vitest run --shard=1/2',
+            }
+          - {
+              name: expert 2/2,
+              services: false,
+              run: 'pnpm --filter @aptura/expert exec vitest run --shard=2/2',
+            }
+          - name: db, ports and worker
+            services: true
+            run: pnpm --filter @aptura/db --filter @aptura/ports --filter @aptura/worker run test
+          - name: ops, ui and the rest
+            services: false
+            run: >-
+              pnpm --filter @aptura/ops --filter @aptura/ui --filter @aptura/domain
+              --filter @aptura/config --filter @aptura/infra run test
+              && pnpm test:e2e:unit
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -28,19 +95,85 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Start and initialize local services
         id: compose
+        if: ${{ matrix.services }}
         run: pnpm dev:up
-      - run: pnpm lint
-      - run: pnpm format:check
-      - run: pnpm typecheck
-      - run: pnpm test
+      - name: Tests
+        run: ${{ matrix.run }}
+      - name: Show service logs
+        if: ${{ failure() && steps.compose.outcome == 'success' }}
+        run: docker compose logs --no-color
+      - name: Stop local services
+        if: ${{ always() && steps.compose.outcome == 'success' }}
+        run: pnpm dev:down
+
+  build:
+    name: build, synth and images
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm infra:synth
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build API image
-        run: docker build --platform linux/amd64 -f apps/api/Dockerfile .
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/api/Dockerfile
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
       - name: Build worker image
-        run: docker build --platform linux/amd64 -f apps/worker/Dockerfile .
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/worker/Dockerfile
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha,scope=worker
+          cache-to: type=gha,mode=max,scope=worker
+
+  e2e:
+    name: browser tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Find the Playwright version
+        id: playwright
+        run: echo "version=$(pnpm exec playwright --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+      - name: Cache the Playwright browser
+        id: browser-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}
       - name: Install Playwright Chromium and system dependencies
+        if: ${{ steps.browser-cache.outputs.cache-hit != 'true' }}
         run: pnpm exec playwright install --with-deps chromium
+      - name: Install Playwright system dependencies only
+        if: ${{ steps.browser-cache.outputs.cache-hit == 'true' }}
+        run: pnpm exec playwright install-deps chromium
+      - name: Start and initialize local services
+        id: compose
+        run: pnpm dev:up
       - name: Browser tests
         id: browser
         timeout-minutes: 22
@@ -63,8 +196,22 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
       - name: Show service logs
-        if: ${{ failure() && steps.compose.outcome != '' && steps.compose.outcome != 'skipped' }}
+        if: ${{ failure() && steps.compose.outcome == 'success' }}
         run: docker compose logs --no-color
       - name: Stop local services
-        if: ${{ always() && steps.compose.outcome != '' && steps.compose.outcome != 'skipped' }}
+        if: ${{ always() && steps.compose.outcome == 'success' }}
         run: pnpm dev:down
+
+  check:
+    name: check
+    if: ${{ always() }}
+    needs: [static, test, build, e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Every job passed
+        run: |
+          [[ "${{ needs.static.result }}" == success ]]
+          [[ "${{ needs.test.result }}" == success ]]
+          [[ "${{ needs.build.result }}" == success ]]
+          [[ "${{ needs.e2e.result }}" == success ]]

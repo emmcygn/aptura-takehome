@@ -15,6 +15,8 @@ import {
   type VerifiedEventSubject,
 } from '../../core/registry/define-events.js';
 import { f } from '../../core/registry/fields.js';
+import { lifecycleEvents } from './lifecycle-events.js';
+import { reviewEvents } from './review-events.js';
 
 const subjects = ['application_step', 'project'] as const;
 const testKinds = ['assessment', 'project_test'] as const;
@@ -100,7 +102,7 @@ function getAttempt(tx: Tx, expertId: string, attemptId: string) {
     .where(and(eq(assessmentAttempts.id, attemptId), eq(assessmentAttempts.expertId, expertId)));
 }
 
-export const events = withEventChecks(definitions, {
+const stepEvents = withEventChecks(definitions, {
   'step.submitted': async (tx, event, payload) => {
     if (event.actor !== null || event.expertId === undefined) return false;
     const [saved] = await getAttempt(tx, event.expertId, payload.attemptId);
@@ -199,3 +201,5 @@ export const events = withEventChecks(definitions, {
     );
   },
 });
+
+export const events = { ...stepEvents, ...lifecycleEvents, ...reviewEvents };

@@ -5,8 +5,8 @@ import { extendTailwindMerge } from 'tailwind-merge';
 const twMerge = extendTailwindMerge({
   extend: {
     theme: {
-      text: ['ui', 'title'],
-      font: ['heading'],
+      text: ['ui', 'title', 'button', 'label'],
+      font: ['heading', 'mono'],
       spacing: ['control', 'control-x', 'cell-x', 'cell-y', 'card', 'stack'],
     },
   },

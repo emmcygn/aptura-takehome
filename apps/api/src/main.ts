@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Env } from '@aptura/config';
+import { registerAnthropicLlm } from '@aptura/ports';
 import { createProcessDeps, handleProcessEvents, loadEnvOrExit } from './core/run-process.js';
 import { checkReadiness } from './core/http/readiness.js';
 import { createLogger } from './core/logger.js';
@@ -24,6 +25,7 @@ const logger = createLogger('api');
 
 async function start(): Promise<void> {
   const env = loadEnvOrExit();
+  registerAnthropicLlm();
   const { deps, app } = createProcessDeps('api', () => {
     const deps = createDeps('api', env);
     return { deps, app: buildServer(deps) };

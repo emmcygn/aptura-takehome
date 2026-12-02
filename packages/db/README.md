@@ -29,6 +29,11 @@ A database that ran any of them cannot be upgraded, and retrying will not fix it
 migrations from the same run may already be saved. Recreate it. Use `pnpm db:reset` only on
 your own disposable local database, as described above.
 
+`20261201164830_talent_tables` replaces three branch migrations:
+`20261201112422_talent_tables`, `20261201112436_talent_triggers` and
+`20261201115828_talent_recovery`. A database that ran any of them, or any unmerged Talent
+code, can't be upgraded. Recreate it in the same way.
+
 Stop the API and worker before resetting. Use a disposable uploads bucket.
 Seeded CVs overwrite fixed keys under `cv/demo/`. MinIO has no staging expiry
 rule, so a presigned PUT that completes after the final cleanup probe can remain

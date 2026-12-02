@@ -43,6 +43,22 @@ describe('loadEnv', () => {
     expect(env.ANTHROPIC_API_KEY).toBe('sk-test');
   });
 
+  it('leaves CV reading off unless it is turned on with the right provider', () => {
+    expect(loadEnv({ ...example, CV_PARSING: undefined }).CV_PARSING).toBeUndefined();
+    expect(loadEnv({ ...example, CV_PARSING: '' }).CV_PARSING).toBeUndefined();
+    expect(loadEnv({ ...example, CV_PARSING: 'demo' }).CV_PARSING).toBe('demo');
+    expect(() => loadEnv({ ...example, CV_PARSING: 'anthropic' })).toThrow(
+      /CV_PARSING: can only be anthropic/,
+    );
+    const real = { LLM_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'sk-test' };
+    expect(loadEnv({ ...example, ...real }).CV_PARSING).toBeUndefined();
+    expect(loadEnv({ ...example, ...real, CV_PARSING: 'anthropic' }).CV_PARSING).toBe('anthropic');
+    expect(() => loadEnv({ ...example, NODE_ENV: 'production', CV_PARSING: 'demo' })).toThrow(
+      /CV_PARSING: cannot be demo in production/,
+    );
+    expect(() => loadEnv({ ...example, CV_PARSING: 'yes' })).toThrow(/CV_PARSING/);
+  });
+
   it('accepts any LLM_PROVIDER name (adapters are registered at startup)', () => {
     expect(loadEnv({ ...example, LLM_PROVIDER: 'openai' }).LLM_PROVIDER).toBe('openai');
     expect(loadEnv({ ...example, LLM_PROVIDER: undefined }).LLM_PROVIDER).toBe('fake');

@@ -8,21 +8,22 @@ import { useAsyncAction } from './use-async-action.js';
 
 const buttonStyles = cva(
   [
-    'inline-flex shrink-0 items-center justify-center gap-2 rounded-md border border-transparent font-medium whitespace-nowrap transition-colors',
+    'inline-flex shrink-0 items-center justify-center gap-2 rounded-md border border-transparent font-medium whitespace-nowrap transition-[background-color,border-color,color,opacity] duration-150',
     'disabled:cursor-not-allowed disabled:border-line disabled:bg-hover disabled:text-ink-muted',
     'aria-disabled:cursor-not-allowed [&_svg]:size-4 [&_svg]:shrink-0',
   ],
   {
     variants: {
       variant: {
-        primary: 'bg-accent text-on-fill hover:bg-accent-hover',
-        secondary: 'border-control bg-canvas text-ink hover:bg-hover',
+        // Solid black, as on aptura.ai. Colour is kept for meaning, not for the main action.
+        primary: 'bg-ink text-on-fill hover:bg-ink/85',
+        secondary: 'border-control bg-canvas text-ink hover:border-ink hover:bg-hover',
         ghost: 'text-ink hover:bg-hover',
         danger: 'bg-danger text-on-fill hover:bg-danger-hover',
       },
       size: {
-        md: 'h-control px-control-x text-ui',
-        sm: 'h-8 px-2.5 text-sm pointer-coarse:h-11',
+        md: 'h-control px-control-x text-button',
+        sm: 'h-8 px-2.5 text-[0.8125rem] pointer-coarse:h-11',
         icon: 'size-control',
       },
     },

@@ -106,9 +106,11 @@ export function PracticeStart({ target }: { target: Target }) {
   const reason = details === undefined ? null : statusText(details.status);
   const duration = details?.timeLimitSeconds;
   return (
-    <div className="mx-auto flex w-full min-w-0 max-w-2xl flex-col gap-4">
+    <div className="flex w-full min-w-0 max-w-2xl flex-col gap-5">
       <Card>
-        <h2 className="text-xl font-semibold">Practice quiz</h2>
+        <h2 className="font-heading text-[1.625rem] leading-tight tracking-[-0.01em]">
+          Practice quiz
+        </h2>
         <p className="mt-2">
           Choose an answer for each question. Save your answers before you hand them in. When time
           runs out, only saved answers count.
@@ -309,7 +311,11 @@ function Quiz({
 
   return (
     <Card>
-      <h2 ref={heading} tabIndex={-1} className="text-xl font-semibold">
+      <h2
+        ref={heading}
+        tabIndex={-1}
+        className="font-heading text-[1.625rem] leading-tight tracking-[-0.01em]"
+      >
         Your practice attempt
       </h2>
       {remaining !== null && (

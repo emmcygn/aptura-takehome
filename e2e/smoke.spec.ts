@@ -28,10 +28,7 @@ const apps = {
     pages: [
       ['/jobs', 'Jobs'],
       ['/applicants', 'Applicants'],
-      ['/assessments', 'Assessments'],
-      ['/onboarding', 'Onboarding'],
       ['/projects', 'Projects'],
-      ['/experts', 'Experts'],
       ['/search', 'Search'],
     ],
   },
@@ -97,7 +94,8 @@ async function expectPage(page: Page, app: App, [path, title]: readonly [string,
   await expect(heading(page, title)).toBeVisible();
   await expect(page).toHaveTitle(`${title} | ${apps[app].product}`);
   await expect(page.getByRole('status').filter({ hasText: /^Loading / })).toHaveCount(0);
-  await expect(page.getByRole('alert')).toHaveCount(0);
+  // A page can keep an empty alert, so screen readers announce text added to it later.
+  await expect(page.getByRole('alert').filter({ hasText: /\S/ })).toHaveCount(0);
 }
 
 async function expectNoOverflow(page: Page) {
@@ -305,11 +303,26 @@ for (const app of sites) {
     await expectPage(page, app, [path, title]);
   });
 
-  test(`${app} covers the private shell on pagehide and a persisted pageshow`, async ({ page }) => {
+  test(`${app} covers the private shell on pagehide and a persisted pageshow`, async ({
+    page,
+    health,
+  }) => {
+    // Pagehide and a persisted pageshow cover the shell and end the document's requests on
+    // purpose. Only requests running at the first pagehide, or started after it, may abort.
+    const running = new Set<Request>();
+    let covering = false;
+    page.on('request', (request) => {
+      running.add(request);
+      if (covering) health.allowAbort(request, 'net::ERR_ABORTED');
+    });
+    page.on('requestfinished', (request) => running.delete(request));
+    page.on('requestfailed', (request) => running.delete(request));
     await signIn(page, app);
     await expectPage(page, app, apps[app].pages[0]);
     await expect(privateShell(page)).toBeVisible();
 
+    covering = true;
+    for (const request of running) health.allowAbort(request, 'net::ERR_ABORTED');
     const coveredOnHide = await page.evaluate(() => {
       const shell = document.querySelector<HTMLElement>('[data-private-page]');
       window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));

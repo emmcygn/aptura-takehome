@@ -1,12 +1,7 @@
-import { EmptyState } from '@aptura/ui';
 import type { PageProps } from '../../pages';
 import { PageSlot } from '../../slots';
 
+/** The project list, with its ranking and staffing links, comes from the slot. */
 export default function Page({ params }: PageProps) {
-  return (
-    <>
-      <EmptyState title="There are no projects to show yet." titleAs="p" />
-      <PageSlot name="projects" params={params} />
-    </>
-  );
+  return <PageSlot name="projects" params={params} />;
 }

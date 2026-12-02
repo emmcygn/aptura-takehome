@@ -26,6 +26,8 @@ export function combineSignals(first?: AbortSignal | null, second?: AbortSignal 
 }
 
 type Authorize = () => {
+  /** The account that was signed in when the request started. */
+  accountId: string;
   signal: AbortSignal;
   assertCurrent: () => void;
   confirmCurrent: () => Promise<void>;
@@ -56,6 +58,10 @@ export function createApi(
             signal?.throwIfAborted();
             request?.assertCurrent();
           };
+          // Saved now, so a later sign-in can't change who this request is for.
+          // The API refuses it if the cookie belongs to someone else.
+          const headers = new Headers(init?.headers);
+          if (request) headers.set('x-aptura-account', request.accountId);
           try {
             if (request) await request.confirmCurrent();
             assertCurrent();
@@ -65,6 +71,7 @@ export function createApi(
               onDispatch?.();
               response = await fetch(url, {
                 ...init,
+                headers,
                 signal,
                 credentials: 'same-origin',
                 cache: 'no-store',
@@ -112,9 +119,12 @@ export function createApiScope(authorize: Authorize, onProblem: (failure: HttpFa
     },
   });
   const rpc = createApi(authorize, onProblem);
+  const ended = new AbortController();
   return {
     rpc,
     queryClient,
+    /** Aborts when this scope is thrown away. A recheck that keeps the scope does not. */
+    gone: ended.signal,
     forWrite(onDispatch: () => void) {
       return createApi(authorize, onProblem, undefined, onDispatch);
     },
@@ -135,6 +145,8 @@ export function createApiScope(authorize: Authorize, onProblem: (failure: HttpFa
       });
     },
     dispose() {
+      // First, so anything private kept outside the cache is cleared straight away.
+      ended.abort();
       void queryClient.cancelQueries();
       queryClient.clear();
     },

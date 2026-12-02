@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  boolean,
   char,
   check,
   date,
@@ -7,6 +8,7 @@ import {
   index,
   integer,
   pgTable,
+  primaryKey,
   smallint,
   text,
   unique,
@@ -14,6 +16,8 @@ import {
   uuid,
 } from 'drizzle-orm/pg-core';
 import {
+  APPLICATION_DECISIONS,
+  APPLICATION_STATUSES,
   APPLICATION_STEP_STATES,
   PROJECT_CONSENT_STATUSES,
   PROJECT_INVITATION_STATUSES,
@@ -341,8 +345,10 @@ export const projectConsents = pgTable(
 export type ProjectConsent = typeof projectConsents.$inferSelect;
 
 /**
- * The exact text an expert agreed to each time. It never changes, except that
- * erasure can clear `terms_text`. A null consent means an offer with no project.
+ * The exact text an expert agreed to each time. The database only allows
+ * `terms_text` to be cleared, and nothing else to change. See `termsText` for
+ * who may clear it. A null consent means either an offer with no project or
+ * text for an older project offer accepted before consent was saved.
  */
 export const agreementAddenda = pgTable(
   'agreement_addenda',
@@ -360,7 +366,10 @@ export const agreementAddenda = pgTable(
       .array()
       .notNull()
       .default(sql`'{}'::uuid[]`),
-    /** Null only after erasure. */
+    /**
+     * Required on insert, then only ever cleared. Erasure must clear it, but the
+     * database does not stop the app from clearing it earlier. No app code may.
+     */
     termsText: text('terms_text'),
     acceptedAt: timestamptz('accepted_at').notNull(),
     createdAt: createdAt(),
@@ -540,7 +549,10 @@ export const projectAssignmentTerms = pgTable(
     assignmentId: uuid('assignment_id').primaryKey(),
     consentId: uuid('consent_id').notNull(),
     ...payColumns(),
-    /** Why ops went over the target. Private to ops; null after erasure. */
+    /**
+     * Why ops went over the target. Private to ops. Erasure must clear it, but the
+     * database does not stop the app from clearing it earlier. No app code may.
+     */
     overTargetReason: text('over_target_reason'),
     createdAt: createdAt(),
   },
@@ -608,6 +620,63 @@ export const headcountChallenges = pgTable(
 );
 
 export type HeadcountChallenge = typeof headcountChallenges.$inferSelect;
+
+/**
+ * One saved ops decision, so that repeating the same request returns its
+ * result. An ID only means something for the ops user who sent it. Reasons are
+ * not kept here: a repeat is compared with the application or its waivers.
+ */
+export const applicationDecisionRequests = pgTable(
+  'application_decision_requests',
+  {
+    actorId: uuid('actor_id').notNull(),
+    requestId: uuid('request_id').notNull(),
+    applicationId: uuid('application_id').notNull(),
+    decision: text('decision', { enum: APPLICATION_DECISIONS }).notNull(),
+    expectedStatus: text('expected_status', { enum: APPLICATION_STATUSES }).notNull(),
+    /**
+     * A hash of what ops was shown. IDs and scores can be guessed from it, so it
+     * is null after erasure. Required on insert, and never changed otherwise.
+     */
+    reviewVersion: text('review_version'),
+    waiverUsed: boolean('waiver_used').notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    primaryKey({
+      name: 'application_decision_requests_pk',
+      columns: [t.actorId, t.requestId],
+    }),
+    foreignKey({
+      name: 'application_decision_requests_actor_fk',
+      columns: [t.actorId],
+      foreignColumns: [users.id],
+    }).onDelete('restrict'),
+    foreignKey({
+      name: 'application_decision_requests_application_fk',
+      columns: [t.applicationId],
+      foreignColumns: [applications.id],
+    }).onDelete('restrict'),
+    check(
+      'application_decision_requests_decision_check',
+      inList('decision', APPLICATION_DECISIONS),
+    ),
+    check(
+      'application_decision_requests_expected_status_check',
+      sql`(decision = 'pass' AND expected_status IN ('submitted', 'in_assessment'))
+        OR (decision = 'decline' AND expected_status
+          IN ('submitted', 'in_assessment', 'passed', 'offered', 'onboarding'))`,
+    ),
+    check(
+      'application_decision_requests_review_version_check',
+      sql`review_version IS NULL OR review_version ~ '^v[1-9][0-9]{0,3}:[0-9a-f]{64}$'`,
+    ),
+    check('application_decision_requests_waiver_check', sql`decision = 'pass' OR NOT waiver_used`),
+    index('application_decision_requests_application_idx').on(t.applicationId),
+  ],
+);
+
+export type ApplicationDecisionRequest = typeof applicationDecisionRequests.$inferSelect;
 
 /** Where each sweep carries on from. Null means start from the beginning. */
 export const pipelineSweepCursors = pgTable(

@@ -43,7 +43,7 @@ export function WideTable<Row>({
         aria-busy={loading || undefined}
         className="w-full border-collapse text-left"
       >
-        <thead className="bg-subtle">
+        <thead className="bg-subtle [&_th:first-child]:rounded-tl-xl [&_th:last-child]:rounded-tr-xl">
           <tr className="border-b border-line">
             {columns.map((column) => (
               <HeaderCell key={column.id} column={column} sort={sort} onSortChange={onSortChange} />
@@ -61,7 +61,7 @@ export function WideTable<Row>({
               key={getRowId(row)}
               data-row-id={getRowId(row)}
               tabIndex={-1}
-              className="border-b border-line last:border-b-0 hover:bg-subtle"
+              className="border-b border-line-soft transition-colors duration-150 last:border-b-0 hover:bg-subtle"
             >
               {columns.map((column, index) =>
                 index === 0 ? (
@@ -219,7 +219,7 @@ function HeaderCell<Row>({
 }) {
   const className = cn(
     cellStyles,
-    'text-sm font-medium whitespace-nowrap text-ink-muted',
+    'text-label font-medium whitespace-nowrap text-ink-muted uppercase',
     column.align === 'right' && 'text-right',
   );
   if (!column.sortable || !onSortChange) {

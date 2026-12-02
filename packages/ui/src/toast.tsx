@@ -57,7 +57,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               onOpenChange={(open) => {
                 if (!open) setToasts((current) => current.filter((toast) => toast.id !== id));
               }}
-              className="flex items-start gap-3 rounded-md border border-line bg-canvas p-3 text-ui text-ink shadow-lg"
+              className="flex items-start gap-3 rounded-lg border border-line bg-canvas p-3 text-ui text-ink shadow-lift"
             >
               <Icon aria-hidden="true" className={cn('mt-0.5 size-5 shrink-0', className)} />
               <div className="min-w-0 flex-1">

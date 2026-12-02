@@ -66,6 +66,17 @@ function requireUser(ctx: Context): NonNullable<Context['user']> {
       message: 'Please sign in.',
     });
   }
+  // Another account signed in after the page started this request. Going on
+  // could save one person's work to another person's account. This runs before
+  // input checks, limits and everything else the route does. Both apps always
+  // send the header. It can only refuse a request, never allow one.
+  if (ctx.pageAccountId !== undefined && ctx.pageAccountId !== ctx.user.id) {
+    throw new AppError({
+      code: 'CONFLICT',
+      reason: 'session_changed',
+      message: 'Your session changed. Please try again.',
+    });
+  }
   return ctx.user;
 }
 

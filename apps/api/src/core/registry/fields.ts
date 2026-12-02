@@ -1,8 +1,10 @@
+import { JOB_RATE_UNITS } from '@aptura/db/enums';
+import { formatPay } from '@aptura/domain';
 import { z } from 'zod';
 
 /*
- * The only values an event or a job payload may hold: ids, enums, numbers,
- * booleans and dates. Events can never be changed or erased, and job payloads
+ * The only values an event or a job payload may hold: ids, enums, lists of
+ * enums, numbers, booleans, dates and a listing's advertised pay. Events can never be changed or erased, and job payloads
  * are copied into queues and dead-letter queues, so neither may carry personal
  * data. There is deliberately no text field. Put free text in an erasable
  * column and let the payload hold that row's id.
@@ -35,6 +37,33 @@ const isoDate = z.union([
   z.iso.date(),
 ]);
 
+function checkEnumValues(values: readonly string[]): void {
+  const bad = values.find((value) => !ENUM_VALUE.test(value));
+  if (bad !== undefined) {
+    throw new Error(`enum value "${bad}" must be a lower-case identifier`);
+  }
+}
+
+const amount = z.int().min(0).max(MAX_NUMBER);
+const payBase = {
+  currency: z.string().regex(/^[A-Z]{3}$/),
+  rateUnit: z.enum(JOB_RATE_UNITS),
+};
+const jobPay = z
+  .union([
+    z.strictObject({ ...payBase, minMinor: amount, maxMinor: amount.nullable() }),
+    z.strictObject({ ...payBase, minMinor: z.null(), maxMinor: amount }),
+  ])
+  .refine((pay) => {
+    try {
+      // The shared formatter knows which currencies and ranges are valid.
+      formatPay(pay);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
 export const f = {
   /** A UUID. */
   id: () => makeField(z.uuid()),
@@ -42,12 +71,26 @@ export const f = {
   enum: <const T extends readonly [string, ...string[]]>(
     values: T & (string extends T[number] ? never : unknown),
   ) => {
-    const bad = values.find((value) => !ENUM_VALUE.test(value));
-    if (bad !== undefined) {
-      throw new Error(`enum value "${bad}" must be a lower-case identifier`);
-    }
+    checkEnumValues(values);
     return makeField<T[number], T[number]>(z.enum(values));
   },
+  /** One or more values from a fixed list, each at most once, e.g. which fields changed. */
+  enumList: <const T extends readonly [string, ...string[]]>(
+    values: T & (string extends T[number] ? never : unknown),
+  ) => {
+    checkEnumValues(values);
+    return makeField<T[number][], T[number][]>(
+      z
+        .array(z.enum(values))
+        .min(1)
+        .refine((items) => new Set(items).size === items.length),
+    );
+  },
+  /**
+   * The pay a job advertises, always as one complete value. Never use it for
+   * the pay in someone's offer: that is personal, and events cannot be erased.
+   */
+  jobPay: () => makeField(jobPay),
   /** A finite number that fits a 32-bit integer column. */
   number: () => makeField(z.number().min(-MAX_NUMBER).max(MAX_NUMBER)),
   boolean: () => makeField(z.boolean()),

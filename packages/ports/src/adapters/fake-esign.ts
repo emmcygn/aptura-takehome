@@ -2,7 +2,7 @@ import type { Env } from '@aptura/config';
 import { assertFakeAllowed } from './fake-environment.js';
 import { randomUUID } from 'node:crypto';
 import { BlobPutRejectedError, type BlobStore } from '../blob.js';
-import type { ESignEnvelopeInput, ESignPort } from '../esign.js';
+import { AgreementTextError, type ESignEnvelopeInput, type ESignPort } from '../esign.js';
 import { ProviderRequestIdReusedError } from '../identity.js';
 import {
   FakeStateUnavailable,
@@ -13,7 +13,12 @@ import {
   type FakeStateStore,
   type FakePdfClaim,
 } from './fake-state.js';
-import { checkSignedPdfTextSize, renderSignedPdf, validateSignedPdf } from './signed-pdf.js';
+import {
+  canShowInSignedPdf,
+  checkSignedPdfTextSize,
+  renderSignedPdf,
+  validateSignedPdf,
+} from './signed-pdf.js';
 
 const PDF_PUT_TIMEOUT_MS = 10_000;
 const pdfTimeout = () => new DOMException('signed PDF upload timed out', 'TimeoutError');
@@ -60,7 +65,9 @@ export class FakeESign implements ESignPort {
     const providerRef = operationReference('env', a.operationId);
     const { contractId, html, contractText } = a;
     const signer = { name: a.signer?.name, email: a.signer?.email };
-    if (contractText !== undefined) checkSignedPdfTextSize(html);
+    checkSignedPdfTextSize(html);
+    if (contractText !== undefined) checkSignedPdfTextSize(contractText);
+    if (!canSignAgreement({ html, contractText })) throw new AgreementTextError();
     await validateSignedPdf({
       contractId,
       contractText: contractText === undefined ? htmlToText(html) : contractText,
@@ -132,6 +139,13 @@ export class FakeESign implements ESignPort {
       const declined: Envelope = { ...answer, status: 'declined' };
       const recorded = await this.store.replace(providerRef, envelope, declined);
       return recorded ? declined : this.requireAnswer(providerRef);
+    }
+    // It may have been saved before agreements had to pass this check.
+    if (!canSignAgreement(envelope)) {
+      // A decline could have been saved since we read it. The first answer counts.
+      const current = await this.require(providerRef);
+      if (current.status !== 'sent') return current;
+      throw new FakeStateUnavailable('e-sign envelope has no text to sign');
     }
     // A key of its own for every try, so cleaning up a failed one can never
     // delete the PDF of one that succeeded.
@@ -278,6 +292,75 @@ const ENTITIES: Record<string, string> = {
   '&nbsp;': ' ',
 };
 
+/**
+ * The only markup an agreement can use: these tags with no attributes, and
+ * comments with no `--` inside. Browsers and `htmlToText` find the same tags
+ * and comments, but can still show different text. Browsers close some open
+ * tags themselves, which adds line breaks, and they know more entities.
+ * Matching never tries the same text twice.
+ */
+const SIMPLE_MARKUP =
+  /<\/?(?:p|div|pre|h[1-6]|ul|ol|li|strong|em|b|i|u|span)>|<br ?\/?>|<!--(?!-?>)[^-]*(?:-[^-]+)*-->/gi;
+
+/**
+ * A letter or number that people can see. Some filler letters are blank, and
+ * so are the two blank hieroglyphs (U+13441 and U+13442).
+ */
+const VISIBLE = /(?![\p{Default_Ignorable_Code_Point}\u{13441}\u{13442}])[\p{L}\p{N}]/u;
+
+/**
+ * Whether the page and the PDF both have text to sign. It can't tell if that
+ * text is a complete agreement, if the page and the PDF show the same text, or
+ * if the PDF would have too many pages. Use one saved text for both.
+ *
+ * The page reads `html` as a browser does. `htmlToText` can read complicated
+ * HTML differently, so this refuses anything except simple markup.
+ */
+export function canSignAgreement({
+  html,
+  contractText,
+}: Pick<Envelope, 'html' | 'contractText'>): boolean {
+  try {
+    // Check the sizes before reading the text.
+    checkSignedPdfTextSize(html);
+    if (contractText !== undefined) checkSignedPdfTextSize(contractText);
+  } catch {
+    return false;
+  }
+  if (html.replace(SIMPLE_MARKUP, '').includes('<')) return false;
+
+  // Browsers know more entities than `htmlToText`, and some of them are blank.
+  const shown = htmlToText(html).replace(/&#?[a-z\d]+;?/gi, '');
+  return VISIBLE.test(shown) && (contractText === undefined || VISIBLE.test(contractText));
+}
+
+/**
+ * Check a whole agreement before saving any work to send it. Throws
+ * `AgreementTextError` if it can never be signed: its markup or text isn't
+ * allowed, it's too long, or the PDF would change some of its characters.
+ * Other errors, such as a missing font, don't mean that the text is wrong.
+ *
+ * It doesn't compare `html` with `contractText`. Make both from the same text.
+ */
+export async function checkAgreement(
+  input: Pick<ESignEnvelopeInput, 'contractId' | 'html' | 'signer'> & { contractText: string },
+): Promise<void> {
+  const { contractId, html, contractText } = input;
+  const signer = { name: input.signer?.name, email: input.signer?.email };
+  const fits = await canShowInSignedPdf({ contractId, contractText, signer });
+  if (!fits || !canSignAgreement({ html, contractText })) throw new AgreementTextError();
+}
+
+/** Like a regular expression anchored to each end, but always takes linear time. */
+function trimEnds(text: string): string {
+  const blank = ' \t\r\n';
+  let start = 0;
+  let end = text.length;
+  while (start < end && blank.includes(text.charAt(start))) start++;
+  while (end > start && blank.includes(text.charAt(end - 1))) end--;
+  return text.slice(start, end);
+}
+
 /** Convert the legacy envelope's markup to visible text. */
 export function htmlToText(html: string): string {
   checkSignedPdfTextSize(html);
@@ -302,7 +385,7 @@ export function htmlToText(html: string): string {
   }
   if (!hidden) pieces.push(html.slice(start));
 
-  return pieces
+  const text = pieces
     .join('')
     .replace(/&(?:[a-z]+|#(?:\d+|x[\da-f]+));/gi, (entity) => {
       if (Object.hasOwn(ENTITIES, entity)) return ENTITIES[entity] ?? entity;
@@ -312,6 +395,6 @@ export function htmlToText(html: string): string {
       return point > 0 && point <= 0x10ffff ? String.fromCodePoint(point) : entity;
     })
     .replace(/[ \t]+/g, ' ')
-    .replace(/\n[ \t\n]*\n/g, '\n\n')
-    .replace(/^[ \t\r\n]+|[ \t\r\n]+$/gu, '');
+    .replace(/\n[ \t\n]*\n/g, '\n\n');
+  return trimEnds(text);
 }

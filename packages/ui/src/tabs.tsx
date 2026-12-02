@@ -39,21 +39,19 @@ export function Tabs<Value extends string>({
     >
       <RadixTabs.List
         aria-label={label}
-        className="flex gap-1 overflow-x-auto overflow-y-hidden border-b border-line p-1 pb-0"
+        className="flex gap-5 overflow-x-auto overflow-y-hidden border-b border-line px-0.5 pt-1"
       >
         {items.map((item) => (
           <RadixTabs.Trigger
             key={item.value}
             value={item.value}
-            className="flex h-control shrink-0 items-center gap-2 border-b-2 border-transparent px-3 font-medium text-ink-muted hover:text-ink focus-visible:-outline-offset-2 data-[state=active]:border-accent data-[state=active]:text-ink"
+            className="-mb-px flex h-control shrink-0 items-center gap-1.5 border-b-2 border-transparent text-button font-medium text-ink-muted transition-colors duration-150 hover:text-ink focus-visible:-outline-offset-2 data-[state=active]:border-ink data-[state=active]:text-ink"
           >
             {item.label}
             {item.count !== undefined && (
               <>
                 {' '}
-                <span className="rounded-full bg-neutral-tint px-1.5 text-xs leading-5 text-neutral-ink tabular-nums">
-                  {item.count}
-                </span>
+                <span className="font-normal text-ink-muted tabular-nums">{item.count}</span>
               </>
             )}
           </RadixTabs.Trigger>

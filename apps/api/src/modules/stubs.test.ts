@@ -27,7 +27,6 @@ import {
   notifications,
   outboxMessages,
   processedJobs,
-  projects,
   users,
   type ApplicationStepState,
   type Db,
@@ -102,7 +101,9 @@ describe('job handlers', () => {
       'notification.dispatch': () => Promise.reject(new Error('Ines Castillo')),
       'profile.parse': () => Promise.resolve(),
       'step.completed': () => Promise.resolve(),
+      'assessment.mark_attempt': () => Promise.resolve(),
       'pipeline.reconcile_attempt': () => Promise.resolve(),
+      'pipeline.cleanup_provider': () => Promise.resolve(),
     });
     handlers = buildJobHandlers(target.deps, [failing]);
 
@@ -275,7 +276,9 @@ describe('legacy profile.parse deliveries', () => {
         defineHandlers({
           'notification.dispatch': () => Promise.resolve(),
           'step.completed': () => Promise.resolve(),
+          'assessment.mark_attempt': () => Promise.resolve(),
           'pipeline.reconcile_attempt': () => Promise.resolve(),
+          'pipeline.cleanup_provider': () => Promise.resolve(),
           'profile.parse': handler,
         }),
       ]);
@@ -468,13 +471,22 @@ async function begin(step: PracticeFixture) {
   return page.attempt.id;
 }
 
+// The practice routes are off. These tests call its old service directly, which
+// is only kept for them. The quiz that experts take is in quiz-delivery.test.ts.
 describe('saved practice quiz', () => {
   it('opens without changing the step or creating an attempt, and never sends the key or score', async () => {
     const step = await withPracticeStep();
     const browser = new TestBrowser(target);
     await browser.signIn('expert', step.email);
-    const page = await browser.query('expert', 'assessments.startPage', step.input);
-    expect(page.data).toMatchObject({ attempt: null, timeLimitSeconds: 120, remaining: 2 });
+    const page = await browser.mutate('expert', 'assessments.delivery.getStart', {
+      target: step.input,
+    });
+    expect(page.data).toMatchObject({
+      state: { status: 'ready' },
+      latestAttemptId: null,
+      assessment: { timeLimitWithExtraSeconds: 120, attemptsLeft: 2 },
+    });
+    expect(page.raw).not.toMatch(/"answer"|"score"|correct|finalScore/);
     const runner = createSeams(target.deps).stepRunners.get('assessment');
     expect(
       (await runner?.start({ applicationStepId: step.stepId, expertId: step.expertId }))?.url,
@@ -988,41 +1000,6 @@ describe('saved practice quiz', () => {
         .from(expertStepResults)
         .where(eq(expertStepResults.expertId, step.expertId)),
     ).toEqual([]);
-  });
-});
-
-describe('matching stub', () => {
-  it('ranks active experts by sign-up date, for ops only', async () => {
-    const projectId = newId();
-    await db.insert(projects).values({ id: projectId, name: 'Atlas', createdBy: ops.id });
-    const [first, second, blocked] = [
-      await insertUser(db, 'expert'),
-      await insertUser(db, 'expert'),
-      await insertUser(db, 'expert'),
-    ];
-    await db
-      .update(expertProfiles)
-      .set({ poolStatus: 'blocked' })
-      .where(eq(expertProfiles.userId, blocked.id));
-    const account = await insertAccount(db, 'ops');
-    const browser = new TestBrowser(target);
-    await browser.signIn('ops', account.email);
-
-    const rank = (input: Record<string, unknown>) =>
-      browser.query<{ expertId: string; score: number; reasons: { label: string }[] }[]>(
-        'ops',
-        'matching.rank',
-        input,
-      );
-    const ranked = (await rank({ projectId, limit: 100 })).data ?? [];
-
-    const ids = ranked.map((row) => row.expertId);
-    expect(ids.indexOf(first.id)).toBeGreaterThanOrEqual(0);
-    expect(ids.indexOf(first.id)).toBeLessThan(ids.indexOf(second.id));
-    expect(ids).not.toContain(blocked.id);
-    expect(ranked[0]?.reasons[0]?.label).toBe('stub');
-    expect((await rank({ projectId, limit: 1 })).data).toHaveLength(1);
-    expect((await rank({ projectId: newId() })).error?.data.reason).toBe('project_not_found');
   });
 });
 

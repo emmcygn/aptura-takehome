@@ -135,8 +135,11 @@ export function createSession() {
           }
         }
         assertCurrent();
+        const accountId = snapshot.account?.user.id;
+        if (accountId === undefined) throw abort();
         const signal = lifetime.signal;
         return {
+          accountId,
           signal,
           assertCurrent,
           async confirmCurrent() {

@@ -12,3 +12,4 @@ test-results/
 routeTree.gen.ts
 packages/db/migrations/meta/*_snapshot.json
 packages/db/migrations/meta/_journal.json
+infra/demo/.demo-*.local*

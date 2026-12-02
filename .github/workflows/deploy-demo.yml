@@ -1,0 +1,318 @@
+# DO NOT RUN WITHOUT APPROVAL. See docs/demo-deploy.md.
+# Started only by hand, from main. Repository code never runs in a job with AWS access.
+name: deploy-demo
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type deploy-demo to continue
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: deploy-demo
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gate:
+    if: ${{ github.ref == 'refs/heads/main' && github.ref_protected && inputs.confirm == 'deploy-demo' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
+      - name: Check the release gates
+        run: node "$PWD/infra/lib/demo/gates.ts"
+      - name: Check GitHub's protections and CI for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+          dir=$(mktemp -d)
+          gh api "$api/environments/demo-plan" > "$dir/environment-demo-plan.json"
+          gh api "$api/environments/demo" > "$dir/environment-demo.json"
+          gh api "$api/environments/demo-plan/deployment-branch-policies?per_page=100" > "$dir/policies-demo-plan.json"
+          gh api "$api/environments/demo/deployment-branch-policies?per_page=100" > "$dir/policies-demo.json"
+          gh api "$api/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=100" > "$dir/runs.json"
+          node "$PWD/infra/lib/demo/github-gate.ts" "$dir" "$GITHUB_SHA"
+
+  build:
+    needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @aptura/expert --filter @aptura/ops run build
+      - name: Build the template and images
+        env:
+          AWS_CONFIG_FILE: /dev/null
+          AWS_SHARED_CREDENTIALS_FILE: /dev/null
+          AWS_EC2_METADATA_DISABLED: 'true'
+        run: |
+          mkdir release
+          (cd infra && node --import tsx bin/demo.ts "$RUNNER_TEMP/demo-template")
+          jq -c . "$RUNNER_TEMP/demo-template/aptura-demo-app.template.json" > release/template.json
+          [[ $(wc -c < release/template.json) -le 51200 ]]
+          cp -R apps/expert/dist release/expert
+          cp -R apps/ops/dist release/ops
+          for name in api worker; do
+            docker build --platform linux/amd64 -t "aptura-demo/$name:build" -f "apps/$name/Dockerfile" .
+            docker save "aptura-demo/$name:build" | gzip -1 > "release/$name.tar.gz"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: demo-release
+          path: release
+          if-no-files-found: error
+          retention-days: 1
+
+  plan:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: demo-plan
+    permissions:
+      id-token: write
+    outputs:
+      change-set: ${{ steps.plan.outputs.change-set }}
+      changed: ${{ steps.plan.outputs.changed }}
+      api-digest: ${{ steps.push.outputs.api-digest }}
+      worker-digest: ${{ steps.push.outputs.worker-digest }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: demo-release
+          path: release
+      - uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
+        with:
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
+          role-duration-seconds: 1800
+      - name: Push the images
+        id: push
+        run: |
+          tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          for name in api worker; do
+            uri=$(aws ecr describe-repositories --repository-names "aptura-demo/$name" \
+              --query 'repositories[0].repositoryUri' --output text)
+            aws ecr get-login-password |
+              docker login --username AWS --password-stdin "${uri%%/*}" > /dev/null
+            gunzip -c "release/$name.tar.gz" | docker load > /dev/null
+            docker tag "aptura-demo/$name:build" "$uri:$tag"
+            docker push -q "$uri:$tag" > /dev/null
+            digest=$(aws ecr describe-images --repository-name "aptura-demo/$name" \
+              --image-ids "imageTag=$tag" --query 'imageDetails[0].imageDigest' --output text)
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "$name-digest=$digest" >> "$GITHUB_OUTPUT"
+          done
+      - name: Plan the changes without making them
+        id: plan
+        env:
+          PARAMETERS: ${{ secrets.DEMO_STACK_PARAMETERS }}
+          CLOUDFORMATION_ROLE: ${{ secrets.AWS_CLOUDFORMATION_ROLE_ARN }}
+        run: |
+          stack=aptura-demo-app
+          name="demo-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          printf '%s' "$PARAMETERS" > parameters.json
+          jq -e 'type == "array" and length > 0' parameters.json > /dev/null
+          stop_at=$(jq -er '.[] | select(.ParameterKey == "StopAt") | .ParameterValue' parameters.json)
+          seconds=$(( $(date -u -d "$stop_at" +%s) - $(date -u +%s) ))
+          (( seconds >= 3600 && seconds <= 259200 ))
+          type=UPDATE
+          if ! aws cloudformation describe-stacks --stack-name "$stack" > /dev/null 2> error.txt; then
+            grep -q 'does not exist' error.txt
+            type=CREATE
+          fi
+          aws cloudformation create-change-set --stack-name "$stack" --change-set-name "$name" \
+            --change-set-type "$type" --template-body file://release/template.json \
+            --parameters file://parameters.json --capabilities CAPABILITY_IAM \
+            --role-arn "$CLOUDFORMATION_ROLE" --tags Key=project,Value=aptura-demo > /dev/null
+          rm parameters.json
+          aws cloudformation wait change-set-create-complete --stack-name "$stack" \
+            --change-set-name "$name" || true
+          aws cloudformation describe-change-set --stack-name "$stack" --change-set-name "$name" |
+            jq '{StackName, Status, StatusReason, ExecutionStatus, NextToken, Changes: [.Changes[]? |
+              {Type, ResourceChange: (.ResourceChange |
+                {Action, ResourceType, LogicalResourceId, Replacement})}]}' > plan.json
+          echo "change-set=$name" >> "$GITHUB_OUTPUT"
+          if jq -e '.Status == "FAILED" and
+            (.StatusReason | test("didn.t contain changes|No updates are to be performed"))' plan.json; then
+            echo changed=false >> "$GITHUB_OUTPUT"
+          else
+            echo changed=true >> "$GITHUB_OUTPUT"
+          fi
+          jq 'del(.StatusReason)' plan.json > change-set.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: demo-plan
+          path: change-set.json
+          if-no-files-found: error
+          retention-days: 1
+
+  check:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: demo-plan
+      - name: Show the plan to the reviewer
+        run: |
+          { echo '```json'; cat change-set.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Refuse removals, replacements and unapproved resources
+        if: ${{ needs.plan.outputs.changed != 'false' }}
+        run: node "$PWD/infra/lib/demo/plan-gate.ts" change-set.json
+
+  deploy:
+    needs: [plan, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    environment: demo
+    permissions:
+      id-token: write
+    env:
+      STACK: aptura-demo-app
+      API_DIGEST: ${{ needs.plan.outputs.api-digest }}
+      WORKER_DIGEST: ${{ needs.plan.outputs.worker-digest }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: demo-release
+          path: release
+      - uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true
+          role-duration-seconds: 3600
+      - name: Make the planned changes
+        if: ${{ needs.plan.outputs.changed == 'true' }}
+        env:
+          CHANGE_SET: ${{ needs.plan.outputs.change-set }}
+        run: |
+          status=$(aws cloudformation describe-stacks --stack-name "$STACK" \
+            --query 'Stacks[0].StackStatus' --output text)
+          aws cloudformation execute-change-set --stack-name "$STACK" --change-set-name "$CHANGE_SET"
+          if [[ $status == REVIEW_IN_PROGRESS ]]; then
+            aws cloudformation wait stack-create-complete --stack-name "$STACK"
+          else
+            aws cloudformation wait stack-update-complete --stack-name "$STACK"
+          fi
+      - name: Write the release commands
+        env:
+          SMOKE_LOGIN: ${{ secrets.DEMO_SMOKE_LOGIN }}
+        run: |
+          cat > commands.sh <<'COMMANDS'
+          set -euo pipefail
+          output() {
+            aws cloudformation describe-stacks --stack-name "$STACK" \
+              --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue | [0]" --output text
+          }
+          server() {
+            local id instance status
+            instance=$(output ServerId)
+            id=$(aws ssm send-command --document-name aptura-demo-release --instance-ids "$instance" \
+              --parameters "Action=$1,ApiDigest=$API_DIGEST,WorkerDigest=$WORKER_DIGEST" \
+              --query Command.CommandId --output text)
+            for _ in {1..170}; do
+              sleep 10
+              status=$(aws ssm get-command-invocation --command-id "$id" --instance-id "$instance" \
+                --query Status --output text) || continue
+              case $status in
+                Success) return 0 ;;
+                Pending | InProgress | Delayed) ;;
+                *) break ;;
+              esac
+            done
+            aws ssm get-command-invocation --command-id "$id" --instance-id "$instance" \
+              --query '{Status: Status, Code: ResponseCode, Error: StandardErrorContent}' || true
+            return 1
+          }
+          COMMANDS
+          [[ $SMOKE_LOGIN =~ ^reviewer-[a-z0-9]{8}:[A-Za-z0-9_-]{32,}$ ]]
+      - name: Release the server
+        run: |
+          source commands.sh
+          server release
+      - name: Publish and check both sites
+        id: sites
+        env:
+          SMOKE_LOGIN: ${{ secrets.DEMO_SMOKE_LOGIN }}
+        run: |
+          source commands.sh
+          mkdir -p previous
+          for site in Expert Ops; do
+            bucket=$(output "${site}BucketName")
+            # An empty list means this is the first release. Any other error stops here.
+            count=$(aws s3api list-objects-v2 --bucket "$bucket" --prefix index.html \
+              --query 'KeyCount' --output text)
+            if [[ $count != 0 ]]; then
+              aws s3 cp --only-show-errors "s3://$bucket/index.html" "previous/$site.html"
+            fi
+          done
+          for site in Expert Ops; do
+            bucket=$(output "${site}BucketName")
+            dir="release/$(tr '[:upper:]' '[:lower:]' <<< "$site")"
+            aws s3 cp --only-show-errors --recursive "$dir/assets/" "s3://$bucket/assets/" \
+              --cache-control 'public, max-age=31536000, immutable'
+            aws s3 cp --only-show-errors "$dir/index.html" "s3://$bucket/index.html" \
+              --content-type 'text/html; charset=utf-8' --cache-control 'no-store'
+          done
+          for site in Expert Ops; do
+            url=$(output "${site}Url")
+            for path in / /api/trpc/auth.me; do
+              [[ $(curl -sS -o /dev/null -w '%{http_code}' "$url$path") == 401 ]]
+              code=$(printf 'user = "%s"\n' "$SMOKE_LOGIN" |
+                curl -sS -o /dev/null -w '%{http_code}' --config - "$url$path")
+              [[ $code == 200 ]]
+            done
+          done
+          # GitHub's runner isn't CloudFront, so the server must not answer it.
+          if curl -sk -o /dev/null --connect-timeout 10 --max-time 15 "https://$(output ServerAddress)/"; then
+            echo 'the server answered a direct request' >&2
+            exit 1
+          fi
+      - name: Put the older app back after a failed check
+        if: ${{ failure() && steps.sites.outcome == 'failure' }}
+        run: |
+          source commands.sh
+          server rollback
+          for site in Expert Ops; do
+            if [[ -s "previous/$site.html" ]]; then
+              aws s3 cp --only-show-errors "previous/$site.html" "s3://$(output "${site}BucketName")/index.html" \
+                --content-type 'text/html; charset=utf-8' --cache-control 'no-store'
+            fi
+          done

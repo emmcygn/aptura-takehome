@@ -7,6 +7,7 @@ import {
   expertProfiles,
   getApplicationCv,
   jobs,
+  lockExpertForPersonalData,
   uploadObjects,
   newId,
   outboxMessages,
@@ -16,7 +17,7 @@ import {
   type UserRole,
 } from '@aptura/db';
 import { BlobPutRejectedError, S3BlobStore, UPLOAD_LIMITS, type BlobStore } from '@aptura/ports';
-import { and, eq, like, sql } from 'drizzle-orm';
+import { and, eq, inArray, like, sql } from 'drizzle-orm';
 import { pino } from 'pino';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -29,7 +30,7 @@ import {
 import { latch, lockRace, raceErasure, userForUpdate } from '../../testing/lock-race.js';
 import { useTestDatabase } from '../../testing/database.js';
 import { readEvent } from '../events/read-event.js';
-import { confirmUpload, createViewUrl } from './service.js';
+import { confirmUpload, createViewUrl, saveSignedContractFile } from './service.js';
 import { BoundedTestBlob, PDF, smallPdf } from './file-test-fixtures.js';
 import { cleanUpUploads } from '../upload-cleanup.js';
 
@@ -1107,6 +1108,425 @@ it.each(['before', 'after'] as const)('serializes confirmation %s submission', a
   ).toEqual(when === 'before' ? [{ fileId, purpose: 'application_review' }] : []);
 });
 
+describe('an expert whose account changes', () => {
+  type State = 'blocked' | 'suspended' | 'deactivated' | 'erased';
+  type Route = 'requestUpload' | 'confirmUpload' | 'createViewUrl' | 'viewCvOriginal';
+  const ROUTES = ['requestUpload', 'confirmUpload', 'createViewUrl', 'viewCvOriginal'] as const;
+  const STATES = ['blocked', 'suspended', 'deactivated', 'erased'] as const;
+
+  const setPool = (db: Db, expertId: string, poolStatus: 'active' | 'paused' | 'blocked') =>
+    db.transaction(async (tx) => {
+      await lockExpertForPersonalData(tx, expertId);
+      await tx
+        .update(expertProfiles)
+        .set({ poolStatus })
+        .where(eq(expertProfiles.userId, expertId));
+    });
+
+  /** Like every writer that can change an account, this locks the user first. */
+  const changeTo = (state: State, expertId: string) => async (db: Db) => {
+    if (state === 'blocked') return setPool(db, expertId, state);
+    await db.transaction(async (tx) => {
+      if (state === 'erased') {
+        await eraseExpertPersonalData(tx, expertId, { actorUserId: null });
+      } else {
+        await lockExpertForPersonalData(tx, expertId);
+        await tx.update(users).set({ status: state }).where(eq(users.id, expertId));
+      }
+    });
+  };
+
+  async function confirmedCv(person: Person): Promise<string> {
+    const { fileId } = await stagedText(person);
+    expect((await confirm(person, fileId)).status).toBe(200);
+    return fileId;
+  }
+
+  const viewCv = (person: Person, fileId: string) =>
+    person.browser.mutate<{ url: string }>(person.role, 'files.viewCvOriginal', { fileId });
+
+  /** Saves what the route needs. Then each call uses the route over HTTP. */
+  async function prepare(route: Route, person: Person) {
+    switch (route) {
+      case 'requestUpload':
+        return (caller: Person) => request(caller);
+      case 'confirmUpload': {
+        const { fileId } = await stagedText(person);
+        return (caller: Person) => confirm(caller, fileId);
+      }
+      case 'createViewUrl': {
+        const fileId = await uploaded(person);
+        return (caller: Person) => view(caller, fileId);
+      }
+      case 'viewCvOriginal': {
+        const fileId = await confirmedCv(person);
+        return (caller: Person) => viewCv(caller, fileId);
+      }
+    }
+  }
+
+  async function saved(expertId: string) {
+    const { db } = database;
+    const ownFiles = db.select({ id: files.id }).from(files).where(eq(files.ownerUserId, expertId));
+    return {
+      files: await db.select().from(files).where(eq(files.ownerUserId, expertId)).orderBy(files.id),
+      uploads: await db
+        .select()
+        .from(uploadObjects)
+        .where(inArray(uploadObjects.fileId, ownFiles))
+        .orderBy(uploadObjects.storageKey),
+      events: await db
+        .select()
+        .from(events)
+        .where(and(eq(events.expertId, expertId), like(events.type, 'file.%')))
+        .orderBy(events.id),
+    };
+  }
+
+  async function rateHits(): Promise<number> {
+    const rows = await database.db.select({ hits: rateLimits.hits }).from(rateLimits);
+    return rows.reduce((total, { hits }) => total + hits.length, 0);
+  }
+
+  function expectRefused(result: Awaited<ReturnType<typeof confirm>>) {
+    expect(result).toMatchObject({
+      status: 404,
+      error: { message: 'This file does not exist.', data: { reason: 'file_not_found' } },
+    });
+    expect(result.data).toBeUndefined();
+    expect(result.raw).not.toMatch(/:\/\/|staging\/|final\//);
+  }
+
+  it.each(ROUTES)('%s refuses a blocked expert and saves nothing else', async (route) => {
+    const expert = await signedIn('expert');
+    const call = await prepare(route, expert);
+    await setPool(database.db, expert.id, 'blocked');
+    const [before, hits] = [await saved(expert.id), await rateHits()];
+
+    expectRefused(await call(expert));
+    expect(await saved(expert.id)).toEqual(before);
+    // The links are signed and counted before the last check, but never returned.
+    const counted = { requestUpload: 1, confirmUpload: 0, createViewUrl: 2, viewCvOriginal: 2 };
+    expect((await rateHits()) - hits).toBe(counted[route]);
+
+    await setPool(database.db, expert.id, 'active');
+    expect((await call(expert)).status).toBe(200);
+  });
+
+  it('confirmUpload refuses a blocked expert even if it is already confirmed', async () => {
+    const expert = await signedIn('expert');
+    const fileId = await confirmedCv(expert);
+    await setPool(database.db, expert.id, 'blocked');
+    const before = await saved(expert.id);
+    expectRefused(await confirm(expert, fileId));
+    expect(await saved(expert.id)).toEqual(before);
+  });
+
+  it.each(ROUTES)('%s still works for a paused expert', async (route) => {
+    const expert = await signedIn('expert');
+    const call = await prepare(route, expert);
+    await setPool(database.db, expert.id, 'paused');
+    expect((await call(expert)).status).toBe(200);
+  });
+
+  it.each(
+    ROUTES.flatMap((route) =>
+      (['suspended', 'deactivated', 'erased'] as const).map((to) => ({ route, to })),
+    ),
+  )('$route is refused by the session once they are $to', async ({ route, to }) => {
+    const expert = await signedIn('expert');
+    const call = await prepare(route, expert);
+    await changeTo(to, expert.id)(database.db);
+    const before = await saved(expert.id);
+    const refused = await call(expert);
+    expect(refused.status).toBe(401);
+    expect(refused.data).toBeUndefined();
+    expect(await saved(expert.id)).toEqual(before);
+  });
+
+  it('ops can still use every route, and open a blocked expert’s files', async () => {
+    const ops = await signedIn('ops');
+    const expert = await signedIn('expert');
+    const documentId = await uploaded(expert);
+    const cvId = await confirmedCv(expert);
+    expect(
+      (await expert.browser.mutate('expert', 'experts.attachCv', { fileId: cvId })).data,
+    ).toMatchObject({ status: 'attached' });
+    await setPool(database.db, expert.id, 'blocked');
+
+    // This requests and confirms one of their own documents.
+    const own = await uploaded(ops);
+    expect((await view(ops, own)).status).toBe(200);
+    expect((await view(ops, documentId)).data?.url).toContain('ttl=60');
+    expect((await viewCv(ops, cvId)).data?.url).toContain('ttl=60');
+  });
+
+  it.each(
+    (['requestUpload', 'createViewUrl', 'viewCvOriginal'] as const).flatMap((route) =>
+      STATES.flatMap((to) =>
+        (['change', 'route'] as const).map((winner) => ({ route, to, winner })),
+      ),
+    ),
+  )(
+    '$route is decided by its last check: $to, when the $winner locks first',
+    async ({ route, to, winner }) => {
+      const expert = await signedIn('expert');
+      const call = await prepare(route, expert);
+      const before = await saved(expert.id);
+      const { blob } = target.deps.ports;
+      const use = (db: Db) =>
+        withTestReplica(db, expert.browser, (browser) => call({ ...expert, browser }), { blob });
+      const change = changeTo(to, expert.id);
+      const type = route === 'requestUpload' ? 'file.upload_requested' : 'file.viewed';
+      const count = (rows: { type: string }[]) => rows.filter((row) => row.type === type).length;
+
+      if (winner === 'route') {
+        const [result] = await lockRace(database, {
+          first: use,
+          pauseAfter: userForUpdate,
+          userId: expert.id,
+          second: change,
+          waitsOn: userForUpdate,
+        });
+        expect(result.status).toBe(200);
+        expect(result.raw).toContain('://');
+        if (to !== 'erased') {
+          expect(count((await saved(expert.id)).events)).toBe(count(before.events) + 1);
+        }
+        return;
+      }
+      const [, result] = await lockRace(database, {
+        first: change,
+        second: use,
+        waitsOn: userForUpdate,
+      });
+      expectRefused(result);
+      const after = await saved(expert.id);
+      expect(after.files).toHaveLength(before.files.length);
+      expect(count(after.events)).toBe(count(before.events));
+      if (to !== 'erased') expect(after).toEqual(before);
+    },
+  );
+
+  describe('while confirming an upload', () => {
+    const CHECKS = ['first', 'copy', 'publish'] as const;
+
+    /** What's left once this many of the three checks have passed. */
+    async function expectLeft(
+      expertId: string,
+      fileId: string,
+      passed: number,
+      before: Awaited<ReturnType<typeof saved>>,
+      hitsBefore: number,
+    ) {
+      const after = await saved(expertId);
+      const candidates = after.uploads.filter(({ kind }) => kind === 'candidate');
+      expect((await rateHits()) - hitsBefore).toBe(passed === 0 ? 0 : 2);
+      if (passed === 0) {
+        expect(after).toEqual(before);
+        return undefined;
+      }
+      expect(candidates).toHaveLength(1);
+      const [candidate] = candidates;
+      if (candidate === undefined) throw new Error('Missing candidate');
+      const copy = await target.deps.ports.blob.head(candidate.storageKey);
+      if (passed === 3) {
+        expect(await fileRow(fileId)).toMatchObject({
+          storageKey: candidate.storageKey,
+          checkedAt: expect.any(Date),
+        });
+        expect(copy).toBeDefined();
+        return candidate;
+      }
+      expect(after.files).toEqual(before.files);
+      expect(after.events).toEqual(before.events);
+      expect(after.uploads.filter(({ kind }) => kind !== 'candidate')).toEqual(before.uploads);
+      expect(candidate).toMatchObject({
+        fileId,
+        nextCleanupAt: expect.any(Date),
+        writeStartedAt: passed === 2 ? expect.any(Date) : null,
+        writeSettledAt: passed === 2 ? expect.any(Date) : null,
+      });
+      if (passed === 2) expect(copy).toBeDefined();
+      else expect(copy).toBeUndefined();
+      return candidate;
+    }
+
+    async function expectCleanedUp(storageKey: string, fileId: string, expertId: string) {
+      const { blob } = target.deps.ports;
+      const before = await saved(expertId);
+      await database.db
+        .update(uploadObjects)
+        .set({ nextCleanupAt: new Date(0) })
+        .where(eq(uploadObjects.storageKey, storageKey));
+      await cleanUpUploads(database.db, blob, {
+        limit: 100,
+        signal: new AbortController().signal,
+      });
+      expect(await blob.head(storageKey)).toBeUndefined();
+      const [finished] = await database.db
+        .select()
+        .from(uploadObjects)
+        .where(eq(uploadObjects.storageKey, storageKey));
+      expect(finished?.nextCleanupAt).toBeNull();
+      expect(await fileRow(fileId)).toMatchObject({ uploadedAt: null, checkedAt: null });
+      expect((await saved(expertId)).files).toEqual(before.files);
+      expect((await saved(expertId)).events).toEqual(before.events);
+    }
+
+    it.each(
+      CHECKS.flatMap((check, index) =>
+        STATES.flatMap((to) =>
+          (['change', 'confirm'] as const).map((winner) => ({ check, index, to, winner })),
+        ),
+      ),
+    )(
+      'the $check check decides: $to, when the $winner locks first',
+      async ({ check, index, to, winner }) => {
+        const expert = await signedIn('expert');
+        const { fileId } = await stagedText(expert);
+        const [before, hits] = [await saved(expert.id), await rateHits()];
+        const { blob } = target.deps.ports;
+        const use = (db: Db) =>
+          withTestReplica(
+            db,
+            expert.browser,
+            (browser) => confirm({ ...expert, browser }, fileId),
+            { blob },
+          );
+        const change = changeTo(to, expert.id);
+
+        let result: Awaited<ReturnType<typeof confirm>>;
+        if (winner === 'confirm') {
+          [result] = await lockRace(database, {
+            first: use,
+            pauseAfter: userForUpdate,
+            skipMatches: index,
+            userId: expert.id,
+            second: change,
+            waitsOn: userForUpdate,
+          });
+        } else if (check === 'first') {
+          [, result] = await lockRace(database, {
+            first: change,
+            second: use,
+            waitsOn: userForUpdate,
+          });
+        } else {
+          // Let the earlier checks finish, then change the account before this one.
+          const reached = latch();
+          [, result] = await lockRace(database, {
+            first: async (db) => {
+              await reached.promise;
+              return change(db);
+            },
+            second: async (db, firstPaused) => {
+              const wait = async () => {
+                reached.resolve();
+                await firstPaused;
+              };
+              const [get, put] = [blob.get.bind(blob), blob.put.bind(blob)];
+              const spy =
+                check === 'copy'
+                  ? vi.spyOn(blob, 'get').mockImplementationOnce(async (...args) => {
+                      await wait();
+                      return get(...args);
+                    })
+                  : vi.spyOn(blob, 'put').mockImplementationOnce(async (...args) => {
+                      await put(...args);
+                      await wait();
+                    });
+              try {
+                return await use(db);
+              } finally {
+                reached.resolve();
+                spy.mockRestore();
+              }
+            },
+            startSecondEarly: true,
+            waitsOn: userForUpdate,
+          });
+        }
+
+        // If confirming wins a check, the next check sees the change.
+        const passed = winner === 'change' ? index : index + 1;
+        if (passed === 3) expect(result.status).toBe(200);
+        else expectRefused(result);
+        // Erasure also changes these rows itself. Its own tests cover that.
+        if (to === 'erased') {
+          const { events: recorded } = await saved(expert.id);
+          const published = recorded.filter(({ type }) => type === 'file.uploaded');
+          if (passed < 3) {
+            expect(published).toEqual([]);
+            expect((await fileRow(fileId)).checkedAt).toBeNull();
+          }
+          return;
+        }
+        const left = await expectLeft(expert.id, fileId, passed, before, hits);
+        if (left !== undefined && passed < 3) {
+          await expectCleanedUp(left.storageKey, fileId, expert.id);
+        }
+      },
+    );
+
+    it.each(['rejected', 'unknown'] as const)(
+      'a block during a write with a %s result is refused, and its copy is cleaned up',
+      async (outcome) => {
+        const expert = await signedIn('expert');
+        const { fileId } = await stagedText(expert);
+        const before = await saved(expert.id);
+        const { blob } = target.deps.ports;
+        vi.spyOn(blob, 'put').mockImplementationOnce(async () => {
+          await setPool(database.db, expert.id, 'blocked');
+          throw outcome === 'rejected' ? new BlobPutRejectedError() : new Error('lost write reply');
+        });
+        expectRefused(await confirm(expert, fileId));
+
+        const after = await saved(expert.id);
+        expect(after.files).toEqual(before.files);
+        expect(after.events).toEqual(before.events);
+        const candidate = after.uploads.find(({ kind }) => kind === 'candidate');
+        if (candidate === undefined) throw new Error('Missing candidate');
+        expect(candidate.writeStartedAt).toBeInstanceOf(Date);
+        expect(candidate.writeSettledAt).toEqual(outcome === 'rejected' ? expect.any(Date) : null);
+
+        // The first cleanup deletes any copy. An unknown write can still arrive
+        // later, so it's checked four more times.
+        const attempts = outcome === 'rejected' ? 1 : 5;
+        const match = eq(uploadObjects.storageKey, candidate.storageKey);
+        for (let step = 1; step <= attempts; step += 1) {
+          if (outcome === 'unknown' && step === attempts) {
+            await blob.put(candidate.storageKey, Buffer.from('late'), 'text/plain');
+          }
+          await database.db
+            .update(uploadObjects)
+            .set({ nextCleanupAt: new Date(0) })
+            .where(match);
+          await cleanUpUploads(database.db, blob, {
+            limit: 100,
+            signal: new AbortController().signal,
+          });
+        }
+        expect(await blob.head(candidate.storageKey)).toBeUndefined();
+        const [finished] = await database.db.select().from(uploadObjects).where(match);
+        expect(finished?.nextCleanupAt).toBeNull();
+        expect((await saved(expert.id)).files).toEqual(before.files);
+      },
+    );
+
+    it('a block while the upload is read hides what storage said about it', async () => {
+      const expert = await signedIn('expert');
+      const { fileId } = await stagedText(expert);
+      vi.spyOn(target.deps.ports.blob, 'head').mockImplementationOnce(async () => {
+        await setPool(database.db, expert.id, 'blocked');
+        return undefined;
+      });
+      expectRefused(await confirm(expert, fileId));
+      expect(await fileRow(fileId)).toMatchObject({ uploadedAt: null, checkedAt: null });
+    });
+  });
+});
+
 it('persists the first observation of a committed legacy tombstone before waiting out its grant', async () => {
   const person = await signedIn('expert');
   const db = database.db;
@@ -1251,4 +1671,46 @@ it('cleans a settled competing final copy in one pass and keeps the winning copy
     resume.resolve();
     await first.catch(() => undefined);
   }
+});
+
+describe('saveSignedContractFile', () => {
+  const signed = (ownerUserId: string, storageKey = `document/contracts/${newId()}.pdf`) => ({
+    ownerUserId,
+    storageKey,
+    sizeBytes: 1234,
+    sha256: 'b'.repeat(64),
+    uploadedAt: new Date('2025-01-01T00:00:00Z'),
+  });
+
+  it('saves a checked contract PDF row in the caller transaction', async () => {
+    const { id: expertId } = await insertAccount(database.db, 'expert');
+    const input = signed(expertId);
+    const fileId = await database.db.transaction((tx) => saveSignedContractFile(tx, input));
+    const [row] = await database.db.select().from(files).where(eq(files.id, fileId));
+    expect(row).toMatchObject({
+      ownerUserId: expertId,
+      kind: 'contract',
+      storageKey: input.storageKey,
+      contentType: 'application/pdf',
+      sizeBytes: 1234,
+      sha256: input.sha256,
+      uploadedAt: input.uploadedAt,
+      checkedAt: null,
+      deletedAt: null,
+    });
+  });
+
+  it.each([
+    ['a key outside signed contracts', { storageKey: 'cv/someone.pdf' }],
+    ['an empty file', { sizeBytes: 0 }],
+    ['a hash that is not SHA-256 hex', { sha256: 'not-a-hash' }],
+  ])('refuses %s and saves nothing', async (_, change) => {
+    const { id: expertId } = await insertAccount(database.db, 'expert');
+    await expect(
+      database.db.transaction((tx) =>
+        saveSignedContractFile(tx, { ...signed(expertId), ...change }),
+      ),
+    ).rejects.toThrow('The signed contract PDF does not match what was checked');
+    expect(await database.db.$count(files, eq(files.ownerUserId, expertId))).toBe(0);
+  });
 });

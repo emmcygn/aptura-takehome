@@ -94,12 +94,15 @@ export function DataTable<Row>({
   const pastLastPage =
     pagination !== undefined && pagination.totalRows > 0 && pagination.page > lastPage;
 
+  // The table already has a frame, so its messages drop their own.
+  const inTable = 'rounded-none border-0';
   let body: ReactNode;
   if (status === 'error') {
-    body = <ErrorState message={error.message} onRetry={error.onRetry} />;
+    body = <ErrorState className={inTable} message={error.message} onRetry={error.onRetry} />;
   } else if (!hasRows && !loading && pastLastPage) {
     body = (
       <EmptyState
+        className={inTable}
         titleAs="p"
         title="This page is empty"
         description="The list is shorter than it was."
@@ -109,7 +112,7 @@ export function DataTable<Row>({
       />
     );
   } else if (!hasRows && !loading) {
-    body = <EmptyState titleAs="p" {...empty} />;
+    body = <EmptyState className={inTable} titleAs="p" {...empty} />;
   } else {
     const Layout = isWide ? WideTable : NarrowList;
     body = (
@@ -133,14 +136,14 @@ export function DataTable<Row>({
     <KeepRowFocus
       layout={isWide}
       label={label}
-      className={cn('relative min-w-0 rounded-lg border border-line bg-canvas', className)}
+      className={cn('relative min-w-0 rounded-xl border border-line bg-canvas', className)}
     >
       {/* Always in the page, so screen readers notice when its text changes. It sits over the top
           edge, so showing it never moves the table. */}
       <p
         role="status"
         className={cn(
-          'pointer-events-none absolute -top-3 right-4 z-10 rounded-full text-xs font-medium',
+          'pointer-events-none absolute -top-3 right-4 z-10 rounded-md text-xs font-medium',
           loadingText !== null && 'bg-info-tint px-2 py-0.5 text-info-ink',
         )}
       >
@@ -168,7 +171,7 @@ function Pagination({
   return (
     <nav
       aria-label={`${label} pages`}
-      className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-cell-x py-2 text-sm text-ink-muted"
+      className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-cell-x py-2 text-[0.8125rem] text-ink-muted"
     >
       <span className="tabular-nums">{`${start}–${end} of ${totalRows}`}</span>
       <div className="flex items-center gap-3">

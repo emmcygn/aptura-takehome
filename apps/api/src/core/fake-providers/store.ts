@@ -1,5 +1,6 @@
 import {
   contracts,
+  expertProfiles,
   fakeProviderStates,
   fakeOperations,
   files,
@@ -366,6 +367,11 @@ async function readState(db: Db | Tx, ref: string, forWrite = false) {
   return row;
 }
 
+/**
+ * Reads, answers and the PDFs they reserve also need an expert who isn't blocked.
+ * This is the same rule as onboarding's `checkAccount`, so change them together.
+ * It's checked under the user lock, so a block can't be saved in between.
+ */
 async function lockActiveExpert(tx: Tx, expertId: string, creating = false): Promise<boolean> {
   try {
     await lockExpertForPersonalData(tx, expertId);
@@ -373,8 +379,12 @@ async function lockActiveExpert(tx: Tx, expertId: string, creating = false): Pro
     if (!creating && error instanceof ExpertErasedError) return false;
     throw error;
   }
-  const [row] = await tx.select({ status: users.status }).from(users).where(eq(users.id, expertId));
-  return row?.status === 'active';
+  const [row] = await tx
+    .select({ status: users.status, pool: expertProfiles.poolStatus })
+    .from(users)
+    .innerJoin(expertProfiles, eq(expertProfiles.userId, users.id))
+    .where(eq(users.id, expertId));
+  return row?.status === 'active' && (creating || row.pool !== 'blocked');
 }
 
 async function findOwner(tx: Tx, ref: string, value: unknown): Promise<string | undefined> {
@@ -444,13 +454,25 @@ async function linkedParent(
   return false;
 }
 
-export async function ownsLiveFakeState(
+/**
+ * The saved state, if this expert owns it and can use it now. Otherwise
+ * undefined, as if it didn't exist. The account, its linked work and the state
+ * are all read under the user lock, so use this exact value. Don't read it again.
+ */
+export function readAllowedFakeState(
   db: Db,
   ref: string,
   expertId: string,
   kind: 'identity' | 'esign',
-): Promise<boolean> {
-  if (!ref.startsWith(kind === 'identity' ? 'fake-idv-' : 'fake-env-')) return false;
-  const row = await readState(db, ref);
-  return row?.expertId === expertId && (await linkedParent(db, ref, row, false));
+): Promise<unknown> {
+  if (!ref.startsWith(kind === 'identity' ? 'fake-idv-' : 'fake-env-')) {
+    return Promise.resolve(undefined);
+  }
+  return retryableTransaction(db, async (tx) => {
+    if (!(await lockActiveExpert(tx, expertId))) return undefined;
+    const row = await readState(tx, ref);
+    return row?.expertId === expertId && (await linkedParent(tx, ref, row, false))
+      ? row.value
+      : undefined;
+  });
 }

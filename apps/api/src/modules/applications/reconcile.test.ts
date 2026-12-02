@@ -569,10 +569,11 @@ it.each([false, true])(
         .set({ status: 'in_progress', startedAt: now })
         .where(eq(applicationSteps.id, second.step.id));
     }
-    // The prerequisite still looks passed in the saved step. Its source is
-    // already stale, so the later job must relock the sitting independently.
+    // The saved prerequisite looks passed, but its source has expired. The job
+    // relocks the sitting, then advancing the application reopens the
+    // prerequisite.
     await deliver(db, sitting);
-    expect(await first.read()).toMatchObject({ status: 'passed' });
+    expect(await first.read()).toMatchObject({ status: 'available', resultAttemptId: null });
     expect(await second.read()).toMatchObject({ status: 'locked' });
     if (!previouslyReported) {
       await db

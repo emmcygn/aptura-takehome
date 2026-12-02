@@ -1,11 +1,15 @@
-import { expertCvAttachments, expertProfiles } from '@aptura/db';
-import { and, eq } from 'drizzle-orm';
+import { events as eventRows, expertCvAttachments, expertProfiles } from '@aptura/db';
+import { and, eq, sql } from 'drizzle-orm';
 import { defineEvents, withEventChecks } from '../../core/registry/define-events.js';
 import { f } from '../../core/registry/fields.js';
 
 export const events = withEventChecks(
   defineEvents({
     'expert.cv_attached': { subjectType: 'expert_profile', payload: { fileId: f.id() } },
+    'expert.details_updated': {
+      subjectType: 'expert_profile',
+      payload: { firstCompletion: f.boolean() },
+    },
   }),
   {
     'expert.cv_attached': async (tx, event, { fileId }) => {
@@ -32,6 +36,32 @@ export const events = withEventChecks(
           ),
         );
       return current !== undefined;
+    },
+    'expert.details_updated': async (tx, event, { firstCompletion }) => {
+      if (
+        event.actor?.role !== 'expert' ||
+        event.actor.id !== event.subjectId ||
+        event.expertId !== event.subjectId
+      )
+        return false;
+      const [profile] = await tx
+        .select({ completedAt: expertProfiles.detailsCompletedAt })
+        .from(expertProfiles)
+        .where(eq(expertProfiles.userId, event.subjectId));
+      if (profile?.completedAt == null) return false;
+      if (!firstCompletion) return true;
+      // Completion is recorded once. An earlier event means this one is not the first.
+      const [earlier] = await tx
+        .select({ id: eventRows.id })
+        .from(eventRows)
+        .where(
+          and(
+            eq(eventRows.subjectId, event.subjectId),
+            eq(eventRows.type, 'expert.details_updated'),
+            sql`${eventRows.payload}->>'firstCompletion' = 'true'`,
+          ),
+        );
+      return earlier === undefined;
     },
   },
 );

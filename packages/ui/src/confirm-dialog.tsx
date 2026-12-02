@@ -107,7 +107,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
         >
           <div className="flex min-h-0 flex-col gap-stack overflow-y-auto p-card">
             <div className="flex flex-col gap-2">
-              <AlertDialog.Title className="font-heading text-2xl leading-tight">
+              <AlertDialog.Title className="font-heading text-[1.75rem] leading-tight tracking-[-0.01em]">
                 {title}
               </AlertDialog.Title>
               <AlertDialog.Description className="text-ink-muted">

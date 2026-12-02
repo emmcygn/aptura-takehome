@@ -25,6 +25,26 @@ export function hasResult(body: unknown) {
   );
 }
 
+/**
+ * Which of the API's two error formats a reply has, or undefined if that is not clear. This is
+ * stricter than reading a reason. It does not prove who sent the reply.
+ */
+function replyFormat(body: unknown, data: unknown): 'trpc' | 'flat' | undefined {
+  const error = field(body, 'error');
+  if (
+    data === undefined ||
+    field(body, 'result') !== undefined ||
+    typeof field(error, 'message') !== 'string'
+  ) {
+    return undefined;
+  }
+  if (data === error) return 'flat';
+  // A tRPC error has these only inside `data`.
+  return field(error, 'reason') === undefined && field(error, 'requestId') === undefined
+    ? 'trpc'
+    : undefined;
+}
+
 function safeRequestId(value: unknown) {
   return typeof value === 'string' && /^[a-z\d-]{1,80}$/i.test(value) ? value : undefined;
 }
@@ -32,6 +52,10 @@ function safeRequestId(value: unknown) {
 export class HttpFailure extends Error {
   readonly status: number;
   readonly reason: string | undefined;
+  /** Undefined if the reply is not clearly one format. Then its reason proves nothing. */
+  readonly format: 'trpc' | 'flat' | undefined;
+  /** The procedure a valid tRPC error names. Only for checks in code: never show or log it. */
+  readonly path: string | undefined;
   readonly requestId: string | undefined;
   readonly retryAfter: string | undefined;
   readonly fields: Partial<Record<'email' | 'password' | 'fullName', true>> = {};
@@ -56,6 +80,9 @@ export class HttpFailure extends Error {
     const reason = field(data, 'reason');
     this.reason =
       typeof reason === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : undefined;
+    this.format = replyFormat(body, data);
+    const path = this.format === 'trpc' ? field(data, 'path') : undefined;
+    this.path = typeof path === 'string' && /^[A-Za-z0-9_.]{1,100}$/.test(path) ? path : undefined;
     this.requestId =
       safeRequestId(response.headers.get('x-request-id')) ??
       safeRequestId(field(data, 'requestId'));
@@ -112,7 +139,7 @@ export type ProblemContext = 'sign-in' | 'sign-up' | 'fake' | 'page';
 export function describeProblem(error: unknown, context: ProblemContext = 'page') {
   const cause = error instanceof TRPCClientError ? error.cause : error;
   const failure = cause instanceof HttpFailure ? cause : undefined;
-  const { reason, requestId, fields, status } = failure ?? {};
+  const { reason, format, path, requestId, fields, status } = failure ?? {};
   const offline = cause instanceof ConnectionError;
   const timing = retryTiming(failure?.retryAfter);
   let message = 'Something went wrong. Please try again.';
@@ -151,6 +178,8 @@ export function describeProblem(error: unknown, context: ProblemContext = 'page'
     message,
     status,
     reason,
+    format,
+    path,
     requestId,
     fields,
     retryable: offline || (typeof status === 'number' && status >= 500),

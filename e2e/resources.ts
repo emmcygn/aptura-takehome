@@ -1,9 +1,12 @@
 import { createRequire } from 'node:module';
 import type * as S3 from '@aws-sdk/client-s3';
 import type * as SQS from '@aws-sdk/client-sqs';
+import type { Env } from '../packages/config/src/env.js';
+import { materializeLocalDemo } from '../apps/api/src/reset.js';
 import { createDb } from '../packages/db/src/client.js';
 import { runMigrations } from '../packages/db/src/migrate.js';
 import { seed } from '../packages/db/src/seed.js';
+import { S3BlobStore } from '../packages/ports/src/adapters/s3-blob.js';
 import { SqsQueue } from '../packages/ports/src/adapters/sqs-queue.js';
 import { runOnServer } from '../packages/db/src/testing/scratch.js';
 import {
@@ -74,6 +77,26 @@ async function run() {
         } else if (!(await seed(db, { password: seedPassword })).seeded) {
           throw new Error('Expected an empty test database');
         }
+      } finally {
+        await db.$client.end({ timeout: 5 });
+      }
+      return;
+    }
+    case 'store-demo-pdfs': {
+      // Only this run's own database and bucket, so nothing else writes here.
+      assertDatabaseUrl(databaseUrl);
+      const db = createDb(databaseUrl, { max: 1, wireTimeoutMs: 7_000 });
+      try {
+        const blob = new S3BlobStore({
+          S3_ENDPOINT: bucketEndpoint,
+          S3_BUCKET: resourceName,
+          S3_REGION: region,
+          S3_ACCESS_KEY_ID: bucketCredentials.accessKeyId,
+          S3_SECRET_ACCESS_KEY: bucketCredentials.secretAccessKey,
+        });
+        // The same demo step as `pnpm db:reset`: demo CVs, the experts' own skills and fields, and
+        // the signed demo PDFs. It reads only NODE_ENV.
+        await materializeLocalDemo(db, { NODE_ENV: 'test' } as Env, () => blob);
       } finally {
         await db.$client.end({ timeout: 5 });
       }

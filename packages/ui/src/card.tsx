@@ -28,23 +28,30 @@ export function Card({
   return (
     <Container
       aria-labelledby={title ? titleId : undefined}
-      className={cn('min-w-0 rounded-lg border border-line bg-canvas', className)}
+      className={cn('min-w-0 rounded-xl border border-line bg-canvas', className)}
     >
       {(title || description || actions) && (
         <div className="flex flex-wrap items-start justify-between gap-3 p-card pb-0">
           <div className="flex min-w-0 flex-col gap-1">
             {title && (
-              <Heading id={titleId} className="font-semibold">
+              <Heading
+                id={titleId}
+                className="font-heading text-[1.5rem] leading-tight tracking-[-0.01em] text-ink"
+              >
                 {title}
               </Heading>
             )}
-            {description && <p className="text-ink-muted">{description}</p>}
+            {description && <p className="max-w-prose text-ink-muted">{description}</p>}
           </div>
           {actions && <div className="flex flex-wrap gap-2">{actions}</div>}
         </div>
       )}
       <div className="p-card">{children}</div>
-      {footer && <div className="border-t border-line px-card py-3">{footer}</div>}
+      {footer && (
+        <div className="flex flex-wrap items-center gap-2 rounded-b-xl border-t border-line bg-subtle px-card py-3">
+          {footer}
+        </div>
+      )}
     </Container>
   );
 }

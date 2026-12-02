@@ -1,12 +1,20 @@
 import { cp, mkdir, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 // Bundles the worker into one file with its dependencies, so the image needs
 // no node_modules.
 await rm('dist', { recursive: true, force: true });
 await build({
-  entryPoints: ['src/main.ts'],
+  entryPoints: {
+    main: 'src/main.ts',
+    // A separate thread. `extract.ts` loads it from the same folder as `main.js`.
+    // Resolved from this file, so the build works from any folder.
+    'extract-worker': fileURLToPath(
+      new URL('../api/src/modules/profiles/cv/extract-worker.ts', import.meta.url),
+    ),
+  },
   outdir: 'dist',
   bundle: true,
   platform: 'node',

@@ -12,6 +12,8 @@ export function buildApi({ write = true, includeLocalChecker = false } = {}) {
     entryPoints: {
       main: 'src/main.ts',
       migrate: 'src/migrate.ts',
+      // Refuses to run anywhere except the approved AWS demo.
+      'demo-seed': 'src/demo-seed.ts',
       ...(includeLocalChecker ? { 'check-local-cvs': 'src/core/files/check-local-cvs.ts' } : {}),
       'verify-upload-worker': 'src/core/files/verify-upload-worker.ts',
     },

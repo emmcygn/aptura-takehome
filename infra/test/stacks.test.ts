@@ -1032,6 +1032,9 @@ describe('infrastructure (dev defaults)', () => {
       'SQS_ENDPOINT',
       'S3_ACCESS_KEY_ID',
       'S3_SECRET_ACCESS_KEY',
+      // Off when unset. Production never turns on CV parsing or the short AWS demo switch.
+      'CV_PARSING',
+      'DEMO_DEPLOYMENT_ID',
     ]);
 
     function containerNames(template: Template, family: string): Set<string> {

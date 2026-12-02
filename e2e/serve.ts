@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -41,6 +42,13 @@ async function ensureFreePort(port: number) {
         server.listen(port, () => server.close((error) => (error ? reject(error) : resolve())));
       }),
   ).finally(() => server.close());
+}
+
+let logDir: string | undefined;
+
+/** For the local demo only. Saves each service's output in this existing folder. */
+export function saveServiceLogs(directory: string | undefined) {
+  logDir = directory;
 }
 
 export function startProcess(
@@ -87,6 +95,14 @@ export function startProcess(
           new Promise<void>((resolve) => {
             const lines = createInterface({ input: stdout });
             lines.on('line', (line) => {
+              // For the local demo only. The app's logger already removes private details.
+              if (logDir !== undefined) {
+                appendFileSync(
+                  join(logDir, `${label.split(' ')[0] ?? 'service'}.log`),
+                  `${line}\n`,
+                  { mode: 0o600 },
+                );
+              }
               if (pattern.test(line)) resolve();
             });
           }),
@@ -204,6 +220,7 @@ export async function startStack(
   );
   await resource('ping-queue', settings.id, 10_000, signal);
   await provision('MinIO test bucket', 'create-bucket', 'delete-bucket');
+  await resource('store-demo-pdfs', settings.id, 30_000, signal);
 
   const env = serviceEnv(
     settings,

@@ -3,7 +3,7 @@ import { cn } from './cn.js';
 import { FieldError, FieldHint, joinIds, RequiredMark, type FieldText } from './field.js';
 
 const choiceStyles =
-  'mt-0.5 size-5 shrink-0 accent-accent disabled:cursor-not-allowed aria-invalid:outline-2 aria-invalid:outline-danger focus-visible:outline-focus';
+  'mt-0.5 size-5 shrink-0 accent-ink disabled:cursor-not-allowed aria-invalid:outline-2 aria-invalid:outline-danger focus-visible:outline-focus';
 
 export type CheckboxProps = FieldText &
   Omit<ComponentProps<'input'>, 'type' | 'id' | 'children'> & {

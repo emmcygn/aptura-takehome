@@ -1,12 +1,7 @@
-import { EmptyState } from '@aptura/ui';
 import type { PageProps } from '../../pages';
 import { PageSlot } from '../../slots';
 
+/** Each section shows its own steps. This page can't tell if every section is empty. */
 export default function Page({ params }: PageProps) {
-  return (
-    <>
-      <EmptyState title="You have no onboarding steps to complete right now." titleAs="p" />
-      <PageSlot name="onboarding" params={params} />
-    </>
-  );
+  return <PageSlot name="onboarding" params={params} />;
 }

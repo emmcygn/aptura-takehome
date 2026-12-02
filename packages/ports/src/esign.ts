@@ -8,6 +8,20 @@ export interface ESignEnvelopeInput {
   returnUrl: string;
 }
 
+/**
+ * The agreement's text can't be signed, and sending the same text again won't
+ * help. This call saved nothing, but an earlier call with the same operation ID
+ * may have, so the caller still needs to clean up.
+ */
+export class AgreementTextError extends Error {
+  readonly reason = 'agreement_text_invalid';
+
+  constructor() {
+    super('agreement_text_invalid');
+    this.name = 'AgreementTextError';
+  }
+}
+
 export interface ESignPort {
   createEnvelope(a: ESignEnvelopeInput): Promise<{ providerRef: string; signUrl: string }>;
   getStatus(

@@ -1,5 +1,5 @@
 import { verify } from '@node-rs/argon2';
-import { count, eq, isNull, sql } from 'drizzle-orm';
+import { count, desc, eq, isNull, sql } from 'drizzle-orm';
 import type { PgTable } from 'drizzle-orm/pg-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { assessmentResults } from './assessment-results.js';
@@ -19,7 +19,9 @@ import {
   expertProfiles,
   files,
   integritySignals,
+  jobSteps,
   jobs,
+  notifications,
   offers,
   projectAssignments,
   projects,
@@ -54,6 +56,63 @@ async function countRows(table: PgTable): Promise<number> {
   return row?.value ?? 0;
 }
 
+it('only publishes a job that an expert can finish with just the quiz', async () => {
+  const published = await db
+    .select({
+      id: jobs.id,
+      title: jobs.title,
+      minMinor: jobs.rateMinMinor,
+      maxMinor: jobs.rateMaxMinor,
+      project: projects.name,
+      projectStatus: projects.status,
+    })
+    .from(jobs)
+    .leftJoin(projects, eq(projects.id, jobs.projectId))
+    .where(eq(jobs.status, 'published'));
+  expect(published).toMatchObject([
+    {
+      title: 'Oncology evidence reviewer',
+      project: 'Oncology trial protocol review',
+      projectStatus: 'active',
+    },
+  ]);
+  const [job] = published;
+  if (!job) throw new Error('Missing published job');
+  // One amount, so ops can use it in an offer as it is.
+  expect(job.minMinor).toBe(job.maxMinor);
+
+  const steps = await db
+    .select({ kind: jobSteps.kind, assessment: assessments.kind })
+    .from(jobSteps)
+    .leftJoin(assessments, eq(assessments.id, jobSteps.assessmentId))
+    .where(eq(jobSteps.jobId, job.id))
+    .orderBy(jobSteps.position);
+  expect(steps).toEqual([
+    { kind: 'cv', assessment: null },
+    { kind: 'details', assessment: null },
+    { kind: 'assessment', assessment: 'quiz' },
+    { kind: 'identity', assessment: null },
+    { kind: 'contract', assessment: null },
+  ]);
+  expect(
+    await db
+      .select({ id: applications.id })
+      .from(applications)
+      .where(eq(applications.jobId, job.id)),
+  ).toEqual([]);
+});
+
+it('gives newer expert accounts later IDs, as real sign-ups do', async () => {
+  const experts = () =>
+    db.select({ email: users.email }).from(users).where(eq(users.role, 'expert'));
+  const byId = await experts().orderBy(desc(users.id));
+  const bySignUp = await experts().orderBy(desc(users.createdAt));
+
+  expect(byId).toHaveLength(SEED_EMAILS.experts.length);
+  expect(byId[0]?.email).toBe('amara.okafor@example.com');
+  expect(byId).toEqual(bySignUp);
+});
+
 it('links every seeded test decision to the attempt on its saved step', async () => {
   const rows = await db.execute<{ id: string; expert_id: string; status: string }>(sql`
     SELECT r.id, r.expert_id, r.status
@@ -86,7 +145,7 @@ it('links every seeded test decision to the attempt on its saved step', async ()
 const expectedListings = [
   {
     title: 'Clinical trial protocol reviewer',
-    status: 'published',
+    status: 'closed',
     rateMinMinor: 35000,
     rateMaxMinor: 65000,
     currency: 'USD',
@@ -110,7 +169,7 @@ const expectedListings = [
   },
   {
     title: 'Join the Aptura expert pool',
-    status: 'published',
+    status: 'closed',
     rateMinMinor: 6000,
     rateMaxMinor: 20000,
     currency: 'USD',
@@ -118,11 +177,19 @@ const expectedListings = [
   },
   {
     title: 'Lead protocol reviewer',
-    status: 'published',
+    status: 'closed',
     rateMinMinor: 14000,
     rateMaxMinor: 22000,
     currency: 'USD',
     rateUnit: 'hour',
+  },
+  {
+    title: 'Oncology evidence reviewer',
+    status: 'published',
+    rateMinMinor: 45000,
+    rateMaxMinor: 45000,
+    currency: 'USD',
+    rateUnit: 'case',
   },
 ];
 
@@ -137,7 +204,7 @@ const expectedOffers = [
   {
     email: 'hugo.almeida@example.com',
     title: 'Clinical trial protocol reviewer',
-    status: 'accepted',
+    status: 'sent',
     contractAmount: null,
     staffed: false,
   },
@@ -180,6 +247,7 @@ async function readSeedPay() {
       title: jobs.title,
       status: jobs.status,
       publishedAt: jobs.publishedAt,
+      closedAt: jobs.closedAt,
       projectId: jobs.projectId,
       rateMinMinor: jobs.rateMinMinor,
       rateMaxMinor: jobs.rateMaxMinor,
@@ -188,11 +256,17 @@ async function readSeedPay() {
     })
     .from(jobs)
     .orderBy(sql`${jobs.title} COLLATE "C"`);
-  const listingPay = listings.map(({ id: _id, projectId: _projectId, publishedAt, ...terms }) => {
-    if (terms.status === 'published') expect(publishedAt).toBeInstanceOf(Date);
-    else expect(publishedAt).toBeNull();
-    return terms;
-  });
+  const listingPay = listings.map(
+    ({ id: _id, projectId: _projectId, publishedAt, closedAt, ...terms }) => {
+      // Closed jobs were published first, so they keep both dates.
+      if (terms.status === 'draft') expect(publishedAt).toBeNull();
+      else expect(publishedAt).toBeInstanceOf(Date);
+      if (terms.status === 'closed') {
+        expect(closedAt?.getTime()).toBeGreaterThan(publishedAt?.getTime() ?? Infinity);
+      } else expect(closedAt).toBeNull();
+      return terms;
+    },
+  );
   expect(listingPay).toEqual(expectedListings);
 
   const offerRows = await db
@@ -240,7 +314,7 @@ async function readSeedPay() {
 
   expect(offerRows.map(({ email }) => email)).toEqual(expectedOffers.map(({ email }) => email));
   expect(offerRows).toHaveLength(await countRows(offers));
-  expect(offerEvents).toHaveLength(9);
+  expect(offerEvents).toHaveLength(8);
   expect(contractRows).toHaveLength(3);
   expect(assignments).toHaveLength(3);
   expect(contractRows).toHaveLength(await countRows(contracts));
@@ -284,7 +358,7 @@ async function readSeedPay() {
       });
       expect(payload).toEqual(
         type === 'offer.sent'
-          ? { applicationId: application.id, ...pay }
+          ? { applicationId: application.id, projectId: offer.projectId }
           : { applicationId: application.id },
       );
       expect(occurredAt).toBe(type === 'offer.sent' ? row.sentAtText : row.respondedAtText);
@@ -496,7 +570,7 @@ describe('seed', () => {
     expect(byRole.find((row) => row.role === 'ops')?.value).toBe(2);
     expect(byRole.find((row) => row.role === 'expert')?.value).toBe(12);
     expect(await countRows(projects)).toBe(3);
-    expect(await countRows(jobs)).toBe(5);
+    expect(await countRows(jobs)).toBe(6);
     expect(evergreen[0]?.value).toBe(1);
     expect(await countRows(assessments)).toBe(3);
     expect(await countRows(contractTemplates)).toBe(1);
@@ -519,10 +593,80 @@ describe('seed', () => {
     expect(msa[0]?.publishedAt).toBeInstanceOf(Date);
   });
 
-  it('puts an expert at every application status', async () => {
+  it('puts an expert at every application status except onboarding', async () => {
     const rows = await db.selectDistinct({ status: applications.status }).from(applications);
 
-    expect(rows.map((row) => row.status).sort()).toEqual([...APPLICATION_STATUSES].sort());
+    // Only a real Accept can start onboarding, because it saves the exact text
+    // the expert agreed to. The seed must never make that up.
+    const expected = APPLICATION_STATUSES.filter((status) => status !== 'onboarding');
+    expect(expected).toHaveLength(APPLICATION_STATUSES.length - 1);
+    expect(rows.map((row) => row.status).sort()).toEqual([...expected].sort());
+  });
+
+  it('gives experts with an open offer as long as the app allows to accept it', async () => {
+    const day = 24 * 60 * 60 * 1000;
+    const open = await db
+      .select({
+        email: users.email,
+        offer: offers,
+        status: applications.status,
+        statusChangedAt: applications.statusChangedAt,
+        projectStatus: projects.status,
+        projectEndsOn: projects.endsOn,
+      })
+      .from(offers)
+      .innerJoin(applications, eq(applications.id, offers.applicationId))
+      .innerJoin(users, eq(users.id, applications.expertId))
+      .innerJoin(projects, eq(projects.id, offers.projectId))
+      .where(eq(offers.status, 'sent'));
+    expect(open.map(({ email }) => email).sort()).toEqual([
+      'grace.nakamura@example.com',
+      'hugo.almeida@example.com',
+    ]);
+
+    for (const { email, offer, status, statusChangedAt, projectStatus, projectEndsOn } of open) {
+      const { sentAt, expiresAt, startsOn } = offer;
+      if (!sentAt || !expiresAt || !startsOn || !projectEndsOn) throw new Error('Missing date');
+      expect(status).toBe('offered');
+      expect(statusChangedAt).toEqual(sentAt);
+      expect(projectStatus).toBe('active');
+      expect(sentAt.getTime()).toBeLessThan(Date.now());
+      // 30 days is the longest that Send allows.
+      expect(expiresAt.getTime() - sentAt.getTime()).toBe(30 * day);
+      expect(expiresAt.getTime() - Date.now()).toBeGreaterThan(29 * day);
+      // There's still time to sign and be assigned after accepting on the last day.
+      expect(Date.parse(startsOn) - expiresAt.getTime()).toBeGreaterThan(10 * day);
+      expect(startsOn < projectEndsOn).toBe(true);
+
+      const sent = await db
+        .select({ body: notifications.body, readAt: notifications.readAt })
+        .from(notifications)
+        .where(sql`${notifications.data}->>'offerId' = ${offer.id}`);
+      expect(sent).toHaveLength(2);
+      for (const { body, readAt } of sent) {
+        expect(body).toContain('within 30 days');
+        expect(readAt).toBeNull();
+      }
+      expect(email).toMatch(/@example\.com$/);
+    }
+
+    // Neither has started anything that comes after accepting.
+    const started = await db.execute<{ email: string }>(sql`
+      SELECT u.email FROM users u
+      WHERE u.email IN ('grace.nakamura@example.com', 'hugo.almeida@example.com')
+        AND (EXISTS (SELECT 1 FROM identity_verifications i WHERE i.expert_id = u.id)
+          OR EXISTS (SELECT 1 FROM contracts c WHERE c.expert_id = u.id)
+          OR EXISTS (SELECT 1 FROM project_consents p WHERE p.expert_id = u.id)
+          OR EXISTS (SELECT 1 FROM agreement_addenda a WHERE a.expert_id = u.id)
+          OR EXISTS (
+            SELECT 1 FROM applications a
+            JOIN application_steps s ON s.application_id = a.id
+            JOIN job_steps j ON j.id = s.job_step_id
+            WHERE a.expert_id = u.id AND j.kind IN ('identity', 'contract')
+              AND s.started_at IS NOT NULL
+          ))
+    `);
+    expect([...started]).toEqual([]);
   });
 
   it('gives every application one step per job step, in a consistent order', async () => {

@@ -1,5 +1,11 @@
-import { FakeInProductionError, inProductionProvider } from './adapters/fake-environment.js';
+import {
+  FakeInProductionError,
+  inApprovedDemo,
+  inProductionProvider,
+} from './adapters/fake-environment.js';
 import type { Env } from '@aptura/config';
+// The demo check only, so worker bundles don't load the env-file reader.
+import { isApprovedDemo } from '@aptura/config/demo';
 import { FakeESign } from './adapters/fake-esign.js';
 import { FakeEmbedding } from './adapters/fake-embedding.js';
 import { FakeIdentity } from './adapters/fake-identity.js';
@@ -93,28 +99,24 @@ export function registerAdapter<K extends AdapterKind>(
   registry.set(key, { factory, productionApproved: options?.productionApproved === true });
 }
 
-registerAdapter('llm', 'fake', ({ env }) => new FakeLlm(env));
-registerAdapter('embedding', 'fake', ({ env }) => new FakeEmbedding(env));
-registerAdapter(
-  'identity',
-  'fake',
-  ({ env, fakeState }) =>
+/** The only factories the AWS demo may use. A custom name can't stand in for them. */
+const BUILT_IN_FAKES: { [K in AdapterKind]: AdapterFactory<K> } = {
+  llm: ({ env }) => new FakeLlm(env),
+  embedding: ({ env }) => new FakeEmbedding(env),
+  identity: ({ env, fakeState }) =>
     new FakeIdentity({ env, expertAppUrl: env.EXPERT_APP_URL, store: fakeState }),
-);
-registerAdapter(
-  'esign',
-  'fake',
-  ({ env, blob, fakeState }) =>
+  esign: ({ env, blob, fakeState }) =>
     new FakeESign({ env, expertAppUrl: env.EXPERT_APP_URL, blob, store: fakeState }),
-);
-registerAdapter('transcription', 'fake', ({ env }) => new FakeTranscription(env));
+  transcription: ({ env }) => new FakeTranscription(env),
+};
+for (const kind of providerKinds) registerAdapter(kind, 'fake', BUILT_IN_FAKES[kind]);
 
 type ProviderSetting = (typeof PROVIDER_VARS)[AdapterKind];
 
 class ProviderConfigurationError extends Error {
   constructor(
     readonly setting: ProviderSetting,
-    readonly problem: 'fake' | 'unregistered' | 'initialization' | 'approval',
+    readonly problem: 'fake' | 'unregistered' | 'initialization' | 'approval' | 'demo',
   ) {
     super(
       problem === 'fake'
@@ -123,7 +125,9 @@ class ProviderConfigurationError extends Error {
           ? `${setting} must select a registered adapter.`
           : problem === 'approval'
             ? `${setting} must select an adapter approved for production.`
-            : `The adapter selected by ${setting} could not start.`,
+            : problem === 'demo'
+              ? `${setting} must be the built-in fake in the demo.`
+              : `The adapter selected by ${setting} could not start.`,
     );
     this.name = setting;
   }
@@ -133,31 +137,33 @@ function resolveAdapter<K extends AdapterKind>(kind: K, ctx: AdapterContext): Ad
   const variable = PROVIDER_VARS[kind];
   const entry = registry.get(registryKey(kind, ctx.env[variable] ?? ''));
   if (entry === undefined) throw new ProviderConfigurationError(variable, 'unregistered');
+  const production = ctx.env.NODE_ENV === 'production';
+  const demo = production && isApprovedDemo(ctx.env);
+  const run = demo ? <T>(work: () => T): T => inApprovedDemo(ctx.env, work) : inProductionProvider;
   let adapter: AdapterKinds[AdapterKind];
   try {
-    adapter =
-      ctx.env.NODE_ENV === 'production'
-        ? inProductionProvider(() => entry.factory(ctx))
-        : entry.factory(ctx);
+    adapter = production ? run(() => entry.factory(ctx)) : entry.factory(ctx);
   } catch (error) {
     throw new ProviderConfigurationError(
       variable,
       error instanceof FakeInProductionError ? 'fake' : 'initialization',
     );
   }
-  if (ctx.env.NODE_ENV === 'production' && adapter instanceof FAKE_IMPLEMENTATIONS[kind]) {
+  if (demo && Object.getPrototypeOf(adapter) !== FAKE_IMPLEMENTATIONS[kind].prototype) {
+    throw new ProviderConfigurationError(variable, 'demo');
+  }
+  if (production && !demo && adapter instanceof FAKE_IMPLEMENTATIONS[kind]) {
     throw new ProviderConfigurationError(variable, 'fake');
   }
-  if (ctx.env.NODE_ENV !== 'production') return adapter as AdapterKinds[K];
+  if (!production) return adapter as AdapterKinds[K];
   // A production adapter can delegate to an object created before startup.
   // Propagate the checked environment through its synchronous and async calls.
   const facade = Object.create(Object.getPrototypeOf(adapter)) as AdapterKinds[K];
   return new Proxy(facade, {
     get(_target, property: string | symbol) {
-      const value: unknown = inProductionProvider(() => Reflect.get(adapter, property, adapter));
+      const value: unknown = run(() => Reflect.get(adapter, property, adapter));
       if (typeof value !== 'function') return value;
-      return (...args: unknown[]): unknown =>
-        inProductionProvider(() => Reflect.apply(value, adapter, args));
+      return (...args: unknown[]): unknown => run(() => Reflect.apply(value, adapter, args));
     },
   }) as AdapterKinds[K];
 }
@@ -178,8 +184,16 @@ export interface ContainerOptions {
 export function buildContainer(env: Env, opts: ContainerOptions = {}): Ports {
   if (env.NODE_ENV === 'production') {
     // Report invalid provider configuration before initializing any factory.
+    const demo = isApprovedDemo(env);
     for (const kind of providerKinds) {
       const setting = PROVIDER_VARS[kind];
+      if (demo) {
+        // The demo allows only the built-in fakes, and nothing that stands in for them.
+        if (registry.get(registryKey(kind, env[setting]))?.factory !== BUILT_IN_FAKES[kind]) {
+          throw new ProviderConfigurationError(setting, 'demo');
+        }
+        continue;
+      }
       if (env[setting] === 'fake') throw new ProviderConfigurationError(setting, 'fake');
       const entry = registry.get(registryKey(kind, env[setting] ?? ''));
       if (entry === undefined) {

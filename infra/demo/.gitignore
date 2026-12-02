@@ -1,0 +1,4 @@
+# Written by scripts/live.sh. Holds sign-in details and deploy records: never commit.
+/.demo-access.local.md
+/.demo-deploy.local
+/.demo-images.local
