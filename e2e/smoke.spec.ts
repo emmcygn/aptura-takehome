@@ -379,18 +379,9 @@ for (const app of sites) {
   test(`${app} protects the private document when going Back after sign-out`, async ({
     page,
     context,
-    health,
   }, info) => {
     const [path, title] = apps[app].pages[0];
     const away = otherApp(app);
-    // A page can still be loading its list when this test leaves it, which aborts the fetch.
-    const running = new Set<Request>();
-    page.on('request', (request) => running.add(request));
-    page.on('requestfinished', (request) => running.delete(request));
-    page.on('requestfailed', (request) => running.delete(request));
-    const allowLeaving = () => {
-      for (const request of running) health.allowAbort(request, 'net::ERR_ABORTED');
-    };
 
     await page.addInitScript((appOrigin) => {
       if (location.origin !== appOrigin) return;
@@ -458,17 +449,14 @@ for (const app of sites) {
     await signIn(page, app);
     await expectPage(page, app, [path, title]);
     // Start from a private document navigation so Back exercises the document lifecycle.
-    allowLeaving();
     await page.reload();
     await expectPage(page, app, [path, title]);
     const initial = await read();
 
-    allowLeaving();
     await openSignIn(page, away);
     const restored = await back('signed in', initial.documentId);
     await expectPage(page, app, [path, title]);
 
-    allowLeaving();
     await openSignIn(page, away);
     const otherTab = await context.newPage();
     await otherTab.bringToFront();

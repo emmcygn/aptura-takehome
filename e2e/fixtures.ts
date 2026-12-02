@@ -1,5 +1,11 @@
 import { expect, test as base, type Page, type Request } from '@playwright/test';
 import { SEED_EMAILS } from '../packages/db/src/seed.js';
+import {
+  abortedByLeaving,
+  isLeavableRead,
+  type AbortedRequest,
+  type Navigation,
+} from './leaving.js';
 import { origin, seedPassword, type App } from './runtime.js';
 
 export { expect };
@@ -66,9 +72,32 @@ export const test = base.extend<{ health: BrowserHealth }>({
       let nextPageId = 0;
       const consoleKey = (page: Page, url: string, error: string) =>
         `${pageIds.get(page)} ${url} ${error}`;
+      // Each page's navigations, so a query the page ended by leaving is not an error.
+      const navigations = new WeakMap<Page, Navigation[]>();
+      const startedAt = new WeakMap<Request, number>();
+      const leftOrFailed: { page: Page; key: string; request: AbortedRequest; message: string }[] =
+        [];
+      const navigationCount = (page: Page) => navigations.get(page)?.length ?? 0;
+      const navigated = (page: Page) => {
+        const list = navigations.get(page);
+        list?.push({ count: list.length + 1, at: Date.now() });
+      };
+      const pageOf = (request: Request) => {
+        try {
+          return request.frame().page();
+        } catch {
+          return undefined; // A service worker request has no page.
+        }
+      };
 
       const watch = (page: Page) => {
         pageIds.set(page, ++nextPageId);
+        navigations.set(page, []);
+        // Same-document route changes included: the app ends queries a route no longer shows.
+        page.on('framenavigated', (frame) => {
+          if (frame === page.mainFrame()) navigated(page);
+        });
+        page.on('close', () => navigated(page));
         page.on('pageerror', () => errors.push('Uncaught page exception'));
         page.on('console', (message) => {
           if (message.type() !== 'error') return;
@@ -88,19 +117,40 @@ export const test = base.extend<{ health: BrowserHealth }>({
       };
       context.on('page', watch);
       for (const page of context.pages()) watch(page);
+      context.on('request', (request) => {
+        const page = pageOf(request);
+        if (!page) return;
+        startedAt.set(request, navigationCount(page));
+        // A new document starts with its request, before the old document ends its fetches.
+        if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigated(page);
+      });
       context.on('requestfinished', (request) => expectedAborts.delete(request));
       context.on('requestfailed', (request) => {
         const error = request.failure()?.errorText;
         const allowed = expectedAborts.get(request);
         expectedAborts.delete(request);
-        if (error && error === allowed) {
-          const key = consoleKey(request.frame().page(), request.url(), error);
+        const page = pageOf(request);
+        // Only the path: the query can hold the request's data.
+        const message = `Unexpected failed ${request.resourceType()} request: ${request.method()} ${resourceKey(request.url())} ${error ?? 'unknown error'}`;
+        if (page && error && error === allowed) {
+          const key = consoleKey(page, request.url(), error);
           permittedConsole.set(key, (permittedConsole.get(key) ?? 0) + 1);
+        } else if (page && error && isLeavableRead(request.method(), request.url())) {
+          // The page may report its navigation just after the abort, so decide at the end.
+          leftOrFailed.push({
+            page,
+            key: consoleKey(page, request.url(), error),
+            request: {
+              method: request.method(),
+              url: request.url(),
+              error,
+              startedAt: startedAt.get(request) ?? 0,
+              failedAt: Date.now(),
+            },
+            message,
+          });
         } else {
-          // Only the path: the query can hold the request's data.
-          errors.push(
-            `Unexpected failed ${request.resourceType()} request: ${request.method()} ${resourceKey(request.url())} ${error ?? 'unknown error'}`,
-          );
+          errors.push(message);
         }
       });
       context.on('response', (response) => {
@@ -113,13 +163,21 @@ export const test = base.extend<{ health: BrowserHealth }>({
       });
       const assertClean = () => {
         const allowance = new Map(permittedConsole);
+        const failed: string[] = [];
+        for (const { page, key, request, message } of leftOrFailed) {
+          if (abortedByLeaving(request, navigations.get(page) ?? [])) {
+            allowance.set(key, (allowance.get(key) ?? 0) + 1);
+          } else {
+            failed.push(message);
+          }
+        }
         const unexpected = networkConsole.filter((key) => {
           const count = allowance.get(key) ?? 0;
           allowance.set(key, count - 1);
           return count <= 0;
         });
         expect(
-          [...errors, ...unexpected.map(() => 'Unexpected browser console error')],
+          [...errors, ...failed, ...unexpected.map(() => 'Unexpected browser console error')],
           'Browser health',
         ).toEqual([]);
       };
