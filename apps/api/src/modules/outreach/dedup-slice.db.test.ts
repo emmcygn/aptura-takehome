@@ -5,7 +5,7 @@ import type { JobContext } from '../../core/jobs/handler.js';
 import { createTestApp } from '../../testing/app.js';
 import { useTestDatabase } from '../../testing/database.js';
 import { silentLogger } from '../../testing/logger.js';
-import { enqueueDedup, runDedupJob, runDedupSlice } from './demo.js';
+import { DEDUP_WINDOW_SECONDS, enqueueDedup, runDedupJob, runDedupSlice } from './demo.js';
 import { handlers } from './handlers.js';
 import { createSource, importRecords, MERGE_LOCK } from './identity.js';
 import { SEED_SOURCES } from './seed-data.js';
@@ -55,18 +55,18 @@ beforeAll(() => {
 });
 
 describe('queueing the dedup job', () => {
-  it('queues one job for 1,000 imports in the same minute, and a new one next minute', async () => {
-    const minute = Date.parse('2026-12-02T10:15:00.000Z');
+  it('queues one delayed job for 1,000 imports in the same window, and a new one next window', async () => {
+    const start = Date.parse('2026-12-02T10:15:00.000Z');
+    const windowMs = DEDUP_WINDOW_SECONDS * 1000;
     await db.transaction(async (tx) => {
       for (let i = 0; i < 1_000; i++)
-        await enqueueDedup(tx, new Date(minute + ((i * 59) % 60_000)));
+        await enqueueDedup(tx, new Date(start + ((i * 59) % windowMs)));
     });
     expect(await dedupJobs()).toHaveLength(1);
     // Separate transactions, as each import has its own.
-    for (let i = 0; i < 5; i++)
-      await db.transaction((tx) => enqueueDedup(tx, new Date(minute + i)));
+    for (let i = 0; i < 5; i++) await db.transaction((tx) => enqueueDedup(tx, new Date(start + i)));
     expect(await dedupJobs()).toHaveLength(1);
-    await db.transaction((tx) => enqueueDedup(tx, new Date(minute + 60_000)));
+    await db.transaction((tx) => enqueueDedup(tx, new Date(start + windowMs)));
     const jobs = await dedupJobs();
     expect(jobs).toHaveLength(2);
     expect(jobs.map(({ payload }) => payload).sort((a, b) => (String(a) < String(b) ? -1 : 1)))
@@ -76,7 +76,7 @@ describe('queueing the dedup job', () => {
           "requestedAt": "2026-12-02T10:15:00.000Z",
         },
         {
-          "requestedAt": "2026-12-02T10:16:00.000Z",
+          "requestedAt": "2026-12-02T10:15:10.000Z",
         },
       ]
     `);

@@ -50,17 +50,27 @@ export const DEDUP_BUDGET_MS = 40_000;
 /** Prospects per transaction in the background job. */
 export const DEDUP_CHUNK = 100;
 
+/** Imports in one window share one dedup job. */
+export const DEDUP_WINDOW_SECONDS = 10;
+
 /**
- * Queues the background dedup job at most once a minute. Every caller in the
- * same minute gets the same job: same key, same payload (the minute's start).
+ * Queues the background dedup job at most once per window. Every caller in the
+ * same window gets the same job: same key, same payload (the window's start),
+ * same delay. The job waits one window, so it starts after every record in its
+ * window was imported; a record imported after a job ran is in a later window
+ * and gets its own job.
  */
 export function enqueueDedup(tx: Tx, now: Date = new Date()): Promise<string> {
-  const bucket = new Date(Math.floor(now.getTime() / 60_000) * 60_000);
+  const windowMs = DEDUP_WINDOW_SECONDS * 1000;
+  const bucket = new Date(Math.floor(now.getTime() / windowMs) * windowMs);
   return enqueueInTx(
     tx,
     'outreach.resolve_identities',
     { requestedAt: bucket },
-    { dedupeKey: `outreach.resolve_identities:${bucket.toISOString()}` },
+    {
+      delaySeconds: DEDUP_WINDOW_SECONDS,
+      dedupeKey: `outreach.resolve_identities:${bucket.toISOString()}`,
+    },
   );
 }
 
@@ -140,13 +150,18 @@ export async function runDedupJob(
 ): Promise<DedupSlice> {
   const totals = await runDedupSlice(ctx.db, options);
   ctx.log.info(totals, 'identities resolved');
-  if (totals.more) {
+  // Work left, or another pass held the lock: try again shortly, so records
+  // already imported are not left unchecked until the next import.
+  if (totals.more || totals.busy) {
     await retryableTransaction(ctx.db, (tx) =>
       enqueueInTx(
         tx,
         'outreach.resolve_identities',
         { requestedAt: new Date(0) },
-        { delaySeconds: 1, dedupeKey: `outreach.resolve_identities:continue:${ctx.jobId}` },
+        {
+          delaySeconds: totals.busy ? 5 : 1,
+          dedupeKey: `outreach.resolve_identities:continue:${ctx.jobId}`,
+        },
       ),
     );
   }

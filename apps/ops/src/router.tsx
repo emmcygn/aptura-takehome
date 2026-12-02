@@ -67,11 +67,20 @@ function stringifySearch(search: Record<string, unknown>) {
   return query ? `?${query}` : '';
 }
 
+// Exact matching only: the menu decides which item is current, so the router
+// must not also mark /assessments as current on /assessments/held.
 const AppLink: LinkComponent = ({ href, ...props }) => {
-  if (!href.startsWith('/') || href.startsWith('//')) return <Link {...props} to={href} />;
+  if (!href.startsWith('/') || href.startsWith('//'))
+    return <Link {...props} to={href} activeOptions={{ exact: true }} />;
   const url = new URL(href, location.origin);
   return (
-    <Link {...props} to={url.pathname} search={parseSearch(url.search)} hash={url.hash.slice(1)} />
+    <Link
+      {...props}
+      to={url.pathname}
+      search={parseSearch(url.search)}
+      hash={url.hash.slice(1)}
+      activeOptions={{ exact: true }}
+    />
   );
 };
 const PrivateApi = createContext<ApiScope | undefined>(undefined);
