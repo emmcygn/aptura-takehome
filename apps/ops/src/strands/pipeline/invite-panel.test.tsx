@@ -31,7 +31,9 @@ function open(jobs: unknown[]) {
   network((path) => {
     if (path === 'auth.me') return { data: { user: account } };
     if (path === 'projects.opsGet') return { data: project(jobs) };
-    if (path === 'projects.invitations') return { data: { invitations: [] } };
+    if (path === 'projects.invitations') {
+      return { data: { items: [], nextCursor: null, total: { count: 0, exact: true } } };
+    }
     if (path === 'matching.list') return { data: { rows: [] } };
     return { data: null };
   });

@@ -11,17 +11,23 @@ import {
   Loading,
   CardSkeleton,
   Select,
+  cursorBarProps,
+  LoadMoreBar,
+  useCursorQuery,
+  useDebouncedValue,
+  useTableParams,
 } from '@aptura/ui';
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useRef, useState } from 'react';
+import { useMutation } from '@tanstack/react-query';
+import { createContext, useContext, useRef, useState } from 'react';
 import { AccessBoundary, watchAccess } from '../../access';
 import { describeProblem } from '../../problems';
 import { usePrivateApi } from '../../router';
 import type { ApiScope } from '../../trpc';
+import { useUrlParams } from '../../url-params';
 
 type Board = Awaited<ReturnType<ApiScope['rpc']['onboarding']['stuckBoard']['query']>>;
 type Row = Board['rows'][number];
-type Stage = keyof Board['counts'];
+type Stage = keyof NonNullable<Board['counts']>;
 
 const STAGES: { stage: Stage; label: string; hint: string }[] = [
   { stage: 'applied', label: 'Applied', hint: 'Started or submitted, not yet in a test' },
@@ -44,120 +50,170 @@ export default function Page() {
   );
 }
 
-function Stuck() {
-  const { query } = usePrivateApi();
-  const [projectId, setProjectId] = useState(ALL);
-  const [stage, setStage] = useState<Stage | typeof ALL>(ALL);
-  const [days, setDays] = useState('');
-  const minDays = days.trim() === '' ? undefined : Math.max(0, Math.floor(Number(days)) || 0);
+/** Reloads the board from the first page, after an action changed a row. */
+const ReloadBoard = createContext<() => void>(() => undefined);
 
-  const board = useQuery({
-    ...query(['pipeline', 'stuck', projectId, stage, minDays ?? null], (api, signal) =>
-      api.onboarding.stuckBoard.query(
+type Meta = Pick<Board, 'counts' | 'countsExact' | 'projects'>;
+
+function Stuck() {
+  const scope = usePrivateApi();
+  const params = useTableParams(useUrlParams(), { filters: ['project', 'stage', 'days'] });
+  const projectId = params.filters.project ?? ALL;
+  const stage: Stage | typeof ALL =
+    STAGES.find(({ stage: key }) => key === params.filters.stage)?.stage ?? ALL;
+  const [days, setDays] = useState(params.filters.days ?? '');
+  const settledDays = useDebouncedValue(days);
+  const minDays =
+    settledDays.trim() === '' ? undefined : Math.max(0, Math.floor(Number(settledDays)) || 0);
+  // Counts and project options come with the first page; keep the last ones while a filter loads.
+  const [meta, setMeta] = useState<Meta | null>(null);
+
+  const board = useCursorQuery<Row>({
+    key: ['pipeline', 'stuck', projectId, stage, minDays ?? null, params.search ?? null],
+    owner: scope,
+    getId: (row) => row.applicationId,
+    fetchPage: async (cursor, signal) => {
+      const request = scope.rpc.onboarding.stuckBoard.query(
         {
           ...(projectId === ALL ? {} : { projectId }),
           ...(stage === ALL ? {} : { stage }),
           ...(minDays === undefined ? {} : { minDays }),
+          ...(params.search === undefined ? {} : { search: params.search }),
+          ...(cursor === undefined ? {} : { cursor }),
         },
         { signal },
-      ),
-    ),
-    placeholderData: keepPreviousData,
+      );
+      const page = await watchAccess(scope.queryClient, request, signal);
+      if (cursor === undefined && !signal.aborted) {
+        setMeta({ counts: page.counts, countsExact: page.countsExact, projects: page.projects });
+      }
+      const counted = page.counts && (stage === ALL ? null : page.counts[stage]);
+      return {
+        items: page.rows,
+        nextCursor: page.nextCursor,
+        total:
+          page.counts === null
+            ? null
+            : {
+                count: counted ?? Object.values(page.counts).reduce((sum, n) => sum + n, 0),
+                exact: page.countsExact,
+              },
+      };
+    },
   });
-  // Keep the last good board on screen while a filter is loading, so the counts do not flicker.
-  const data = board.data;
+  const counts = meta?.counts ?? null;
+  const countText = (key: Stage) =>
+    counts === null ? '–' : `${counts[key]}${meta?.countsExact === false ? '+' : ''}`;
 
   return (
-    <div className="flex min-w-0 flex-col gap-6">
-      <p className="text-ink-muted">
-        Everyone still moving through the pipeline, longest wait first. Each row says what is
-        holding it up and gives you the next step.
-      </p>
+    <ReloadBoard value={board.reload}>
+      <div className="flex min-w-0 flex-col gap-6">
+        <p className="text-ink-muted">
+          Everyone still moving through the pipeline, longest wait first. Each row says what is
+          holding it up and gives you the next step.
+        </p>
 
-      <nav aria-label="Stages" className="flex flex-wrap gap-2">
-        <Button
-          variant={stage === ALL ? 'primary' : 'secondary'}
-          aria-pressed={stage === ALL}
-          onClick={() => setStage(ALL)}
-        >
-          All stages
-        </Button>
-        {STAGES.map(({ stage: key, label, hint }) => (
+        <nav aria-label="Stages" className="flex flex-wrap gap-2">
           <Button
-            key={key}
-            title={hint}
-            variant={stage === key ? 'primary' : 'secondary'}
-            aria-pressed={stage === key}
-            onClick={() => setStage(key)}
+            variant={stage === ALL ? 'primary' : 'secondary'}
+            aria-pressed={stage === ALL}
+            onClick={() => params.setFilter('stage', undefined)}
           >
-            {label}{' '}
-            <span aria-label={`${data?.counts[key] ?? 0} stuck`}>{data?.counts[key] ?? '–'}</span>
+            All stages
           </Button>
-        ))}
-      </nav>
+          {STAGES.map(({ stage: key, label, hint }) => (
+            <Button
+              key={key}
+              title={hint}
+              variant={stage === key ? 'primary' : 'secondary'}
+              aria-pressed={stage === key}
+              onClick={() => params.setFilter('stage', key)}
+            >
+              {label} <span aria-label={`${counts?.[key] ?? 0} stuck`}>{countText(key)}</span>
+            </Button>
+          ))}
+        </nav>
 
-      <Card>
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Project">
-            <Select
-              value={projectId}
-              options={[
-                { value: ALL, label: 'All projects' },
-                ...(data?.projects ?? []).map((p) => ({ value: p.id, label: p.name })),
-              ]}
-              onChange={(e) => setProjectId(e.target.value)}
-            />
-          </Field>
-          <Field label="Stuck for more than (days)">
-            <Input
-              inputMode="numeric"
-              placeholder="Any time"
-              value={days}
-              onChange={(e) => setDays(e.target.value.replace(/[^0-9]/g, '').slice(0, 4))}
-            />
-          </Field>
-        </div>
-      </Card>
+        <Card>
+          <div className="grid gap-4 sm:grid-cols-3">
+            <Field label="Search by expert or job">
+              <Input
+                type="search"
+                value={params.searchText}
+                onChange={(e) => params.setSearch(e.target.value)}
+              />
+            </Field>
+            <Field label="Project">
+              <Select
+                value={projectId}
+                options={[
+                  { value: ALL, label: 'All projects' },
+                  ...(meta?.projects ?? []).map((p) => ({ value: p.id, label: p.name })),
+                ]}
+                onChange={(e) =>
+                  params.setFilter('project', e.target.value === ALL ? undefined : e.target.value)
+                }
+              />
+            </Field>
+            <Field label="Stuck for more than (days)">
+              <Input
+                inputMode="numeric"
+                placeholder="Any time"
+                value={days}
+                onChange={(e) => {
+                  const next = e.target.value.replace(/[^0-9]/g, '').slice(0, 4);
+                  setDays(next);
+                  params.setFilter('days', next === '' ? undefined : next);
+                }}
+              />
+            </Field>
+          </div>
+        </Card>
 
-      {data === undefined ? (
-        board.isError ? (
+        {board.status === 'error' ? (
           <ErrorState
             title="Could not load the board"
             message={describeProblem(board.error).message}
-            onRetry={() => board.refetch()}
+            onRetry={board.reload}
           />
-        ) : (
+        ) : board.status === 'loading' && board.items.length === 0 ? (
           <Loading label="Loading the board…">
             <CardSkeleton />
           </Loading>
-        )
-      ) : (
-        <Groups board={data} stage={stage} />
-      )}
-    </div>
+        ) : (
+          <>
+            <Groups rows={board.items} stage={stage} />
+            {board.items.length > 0 && (
+              <LoadMoreBar
+                {...cursorBarProps(
+                  board,
+                  'More of the board',
+                  (error) => describeProblem(error).message,
+                )}
+              />
+            )}
+          </>
+        )}
+      </div>
+    </ReloadBoard>
   );
 }
 
-function Groups({ board, stage }: { board: Board; stage: Stage | typeof ALL }) {
+function Groups({ rows: all, stage }: { rows: readonly Row[]; stage: Stage | typeof ALL }) {
   const shown = STAGES.filter((s) => stage === ALL || s.stage === stage);
-  if (board.rows.length === 0) {
+  if (all.length === 0) {
     return (
       <EmptyState
         title="Nobody is stuck here."
-        description="Try a different stage, project or number of days."
+        description="Try a different stage, project, search or number of days."
         titleAs="p"
       />
     );
   }
   return (
     <div className="flex flex-col gap-8">
-      {board.truncated && (
-        <p role="status">
-          Showing the 1,000 who have waited longest. Narrow the filters to see more.
-        </p>
-      )}
       {shown.map(({ stage: key, label }) => {
-        const rows = board.rows.filter((row) => row.stage === key);
+        const rows = all.filter((row) => row.stage === key);
         if (rows.length === 0) return null;
         return (
           <section key={key} aria-labelledby={`stage-${key}`} className="flex flex-col gap-3">
@@ -183,7 +239,7 @@ function Groups({ board, stage }: { board: Board; stage: Stage | typeof ALL }) {
 
 function StuckRow({ row }: { row: Row }) {
   const { rpc, queryClient } = usePrivateApi();
-  const cache = useQueryClient();
+  const reloadBoard = useContext(ReloadBoard);
   const [confirming, setConfirming] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   // A second click while the first is running must not send a second request.
@@ -295,7 +351,7 @@ function StuckRow({ row }: { row: Row }) {
             }),
           );
           setNotice(`Moved back. ${result.lines[0] ?? ''}`.trim());
-          await cache.invalidateQueries({ queryKey: ['pipeline', 'stuck'] });
+          reloadBoard();
         }}
         getErrorMessage={(error) => describeProblem(error).message}
       />

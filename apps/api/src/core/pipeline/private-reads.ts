@@ -29,7 +29,8 @@ export async function requirePrivateReadAccess(tx: Tx, expertId: string): Promis
     throw new AppError({
       code: 'FORBIDDEN',
       reason: 'account_blocked',
-      message: 'Your account cannot see this right now. Contact the team if you need help.',
+      message:
+        'Your account cannot see this right now. Contact the team at experts@aptura.example if you need help.',
     });
   }
 }

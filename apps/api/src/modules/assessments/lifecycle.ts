@@ -123,9 +123,9 @@ function gradeAnswers({ content, saved, rules }: QuizRow) {
 }
 
 /**
- * A handed-in attempt on a version that holds results for review. Only the
- * machine score is kept, for ops; nothing says passed or failed until ops
- * releases it, so no expert reply can carry the outcome.
+ * A handed-in fail on a version that holds fails for review. Only the machine
+ * score is kept, for ops; nothing says passed or failed until a person
+ * releases it. Passes are never held.
  */
 async function holdForReview(
   tx: Tx,
@@ -189,7 +189,8 @@ export async function handIn(
   const grade = gradeAnswers(row);
   const ended = eq(assessmentAttempts.id, attemptId);
   // Write each status out in full, so the boundary test can see neither is a void.
-  const held = grade !== null && row.holdResultsForReview;
+  // Only a fail waits for a person (compliance C6). A pass is shared at once.
+  const held = grade !== null && !grade.passed && row.holdResultsForReview;
   if (held) {
     await holdForReview(tx, attemptId, grade, { endReason, submittedAt });
   } else if (grade === null) {
@@ -314,7 +315,7 @@ export async function tryMarking(
   if (decided !== undefined) return;
 
   const grade = gradeAnswers(row);
-  if (grade !== null && row.holdResultsForReview) {
+  if (grade !== null && !grade.passed && row.holdResultsForReview) {
     await holdForReview(tx, attemptId, grade);
     await queueAttemptChange(tx, attemptId);
     return;

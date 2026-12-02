@@ -189,9 +189,9 @@ describe('opportunities', () => {
   });
 
   // Review comment (General): copy aligned with aptura.ai (project-context/notes/aptura-voice.md).
-  it('opens with a line in the Aptura voice', async () => {
-    open('/opportunities', { 'jobs.list': () => ({ jobs: [], nextCursor: null }) });
-    const intro = await screen.findByTestId('opportunities-intro');
+  it('opens Home with a line in the Aptura voice', async () => {
+    open('/home', { 'jobs.list': () => ({ jobs: [], nextCursor: null }) });
+    const intro = await screen.findByTestId('home-intro');
     expect(intro).toHaveTextContent('Your judgment is what makes AI better.');
     expect(intro).toHaveTextContent(/see it before you start/);
     // Voice guide: no hiring or gig words, no promises of income.
@@ -244,7 +244,10 @@ describe('an opportunity', () => {
   it.each([
     ['closed', 'This job is closed to new applications.'],
     ['paused', 'This job is paused. You can apply if it opens again.'],
-    ['blocked', 'Your account cannot apply right now. Contact the team if you need help.'],
+    [
+      'blocked',
+      'Your account cannot apply right now. Contact the team at experts@aptura.example if you need help.',
+    ],
   ])('explains a %s job and offers no Start button', async (mode, text) => {
     open(`/opportunities/${jobId}`, {
       'jobs.get': { ...job, apply: { mode, applicationId: null } },
@@ -384,7 +387,7 @@ describe('submitting', () => {
     [
       'account_blocked',
       403,
-      'Your account cannot apply right now. Contact the team if you need help.',
+      'Your account cannot apply right now. Contact the team at experts@aptura.example if you need help.',
     ],
     ['steps_unfinished', 412, 'Add your CV and complete your details, then submit.'],
   ])('explains %s', async (reason, status, text) => {
@@ -663,7 +666,7 @@ describe('Submit markers and the account-wide lock', () => {
       );
       expectLocked();
       // Leaving and coming back does not release it, and sends nothing.
-      await user.click(screen.getAllByRole('link', { name: 'My applications' })[0] as HTMLElement);
+      await user.click(screen.getAllByRole('link', { name: 'Applications' })[0] as HTMLElement);
       await user.click(
         await screen.findByRole('link', { name: 'Open your application for Clinical reviewer' }),
       );
@@ -695,7 +698,9 @@ describe('Submit markers and the account-wide lock', () => {
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: 'Submit application' }));
     expect(await screen.findByText(/may have been submitted/)).toBeVisible();
-    expect(screen.getAllByText(/contact the team/).length).toBeGreaterThan(0);
+    expect(
+      screen.getAllByText(/contact the team at experts@aptura.example/).length,
+    ).toBeGreaterThan(0);
     expect(screen.queryByText(/reload|sign out/i)).toBeNull();
     for (const change of [
       () => {
@@ -1176,7 +1181,8 @@ describe('the lists', () => {
     });
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: more }));
-    const chosen = screen.getAllByRole('link', { name: 'My applications' })[0] as HTMLElement;
+    // Any link outside the list will do. Home is always in the menu.
+    const chosen = screen.getAllByRole('link', { name: 'Home' })[0] as HTMLElement;
     act(() => chosen.focus());
     await act(async () =>
       next.resolve({

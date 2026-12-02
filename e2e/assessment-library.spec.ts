@@ -1,5 +1,5 @@
 import { origin, seedPassword } from './runtime.js';
-import { expect, signIn, test } from './fixtures.js';
+import { expect, finishSetupLater, openMenuItem, signIn, test } from './fixtures.js';
 
 /*
  * Ops opens the assessment library, reuses the seeded quiz on a brand-new always-open
@@ -20,11 +20,13 @@ test('ops reuses a library quiz on an evergreen job and an expert takes it', asy
 
   await test.step('ops creates an always-open job with no project', async () => {
     await signIn(ops, 'ops');
+    // Ops lands on Home (Who is stuck), so go to Jobs first.
+    await openMenuItem(ops, 'Jobs', 'Pipeline');
     await ops.getByRole('link', { name: 'New job' }).click();
     await ops.getByLabel(/^Title/).fill(JOB);
     await ops.getByLabel(/^Description/).fill('Always open. Get vetted once.');
     await ops
-      .getByLabel(/^Project/)
+      .getByRole('combobox', { name: /^Project/ })
       .selectOption({ label: 'Always open: talent pool (no project)' });
     await ops.getByLabel(/^Skills/).fill('clinical trials');
     for (const name of ['Upload CV', 'Personal details', 'Identity check', 'Contract']) {
@@ -35,7 +37,7 @@ test('ops reuses a library quiz on an evergreen job and an expert takes it', asy
   });
 
   await test.step('ops opens the library and reuses the quiz on that job', async () => {
-    await ops.getByRole('link', { name: 'Assessments', exact: true }).click();
+    await openMenuItem(ops, 'Assessments', 'Pipeline');
     await expect(ops.getByRole('heading', { name: 'Assessments', level: 1 })).toBeVisible();
     const card = ops
       .getByRole('listitem')
@@ -51,7 +53,7 @@ test('ops reuses a library quiz on an evergreen job and an expert takes it', asy
   });
 
   await test.step('ops publishes the job', async () => {
-    await ops.getByRole('link', { name: 'Jobs', exact: true }).click();
+    await openMenuItem(ops, 'Jobs', 'Pipeline');
     await ops.getByRole('link', { name: JOB }).first().click();
     await ops.getByRole('button', { name: 'Publish job' }).click();
     await expect(ops.getByText('The job is published.')).toBeVisible();
@@ -63,7 +65,9 @@ test('ops reuses a library quiz on an evergreen job and an expert takes it', asy
     await expert.getByLabel(/^Full name/).fill(EXPERT.name);
     await expert.getByLabel(/^Email/).fill(EXPERT.email);
     await expert.getByLabel(/^Password/).fill(seedPassword);
+    await expert.getByRole('checkbox', { name: /I agree to the Terms/ }).check();
     await expert.getByRole('button', { name: 'Create account' }).click();
+    await finishSetupLater(expert);
     await expert.getByRole('link', { name: `View ${JOB}` }).click();
     await expert.getByRole('button', { name: 'Start application' }).click();
     await expect(expert.getByText('Your turn: upload your CV.')).toBeVisible();
@@ -95,11 +99,12 @@ test('ops reuses a library quiz on an evergreen job and an expert takes it', asy
     await expert.getByRole('radio', { name: 'Good Clinical Practice', exact: true }).check();
     await expert.getByRole('button', { name: 'Review answers' }).click();
     await expert.getByRole('button', { name: /^Submit revision \d+$/ }).click();
+    await expert.getByRole('button', { name: 'Hand in' }).click();
     await expect(expert.getByText(/You passed|Passed/).first()).toBeVisible({ timeout: 30_000 });
   });
 
   await test.step('the library now counts the attempt', async () => {
-    await ops.getByRole('link', { name: 'Assessments', exact: true }).click();
+    await openMenuItem(ops, 'Assessments', 'Pipeline');
     const card = ops
       .getByRole('listitem')
       .filter({ has: ops.getByRole('heading', { name: QUIZ }) });

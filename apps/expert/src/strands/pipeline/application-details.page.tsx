@@ -152,7 +152,7 @@ function blockedText(job: Job | undefined, error: unknown): string | null {
     case 'paused':
       return 'This job is paused. Your draft is saved, and you can submit if it opens again.';
     case 'blocked':
-      return 'Your account cannot apply right now. Contact the team if you need help.';
+      return 'Your account cannot apply right now. Contact the team at experts@aptura.example if you need help.';
     default:
       return null;
   }
@@ -488,12 +488,12 @@ function Draft({
             {phase === 'sending' &&
               'Your application is being sent. Wait for the answer. Nothing here can be changed until then.'}
             {phase === 'sent' &&
-              'Your application has been sent, and we are still waiting for the answer. It cannot safely be sent again from here. You can check it while you wait. If its status does not change, contact the team.'}
+              'Your application has been sent, and we are still waiting for the answer. It cannot safely be sent again from here. You can check it while you wait. If its status does not change, contact the team at experts@aptura.example.'}
             {phase === 'uncertain' &&
-              'Your application may have been submitted. We did not get an answer, and it cannot safely be sent again from here. Check again. If its status does not change, contact the team.'}
+              'Your application may have been submitted. We did not get an answer, and it cannot safely be sent again from here. Check again. If its status does not change, contact the team at experts@aptura.example.'}
             {phase === 'confirming' && 'Your application was submitted. Checking the result…'}
             {phase === 'settling' &&
-              'Your application was sent, but we could not yet confirm what happened to it. Check again. If its status does not change, contact the team.'}
+              'Your application was sent, but we could not yet confirm what happened to it. Check again. If its status does not change, contact the team at experts@aptura.example.'}
           </p>
           {phase !== 'sending' && phase !== 'confirming' && (
             <Button variant="secondary" onClick={checkAgain} disabled={checking}>
@@ -571,7 +571,7 @@ function withdrawProblem(error: unknown): string {
   if (error instanceof WithdrawNotSent) {
     return 'This withdrawal was not sent. You can try again if you still want to withdraw.';
   }
-  return 'We did not get a clear answer, so your application may still be withdrawn. You cannot submit it. Close this and check its status. If it does not change, contact the team.';
+  return 'We did not get a clear answer, so your application may still be withdrawn. You cannot submit it. Close this and check its status. If it does not change, contact the team at experts@aptura.example.';
 }
 
 /** What a draft tells the page around it. */
@@ -621,16 +621,16 @@ function Withdraw({
       {withdraw !== undefined && (
         <p id={WITHDRAW_NOTE} role="status">
           {withdraw.worked
-            ? 'Your withdrawal worked, so you cannot submit this application. If its status does not change, contact the team.'
+            ? 'Your withdrawal worked, so you cannot submit this application. If its status does not change, contact the team at experts@aptura.example.'
             : running
               ? 'Your withdrawal is being sent, so this application may still be withdrawn and you cannot submit it. Wait for the answer.'
-              : 'This application may still be withdrawn, even if its status has not changed. You cannot submit it. Try to withdraw again only if you still want to. If its status does not change, you cannot continue here, so contact the team.'}
+              : 'This application may still be withdrawn, even if its status has not changed. You cannot submit it. Try to withdraw again only if you still want to. If its status does not change, you cannot continue here, so contact the team at experts@aptura.example.'}
         </p>
       )}
       {waiting && (
         <p id="withdraw-waiting" role="status">
           {phase === 'uncertain' || phase === 'settling'
-            ? 'You cannot withdraw until we know what happened to Submit. Check the application first. If its status does not change, contact the team.'
+            ? 'You cannot withdraw until we know what happened to Submit. Check the application first. If its status does not change, contact the team at experts@aptura.example.'
             : 'You cannot withdraw while your application is being submitted.'}
         </p>
       )}
@@ -804,8 +804,8 @@ function Details({ id }: { id: string }) {
       {(submittedCv === 'missing' || submittedCv === 'no_cv') && !FINISHED.includes(status) && (
         <Card title="We cannot open your CV">
           <p>
-            The CV you submitted is missing, and it cannot be replaced here. Contact the team, and
-            they will help you.
+            The CV you submitted is missing, and it cannot be replaced here. Contact the team at
+            experts@aptura.example, and they will help you.
           </p>
         </Card>
       )}
@@ -840,7 +840,9 @@ function Details({ id }: { id: string }) {
         />
       ) : (
         status !== 'draft' &&
-        !CLOSED.includes(status) && <p>To withdraw this application, contact the team.</p>
+        !CLOSED.includes(status) && (
+          <p>To withdraw this application, contact the team at experts@aptura.example.</p>
+        )
       )}
     </>
   );

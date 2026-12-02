@@ -108,28 +108,107 @@ describe('AppShell', () => {
 });
 
 describe('AppShell grouped navigation', () => {
-  it('puts grouped items under a heading after the loose ones, as labelled lists', async () => {
-    renderShell({
-      navItems: [
-        { label: 'Jobs', href: '/jobs', active: true },
-        { label: 'Sources', href: '/sources', group: 'Sourcing' },
-        { label: 'Rubrics', href: '/rubrics', group: 'Internal tools' },
-        { label: 'Outreach', href: '/outreach', group: 'Sourcing' },
+  const grouped = (active = '/jobs'): AppShellProps['navItems'] => [
+    { label: 'Home', href: '/home', active: active === '/home' },
+    {
+      label: 'Sourcing',
+      items: [
+        { label: 'Sources', href: '/sources', active: active === '/sources', count: 2 },
+        { label: 'Outreach', href: '/outreach', active: active === '/outreach', count: 3 },
       ],
-    });
+    },
+    {
+      label: 'Pipeline',
+      items: [{ label: 'Jobs', href: '/jobs', active: active === '/jobs' }],
+    },
+  ];
+
+  afterEach(() => window.localStorage.clear());
+
+  it('opens the group holding the current page and closes the rest, as disclosures', async () => {
+    renderShell({ navItems: grouped('/jobs') });
     const nav = screen.getByRole('navigation', { name: 'Main' });
-    const lists = within(nav).getAllByRole('list');
-    expect(
-      lists.map((list) =>
-        within(list)
-          .getAllByRole('link')
-          .map((a) => a.textContent),
-      ),
-    ).toEqual([['Jobs'], ['Sources', 'Outreach'], ['Rubrics']]);
-    expect(within(nav).getByRole('list', { name: 'Sourcing' })).toBe(lists[1]);
+    const pipeline = within(nav).getByRole('button', { name: 'Pipeline' });
+    const sourcing = within(nav).getByRole('button', { name: /^Sourcing/ });
+    expect(pipeline).toHaveAttribute('aria-expanded', 'true');
+    expect(sourcing).toHaveAttribute('aria-expanded', 'false');
+    // A closed group still says how many items wait inside it.
+    expect(sourcing).toHaveTextContent('Sourcing 5');
+    expect(document.getElementById(sourcing.getAttribute('aria-controls') ?? '')).not.toBeVisible();
+    expect(within(nav).getByRole('list', { name: 'Pipeline' })).toBeVisible();
+    expect(within(nav).getByRole('link', { name: 'Jobs' })).toHaveAttribute('aria-current', 'page');
+    expect(within(nav).queryByRole('link', { name: /Sources/ })).toBeNull();
     document.title = 'Jobs';
     document.documentElement.lang = 'en-GB';
     await expectAccessible(document.documentElement, { fullPage: true });
+  });
+
+  it('opens and closes a group from the keyboard, and remembers it', async () => {
+    const view = renderShell({ navItems: grouped('/jobs'), navStorageKey: 'test:nav' });
+    const nav = screen.getByRole('navigation', { name: 'Main' });
+    const sourcing = within(nav).getByRole('button', { name: /^Sourcing/ });
+    sourcing.focus();
+    await userEvent.keyboard('{Enter}');
+    expect(sourcing).toHaveAttribute('aria-expanded', 'true');
+    await userEvent.tab();
+    expect(within(nav).getByRole('link', { name: 'Sources 2' })).toHaveFocus();
+    sourcing.focus();
+    await userEvent.keyboard(' ');
+    expect(sourcing).toHaveAttribute('aria-expanded', 'false');
+    await userEvent.keyboard(' ');
+    expect(JSON.parse(window.localStorage.getItem('test:nav') ?? '[]')).toEqual(
+      expect.arrayContaining(['Pipeline', 'Sourcing']),
+    );
+    view.unmount();
+    renderShell({ navItems: grouped('/home'), navStorageKey: 'test:nav' });
+    expect(
+      within(screen.getByRole('navigation', { name: 'Main' })).getByRole('button', {
+        name: 'Sourcing',
+      }),
+    ).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('opens the new group when the current page moves into it', () => {
+    const view = renderShell({ navItems: grouped('/home') });
+    const nav = () => screen.getByRole('navigation', { name: 'Main' });
+    expect(within(nav()).getByRole('button', { name: /^Sourcing/ })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+    view.rerender(
+      <UiProvider linkComponent={TestLink}>
+        <AppShell
+          productName="Expert portal"
+          homeHref="/"
+          navItems={grouped('/outreach')}
+          userMenu={{ name: 'Ada', items: [] }}
+        >
+          <h1>Outreach</h1>
+        </AppShell>
+      </UiProvider>,
+    );
+    expect(within(nav()).getByRole('button', { name: 'Sourcing' })).toHaveAttribute(
+      'aria-expanded',
+      'true',
+    );
+    expect(within(nav()).getByRole('link', { name: 'Outreach 3' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    );
+  });
+
+  it('shares open groups between the sidebar and the phone menu', async () => {
+    renderShell({ navItems: grouped('/jobs') });
+    await userEvent.click(screen.getByRole('button', { name: 'Open menu' }));
+    const drawer = screen.getByRole('dialog', { name: 'Expert portal' });
+    await userEvent.click(within(drawer).getByRole('button', { name: /^Sourcing/ }));
+    await userEvent.click(within(drawer).getByRole('link', { name: 'Outreach 3' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(
+      within(screen.getByRole('navigation', { name: 'Main' })).getByRole('button', {
+        name: 'Sourcing',
+      }),
+    ).toHaveAttribute('aria-expanded', 'true');
   });
 });
 

@@ -35,8 +35,8 @@ function statusText(status: Status) {
       return `You can try again after ${new Date(status.retryAt).toLocaleString()}.`;
     case 'ops_required':
       return status.reason === 'no_attempts_left'
-        ? 'You have used all your attempts. Contact the team if you need another try.'
-        : 'Your access to this attempt has ended. Contact the team for help.';
+        ? 'You have used all your attempts. Contact the team at experts@aptura.example if you need another try.'
+        : 'Your access to this attempt has ended. Contact the team at experts@aptura.example for help.';
     case 'other_attempt_open':
       return 'Finish your other open attempt before starting this one.';
     case 'ready':

@@ -15,7 +15,7 @@ import { and, asc, eq, isNull } from 'drizzle-orm';
 import type { Context } from '../../context.js';
 import { AppError } from '../../core/errors/app-error.js';
 import { recordModuleEvent } from '../../core/events/record-event.js';
-import { readApplyProof } from '../../core/pipeline/apply-proof.js';
+import { readOnboardingProof } from '../../core/pipeline/onboarding-status.js';
 import { readListingDetails } from '../../core/pipeline/listing.js';
 import { readIdentityProof } from '../../core/pipeline/proof.js';
 import type { RateLimit } from '../../core/rate-limit.js';
@@ -88,7 +88,8 @@ export async function readQuickApplyStatus(
       if (account?.status !== 'active' || account.poolStatus === 'blocked') {
         return unavailable('account_blocked');
       }
-      const proof = await readApplyProof(tx, expertId);
+      // The same rule as the guided setup (`onboarding.status`): a CV and the setup details.
+      const proof = await readOnboardingProof(tx, expertId);
       if (proof.cvFileId === null) return unavailable('no_cv');
       if (!proof.detailsComplete) return unavailable('details_incomplete');
       if ((await readIdentityProof(tx, expertId)) === null) return unavailable('identity_required');
@@ -148,7 +149,7 @@ export function quickApply(
       });
     }
 
-    const { cvFileId, detailsComplete } = await readApplyProof(tx, expertId);
+    const { cvFileId, detailsComplete } = await readOnboardingProof(tx, expertId);
     const [cv] =
       cvFileId === null
         ? []

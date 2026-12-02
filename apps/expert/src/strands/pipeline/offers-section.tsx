@@ -44,8 +44,8 @@ const STATUS: Record<Offer['status'], string> = {
   sent: 'Waiting for your answer',
   accepted: 'You accepted this offer.',
   declined: 'You declined this offer.',
-  expired: 'This offer has expired. Contact the team.',
-  withdrawn: 'This offer is no longer available. Contact the team.',
+  expired: 'This offer has expired. Contact the team at experts@aptura.example.',
+  withdrawn: 'This offer is no longer available. Contact the team at experts@aptura.example.',
 };
 
 const localTime = (value: string | null) =>
@@ -181,7 +181,10 @@ function OfferCard({
                 {agreement.text}
               </p>
             ) : (
-              <p role="alert">The agreement is missing, so you cannot accept. Contact the team.</p>
+              <p role="alert">
+                The agreement is missing, so you cannot accept. Contact the team at
+                experts@aptura.example.
+              </p>
             )}
             {offer.projectName !== null && (
               <p>Your agreement to join this project lasts 30 days from when you accept.</p>
@@ -193,7 +196,9 @@ function OfferCard({
           <section aria-label="Agreement" className="flex flex-col gap-3 border-t border-line pt-4">
             <h3 className="font-medium">What you agreed to</h3>
             {offer.agreedText === null ? (
-              <p role="alert">We could not show what you agreed to. Contact the team.</p>
+              <p role="alert">
+                We could not show what you agreed to. Contact the team at experts@aptura.example.
+              </p>
             ) : (
               <p className="rounded-lg border border-line bg-subtle p-4 text-[0.875rem] leading-relaxed whitespace-pre-line wrap-anywhere">
                 {offer.agreedText}
@@ -210,7 +215,8 @@ function OfferCard({
           <div className="flex flex-col items-start gap-2">
             <p role="status">
               Your answer has been sent, or may have been. We are waiting to confirm it, so you
-              cannot answer again here. If this does not change, contact the team.
+              cannot answer again here. If this does not change, contact the team at
+              experts@aptura.example.
             </p>
             <Button onClick={refresh}>Check again</Button>
           </div>

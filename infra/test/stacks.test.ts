@@ -1062,6 +1062,9 @@ describe('infrastructure (dev defaults)', () => {
       // The fake AI quality assessor is the default. Context qualityAssessor=claude turns
       // the Claude one on outside prod (see the test below).
       'QUALITY_ASSESSOR',
+      // No real postal address exists yet. Unset, the approved demo prints a marked placeholder
+      // and production refuses to send email (C55, postalAddressProblem).
+      'POSTAL_ADDRESS',
     ]);
 
     function containerNames(template: Template, family: string): Set<string> {

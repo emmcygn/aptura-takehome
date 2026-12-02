@@ -155,6 +155,12 @@ export const assessmentAttempts = pgTable(
     index('assessment_attempts_grading_queue_idx')
       .on(t.submittedAt)
       .where(sql`status = 'submitted'`),
+    // An expert's own attempts, newest first.
+    index('assessment_attempts_expert_started_idx').on(
+      t.expertId,
+      t.startedAt.desc().nullsFirst(),
+      t.id.desc().nullsFirst(),
+    ),
   ],
 );
 

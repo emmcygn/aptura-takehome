@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  assignmentWorkSamples,
   expertInvoices,
   offers,
   outboxMessages,
@@ -7,7 +8,7 @@ import {
   projectAssignments,
   type Db,
 } from '@aptura/db';
-import { and, eq, inArray } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 import pino from 'pino';
 import { beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -18,9 +19,12 @@ import {
 import type { AppLogger } from '../../core/logger.js';
 import { createTestApp, insertAccount, type TestApp } from '../../testing/app.js';
 import { useTestDatabase } from '../../testing/database.js';
+import { AppError } from '../../core/errors/app-error.js';
 import {
+  BULK_MAX,
   bulkPayOne,
-  bulkWorkRef,
+  itemWorkRef,
+  needsSecondApprover,
   opsPayoutsPage,
   PAGE_SIZE,
   payAllReady,
@@ -98,7 +102,42 @@ beforeAll(async () => {
   for (let index = 0; index < 3; index += 1) {
     assignmentsB.push(await staff(projectB, 'EUR', 5_000, true));
   }
+  // One approved item each. Unreviewed and abandoned work is never billable.
+  for (const assignmentId of [...assignmentsA, ...assignmentsB]) await work(assignmentId);
+  await work(assignmentsB[0]!, 'unreviewed');
+  await work(assignmentsB[1]!, 'abandoned');
 }, 180_000);
+
+let taskSeq = 0;
+/** Adds work items to an assignment: approved (reviewed), unreviewed, or abandoned. */
+async function work(
+  assignmentId: string,
+  kind: 'approved' | 'unreviewed' | 'abandoned' = 'approved',
+  count = 1,
+): Promise<string[]> {
+  const ids: string[] = [];
+  for (let index = 0; index < count; index += 1) {
+    taskSeq += 1;
+    const handedOut = new Date(Date.now() - 3 * 86_400_000);
+    const submitted = kind === 'abandoned' ? null : new Date(Date.now() - 86_400_000 + taskSeq);
+    const [row] = await db
+      .insert(assignmentWorkSamples)
+      .values({
+        assignmentId,
+        taskRef: `made_up_task_${taskSeq}`,
+        assignedAt: handedOut,
+        submittedAt: submitted,
+        abandoned: kind === 'abandoned',
+        outputText: 'Made-up work.',
+        ...(kind === 'approved'
+          ? { reviewerScore: 4, reviewedBy: ops.id, reviewedAt: new Date() }
+          : {}),
+      })
+      .returning({ id: assignmentWorkSamples.id });
+    ids.push(row!.id);
+  }
+  return ids;
+}
 
 async function runBulkJobs(): Promise<number> {
   const jobs = await db
@@ -127,20 +166,53 @@ describe('ops payouts page at scale', () => {
     expect(ready.options.currencies).toEqual(expect.arrayContaining(['EUR', 'GBP']));
   });
 
-  it('previews "Pay all ready" with the count and totals per currency', async () => {
+  it('previews every approved item with totals per currency and a binding hash', async () => {
     const preview = await readyPreview(db, {}, 2);
+    // 47 ready GBP experts and 3 EUR experts; the six without payout setup wait.
     expect(preview.count).toBe(50);
-    expect(preview.totals).toEqual(
-      expect.arrayContaining([
-        { currency: 'GBP', totalMinor: 47 * 2 * 9_000 },
-        { currency: 'EUR', totalMinor: 3 * 2 * 5_000 },
-      ]),
-    );
+    expect(preview.remaining).toBe(0);
+    expect(preview.totals).toEqual([
+      { currency: 'EUR', totalMinor: 3 * 2 * 5_000 },
+      { currency: 'GBP', totalMinor: 47 * 2 * 9_000 },
+    ]);
+    expect(preview.previewHash).toMatch(/^[0-9a-f]{64}$/);
+    const item = preview.items.find(({ assignmentId }) => assignmentId === assignmentsB[0]);
+    expect(item).toMatchObject({
+      quantity: 2,
+      amountMinor: 10_000,
+      currency: 'EUR',
+      lastPaidAt: null,
+    });
+    expect(item?.needsSecondApprover).toBe(false);
+    // The same filter and quantity give the same hash; a different quantity does not.
+    expect((await readyPreview(db, {}, 2)).previewHash).toBe(preview.previewHash);
+    expect((await readyPreview(db, {}, 3)).previewHash).not.toBe(preview.previewHash);
   });
 
-  it('queues bulk pay through the worker, and a double click pays each assignment once', async () => {
+  it('refuses to pay when the batch no longer matches the preview, and pays nothing', async () => {
+    const preview = await readyPreview(db, { projectId: projectB }, 2);
     const batchId = randomUUID();
-    const input = { filter: { projectId: projectB }, quantity: 2, batchId };
+    const refused = payAllReady(target.deps, ops.id, {
+      filter: { projectId: projectB },
+      quantity: 3, // not what the preview showed
+      batchId,
+      previewHash: preview.previewHash,
+    });
+    await expect(refused).rejects.toBeInstanceOf(AppError);
+    await expect(refused).rejects.toMatchObject({ reason: 'preview_changed' });
+    const queued = await db
+      .select({ payload: outboxMessages.payload })
+      .from(outboxMessages)
+      .where(eq(outboxMessages.jobName, 'payouts.bulk_pay'));
+    expect(
+      queued.filter(({ payload }) => (payload as { batchId: string }).batchId === batchId),
+    ).toEqual([]);
+  });
+
+  it('queues through the worker, and a double click pays each item once', async () => {
+    const { previewHash } = await readyPreview(db, { projectId: projectB }, 2);
+    const batchId = randomUUID();
+    const input = { filter: { projectId: projectB }, quantity: 2, batchId, previewHash };
     // Nothing is paid inside the request: it only queues jobs.
     const [first, second] = await Promise.all([
       payAllReady(target.deps, ops.id, input),
@@ -153,104 +225,119 @@ describe('ops payouts page at scale', () => {
       .from(expertInvoices)
       .where(inArray(expertInvoices.assignmentId, assignmentsB));
     expect(before).toHaveLength(0);
-    expect(await runBulkJobs()).toBe(3);
-    // A redelivered job and a third click change nothing.
-    await payAllReady(target.deps, ops.id, input);
     await runBulkJobs();
+    // A redelivered job changes nothing, and the paid items drop out of the next preview.
+    await runBulkJobs();
+    const after = await readyPreview(db, { projectId: projectB }, 2);
+    expect(after.count).toBe(0);
+    await expect(payAllReady(target.deps, ops.id, input)).rejects.toMatchObject({
+      reason: 'preview_changed',
+    });
 
     const invoices = await db
-      .select({ assignmentId: expertInvoices.assignmentId, total: expertInvoices.totalMinor })
+      .select({
+        assignmentId: expertInvoices.assignmentId,
+        total: expertInvoices.totalMinor,
+        workRef: expertInvoices.workRef,
+        lines: expertInvoices.lineItems,
+      })
       .from(expertInvoices)
-      .where(
-        and(
-          inArray(expertInvoices.assignmentId, assignmentsB),
-          eq(expertInvoices.workRef, bulkWorkRef(batchId)),
-        ),
-      );
+      .where(inArray(expertInvoices.assignmentId, assignmentsB));
     expect(invoices).toHaveLength(3);
     expect(new Set(invoices.map(({ assignmentId }) => assignmentId)).size).toBe(3);
     expect(invoices.every(({ total }) => total === 10_000)).toBe(true);
+    expect(invoices.every(({ workRef }) => workRef.startsWith('item_'))).toBe(true);
+    // The line says which project and task, and when (C19).
+    const [line] = invoices[0]!.lines as { description: string }[];
+    expect(line?.description).toMatch(/ – made_up_task_\d+, \d{4}-\d{2}$/);
 
-    // They are in flight now, so the filter shows them there and totals count them.
     const page = await opsPayoutsPage(db, { projectId: projectB }, 1);
     expect(page.counts.in_flight).toBe(3);
-    expect(page.counts.ready).toBe(0);
     expect(page.totals).toEqual([
       { currency: 'EUR', paidMinor: 0, inFlightMinor: 30_000, failedMinor: 0, payouts: 3 },
     ]);
   });
 
-  it('"Pay all ready" queues ready assignments only, never one already paid or paying', async () => {
+  it('pays an assignment paid before for new approved work, but never the same item twice', async () => {
     const projectC = (await makeProject(db, ops.id)).id;
-    const [paid, processing, failed, ready, paidLater] = [
+    const [paidBefore, billedItem] = [
       await staff(projectC, 'USD', 7_000, true),
       await staff(projectC, 'USD', 7_000, true),
-      await staff(projectC, 'USD', 7_000, true),
-      await staff(projectC, 'USD', 7_000, true),
-      await staff(projectC, 'USD', 7_000, true),
-    ] as [string, string, string, string, string];
-    // Earlier payouts under ops' own work refs, then set to each state.
-    const pay = async (assignmentId: string, status: 'paid' | 'processing' | 'failed') => {
-      await completeWork(target.deps, ops.id, {
-        assignmentId,
-        workRef: 'deliverable_1',
-        quantity: 1,
-        description: 'Made-up deliverable',
-      });
-      const [invoice] = await db
-        .select({ id: expertInvoices.id })
-        .from(expertInvoices)
-        .where(eq(expertInvoices.assignmentId, assignmentId));
-      await db
-        .update(payouts)
-        .set({
-          status,
-          paidAt: status === 'paid' ? new Date() : null,
-          providerPaymentRef: status === 'failed' ? null : `pay_${randomUUID()}`,
-          failureCode: status === 'failed' ? 'provider_rejected' : null,
-        })
-        .where(eq(payouts.invoiceId, invoice!.id));
-    };
-    await pay(paid, 'paid');
-    await pay(processing, 'processing');
-    await pay(failed, 'failed');
+    ] as [string, string];
+    // paidBefore: an earlier payout under ops' own work ref, now paid, plus a new item.
+    await completeWork(target.deps, ops.id, {
+      assignmentId: paidBefore,
+      workRef: 'deliverable_1',
+      quantity: 1,
+      description: 'Made-up deliverable',
+    });
+    await db
+      .update(payouts)
+      .set({ status: 'paid', paidAt: new Date(), providerPaymentRef: `pay_${randomUUID()}` })
+      .where(
+        inArray(
+          payouts.invoiceId,
+          db
+            .select({ id: expertInvoices.id })
+            .from(expertInvoices)
+            .where(eq(expertInvoices.assignmentId, paidBefore)),
+        ),
+      );
+    const [newItem] = await work(paidBefore);
+    // billedItem: its only item was already billed by hand.
+    const [oldItem] = await work(billedItem);
+    await completeWork(target.deps, ops.id, {
+      assignmentId: billedItem,
+      workRef: itemWorkRef(oldItem!),
+      quantity: 1,
+      description: 'Made-up task',
+    });
 
-    const page = await opsPayoutsPage(db, { projectId: projectC }, 1);
-    const stateOf = new Map(page.rows.map((row) => [row.assignmentId, row.payState]));
-    expect(stateOf.get(paid)).toBe('paid');
-    expect(stateOf.get(processing)).toBe('in_flight');
-    expect(stateOf.get(failed)).toBe('failed');
-    expect(stateOf.get(ready)).toBe('ready');
-    expect((await readyPreview(db, { projectId: projectC }, 1)).count).toBe(2);
+    const preview = await readyPreview(db, { projectId: projectC }, 1);
+    expect(preview.items.map(({ itemId }) => itemId)).toEqual([newItem]);
+    expect(preview.items[0]?.lastPaidAt).not.toBeNull();
 
+    // A second item on billedItem arrives, is previewed, and then is paid by hand before the job runs.
+    const [lateItem] = await work(billedItem);
+    const next = await readyPreview(db, { projectId: projectC }, 1);
     const batchId = randomUUID();
-    const result = await payAllReady(target.deps, ops.id, {
+    await payAllReady(target.deps, ops.id, {
       filter: { projectId: projectC },
       quantity: 1,
       batchId,
+      previewHash: next.previewHash,
     });
-    expect(result.queued).toBe(2);
-    const queued = await db
-      .select({ payload: outboxMessages.payload })
-      .from(outboxMessages)
-      .where(eq(outboxMessages.jobName, 'payouts.bulk_pay'));
-    const queuedIds = queued
-      .map(({ payload }) => payload as { assignmentId: string; batchId: string })
-      .filter((payload) => payload.batchId === batchId)
-      .map(({ assignmentId }) => assignmentId);
-    expect(queuedIds.sort()).toEqual([ready, paidLater].sort());
+    await completeWork(target.deps, ops.id, {
+      assignmentId: billedItem,
+      workRef: itemWorkRef(lateItem!),
+      quantity: 1,
+      description: 'Made-up task',
+    });
+    await runBulkJobs();
+    await runBulkJobs();
 
-    // paidLater is paid by hand after the click: its queued job must not pay it again.
-    await pay(paidLater, 'paid');
-    for (const { payload } of queued) {
-      if ((payload as { batchId: string }).batchId === batchId) {
-        await bulkPayOne(payload as never, { ...target.deps, log });
-      }
+    for (const item of [newItem!, oldItem!, lateItem!]) {
+      const billed = await db
+        .select({ id: expertInvoices.id })
+        .from(expertInvoices)
+        .where(eq(expertInvoices.workRef, itemWorkRef(item)));
+      expect(billed).toHaveLength(1);
     }
-    const bulkInvoices = await db
-      .select({ assignmentId: expertInvoices.assignmentId })
-      .from(expertInvoices)
-      .where(eq(expertInvoices.workRef, bulkWorkRef(batchId)));
-    expect(bulkInvoices.map(({ assignmentId }) => assignmentId)).toEqual([ready]);
+    expect((await readyPreview(db, { projectId: projectC }, 1)).count).toBe(0);
   });
+
+  it(`caps one batch at ${BULK_MAX} items and flags payouts over 1,000 for a second approver`, async () => {
+    const projectD = (await makeProject(db, ops.id)).id;
+    const assignment = await staff(projectD, 'GBP', 9_000, true);
+    await work(assignment, 'approved', BULK_MAX + 5);
+    const preview = await readyPreview(db, { projectId: projectD }, 12);
+    expect(preview.count).toBe(BULK_MAX);
+    expect(preview.remaining).toBe(5);
+    // 12 hours at £90 is £1,080.
+    expect(preview.items[0]).toMatchObject({ amountMinor: 108_000, needsSecondApprover: true });
+    expect(needsSecondApprover(100_000, 'GBP')).toBe(false);
+    expect(needsSecondApprover(100_001, 'GBP')).toBe(true);
+    expect(needsSecondApprover(100_001, 'JPY')).toBe(true);
+    expect(needsSecondApprover(1_000, 'JPY')).toBe(false);
+  }, 60_000);
 });

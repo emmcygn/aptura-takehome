@@ -28,7 +28,8 @@ import { useRefreshOnFocus } from './use-refresh';
 const explanations: Readonly<Partial<Record<Job['apply']['mode'], string>>> = {
   paused: 'This job is paused. You can apply if it opens again.',
   closed: 'This job is closed to new applications.',
-  blocked: 'Your account cannot apply right now. Contact the team if you need help.',
+  blocked:
+    'Your account cannot apply right now. Contact the team at experts@aptura.example if you need help.',
 };
 
 const quickApplyKey = (jobId: string) => ['pipeline', 'quick-apply', jobId] as const;

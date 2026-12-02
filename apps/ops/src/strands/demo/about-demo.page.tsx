@@ -24,7 +24,8 @@ const INTEGRATIONS: readonly Row[] = [
     name: 'Quality assessor (Claude)',
     kind: 'Real',
     why: 'Claude scores each answer against the rubric. Ops can read the rationale.',
-    production: 'Same. Claude judges, and ops spot-checks against human labels.',
+    production:
+      'Same. Claude suggests, ops decides: a person checks its scores against human labels and makes every call.',
   },
   {
     name: 'Email (Resend)',

@@ -199,12 +199,20 @@ it('removes from the pool with a reason and shows when', async () => {
   fireEvent.change(within(pool).getByLabelText('Reason for removal from the pool'), {
     target: { value: 'integrity' },
   });
+  // Compliance C42: no removal without a note.
+  fireEvent.click(within(pool).getByRole('button', { name: 'Remove from pool' }));
+  expect(await within(pool).findByText(/Say why, in at least 10 characters/)).toBeInTheDocument();
+  expect(within(pool).queryByRole('button', { name: /Confirm/ })).toBeNull();
+  fireEvent.change(within(pool).getByLabelText(/Private note on removal from the pool/), {
+    target: { value: 'Shared quiz answers with another expert.' },
+  });
   fireEvent.click(within(pool).getByRole('button', { name: 'Remove from pool' }));
   fireEvent.click(within(pool).getByRole('button', { name: 'Confirm: remove from pool' }));
   expect(await screen.findByText(/Removed from pool for Integrity on/)).toBeInTheDocument();
   expect(calls.find(({ path }) => path === 'experts.removeFromPool')?.input).toEqual({
     expertId,
     reason: 'integrity',
+    note: 'Shared quiz answers with another expert.',
   });
 });
 

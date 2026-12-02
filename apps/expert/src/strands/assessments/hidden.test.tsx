@@ -115,6 +115,7 @@ describe.each(refusals)('a page hidden while a request is refused, %i', (status,
     const submit = held<unknown>();
     delivery.submit.mutate.mockReturnValueOnce(submit.promise);
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     await toggle();
     // Nothing the page does can bring the data back now: any new request just hangs.

@@ -1,5 +1,6 @@
 import { QUALITY_TIERS } from '@aptura/db';
 import { z } from 'zod';
+import { pageFields } from '../../core/paging.js';
 import { checkRequestDeadline } from '../../core/http/deadline.js';
 import { consumeRateLimit } from '../../core/rate-limit.js';
 import { opsProcedure, router } from '../../trpc.js';
@@ -11,6 +12,7 @@ import {
   gradeEvalSampleWithClaude,
   runEvalSuite,
 } from './eval.js';
+import { BREACH_REASONS } from './events.js';
 import { CLAUDE_ASSESSOR_MODEL } from './rubric-assessor.js';
 import {
   calibrateAnchor,
@@ -52,7 +54,9 @@ const fake = new FakeAssessor();
  */
 export const qualityRouter = router({
   roster: opsProcedure
-    .input(z.strictObject({ projectId: z.uuid().optional(), tier: tier.optional() }))
+    .input(
+      z.strictObject({ projectId: z.uuid().optional(), tier: tier.optional(), ...pageFields(50) }),
+    )
     .query(({ ctx, input }) => listRoster(ctx, input)),
 
   review: opsProcedure
@@ -67,6 +71,17 @@ export const qualityRouter = router({
           .array(z.strictObject({ sampleId: z.uuid(), score: z.int().min(1).max(5) }))
           .max(200),
         complianceBreach: z.boolean(),
+        /** Required when this review newly marks a breach (compliance C5). */
+        breach: z
+          .strictObject({
+            reason: z.enum(BREACH_REASONS),
+            note: z.string().trim().min(10).max(2000),
+            evidenceUrl: z
+              .url({ protocol: /^https?$/ })
+              .max(500)
+              .optional(),
+          })
+          .optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {

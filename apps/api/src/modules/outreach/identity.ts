@@ -48,7 +48,7 @@ export interface ImportRow {
 }
 
 /** Serializes merges: the dedup job and ops' manual merges never interleave. */
-const MERGE_LOCK = 724_031_117;
+export const MERGE_LOCK = 724_031_117;
 
 const STATUS_ORDER: Record<ProspectStatus, number> = {
   new: 0,
@@ -392,6 +392,8 @@ export interface ResolveResult {
   queued: number;
   blocked: number;
   more: boolean;
+  /** True when `tryLock` found another pass holding the merge lock, so nothing ran. */
+  busy?: boolean;
 }
 
 /**
@@ -400,10 +402,22 @@ export interface ResolveResult {
  * middle band for review. Running it again with nothing unchecked changes
  * nothing; the review queue has one row per pair.
  */
-export async function resolveIdentities(db: Db, limit = 200): Promise<ResolveResult> {
+export async function resolveIdentities(
+  db: Db,
+  limit = 200,
+  options: { tryLock?: boolean } = {},
+): Promise<ResolveResult> {
   return retryableTransaction(db, async (tx) => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(${MERGE_LOCK})`);
     const result: ResolveResult = { checked: 0, merged: 0, queued: 0, blocked: 0, more: false };
+    if (options.tryLock === true) {
+      // The background job never waits: whoever holds the lock is already doing this work.
+      const [row] = await tx.execute<{ ok: boolean }>(
+        sql`SELECT pg_try_advisory_xact_lock(${MERGE_LOCK}) AS ok`,
+      );
+      if (row?.ok !== true) return { ...result, busy: true };
+    } else {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(${MERGE_LOCK})`);
+    }
     const pending = await tx
       .select({ id: prospects.id })
       .from(prospects)

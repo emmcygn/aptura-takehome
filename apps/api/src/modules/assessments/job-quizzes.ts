@@ -157,7 +157,8 @@ export function createJobQuizDraft(
       retakeCooldownHours: 72,
       timeLimitSeconds: 900,
       resultValidDays: 365,
-      holdResultsForReview: input.holdForReview ?? false,
+      // A person checks every fail before the expert is told (compliance C6).
+      holdResultsForReview: input.holdForReview ?? true,
       createdBy: actorId,
     });
     await tx.insert(jobQuizzes).values({ jobId, assessmentId });

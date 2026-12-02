@@ -205,6 +205,7 @@ describe('Submit while it is working', () => {
     const submit = screen.getByRole('button', { name: 'Submit revision 7' });
     submit.focus();
     fireEvent.click(submit);
+    fireEvent.click(screen.getByRole('button', { name: 'Hand in' }));
     await later(0);
     const again = screen.getByRole('button', { name: 'Submit revision 7' });
     expect(again).not.toBeDisabled();

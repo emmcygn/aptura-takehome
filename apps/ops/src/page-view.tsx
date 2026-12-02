@@ -1,4 +1,4 @@
-import { Button, CardSkeleton, ErrorState, Loading } from '@aptura/ui';
+import { Button, CardSkeleton, cn, ErrorState, Loading } from '@aptura/ui';
 import {
   Component,
   createContext,
@@ -18,10 +18,13 @@ export const PageFocus = createContext<{ pathname?: string }>({});
 export function PageFrame({
   pathname,
   title,
+  tabs,
   children,
 }: {
   pathname: string;
   title: string;
+  /** Sibling pages, shown as a tab bar under the heading. Its line replaces the heading's. */
+  tabs?: ReactNode;
   children: ReactNode;
 }) {
   const previous = useContext(PageFocus);
@@ -55,10 +58,14 @@ export function PageFrame({
         ref={heading}
         tabIndex={-1}
         data-page-heading
-        className="border-b border-line pb-5 font-heading text-title text-balance wrap-anywhere motion-safe:animate-enter"
+        className={cn(
+          'font-heading text-title text-balance wrap-anywhere motion-safe:animate-enter',
+          tabs === undefined ? 'border-b border-line pb-5' : '-mb-2',
+        )}
       >
         {title}
       </h1>
+      {tabs}
       {children}
     </>
   );

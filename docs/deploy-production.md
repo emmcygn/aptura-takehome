@@ -208,6 +208,41 @@ family, with the command `["node","scale-seed.js","--count","500"]`. Continue on
 code 0; the last log line is `{"msg":"scale seed finished", …}` with the counts. Locally it
 takes about 10 seconds for 500.
 
+## Agreements backfill (M3)
+
+The seed now saves a project-terms agreement (`project_consents` plus `agreement_addenda`, the
+shape `agreements.give` writes) for every seeded expert who accepted an offer for a project.
+A database seeded before that change has none, and `demo-seed.js` skips a seeded database, so
+those experts (Liora, Soren and the other Ready experts) can't be assigned.
+`backfill-agreements.js` (source `apps/api/src/backfill-agreements.ts`, logic
+`backfillSeedAgreements` in `packages/db/src/seed.ts`) writes only the missing ones.
+
+- **Repeat-safe.** Only seeded experts (the seed's own emails), only accepted offers with a
+  project and a response time, only offers with no agreement row and no assignment. A second
+  run adds 0.
+- **Guarded.** Refuses anywhere `demo-seed.js` refuses. No S3 writes, no Claude calls.
+
+Local:
+
+```sh
+pnpm db:backfill:agreements   # prints "added N agreements (emails)"; again prints "added 0"
+```
+
+AWS demo: run it like `demo-seed.js` in step 7 above, from the `aptura-staging-migrate` task
+family, with the command `["node","backfill-agreements.js"]`. Continue only on exit code 0;
+the last log line is `{"msg":"agreements backfill finished","added":N}`.
+
+## Purging swarm test records (C69)
+
+`pnpm demo:purge --email-like 'swarm+%@example.com' --created-between <from> <to> [--yes]`
+lists experts whose email matches and who were created in the window (at most 24 hours),
+plus jobs and projects created in the same window. Without `--yes` it only prints that plan;
+review it. With `--yes` it erases each expert through the module erasure hooks, closes
+published jobs with `closeJob` and archives projects with `setProjectStatus`, acting as the
+first active ops user (or `--as <ops email>`). Draft jobs are listed but kept: only a
+published job can be closed, and drafts are not shown to experts. Nothing is hard-deleted.
+It refuses production unless it is the approved demo, like `demo:reset`.
+
 ## Claude CV parsing and Resend email
 
 Context `cvParsing=claude` and `emailRedirectTo=<address>` (both need `demoDeploymentId`;

@@ -29,6 +29,7 @@ import {
   usePageFocus,
   useRefreshWhenAccepted,
 } from './parts';
+import { TierNotice } from './human-review';
 
 const kindName = {
   quiz: 'Quiz',
@@ -288,12 +289,15 @@ function AssessmentsList() {
   if (steps.length === 0 && attempts.length === 0 && rows.nextCursor === null) {
     const jobs = opportunitiesPath();
     return (
-      <EmptyState
-        title="You have no assessments yet"
-        titleAs="p"
-        description="Assessments appear here when you apply for a role or join a project that asks for one."
-        action={jobs ? <ButtonLink href={jobs}>Browse opportunities</ButtonLink> : undefined}
-      />
+      <div className="flex w-full min-w-0 max-w-3xl flex-col gap-5">
+        <EmptyState
+          title="You have no assessments yet"
+          titleAs="p"
+          description="Assessments appear here when you apply for a role or join a project that asks for one."
+          action={jobs ? <ButtonLink href={jobs}>Browse opportunities</ButtonLink> : undefined}
+        />
+        <TierNotice />
+      </div>
     );
   }
   return (
@@ -373,6 +377,7 @@ function AssessmentsList() {
           Refresh
         </Button>
       </ActionRow>
+      <TierNotice />
     </div>
   );
 }

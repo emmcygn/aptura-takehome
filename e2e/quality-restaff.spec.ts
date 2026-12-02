@@ -66,7 +66,8 @@ test('ops reviews work, the tier changes, and the expert is re-staffed', async (
 
   await test.step('the AI assessor eval suite says when the judge can be trusted', async () => {
     await ops.goto(origin('ops') + '/quality/eval');
-    await expect(ops.getByText('Trusted (κ ≥ 0.6)')).toBeVisible();
+    // The seeded suite has fewer than 200 labels, so the judge is provisional, not trusted (C9).
+    await expect(ops.getByText(/^Provisional \(\d+ of 200 labels\)$/)).toBeVisible();
   });
 
   const expert = await context.newPage();

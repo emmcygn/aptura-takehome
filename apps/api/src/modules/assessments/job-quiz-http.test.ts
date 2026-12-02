@@ -162,7 +162,7 @@ describe('job quiz over HTTP', () => {
     expect(attempt).toMatchObject({ status: 'graded', finalScore: 100, passed: true });
   });
 
-  it('fails a wrong hand-in', async () => {
+  it('holds a wrong hand-in for review (fails are held by default)', async () => {
     const { ops } = await publishedQuiz();
     const expert = await applicant(ops.jobId);
     const started = await expert.call<StartResult>('start', {
@@ -183,7 +183,7 @@ describe('job quiz over HTTP', () => {
       attemptId,
       revision: saved.data!.attempt.revision,
     });
-    expect(submitted.data).toMatchObject({ attempt: { state: 'not_passed' } });
+    expect(submitted.data).toMatchObject({ attempt: { state: 'waiting' } });
   });
 
   it('keeps started attempts on their version and gives new applicants the next one', async () => {

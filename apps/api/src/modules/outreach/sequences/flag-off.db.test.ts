@@ -1,3 +1,4 @@
+import { CURRENT_PRIVACY_VERSION, CURRENT_TERMS_VERSION } from '@aptura/domain';
 import { outreachEnrollments, prospectSourceRecords, type Db } from '@aptura/db';
 import { MemoryEmail } from '@aptura/ports';
 import { getTableConfig } from 'drizzle-orm/pg-core';
@@ -161,6 +162,8 @@ describe('OUTREACH_SEQUENCES=off', () => {
       email: 'flag.off@example.com',
       password: TEST_PASSWORD,
       fullName: 'Lena Ortiz',
+      termsVersion: CURRENT_TERMS_VERSION,
+      privacyVersion: CURRENT_PRIVACY_VERSION,
     });
     const claim = await browser.mutate<{ linked: boolean }>('expert', 'outreach.claimInvite', {
       token: token ?? null,

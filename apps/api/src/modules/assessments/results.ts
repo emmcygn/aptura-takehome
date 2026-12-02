@@ -131,6 +131,13 @@ export function getResult(
       kind: row.kind,
       content: toQuestions(row),
       passed: decided ? attempt.state === 'passed' : null,
+      marks:
+        decided && row.attempt.finalScore !== null
+          ? {
+              percent: Math.round(Number(row.attempt.finalScore) * 10) / 10,
+              passMark: Number(row.rules.passScore),
+            }
+          : null,
       // Nothing can write feedback on a quiz yet.
       feedback: null,
       application: { id: target.step.applicationId, state: updating ? 'updating' : 'current' },

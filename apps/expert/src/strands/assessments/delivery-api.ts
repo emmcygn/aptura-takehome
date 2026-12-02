@@ -16,19 +16,8 @@ export type Delivery = Pick<Api, 'getStart' | 'start' | 'listMine'> & {
     ) => Promise<Awaited<ReturnType<Api[Name]['mutate']>>>;
   };
 };
-/**
- * Asking for extra time is off (see `extra-time-open.ts`), and the API may not have this route. So
- * its type is written here, and nothing calls it while it is off. Use the API's own type before it
- * is turned on.
- */
-export type ExtraTime = {
-  request: {
-    mutate: (
-      input: { assessmentId: string; requestId: string },
-      options: { signal: AbortSignal },
-    ) => Promise<NonNullable<StartView['assessment']>['extraTime']>;
-  };
-};
+/** Asking for extra time (compliance C8). It saves a request for ops; it never grants time. */
+export type ExtraTime = Pick<Rpc['assessments']['extraTime'], 'request'>;
 export type StartView = Awaited<ReturnType<Delivery['getStart']['mutate']>>;
 export type StartTarget = Parameters<Delivery['getStart']['mutate']>[0]['target'];
 export type AttemptView = Awaited<ReturnType<Delivery['getAttempt']['mutate']>>;
@@ -92,8 +81,7 @@ export function useDelivery() {
   const scope = usePrivateApi();
   return useMemo(() => {
     const rpc = scope.forWrite(() => {});
-    // Not a promise that the API has this route (see `ExtraTime`).
-    const { extraTime } = rpc.assessments as unknown as { extraTime: ExtraTime };
+    const extraTime: ExtraTime = rpc.assessments.extraTime;
     return { delivery: checked(rpc.assessments.delivery), extraTime };
   }, [scope]);
 }

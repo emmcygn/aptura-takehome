@@ -153,6 +153,11 @@ export const prospects = pgTable(
     index('prospects_dedup_pending_idx')
       .on(t.createdAt)
       .where(sql`dedup_checked_at IS NULL AND merged_into IS NULL`),
+    // The prospects list: people only, newest first, and its name search.
+    index('prospects_live_first_seen_idx')
+      .on(t.firstSeenAt.desc().nullsFirst(), t.id.desc().nullsFirst())
+      .where(sql`merged_into IS NULL`),
+    index('prospects_display_name_trgm_idx').using('gin', t.displayName.op('gin_trgm_ops')),
   ],
 );
 

@@ -174,6 +174,7 @@ export function resultView(over: Record<string, unknown> = {}, attempt = {}) {
     kind: 'quiz',
     content,
     passed: null,
+    marks: null,
     feedback: null,
     application: null,
     next: 'ops',

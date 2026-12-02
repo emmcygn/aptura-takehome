@@ -13,9 +13,11 @@ import {
   formatDate,
   type BadgeTone,
   type SortState,
+  formatShowing,
+  useDebouncedValue,
 } from '@aptura/ui';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useDeferredValue, useRef, useState } from 'react';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useRef, useState } from 'react';
 import { AccessBoundary, watchAccess } from '../../access';
 import { describeProblem } from '../../problems';
 import { usePrivateApi } from '../../router';
@@ -152,13 +154,20 @@ export default function Page() {
   );
 }
 
+/** Who did the ID check, and whether it was a practice one (compliance C32). */
+function idProviderLabel(provider: string | null) {
+  if (provider === 'stripe_identity') return 'Stripe Identity';
+  if (provider === 'fake' || !provider) return 'practice check (not real)';
+  return provider.replaceAll('_', ' ');
+}
+
 function BringBack() {
   const { rpc, query, queryClient } = usePrivateApi();
   const cache = useQueryClient();
   const [projectId, setProjectId] = useState('');
   const [fromIds, setFromIds] = useState<Set<string>>(new Set());
   const [keyword, setKeyword] = useState('');
-  const term = useDeferredValue(keyword.trim());
+  const term = useDebouncedValue(keyword.trim());
   const [idOnly, setIdOnly] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
@@ -186,20 +195,52 @@ function BringBack() {
         a.name.localeCompare(b.name),
     );
   const from = [...fromIds].filter((id) => past.some((project) => project.id === id)).sort();
-  const dormant = useQuery(
-    query(['projects', 'dormant', projectId, inactiveDays, from, term, idOnly], (api, signal) =>
-      api.projects.dormant.query(
-        {
-          inactiveDays,
-          ...(projectId === '' ? {} : { projectId }),
-          ...(from.length === 0 ? {} : { fromProjectIds: from }),
-          ...(term === '' ? {} : { keyword: term }),
-          ...(idOnly ? { identityVerified: true } : {}),
-        },
-        { signal },
+  // 50 at a time, longest out of work first; "Load more" adds the next 50.
+  const dormant = useInfiniteQuery({
+    queryKey: ['projects', 'dormant', projectId, inactiveDays, from, term, idOnly],
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam, signal }) =>
+      watchAccess(
+        queryClient,
+        rpc.projects.dormant.query(
+          {
+            inactiveDays,
+            ...(projectId === '' ? {} : { projectId }),
+            ...(from.length === 0 ? {} : { fromProjectIds: from }),
+            ...(term === '' ? {} : { keyword: term }),
+            ...(idOnly ? { identityVerified: true } : {}),
+            ...(pageParam === undefined ? {} : { cursor: pageParam }),
+          },
+          { signal },
+        ),
+        signal,
       ),
+    getNextPageParam: (page) => page.nextCursor ?? undefined,
+  });
+  // The same list without the ID filter, only to say how many the filter hides (compliance C31).
+  const withoutIdFilter = useQuery({
+    ...query(
+      ['projects', 'dormant-unfiltered', projectId, inactiveDays, from, term],
+      (api, signal) =>
+        api.projects.dormant.query(
+          {
+            inactiveDays,
+            ...(projectId === '' ? {} : { projectId }),
+            ...(from.length === 0 ? {} : { fromProjectIds: from }),
+            ...(term === '' ? {} : { keyword: term }),
+          },
+          { signal },
+        ),
     ),
-  );
+    enabled: idOnly,
+  });
+  // Both counts are the first page's total (capped server-side), so paging does not skew them.
+  const shownTotal = dormant.data?.pages[0]?.total?.count;
+  const allTotal = withoutIdFilter.data?.total?.count;
+  const hiddenByIdFilter =
+    idOnly && shownTotal !== undefined && allTotal !== undefined
+      ? Math.max(0, allTotal - shownTotal)
+      : 0;
   const report = useQuery(
     query(['projects', 'reactivation-report', projectId], (api, signal) =>
       api.projects.reactivationReport.query(projectId === '' ? {} : { projectId }, { signal }),
@@ -215,7 +256,8 @@ function BringBack() {
   const pay = draft ?? projectPay ?? defaultPay;
   const [conditions, setConditions] = useState<Conditions>(noConditions);
   const [sort, setSort] = useState<SortState | null>(null);
-  const everyone = dormant.data?.experts ?? [];
+  const everyone = dormant.data?.pages.flatMap((page) => page.experts) ?? [];
+  const serverTotal = dormant.data?.pages[0]?.total ?? null;
   const experts = applyConditions(everyone, conditions, sort);
   const hidden = everyone.length - experts.length;
   // Only people still on screen can be emailed.
@@ -316,7 +358,12 @@ function BringBack() {
               />
             </Field>
             <Checkbox
-              label="Identity verified"
+              label="ID check still valid (needed before an offer)"
+              hint={
+                idOnly && hiddenByIdFilter > 0
+                  ? `${hiddenByIdFilter} more ${hiddenByIdFilter === 1 ? 'expert has' : 'experts have'} no valid ID check and ${hiddenByIdFilter === 1 ? 'is' : 'are'} hidden. You can still invite them; they check their ID before an offer.`
+                  : 'Experts without one can still be invited. They check their ID before an offer.'
+              }
               checked={idOnly}
               onCheckedChange={(on) => {
                 setIdOnly(on);
@@ -398,7 +445,10 @@ function BringBack() {
             onCheckedChange={(on) => set({ includeUnrated: on })}
           />
           <p role="status" className="text-sm text-ink-muted">
-            {`Showing ${experts.length} of ${everyone.length}`}
+            {formatShowing(experts.length, serverTotal ?? { count: everyone.length, exact: true })}
+            {serverTotal !== null &&
+              experts.length !== everyone.length &&
+              ` (${everyone.length} loaded)`}
             {projectId !== '' && selectable.length > 0 && (
               <>
                 {' · '}
@@ -435,10 +485,26 @@ function BringBack() {
         rows={experts}
         sort={sort}
         onSortChange={setSort}
-        status={dormant.isError ? 'error' : dormant.isPending ? 'loading' : 'ready'}
+        status={
+          dormant.isError && everyone.length === 0
+            ? 'error'
+            : dormant.isPending
+              ? 'loading'
+              : 'ready'
+        }
         error={{
           message: describeProblem(dormant.error).message,
           onRetry: () => dormant.refetch(),
+        }}
+        loadMore={{
+          hasMore: dormant.hasNextPage,
+          loading: dormant.isFetchingNextPage,
+          onLoadMore: () => void dormant.fetchNextPage(),
+          summary: formatShowing(everyone.length, serverTotal),
+          label: 'Load more past experts',
+          ...(dormant.isFetchNextPageError
+            ? { error: describeProblem(dormant.error).message }
+            : {}),
         }}
         empty={
           everyone.length > 0
@@ -460,7 +526,9 @@ function BringBack() {
                 label={
                   <span className="flex flex-wrap items-center gap-2">
                     <span className="font-medium">{row.name}</span>
-                    {row.idVerified && <Badge tone="success">ID verified</Badge>}
+                    {row.idVerified && (
+                      <Badge tone="success">ID checked: {idProviderLabel(row.idProvider)}</Badge>
+                    )}
                   </span>
                 }
                 disabled={projectId === '' || row.pendingInvite || row.contactedAt !== null}

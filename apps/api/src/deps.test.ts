@@ -1,3 +1,4 @@
+import { CURRENT_PRIVACY_VERSION, CURRENT_TERMS_VERSION } from '@aptura/domain';
 import net, { type NetConnectOpts } from 'node:net';
 import { finished } from 'node:stream/promises';
 import { Duplex } from 'node:stream';
@@ -679,7 +680,13 @@ it('rejects a reserved address at the account service before doing work', async 
         deadline,
         http: { ip: '127.0.0.1', token: null, userAgent: null, setToken: vi.fn() },
       },
-      { email: '  Claim@Erased.Invalid  ', fullName: 'Test Person', password: 'test password' },
+      {
+        email: '  Claim@Erased.Invalid  ',
+        fullName: 'Test Person',
+        password: 'test password',
+        termsVersion: CURRENT_TERMS_VERSION,
+        privacyVersion: CURRENT_PRIVACY_VERSION,
+      },
     ),
   ).rejects.toMatchObject({ name: 'ZodError', issues: [{ path: ['email'] }] });
   expect(sockets).toHaveLength(0);

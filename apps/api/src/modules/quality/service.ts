@@ -2,6 +2,8 @@ import {
   assignmentQualityReviews,
   assignmentWorkSamples,
   lockExpertsForPersonalData,
+  newId,
+  notes,
   notifications,
   projectAssignments,
   projects,
@@ -23,7 +25,7 @@ import {
   TIER_LABELS,
   type DimensionScore,
 } from '@aptura/domain';
-import { and, asc, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, isNull, ne, sql } from 'drizzle-orm';
 import type { Context } from '../../context.js';
 import { readProjectOutreach } from '../../core/email/project-outreach.js';
 import {
@@ -34,9 +36,19 @@ import {
 import { emailIdFor, sendTemplatedEmail } from '../../core/email/send-templated-email.js';
 import { AppError } from '../../core/errors/app-error.js';
 import { recordModuleEvent } from '../../core/events/record-event.js';
+import {
+  clampLimit,
+  containsPattern,
+  COUNT_CAP,
+  keysetAfter,
+  keysetKey,
+  keysetOrder,
+  toPage,
+  type Keyset,
+} from '../../core/paging.js';
 import { retryableTransaction } from '../../core/transaction.js';
 import { overallScore } from './assessor.js';
-import { events } from './events.js';
+import { events, type BreachReason } from './events.js';
 import { loadProjectQualityData, recomputeReviews, type ReviewMetrics } from './review.js';
 
 type Deps = Pick<Context, 'db'>;
@@ -91,13 +103,45 @@ export interface RosterRow {
   reasons: ReturnType<typeof reasonsView>;
 }
 
+/** The tier a review shows (`effectiveTier` in the domain package), in SQL. */
+const effectiveTierSql = sql<QualityTier>`CASE WHEN ${assignmentQualityReviews.complianceBreach}
+  THEN 'do_not_restaff'
+  ELSE coalesce(${assignmentQualityReviews.humanOverrideTier}, ${assignmentQualityReviews.tier}) END`;
+
+/** Highest score first. */
+const ROSTER_ORDER: Keyset = {
+  sort: assignmentQualityReviews.composite,
+  cast: 'numeric',
+  id: assignmentQualityReviews.assignmentId,
+  direction: 'desc',
+};
+
+/**
+ * The roster: one page (50) of reviewed assignments, highest score first. Project, tier and
+ * expert-name search run in SQL before the limit. The first page also carries the tier counts
+ * (before the tier filter, capped at `COUNT_CAP`) and the projects that have reviews.
+ */
 export async function listRoster(
   { db }: Deps,
-  filter: { projectId?: string | undefined; tier?: QualityTier | undefined },
+  filter: {
+    projectId?: string | undefined;
+    tier?: QualityTier | undefined;
+    search?: string | undefined;
+    cursor?: string | undefined;
+    limit?: number | undefined;
+  },
 ) {
+  const limit = clampLimit(filter.limit);
+  const search = filter.search?.trim();
+  const scope = and(
+    isNull(users.anonymizedAt),
+    filter.projectId === undefined ? undefined : eq(projects.id, filter.projectId),
+    search ? ilike(users.fullName, containsPattern(search)) : undefined,
+  );
   return db.transaction(async (tx) => {
-    const rows = await tx
+    const found = await tx
       .select({
+        pageKey: keysetKey(ROSTER_ORDER),
         assignmentId: assignmentQualityReviews.assignmentId,
         expertId: projectAssignments.expertId,
         expertName: users.fullName,
@@ -121,12 +165,17 @@ export async function listRoster(
       .innerJoin(users, eq(users.id, projectAssignments.expertId))
       .where(
         and(
-          isNull(users.anonymizedAt),
-          filter.projectId === undefined ? undefined : eq(projects.id, filter.projectId),
+          scope,
+          filter.tier === undefined ? undefined : sql`${effectiveTierSql} = ${filter.tier}`,
+          keysetAfter(ROSTER_ORDER, filter.cursor),
         ),
       )
-      .orderBy(asc(projects.name), desc(assignmentQualityReviews.composite))
-      .limit(500);
+      .orderBy(...keysetOrder(ROSTER_ORDER))
+      .limit(limit + 1);
+    const { items: rows, nextCursor } = toPage(found, limit, (row) => [
+      row.pageKey,
+      row.assignmentId,
+    ]);
     const roster: RosterRow[] = rows.map((row) => {
       const metrics = row.metrics as ReviewMetrics;
       return {
@@ -146,21 +195,65 @@ export async function listRoster(
         reasons: reasonsView(row.reasonCodes),
       };
     });
-    const projectsWithReviews = [
-      ...new Map(
-        roster.map((row) => [row.projectId, { id: row.projectId, name: row.projectName }]),
-      ).values(),
-    ];
-    const counts = Object.fromEntries(
-      QUALITY_TIER_ORDER.map((tier) => [
-        tier,
-        roster.filter((row) => row.tier.tier === tier).length,
-      ]),
-    ) as Record<QualityTier, number>;
+
+    const first = filter.cursor === undefined;
+    let counts: Record<QualityTier, number> | null = null;
+    let countsExact = true;
+    let projectsWithReviews: { id: string; name: string }[] = [];
+    if (first) {
+      const capped = tx
+        .select({ tier: sql<QualityTier>`${effectiveTierSql}`.as('tier') })
+        .from(assignmentQualityReviews)
+        .innerJoin(
+          projectAssignments,
+          eq(projectAssignments.id, assignmentQualityReviews.assignmentId),
+        )
+        .innerJoin(projects, eq(projects.id, projectAssignments.projectId))
+        .innerJoin(users, eq(users.id, projectAssignments.expertId))
+        .where(scope)
+        .limit(COUNT_CAP + 1)
+        .as('capped');
+      const grouped = await tx
+        .select({ tier: capped.tier, n: sql<number>`count(*)::int` })
+        .from(capped)
+        .groupBy(capped.tier);
+      counts = Object.fromEntries(QUALITY_TIER_ORDER.map((tier) => [tier, 0])) as Record<
+        QualityTier,
+        number
+      >;
+      let seen = 0;
+      for (const { tier, n } of grouped) {
+        if (tier in counts) counts[tier] += n;
+        seen += n;
+      }
+      countsExact = seen <= COUNT_CAP;
+      projectsWithReviews = await tx
+        .selectDistinct({ id: projects.id, name: projects.name })
+        .from(assignmentQualityReviews)
+        .innerJoin(
+          projectAssignments,
+          eq(projectAssignments.id, assignmentQualityReviews.assignmentId),
+        )
+        .innerJoin(projects, eq(projects.id, projectAssignments.projectId))
+        .orderBy(asc(projects.name), asc(projects.id))
+        .limit(500);
+    }
+    const tierTotal =
+      counts === null
+        ? null
+        : {
+            count:
+              filter.tier === undefined
+                ? Object.values(counts).reduce((sum, n) => sum + n, 0)
+                : counts[filter.tier],
+            exact: countsExact,
+          };
     return {
-      rows:
-        filter.tier === undefined ? roster : roster.filter((row) => row.tier.tier === filter.tier),
+      rows: roster,
+      nextCursor,
+      total: tierTotal,
       counts,
+      countsExact,
       projects: projectsWithReviews,
       tiers: QUALITY_TIER_ORDER.map((tier) => tierView(tier)),
     };
@@ -261,6 +354,8 @@ export async function readReview({ db }: Deps, assignmentId: string) {
         labels: kappa.n,
         trusted: trust.trusted,
         enoughLabels: trust.enoughLabels,
+        provisional: trust.provisional,
+        badge: trust.badge,
         summary: trust.summary,
       },
       computedAt: review.computedAt.toISOString(),
@@ -286,6 +381,45 @@ async function lockAssignment(tx: Tx, actorId: string, assignmentId: string) {
   return assignment;
 }
 
+export type BreachDetails = {
+  reason: BreachReason;
+  note: string;
+  evidenceUrl?: string | undefined;
+};
+
+/** The shortest note that can explain a breach. */
+export const BREACH_NOTE_MIN = 10;
+
+const BREACH_LABELS: Record<BreachReason, string> = {
+  shared_client_material: 'shared client material',
+  undisclosed_conflict: 'undisclosed conflict',
+  mnpi_disclosure: 'disclosed MNPI',
+  misrepresented_identity_or_credentials: 'misrepresented identity or credentials',
+  other: 'other',
+};
+
+/**
+ * The breach note, on the expert's record (`notes`), where it can be found for a data request and
+ * erased with the rest. Reviewed personal-data writer: the caller holds the expert's lock.
+ */
+async function writeBreachNote(
+  tx: Tx,
+  input: { expertId: string; projectId: string; actorId: string; breach: BreachDetails },
+) {
+  const { reason, note, evidenceUrl } = input.breach;
+  const body = [
+    `Compliance breach (${BREACH_LABELS[reason]}): ${note.trim()}`,
+    ...(evidenceUrl ? [`Evidence: ${evidenceUrl}`] : []),
+  ].join('\n');
+  await tx.insert(notes).values({
+    id: newId(),
+    expertId: input.expertId,
+    authorUserId: input.actorId,
+    projectId: input.projectId,
+    body,
+  });
+}
+
 /**
  * Ops scores pieces of work (1–5) and says whether there was a compliance
  * breach. The project's reviews are recomputed in the same transaction, so
@@ -298,10 +432,11 @@ export function submitReview(
     assignmentId: string;
     scores: { sampleId: string; score: number }[];
     complianceBreach: boolean;
+    breach?: BreachDetails | undefined;
   },
 ) {
   return retryableTransaction(db, async (tx) => {
-    const { projectId } = await lockAssignment(tx, actorId, input.assignmentId);
+    const { projectId, expertId } = await lockAssignment(tx, actorId, input.assignmentId);
     const now = new Date();
     for (const { sampleId, score } of input.scores) {
       const updated = await tx
@@ -317,10 +452,25 @@ export function submitReview(
       if (updated.length === 0) throw notFound();
     }
     const [existing] = await tx
-      .select({ assignmentId: assignmentQualityReviews.assignmentId })
+      .select({
+        assignmentId: assignmentQualityReviews.assignmentId,
+        breach: assignmentQualityReviews.complianceBreach,
+      })
       .from(assignmentQualityReviews)
       .where(eq(assignmentQualityReviews.assignmentId, input.assignmentId))
       .for('update');
+    // A new breach needs a reason and a note (compliance C5). Keeping one already marked doesn't.
+    const newBreach = input.complianceBreach && existing?.breach !== true;
+    if (newBreach && (input.breach?.note.trim().length ?? 0) < BREACH_NOTE_MIN) {
+      throw new AppError({
+        code: 'BAD_REQUEST',
+        reason: 'breach_reason_required',
+        message: `Choose a reason and say what happened, in at least ${BREACH_NOTE_MIN} characters.`,
+      });
+    }
+    if (newBreach && input.breach !== undefined) {
+      await writeBreachNote(tx, { expertId, projectId, actorId, breach: input.breach });
+    }
     if (existing !== undefined) {
       await tx
         .update(assignmentQualityReviews)
@@ -358,6 +508,7 @@ export function submitReview(
         reviewedCount: input.scores.length,
         complianceBreach: input.complianceBreach,
         tier,
+        ...(newBreach && input.breach !== undefined ? { breachReason: input.breach.reason } : {}),
       },
     });
     return { tier: tierView(tier) };
@@ -561,11 +712,8 @@ export function inviteToProject(
       .where(eq(users.id, expertId));
     const role = await readRoleDetails(tx, projectId);
     const shared = (await readReturningExperts(tx, projectId, [expertId])).get(expertId)?.shared;
-    // Experts never see a tier name; say what it means instead.
-    const praise =
-      entry.tier === 'restaff_priority'
-        ? `reviewers rated your work on ${entry.projectName} among the strongest`
-        : `your work on ${entry.projectName} met our quality bar`;
+    // Experts never see a tier name, and the email states only facts (compliance C60).
+    const praise = `you worked with us on ${entry.projectName}`;
     const { queued, alreadyContactedAt } = await sendTemplatedEmail(tx, {
       to: { userId: expertId },
       template: 'expert.reactivation',

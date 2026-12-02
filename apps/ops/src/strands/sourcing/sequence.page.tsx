@@ -3,19 +3,26 @@ import {
   Button,
   Card,
   Checkbox,
+  cursorTableProps,
   DataTable,
   EmptyState,
   ErrorState,
   Field,
   Input,
-  PracticeNotice,
+  FilterChips,
   Select,
+  TableToolbar,
+  useCursorQuery,
+  useTableParams,
 } from '@aptura/ui';
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import type { PageProps } from '../../pages';
 import { describeProblem } from '../../problems';
+import { ProviderNotice } from '../../provider-modes';
 import { usePrivateApi } from '../../router';
+import type { ApiScope } from '../../trpc';
+import { useUrlParams } from '../../url-params';
 import { ENROLL_OUTCOMES, SequencesGate, STOP_LABELS } from './sequences-ui';
 import { at, UUID } from './sourcing-ui';
 
@@ -31,6 +38,16 @@ export default function SequencePage({ params }: PageProps) {
 
 const STATUSES = ['new', 'contacted', 'replied', 'converted', 'do_not_contact'] as const;
 
+type SequenceEnrollment = Awaited<
+  ReturnType<ApiScope['rpc']['sequences']['enrollments']['query']>
+>['items'][number];
+const ENROLMENT_STATES: readonly { value: SequenceEnrollment['state']; label: string }[] = [
+  { value: 'active', label: 'Active' },
+  { value: 'sending', label: 'Sending' },
+  { value: 'completed', label: 'Finished' },
+  { value: 'stopped', label: 'Stopped' },
+];
+
 function Sequence({ sequenceId }: { sequenceId: string }) {
   const scope = usePrivateApi();
   const view = useQuery(
@@ -38,6 +55,26 @@ function Sequence({ sequenceId }: { sequenceId: string }) {
       rpc.sequences.get.query({ sequenceId }, { signal }),
     ),
   );
+  const peopleParams = useTableParams(useUrlParams(), { filters: ['state'], prefix: 'people' });
+  const peopleState = ENROLMENT_STATES.find(
+    ({ value }) => value === peopleParams.filters.state,
+  )?.value;
+  const people = useCursorQuery<SequenceEnrollment>({
+    key: [
+      'sourcing',
+      'sequence-people',
+      sequenceId,
+      peopleParams.search ?? null,
+      peopleState ?? null,
+    ],
+    owner: scope,
+    getId: (row) => row.id,
+    fetchPage: (cursor, signal) =>
+      scope.rpc.sequences.enrollments.query(
+        { sequenceId, cursor, search: peopleParams.search, state: peopleState },
+        { signal },
+      ),
+  });
   const filters = useQuery(
     scope.query(['sourcing', 'sequence-filters'], (rpc, signal) =>
       rpc.sequences.filters.query(undefined, { signal }),
@@ -81,6 +118,7 @@ function Sequence({ sequenceId }: { sequenceId: string }) {
     try {
       const text = await work();
       if (text !== null) setMessage(text);
+      people.reload();
       await view.refetch();
     } catch (error) {
       setMessage(describeProblem(error).message);
@@ -103,10 +141,10 @@ function Sequence({ sequenceId }: { sequenceId: string }) {
   const { funnel } = data;
   return (
     <div className="flex min-w-0 flex-col gap-4">
-      <PracticeNotice lead="Practice provider: sequence sends are a stand-in.">
+      <ProviderNotice kind="sequences" lead="Practice provider: sequence sends are a stand-in.">
         Steps run on the demo clock, and every email lands in the redirect inbox, not with a real
         prospect. In production, sends go out on our own domain with suppressions and send caps.
-      </PracticeNotice>
+      </ProviderNotice>
       <Card className="flex flex-col gap-2">
         <h2 className="font-heading text-2xl">{data.name}</h2>
         <p>
@@ -196,7 +234,14 @@ function Sequence({ sequenceId }: { sequenceId: string }) {
           >
             {data.status === 'active' ? 'Pause sequence' : 'Resume sequence'}
           </Button>
-          <Button onClick={() => void view.refetch()}>Refresh</Button>
+          <Button
+            onClick={() => {
+              people.reload();
+              void view.refetch();
+            }}
+          >
+            Refresh
+          </Button>
         </ActionRow>
         {message && <p role="status">{message}</p>}
       </Card>
@@ -315,11 +360,27 @@ function Sequence({ sequenceId }: { sequenceId: string }) {
         </Card>
       </div>
 
+      <TableToolbar
+        search={{
+          label: 'Search people in this sequence',
+          value: peopleParams.searchText,
+          onChange: peopleParams.setSearch,
+        }}
+        filters={
+          <FilterChips
+            label="Enrolment state"
+            options={ENROLMENT_STATES}
+            value={peopleState}
+            onChange={(value) => peopleParams.setFilter('state', value)}
+          />
+        }
+      />
       <DataTable
         label="People in this sequence"
-        rows={data.enrollments}
-        status="ready"
-        empty={{ title: 'Nobody is enrolled yet.' }}
+        {...cursorTableProps(people, (error) => describeProblem(error).message)}
+        empty={{
+          title: peopleParams.search || peopleState ? 'Nobody matches.' : 'Nobody is enrolled yet.',
+        }}
         getRowId={(row) => row.id}
         getRowLabel={(row) => row.name}
         columns={[

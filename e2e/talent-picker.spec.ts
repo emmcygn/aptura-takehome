@@ -1,6 +1,6 @@
 import type { Locator, Page } from '@playwright/test';
 import { SEED_EMAILS } from '../packages/db/src/seed.js';
-import { expect, signIn, test } from './fixtures.js';
+import { expect, openMenuItem, signIn, test } from './fixtures.js';
 import { origin } from './runtime.js';
 
 /*
@@ -51,7 +51,7 @@ test('only a skill the expert adds reaches ops, and removing it hides it again',
   // Both apps run on the same host, so each keeps its own session.
   const ops = await context.newPage();
   await signIn(ops, 'ops');
-  await ops.getByRole('link', { name: 'Projects', exact: true }).click();
+  await openMenuItem(ops, 'Projects', 'Projects');
   // The Projects page also lists the project in W5's table; use the ranking link.
   await ops
     .getByRole('region', { name: 'Ranked experts by project' })

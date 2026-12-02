@@ -313,7 +313,8 @@ function Ranking({ projectId, currentPath }: { projectId: string; currentPath: s
       </div>
 
       <p className="text-ink-muted">
-        This list helps ops decide who to look at first. It doesn't decide anything. It uses the
+        This list helps ops decide who to look at first. It orders the list. People with a
+        do-not-re-staff tier are left out; a person should confirm that tier first. It uses the
         skills and fields experts add, which Aptura hasn't checked, and past results and projects.
         It also checks hours available for ranking, but other work might not be included. It doesn't
         use CVs. Scores only compare people on this project, so don't compare them with scores on

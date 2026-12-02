@@ -58,6 +58,8 @@ export function openApp(
   vi.stubGlobal('fetch', async (resource: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(resource), location.origin);
     const name = url.pathname.slice('/api/trpc/'.length);
+    // The header's extra-time alert reads on every signed-in page; keep it out of these counts.
+    if (name === 'assessments.extraTime.requests') return wireReply(name, { data: [] });
     const raw = init?.body ?? url.searchParams.get('input');
     const input = (typeof raw === 'string' ? JSON.parse(raw) : {}) as Input;
     calls.push({ path: name, input });

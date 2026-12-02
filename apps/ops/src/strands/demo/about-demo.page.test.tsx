@@ -35,14 +35,13 @@ it('lists every integration as real, sandbox or stubbed, with a reason and the p
   expect(within(table).getAllByText(/falls back to the on-site fake/)).toHaveLength(2);
 });
 
-it('is in the Internal tools menu group', async () => {
+it('is in the main menu', async () => {
   network((path) => (path === 'auth.me' ? { data: { user: account } } : { data: null }));
   const router = createAppRouter(createMemoryHistory({ initialEntries: ['/about-demo'] }));
   render(<App router={router} />, { onCaughtError: () => undefined });
   const nav = await screen.findByRole('navigation');
-  expect(
-    within(within(nav).getByRole('list', { name: 'Internal tools' })).getByRole('link', {
-      name: 'About this demo',
-    }),
-  ).toHaveAttribute('href', '/about-demo');
+  expect(within(nav).getByRole('link', { name: 'About this demo' })).toHaveAttribute(
+    'href',
+    '/about-demo',
+  );
 });

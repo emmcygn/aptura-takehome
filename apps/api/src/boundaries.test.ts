@@ -521,12 +521,13 @@ it('keeps direct personal-data writes in the reviewed writer functions', () => {
     'modules/assessments/start.ts:startAttempt:assessmentAttempts',
     'modules/experts/cv-service.ts:attachCv:expertProfiles',
     'modules/experts/cv-service.ts:materializeDemoCv:files',
-    'modules/experts/details.ts:saveDetails:expertProfiles',
+    'modules/experts/details.ts:writeDetails:expertProfiles',
     'modules/experts/record.ts:insertNote:notes',
     'modules/experts/record.ts:removeExpertFromPool:expertProfiles',
     // Emails: the send holds KEY SHARE on the recipient, so erasure (FOR UPDATE) either
     // waits and then deletes the row, or runs first and the send sees the erased user.
     'modules/notifications/deliver-email.ts:claim:notifications',
+    'modules/notifications/deliver-email.ts:deliverEmail:notifications',
     'modules/notifications/deliver-email.ts:record:notifications',
     'modules/notifications/write-notifications.ts:writeNotifications:notifications',
     'modules/onboarding/contracts.ts:reserveContract:providerOperations',
@@ -583,6 +584,8 @@ it('keeps direct personal-data writes in the reviewed writer functions', () => {
     'modules/quality/service.ts:overrideTier:assignmentQualityReviews',
     'modules/quality/service.ts:submitReview:assignmentQualityReviews',
     'modules/quality/service.ts:submitReview:assignmentWorkSamples',
+    // A compliance breach's reason (C5). submitReview locks the expert for personal data first.
+    'modules/quality/service.ts:writeBreachNote:notes',
     'modules/staffing/assignment-action.ts:saveAssignment:projectAssignmentTerms',
     'modules/staffing/assignment-action.ts:saveAssignment:projectAssignments',
     'modules/staffing/assignment-action.ts:saveAssignment:projectConsents',

@@ -67,7 +67,7 @@ describe('failing the identity check', () => {
   it('warns first, and Cancel or Escape sends nothing', async () => {
     const { server } = openPage();
     expect(await screen.findByRole('note', { name: 'Practice provider' })).toHaveTextContent(
-      'In production: Stripe Identity',
+      'In production, Stripe Identity asks for a photo ID and a selfie.',
     );
     for (const close of ['Cancel', 'Escape'] as const) {
       const { warning } = await askToFail();
@@ -91,7 +91,7 @@ describe('failing the identity check', () => {
     const { confirm } = await askToFail();
     fireEvent.click(confirm);
     fireEvent.click(confirm);
-    expect(await screen.findByText('Identity check failed.')).toBeVisible();
+    expect(await screen.findByText('Identity check failed (demo).')).toBeVisible();
     await expectClosed();
     expect(server.sent).toEqual([
       {
@@ -113,7 +113,7 @@ describe('failing the identity check', () => {
   it('still approves in one click', async () => {
     const { server } = openPage();
     fireEvent.click(await screen.findByRole('button', { name: 'Approve identity check' }));
-    expect(await screen.findByText('Identity check approved.')).toBeVisible();
+    expect(await screen.findByText('Identity check approved (demo).')).toBeVisible();
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(server.sent).toHaveLength(1);
   });
@@ -129,7 +129,7 @@ describe('while the warning is open', () => {
     const { confirm } = await askToFail();
     server.status = 'approved';
     await otherTab();
-    expect(await screen.findByText('Identity check approved.')).toBeVisible();
+    expect(await screen.findByText('Identity check approved (demo).')).toBeVisible();
     await expectClosed();
     fireEvent.click(confirm);
     expect(server.sent).toEqual([]);
@@ -152,7 +152,7 @@ describe('while the warning is open', () => {
     await act(async () => finishCheck());
     await waitFor(() => expect(failButtonBehind()).not.toHaveAttribute('aria-disabled', 'true'));
     fireEvent.click(within(warning).getByRole('button', { name: 'Fail check' }));
-    expect(await screen.findByText('Identity check failed.')).toBeVisible();
+    expect(await screen.findByText('Identity check failed (demo).')).toBeVisible();
     expect(server.sent).toHaveLength(1);
   });
 });

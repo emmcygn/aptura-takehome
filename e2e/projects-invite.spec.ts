@@ -1,5 +1,5 @@
 import { origin } from './runtime.js';
-import { expect, signIn, test } from './fixtures.js';
+import { expect, openMenuItem, signIn, test } from './fixtures.js';
 
 /*
  * Ops creates a project and a job, invites an expert, the email lands in Mailpit, and the
@@ -32,7 +32,7 @@ test('ops invites an expert to a new project and the expert accepts and applies'
 
   await test.step('ops creates an active project', async () => {
     await signIn(ops, 'ops');
-    await ops.getByRole('link', { name: 'Projects', exact: true }).click();
+    await openMenuItem(ops, 'Projects', 'Projects');
     await ops.getByRole('link', { name: 'New project' }).first().click();
     await ops.getByLabel(/^Project name/).fill(NAME);
     await ops.getByLabel(/^Client/).fill('Brightwater Medical');

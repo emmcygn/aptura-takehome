@@ -6,7 +6,7 @@ import { createMemoryHistory } from '@tanstack/react-router';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useEffect } from 'react';
-import { Dialog, useToast } from '@aptura/ui';
+import { CURRENT_PRIVACY_VERSION, CURRENT_TERMS_VERSION, Dialog, useToast } from '@aptura/ui';
 import { describe, expect, it, vi } from 'vitest';
 import { App, createAppRouter } from './router';
 import { describeProblem } from './problems';
@@ -38,8 +38,8 @@ function deferred<T = Reply>() {
   return { promise, resolve };
 }
 
-const home = '/opportunities';
-const homeTitle = 'Opportunities';
+const home = '/home';
+const homeTitle = 'Home';
 
 describe('session and navigation', () => {
   it.each([null, { ...account, role: 'ops' }])(
@@ -113,18 +113,23 @@ describe('session and navigation', () => {
     const initial = await screen.findByRole('heading', { name: homeTitle, level: 1 });
     expect(initial).not.toHaveFocus();
     expect(screen.getByRole('link', { name: 'Skip to main content' })).toBeInTheDocument();
-    for (const [path, title] of [
-      ['/applications', 'My applications'],
-      ['/onboarding', 'Onboarding'],
-      ['/profile', 'Profile'],
-      ['/opportunities', 'Opportunities'],
-      ['/assessments', 'My assessments'],
-      ['/projects', 'Projects'],
+    for (const [path, title, label] of [
+      ['/applications', 'My applications', 'Applications'],
+      ['/onboarding', 'Onboarding', 'Onboarding'],
+      ['/profile', 'Profile', 'Profile'],
+      ['/opportunities', 'Opportunities', 'Opportunities'],
+      ['/assessments', 'My assessments', 'Assessments'],
+      ['/home', 'Home', 'Home'],
+      ['/projects', 'Projects', 'Projects and invites'],
     ] as const) {
       await act(() => router.navigate({ to: path }));
       const heading = await screen.findByRole('heading', { name: title, level: 1 });
       expect(document.title).toContain(title);
-      expect(screen.getByRole('link', { name: title })).toHaveAttribute('aria-current', 'page');
+      const menu = screen.getByRole('navigation', { name: 'Main' });
+      expect(within(menu).getByRole('link', { name: label })).toHaveAttribute(
+        'aria-current',
+        'page',
+      );
       expect(heading).toHaveFocus();
     }
     screen.getByRole('link', { name: 'Skip to main content' }).focus();
@@ -366,7 +371,10 @@ it('adds a protected detail page, retries a render failure', async () => {
   render(<App router={router} />, { onCaughtError: () => undefined });
   expect(await screen.findByRole('alert')).toHaveTextContent('We could not load this page.');
   expect(screen.queryByText('private failure')).toBeNull();
-  expect(await screen.findByRole('link', { name: 'Projects 3' })).toBeVisible();
+  // My work is a closed group here, so its heading carries the count.
+  expect(await screen.findByRole('button', { name: 'My work 3' })).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'My work 3' }));
+  expect(await screen.findByRole('link', { name: 'Projects and invites 3' })).toBeVisible();
   attempts++;
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
   expect(await screen.findByText('Project 123')).toBeVisible();
@@ -401,8 +409,35 @@ describe('sign-up', () => {
       target: { value: ' alex@example.test ' },
     });
     fireEvent.change(screen.getByLabelText(/^Password\*$/), { target: { value: password } });
+    const agree = screen.getByRole('checkbox', { name: /I agree to the Terms/ });
+    if (!(agree as HTMLInputElement).checked) fireEvent.click(agree);
     fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
   }
+
+  it('will not send the sign-up until the terms box is ticked, and links the notices', async () => {
+    const fetch = network(() => ({ data: { user: null } }));
+    open('/sign-up');
+    await screen.findByLabelText(/^Full name\*$/);
+    expect(screen.getAllByRole('link', { name: 'Terms' })[0]).toHaveAttribute(
+      'href',
+      '/legal/terms',
+    );
+    expect(screen.getAllByRole('link', { name: 'Privacy notice' })[0]).toHaveAttribute(
+      'href',
+      '/legal/privacy',
+    );
+    fireEvent.change(screen.getByLabelText(/^Full name\*$/), { target: { value: 'Alex' } });
+    fireEvent.change(screen.getByLabelText(/^Email\*$/), {
+      target: { value: 'alex@example.test' },
+    });
+    fireEvent.change(screen.getByLabelText(/^Password\*$/), {
+      target: { value: 'long test password' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+    expect(await screen.findByText(/Tick the box to agree to the Terms/)).toBeVisible();
+    expect(screen.getByRole('checkbox', { name: /I agree to the Terms/ })).toBeInvalid();
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+  });
 
   it('verifies a truncated sign-up reply without creating the account again', async () => {
     let signedIn = false;
@@ -432,6 +467,8 @@ describe('sign-up', () => {
           fullName: 'Alex Example',
           email: account.email,
           password: 'long test password',
+          termsVersion: CURRENT_TERMS_VERSION,
+          privacyVersion: CURRENT_PRIVACY_VERSION,
         });
         signedIn = true;
       }
@@ -443,7 +480,7 @@ describe('sign-up', () => {
     await waitFor(() => expect(screen.getByLabelText(/^Password\*$/)).toHaveFocus());
     expect(fetch).toHaveBeenCalledTimes(1);
     submitSignUp();
-    expect(await screen.findByRole('heading', { name: 'Opportunities', level: 1 })).toBeVisible();
+    expect(await screen.findByRole('heading', { name: homeTitle, level: 1 })).toBeVisible();
   });
 
   it.each([
@@ -520,7 +557,7 @@ describe('fake providers', () => {
     );
     if (result === 'rejected') await confirmFail();
     const resultMessage =
-      result === 'approved' ? 'Identity check approved.' : 'Identity check failed.';
+      result === 'approved' ? 'Identity check approved (demo).' : 'Identity check failed (demo).';
     expect(await screen.findByText(resultMessage)).toBeVisible();
     expect(screen.getByRole('link', { name: 'Back to onboarding' })).toHaveAttribute('href', safe);
     await act(() => router.navigate({ to: safe }));
@@ -574,7 +611,9 @@ describe('fake providers', () => {
       }
       expect(
         await screen.findByText(
-          status === 'signed' ? 'Demo contract signed.' : 'Demo contract declined.',
+          status === 'signed'
+            ? 'Demo contract signed (demo only, not a real agreement).'
+            : 'Demo contract declined (demo). To reopen it, contact us.',
         ),
       ).toBeVisible();
       expect(screen.getByRole('link', { name: 'Back to onboarding' })).toHaveAttribute(
@@ -608,7 +647,7 @@ describe('fake providers', () => {
     });
     open(`/fake/identity/${identityRef}`);
     fireEvent.click(await screen.findByRole('button', { name: 'Approve identity check' }));
-    expect(await screen.findByText('Identity check failed.')).toBeVisible();
+    expect(await screen.findByText('Identity check failed (demo).')).toBeVisible();
     expect(screen.getByText('A different answer was already saved.')).toBeVisible();
   });
 
@@ -632,7 +671,7 @@ describe('fake providers', () => {
     expect(screen.queryByRole('button', { name: 'Approve identity check' })).toBeNull();
     checked = true;
     fireEvent.click(screen.getByRole('button', { name: 'Check status again' }));
-    expect(await screen.findByText('Identity check approved.')).toBeVisible();
+    expect(await screen.findByText('Identity check approved (demo).')).toBeVisible();
     expect(fetch.mock.calls.filter(([url]) => String(url).endsWith('.resolve'))).toHaveLength(1);
   });
 });
@@ -646,6 +685,9 @@ it('opens the mobile menu and follows a link by keyboard', async () => {
   trigger.focus();
   await user.keyboard('{Enter}');
   const dialog = await screen.findByRole('dialog');
+  // Projects sits in My work, a closed group while Home is open, so open it from the keyboard.
+  within(dialog).getByRole('button', { name: 'My work' }).focus();
+  await user.keyboard('{Enter}');
   const link = Array.from(dialog.querySelectorAll('a')).find(
     (node) => node.pathname === '/projects',
   );
@@ -694,7 +736,9 @@ it('shows contract details and the saved result when a finished link is opened',
         },
   );
   open(`/fake/sign/${contractRef}`);
-  expect(await screen.findByText('Demo contract signed.')).toBeVisible();
+  expect(
+    await screen.findByText('Demo contract signed (demo only, not a real agreement).'),
+  ).toBeVisible();
   expect(screen.getByText('Previously signed contract')).toBeVisible();
   expect(screen.getByRole('link', { name: 'Back to projects' })).toHaveAttribute(
     'href',
@@ -765,7 +809,7 @@ it.each(['never', 'before retry', 'after retry'] as const)(
     const retry = await screen.findByRole('button', { name: 'Try again' });
     if (arrival === 'before retry') await act(async () => late.resolve());
     fireEvent.click(retry);
-    expect(await screen.findByText('Identity check approved.')).toBeVisible();
+    expect(await screen.findByText('Identity check approved (demo).')).toBeVisible();
     await act(async () => {
       heldStatus.resolve({ data: { status: 'pending', returnUrl } satisfies IdentityView });
       late.resolve();
@@ -847,7 +891,9 @@ it('reads back a signed contract after the reply is lost', async () => {
     target: { value: account.fullName },
   });
   fireEvent.click(screen.getByRole('button', { name: 'Sign demo contract' }));
-  expect(await screen.findByText('Demo contract signed.')).toBeVisible();
+  expect(
+    await screen.findByText('Demo contract signed (demo only, not a real agreement).'),
+  ).toBeVisible();
   expect(screen.getByText('Demo agreement')).toBeVisible();
   expect(writes).toBe(1);
 });
@@ -858,7 +904,7 @@ it('hides details when the contract link becomes unavailable', async () => {
   );
   open('/fake/sign/unavailable');
   expect(await screen.findByText('This link is unavailable or has expired.')).toBeVisible();
-  expect(screen.queryByText('Contract details')).toBeNull();
+  expect(screen.queryByText('Placeholder agreement (demo)')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Sign demo contract' })).toBeNull();
 });
 
@@ -1205,7 +1251,9 @@ it('keeps the typed signature while status is unresolved and refreshes without r
   await act(async () =>
     refresh.resolve({ data: { status, returnUrl: location.origin + '/onboarding' } }),
   );
-  expect(await screen.findByText('Demo contract signed.')).toBeVisible();
+  expect(
+    await screen.findByText('Demo contract signed (demo only, not a real agreement).'),
+  ).toBeVisible();
   expect(writes).toBe(1);
 });
 
@@ -1281,7 +1329,9 @@ it.each([
   const reloaded = within(tab().container);
   if (!marker) throw new Error('Missing signing attempt');
   if (scenario === 'reload after save') {
-    expect(await reloaded.findByText('Demo contract signed.')).toBeVisible();
+    expect(
+      await reloaded.findByText('Demo contract signed (demo only, not a real agreement).'),
+    ).toBeVisible();
     expect(reloaded.queryByRole('button', { name: 'Sign demo contract' })).toBeNull();
     expect(writes).toHaveLength(1);
     expect(localStorage.getItem(marker[0])).toBeNull();
@@ -1325,7 +1375,9 @@ it.each([
   }
   fireEvent.change(field, { target: { value: `  ${signature}  ` } });
   fireEvent.click(reloaded.getByRole('button', { name: 'Sign demo contract' }));
-  expect(await reloaded.findByText('Demo contract signed.')).toBeVisible();
+  expect(
+    await reloaded.findByText('Demo contract signed (demo only, not a real agreement).'),
+  ).toBeVisible();
   expect(reloaded.queryByLabelText(/^Your name\*$/)).toBeNull();
   expect(writes).toHaveLength(scenario === 'reload before save' ? 4 : 2);
   expect(writes[0]).toEqual({ ref, answerId: expect.stringMatching(uuidV4), signature });
@@ -1544,7 +1596,7 @@ it('withholds answers in a second app instance while an earlier answer may still
   expect(screen.queryByRole('button', { name: 'Approve identity check' })).toBeNull();
   saved = true;
   fireEvent.click(within(second.container).getByRole('button', { name: 'Check status again' }));
-  await screen.findByText('Identity check approved.');
+  await screen.findByText('Identity check approved (demo).');
   expect(writes).toBe(1);
 });
 
@@ -1617,7 +1669,9 @@ it('keeps the signing choice after an unconfirmed 404 from the edge', async () =
   await screen.findByRole('button', { name: 'Check status again' });
   expect(screen.queryByRole('button', { name: 'Decline demo contract' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Sign demo contract' }));
-  expect(await screen.findByText('Demo contract signed.')).toBeVisible();
+  expect(
+    await screen.findByText('Demo contract signed (demo only, not a real agreement).'),
+  ).toBeVisible();
   expect(writes).toEqual([writes[0], writes[0]]);
 });
 
@@ -1694,7 +1748,7 @@ it('blocks a second tab that still shows an answer when the first tab starts sav
   expect(second.queryByRole('button', { name: 'Fail identity check' })).toBeNull();
   status = { ...pending, status: 'approved' };
   fireEvent.click(second.getByRole('button', { name: 'Check status again' }));
-  expect(await second.findByText('Identity check approved.')).toBeVisible();
+  expect(await second.findByText('Identity check approved (demo).')).toBeVisible();
   expect(second.getByText('A different answer was already saved.')).toBeVisible();
   expect(write).toHaveBeenCalledTimes(1);
 });
@@ -1714,7 +1768,13 @@ it.each(['sign-in', 'sign-up'] as const)(
         expect(input).toEqual({
           email: account.email,
           password: 'demo password',
-          ...(mode === 'sign-up' ? { fullName: account.fullName } : {}),
+          ...(mode === 'sign-up'
+            ? {
+                fullName: account.fullName,
+                termsVersion: CURRENT_TERMS_VERSION,
+                privacyVersion: CURRENT_PRIVACY_VERSION,
+              }
+            : {}),
         });
         signedIn = true;
         return { data: { user: account } };
@@ -1733,6 +1793,7 @@ it.each(['sign-in', 'sign-up'] as const)(
     if (mode === 'sign-up') {
       await user.type(screen.getByLabelText(/^Full name\*$/), account.fullName);
     }
+    if (mode === 'sign-up') await user.click(screen.getByRole('checkbox', { name: /I agree/ }));
     await user.type(password, 'demo passord');
     await user.type(email, account.email.slice(0, -3));
     const form = email.closest('form');
@@ -1948,7 +2009,9 @@ it.each([
           }),
         );
         expect(screen.getByRole('navigation')).toBeVisible();
-        expect(screen.queryByText('Demo contract signed.')).toBeNull();
+        expect(
+          screen.queryByText('Demo contract signed (demo only, not a real agreement).'),
+        ).toBeNull();
       }
     } finally {
       held.resolve();
@@ -1956,7 +2019,9 @@ it.each([
     }
     await act(async () => verification.resolve({ data: { user: account } }));
     if (saving) {
-      expect(await screen.findByText('Demo contract signed.')).toBeVisible();
+      expect(
+        await screen.findByText('Demo contract signed (demo only, not a real agreement).'),
+      ).toBeVisible();
     } else {
       expect(reads).toBe(1);
       expect(screen.getByLabelText(/^Your name\*$/)).toBe(signature);
@@ -2256,7 +2321,9 @@ it('releases an answer marker when session verification fails before dispatch', 
     expect(fetch.mock.calls.filter(([url]) => String(url).endsWith('/auth.me'))).toHaveLength(3),
   );
   fireEvent.click(screen.getByRole('button', { name: 'Sign demo contract' }));
-  expect(await screen.findByText('Demo contract signed.')).toBeVisible();
+  expect(
+    await screen.findByText('Demo contract signed (demo only, not a real agreement).'),
+  ).toBeVisible();
   expect(writes).toBe(1);
 });
 
@@ -2386,7 +2453,9 @@ it.each(['lock', 'storage', 'post-save read', 'newer marker'] as const)(
     expect(writes).toBe(0);
     fireEvent.click(decline);
     fireEvent.click(await screen.findByRole('button', { name: 'Decline' }));
-    expect(await screen.findByText('Demo contract declined.')).toBeVisible();
+    expect(
+      await screen.findByText('Demo contract declined (demo). To reopen it, contact us.'),
+    ).toBeVisible();
     expect(writes).toBe(1);
   },
 );
@@ -2443,7 +2512,9 @@ it('keeps the second contract field mounted but blocks answers while the saved r
   await act(async () =>
     response.resolve({ data: { status: 'signed', returnUrl: details.returnUrl } }),
   );
-  expect(await first.findByText('Demo contract signed.')).toBeVisible();
+  expect(
+    await first.findByText('Demo contract signed (demo only, not a real agreement).'),
+  ).toBeVisible();
   expect(localStorage.getItem(key)).toBeNull();
   writer.unmount();
   refreshing = true;
@@ -2472,7 +2543,9 @@ it('keeps the second contract field mounted but blocks answers while the saved r
       data: { returnUrl: details.returnUrl, status: 'signed' } satisfies SignAnswer,
     }),
   );
-  expect(await second.findByText('Demo contract signed.')).toBeVisible();
+  expect(
+    await second.findByText('Demo contract signed (demo only, not a real agreement).'),
+  ).toBeVisible();
   expect(second.queryByRole('button', { name: 'Sign demo contract' })).toBeNull();
 });
 
@@ -2623,7 +2696,7 @@ it('blocks a stale second tab after the first tab has saved and removed its mark
   const approve = await first.findByRole('button', { name: 'Approve identity check' });
   const fail = await second.findByRole('button', { name: 'Fail identity check' });
   fireEvent.click(approve);
-  await first.findByText('Identity check approved.');
+  await first.findByText('Identity check approved (demo).');
   expect(Object.keys(localStorage).some((key) => key.includes(':fake-answer:'))).toBe(false);
   expect(fail).toBeVisible();
 
@@ -2647,11 +2720,11 @@ it('blocks a stale second tab after the first tab has saved and removed its mark
   expect(localStorage.getItem(slot)).toBeNull();
   await act(async () => verify.resolve({ data: { status, returnUrl } }));
   await lock;
-  expect(await second.findByText('Identity check approved.')).toBeVisible();
+  expect(await second.findByText('Identity check approved (demo).')).toBeVisible();
   expect(second.getByText('A different answer was already saved.')).toBeVisible();
   fireEvent(window, new StorageEvent('storage', { key: slot }));
   await waitFor(() => expect(statusRead.mock.calls.length).toBeGreaterThan(before + 1));
-  expect(second.getByText('Identity check approved.')).toBeVisible();
+  expect(second.getByText('Identity check approved (demo).')).toBeVisible();
   expect(writes).toHaveLength(1);
 });
 
@@ -2755,10 +2828,10 @@ it.each(['Approve identity check', 'Fail identity check'])(
 );
 
 it.each([
-  ['identity', 'approved', 'Identity check approved.'],
-  ['identity', 'rejected', 'Identity check failed.'],
-  ['sign', 'signed', 'Demo contract signed.'],
-  ['sign', 'declined', 'Demo contract declined.'],
+  ['identity', 'approved', 'Identity check approved (demo).'],
+  ['identity', 'rejected', 'Identity check failed (demo).'],
+  ['sign', 'signed', 'Demo contract signed (demo only, not a real agreement).'],
+  ['sign', 'declined', 'Demo contract declined (demo). To reopen it, contact us.'],
 ] as const)(
   'shows a saved %s %s with blocked cleanup, including on reload',
   async (provider, outcome, result) => {
@@ -2878,7 +2951,9 @@ it('recovers the saved contract result on reload after the marker has cleared', 
   if (typeof timeout !== 'function') throw new Error('Missing details deadline');
   await act(async () => timeout());
   expect(statusRead).toHaveBeenCalledTimes(1);
-  expect(screen.getByText('Demo contract declined.')).toBeVisible();
+  expect(
+    screen.getByText('Demo contract declined (demo). To reopen it, contact us.'),
+  ).toBeVisible();
   expect(screen.getByText('Contract details are unavailable.')).toBeVisible();
   expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
 });
@@ -2909,7 +2984,7 @@ it.each(['status button', 'another control'] as const)(
     if (focus === 'another control') skip.focus();
     const live = screen.getAllByRole('status').filter((region) => region.textContent === '');
     await act(async () => held.resolve({ data: { status: 'approved', returnUrl } }));
-    const result = 'Identity check approved.';
+    const result = 'Identity check approved (demo).';
     const heading = screen.getByRole('heading', { name: result, level: 2 });
     const announcements = screen
       .getAllByRole('status')
@@ -2939,7 +3014,10 @@ it('describes a different saved answer when the result heading receives focus', 
   check.focus();
   otherAnswerSaved = true;
   await userEvent.setup().keyboard('{Enter}');
-  const heading = await screen.findByRole('heading', { name: 'Identity check failed.', level: 2 });
+  const heading = await screen.findByRole('heading', {
+    name: 'Identity check failed (demo).',
+    level: 2,
+  });
   expect(heading).toHaveFocus();
   expect(heading).toHaveAccessibleDescription('A different answer was already saved.');
 });
@@ -2970,11 +3048,11 @@ it.each(['never replies', 'replies late'] as const)(
       );
       expect(screen.queryByRole('button', { name: 'Fail identity check' })).toBeNull();
       await act(async () => fireEvent.click(retry));
-      expect(screen.getByText('Identity check approved.')).toBeVisible();
+      expect(screen.getByText('Identity check approved (demo).')).toBeVisible();
       expect(writes).toEqual([writes[0], writes[0]]);
       if (scenario === 'replies late') {
         await act(async () => held.resolve({ data: { status: 'rejected', returnUrl } }));
-        expect(screen.getByText('Identity check approved.')).toBeVisible();
+        expect(screen.getByText('Identity check approved (demo).')).toBeVisible();
       }
     } finally {
       vi.useRealTimers();
@@ -3042,10 +3120,10 @@ it.each(['never replies', 'replies late', 'returns pending'] as const)(
         fireEvent.click(check);
         await rechecked.promise;
       });
-      expect(screen.getByText('Identity check approved.')).toBeVisible();
+      expect(screen.getByText('Identity check approved (demo).')).toBeVisible();
       if (scenario === 'replies late') {
         await act(async () => held.resolve({ data: { status: 'rejected', returnUrl } }));
-        expect(screen.getByText('Identity check approved.')).toBeVisible();
+        expect(screen.getByText('Identity check approved (demo).')).toBeVisible();
       }
       expect(writes).toHaveLength(1);
     } finally {
@@ -3099,7 +3177,9 @@ it('clears a reservation when the answer deadline expires before dispatch', asyn
       fireEvent.click(screen.getByRole('button', { name: 'Decline demo contract' })),
     );
     await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Decline' })));
-    expect(screen.getByText('Demo contract declined.')).toBeVisible();
+    expect(
+      screen.getByText('Demo contract declined (demo). To reopen it, contact us.'),
+    ).toBeVisible();
     expect(writes).toHaveBeenCalledExactlyOnceWith('fakeProviders.esign.decline');
   } finally {
     vi.useRealTimers();
@@ -3160,9 +3240,68 @@ it.each(['another link', 'another account'] as const)(
       heldStatus.resolve({ data: { ...pending, status: 'rejected' } });
       heldAnswer.resolve({ data: { ...pending, status: 'approved' } });
     });
-    expect(screen.queryByText('Identity check approved.')).toBeNull();
-    expect(screen.queryByText('Identity check failed.')).toBeNull();
+    expect(screen.queryByText('Identity check approved (demo).')).toBeNull();
+    expect(screen.queryByText('Identity check failed (demo).')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
     expect(write).toHaveBeenCalledTimes(1);
   },
 );
+
+describe('legal surface', () => {
+  const links = [
+    ['Privacy notice', '/legal/privacy'],
+    ['Terms', '/legal/terms'],
+    ['Cookies', '/legal/cookies'],
+    ['Accessibility', '/legal/accessibility'],
+    ['Company and contact', '/legal/company'],
+    ['Your data', '/legal/your-data'],
+  ] as const;
+
+  function expectFooter() {
+    const footer = screen.getByRole('contentinfo');
+    for (const [name, href] of links) {
+      expect(within(footer).getByRole('link', { name })).toHaveAttribute('href', href);
+    }
+    expect(within(footer).getByText(/Aptura Ltd \(placeholder\), company no\. TBC/)).toBeVisible();
+  }
+
+  it('shows the footer to a signed-out visitor', async () => {
+    network(() => ({ data: { user: null } }));
+    open('/sign-in');
+    await screen.findByRole('heading', { name: 'Sign in' });
+    expectFooter();
+  });
+
+  it('shows the footer inside the signed-in app shell', async () => {
+    network(() => ({ data: { user: account } }));
+    open(home);
+    await screen.findByRole('heading', { name: homeTitle, level: 1 });
+    expectFooter();
+  });
+
+  it('puts "Your data" in the user menu', async () => {
+    network(() => ({ data: { user: account } }));
+    open(home);
+    await userEvent.setup().click(await screen.findByRole('button', { name: account.fullName }));
+    expect(await screen.findByRole('menuitem', { name: 'Your data' })).toHaveAttribute(
+      'href',
+      '/legal/your-data',
+    );
+  });
+
+  it.each([
+    ['privacy', 'Privacy notice', /Anthropic/],
+    ['terms', 'Terms of use', /18 or over/],
+    ['cookies', 'Cookies', /sign-in cookie/],
+    ['accessibility', 'Accessibility statement', /WCAG 2\.2/],
+    ['company', 'Company and contact', /experts@aptura\.example/],
+    ['your-data', 'Your data', /erasure/i],
+  ] as const)('renders /legal/%s as a draft, signed out', async (name, title, text) => {
+    network(() => ({ data: { user: null } }));
+    open(`/legal/${name}`);
+    expect(await screen.findByRole('heading', { name: title, level: 1 })).toBeVisible();
+    expect(screen.getByText('Draft: solicitor to review')).toBeVisible();
+    expect(screen.getAllByText(text).length).toBeGreaterThan(0);
+    expectFooter();
+  });
+});

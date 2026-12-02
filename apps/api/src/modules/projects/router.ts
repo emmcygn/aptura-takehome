@@ -1,4 +1,6 @@
+import { PROJECT_INVITATION_STATUSES } from '@aptura/db';
 import { z } from 'zod';
+import { pageFields } from '../../core/paging.js';
 import { expertProcedure, opsProcedure, router } from '../../trpc.js';
 import {
   sendInvitations,
@@ -50,8 +52,13 @@ export const projectsRouter = router({
     }),
   ),
   invitations: opsProcedure
-    .input(projectIdSchema)
-    .query(({ ctx, input }) => readProjectInvitations(ctx.db, input.projectId)),
+    .input(
+      projectIdSchema.extend({
+        ...pageFields(50),
+        status: z.enum(PROJECT_INVITATION_STATUSES).optional(),
+      }),
+    )
+    .query(({ ctx, input }) => readProjectInvitations(ctx.db, input)),
 
   dormant: opsProcedure
     .input(reactivationQuerySchema)
@@ -64,7 +71,11 @@ export const projectsRouter = router({
     .query(({ ctx, input }) => readReactivationReport(ctx.db, input.projectId)),
 
   // Experts: only their own invitations, never anyone else's.
-  myInvitations: expertProcedure.query(({ ctx }) => readMyInvitations(ctx.db, ctx.user.id)),
+  myInvitations: expertProcedure
+    .input(
+      z.strictObject({ cursor: pageFields(20).cursor, limit: pageFields(20).limit }).optional(),
+    )
+    .query(({ ctx, input }) => readMyInvitations(ctx.db, ctx.user.id, input)),
   openInvitation: expertProcedure
     .input(z.strictObject({ invitationId: z.uuid() }))
     .mutation(({ ctx, input }) => markInvitationOpened(ctx, ctx.user.id, input.invitationId)),

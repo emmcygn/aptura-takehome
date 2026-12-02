@@ -12,6 +12,16 @@ import { emailIdFor } from '../../core/email/send-templated-email.js';
 import { defineEvents, withEventChecks } from '../../core/registry/define-events.js';
 import { f } from '../../core/registry/fields.js';
 
+/** Why ops marked a compliance breach (compliance C5). The note itself goes to `notes`. */
+export const BREACH_REASONS = [
+  'shared_client_material',
+  'undisclosed_conflict',
+  'mnpi_disclosure',
+  'misrepresented_identity_or_credentials',
+  'other',
+] as const;
+export type BreachReason = (typeof BREACH_REASONS)[number];
+
 /**
  * Ops only. None of these carry `expertId`, so they never appear on the
  * history an expert can see: experts never learn their tier.
@@ -24,6 +34,8 @@ export const events = withEventChecks(
         reviewedCount: f.number(),
         complianceBreach: f.boolean(),
         tier: f.enum(QUALITY_TIERS),
+        /** Set when this review newly marked a breach. Older events have none. */
+        breachReason: f.optional(f.enum(BREACH_REASONS)),
       },
     },
     'quality_review.overridden': {

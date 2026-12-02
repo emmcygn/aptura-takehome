@@ -21,7 +21,7 @@ Questions? Email experts@aptura.example and a person on the Aptura team will rep
 
 Aptura: reliable AI for finance, healthcare and law, shaped by experts.
 
-Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
+Aptura Ltd (placeholder), company no. TBC, 1 Example Street, London EC1A 1AA, United Kingdom"
 `;
 
 exports[`email templates > expert.nudge > renders a plain-text version that matches its snapshot 1`] = `
@@ -45,7 +45,7 @@ Questions? Email experts@aptura.example and a person on the Aptura team will rep
 
 Aptura: reliable AI for finance, healthcare and law, shaped by experts.
 
-Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
+Aptura Ltd (placeholder), company no. TBC, 1 Example Street, London EC1A 1AA, United Kingdom"
 `;
 
 exports[`email templates > expert.reactivation > renders a plain-text version that matches its snapshot 1`] = `
@@ -74,7 +74,7 @@ Questions? Email experts@aptura.example and a person on the Aptura team will rep
 
 Aptura: reliable AI for finance, healthcare and law, shaped by experts.
 
-Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
+Aptura Ltd (placeholder), company no. TBC, 1 Example Street, London EC1A 1AA, United Kingdom"
 `;
 
 exports[`email templates > expert.welcome > renders a plain-text version that matches its snapshot 1`] = `
@@ -101,7 +101,7 @@ Questions? Email experts@aptura.example and a person on the Aptura team will rep
 
 Aptura: reliable AI for finance, healthcare and law, shaped by experts.
 
-Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
+Aptura Ltd (placeholder), company no. TBC, 1 Example Street, London EC1A 1AA, United Kingdom"
 `;
 
 exports[`email templates > offer.sent > renders a plain-text version that matches its snapshot 1`] = `
@@ -128,7 +128,7 @@ Questions? Email experts@aptura.example and a person on the Aptura team will rep
 
 Aptura: reliable AI for finance, healthcare and law, shaped by experts.
 
-Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
+Aptura Ltd (placeholder), company no. TBC, 1 Example Street, London EC1A 1AA, United Kingdom"
 `;
 
 exports[`email templates > outreach.first_touch > renders a plain-text version that matches its snapshot 1`] = `
@@ -159,7 +159,7 @@ You're getting this because a public source lists your expertise. We won't email
 
 http://localhost:4000/unsubscribe/SAMPLE-TOKEN
 
-Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
+Aptura Ltd (placeholder), company no. TBC, 1 Example Street, London EC1A 1AA, United Kingdom"
 `;
 
 exports[`email templates > payout.sent > renders a plain-text version that matches its snapshot 1`] = `
@@ -172,7 +172,7 @@ We've paid you £1,250.50 for your approved work.
 Thank you for your work. The money is on its way to the bank details you gave us; it can take a few working days to arrive.
 
 Amount: £1,250.50
-Self-billing invoice: APT-SB-2026-0001
+Invoice: APT-SB-2026-0001
 
 What to do next: Nothing to do. Keep the invoice for your records; if the money hasn’t arrived in five working days, tell us.
 
@@ -184,7 +184,7 @@ Questions? Email experts@aptura.example and a person on the Aptura team will rep
 
 Aptura: reliable AI for finance, healthcare and law, shaped by experts.
 
-Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
+Aptura Ltd (placeholder), company no. TBC, 1 Example Street, London EC1A 1AA, United Kingdom"
 `;
 
 exports[`email templates > project.invited > renders a plain-text version that matches its snapshot 1`] = `
@@ -216,5 +216,5 @@ Questions? Email experts@aptura.example and a person on the Aptura team will rep
 
 Aptura: reliable AI for finance, healthcare and law, shaped by experts.
 
-Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
+Aptura Ltd (placeholder), company no. TBC, 1 Example Street, London EC1A 1AA, United Kingdom"
 `;

@@ -19,8 +19,8 @@ import {
   rpc,
 } from './test-kit';
 
-// Extra time is off in the code that ships. These tests are about the page when it is on, so they
-// turn the mocked constant on. `extra-time-off.test.tsx` tests the live value.
+// Extra time is on in the code that ships (compliance C8); `extra-time-request.test.tsx` checks the
+// live value. The mock keeps these tests about the page, whatever the flag says.
 vi.mock('./extra-time-open', () => ({ EXTRA_TIME_OPEN: true }));
 vi.mock('../../router', async () => (await import('./test-kit')).routerMock());
 vi.mock('@tanstack/react-router', async () => (await import('./test-kit')).reactRouterMock());
@@ -220,6 +220,10 @@ it('asks for extra time without a reason, and shows the status', async () => {
   open();
   await user.click(await screen.findByRole('button', { name: 'Ask for extra time' }));
   expect(await screen.findByText(/request is with the Aptura team/)).toBeInTheDocument();
+  // Confirmation copy: it was received, and a person sets it up.
+  expect(screen.getByText(/Request received\./)).toHaveTextContent(
+    /a person will set up your extra time and email you/,
+  );
   expect(rpc.assessments.extraTime.request.mutate).toHaveBeenCalledWith(
     {
       assessmentId: '01936f3e-7b1a-7c3d-8e4f-0123456789ad',

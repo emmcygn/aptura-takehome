@@ -61,6 +61,12 @@ function held() {
 
 const submit = (revision: number) =>
   screen.getByRole('button', { name: `Submit revision ${revision}` });
+/** Submit asks first. This clicks it, then answers the question if it was asked. */
+const press = (revision: number) => {
+  fireEvent.click(submit(revision));
+  const handIn = screen.queryByRole('button', { name: 'Hand in' });
+  if (handIn) fireEvent.click(handIn);
+};
 const confirmBox = (revision: number) =>
   screen.getByRole('checkbox', {
     name: `I have checked the answers above. They are revision ${revision}.`,
@@ -99,7 +105,7 @@ async function expectUnconfirmed(revision = 8) {
   expect(confirmBox(revision)).not.toBeChecked();
   expect(submit(revision)).toHaveAttribute('aria-disabled', 'true');
   const before = send.mock.calls.length;
-  fireEvent.click(submit(revision));
+  press(revision);
   await later(0);
   expect(send).toHaveBeenCalledTimes(before);
 }
@@ -123,7 +129,7 @@ describe('after a slow stale reply', () => {
     expect(anyConfirmBox()).toBeNull();
     const reply = held();
     send.mockReturnValueOnce(reply.promise);
-    fireEvent.click(submit(7));
+    press(7);
     await later(5_000);
     await act(async () => reply.resolve(stale()));
     expect(screen.getByText('Red')).toBeInTheDocument();
@@ -132,7 +138,7 @@ describe('after a slow stale reply', () => {
     expect(document.activeElement).toHaveTextContent(CHANGED);
 
     fireEvent.click(confirmBox(8));
-    fireEvent.click(submit(8));
+    press(8);
     await later(0);
     expect(sent()).toEqual([
       { attemptId: ATTEMPT, revision: 7 },
@@ -147,6 +153,7 @@ describe('after a slow stale reply', () => {
     const button = submit(7);
     fireEvent.click(button);
     fireEvent.click(button);
+    fireEvent.click(screen.getByRole('button', { name: 'Hand in' }));
     await later(0);
     expect(send).toHaveBeenCalledTimes(1);
     await act(async () => reply.resolve(stale()));
@@ -164,6 +171,7 @@ describe('after a slow stale reply', () => {
     send.mockReturnValueOnce(reply.promise);
     const button = submit(7);
     fireEvent.click(button);
+    fireEvent.click(screen.getByRole('button', { name: 'Hand in' }));
     await later(0);
     // Clicks run in the microtasks around the reply, inside one `act`, so React draws only at the end.
     await act(async () => {
@@ -185,7 +193,8 @@ describe('after a slow stale reply', () => {
     const reply = held();
     send.mockReturnValueOnce(reply.promise);
     (await screen.findByRole('button', { name: 'Submit revision 7' })).focus();
-    await user.keyboard(key.repeat(3));
+    await user.keyboard(key);
+    await user.click(await screen.findByRole('button', { name: 'Hand in' }));
     expect(send).toHaveBeenCalledTimes(1);
     await act(async () => reply.resolve(stale()));
     await screen.findByText(CHANGED);
@@ -200,17 +209,17 @@ describe('after a slow stale reply', () => {
   it('must be confirmed again after each one, even for a revision that was confirmed', async () => {
     await open();
     send.mockResolvedValueOnce(stale());
-    fireEvent.click(submit(7));
+    press(7);
     await later(0);
     fireEvent.click(confirmBox(8));
     send.mockResolvedValueOnce(stale({ revision: 9, answers: BLUE, serverNow: at(2) }));
-    fireEvent.click(submit(8));
+    press(8);
     await later(0);
     await expectUnconfirmed(9);
     fireEvent.click(confirmBox(9));
     // The same revision and answers as on the page. It was still refused as `stale`.
     send.mockResolvedValueOnce(stale({ revision: 9, answers: BLUE, serverNow: at(3) }));
-    fireEvent.click(submit(9));
+    press(9);
     await later(0);
     await expectUnconfirmed(9);
   });
@@ -219,7 +228,7 @@ describe('after a slow stale reply', () => {
     await open();
     const reply = held();
     send.mockReturnValueOnce(reply.promise);
-    fireEvent.click(submit(7));
+    press(7);
     await later(0);
     await toggle();
     await act(async () => reply.resolve(stale()));
@@ -230,7 +239,7 @@ describe('after a slow stale reply', () => {
     // to check or confirm yet.
     expect(screen.getByText('Your saved answers changed.')).toBeInTheDocument();
     expect(anyConfirmBox()).toBeNull();
-    fireEvent.click(submit(7));
+    press(7);
     await later(0);
     expect(send).toHaveBeenCalledTimes(1);
     await act(async () => again.resolve(view(eight)));
@@ -245,7 +254,7 @@ describe('after a slow stale reply', () => {
     await toggle();
     await toggle();
     send.mockResolvedValueOnce(stale());
-    fireEvent.click(submit(7));
+    press(7);
     await later(0);
     await act(async () => slow.resolve(view()));
     expect(screen.getByText('Red')).toBeInTheDocument();
@@ -258,7 +267,7 @@ describe('after a Submit whose result is not known', () => {
   async function unclear() {
     await open();
     send.mockRejectedValueOnce(new TypeError('Network unreachable'));
-    fireEvent.click(submit(7));
+    press(7);
     await later(0);
     expect(screen.getByRole('alert')).toHaveTextContent(/Submit the same revision again/);
   }
@@ -269,7 +278,7 @@ describe('after a Submit whose result is not known', () => {
     await toggle();
     expect(screen.getByRole('alert')).toHaveTextContent(/Submit the same revision again/);
     expect(anyConfirmBox()).toBeNull();
-    fireEvent.click(submit(7));
+    press(7);
     await later(0);
     expect(sent()).toEqual([
       { attemptId: ATTEMPT, revision: 7 },
@@ -301,7 +310,7 @@ describe('after a Submit whose result is not known', () => {
     await open();
     const reply = held();
     send.mockReturnValueOnce(reply.promise);
-    fireEvent.click(submit(7));
+    press(7);
     load.mockResolvedValue(view({ ...eight, serverNow: at(1) }));
     act(() => void window.dispatchEvent(new Event('focus')));
     await later(0);
@@ -320,7 +329,7 @@ describe('after a Submit whose result is not known', () => {
     load.mockResolvedValue(view(eight));
     await open();
     expect(document.body.textContent).not.toMatch(/same revision/);
-    fireEvent.click(submit(8));
+    press(8);
     await later(0);
     expect(sent().at(-1)).toEqual({ attemptId: ATTEMPT, revision: 8 });
   });
@@ -340,7 +349,7 @@ describe('what was confirmed', () => {
   it('is not kept when the answers change again before Submit', async () => {
     await open();
     send.mockResolvedValueOnce(stale());
-    fireEvent.click(submit(7));
+    press(7);
     await later(0);
     fireEvent.click(confirmBox(8));
     expect(submit(8)).not.toHaveAttribute('aria-disabled');
@@ -357,7 +366,7 @@ describe('what was confirmed', () => {
       screen.getByRole('checkbox', { name: 'I understand I am handing in with no answers.' });
     fireEvent.click(blank());
     send.mockResolvedValueOnce(stale({ revision: 8, answers: {}, serverNow: at(1) }));
-    fireEvent.click(submit(7));
+    press(7);
     await later(0);
     expect(blank()).not.toBeChecked();
     await expectUnconfirmed();
@@ -372,7 +381,7 @@ describe('what was confirmed', () => {
     delivery.getResult.mutate.mockReturnValue(new Promise(() => undefined));
     await open();
     send.mockResolvedValueOnce(stale({ ...eight, dueAt: at(10), cutoffAt: at(15) }));
-    fireEvent.click(submit(7));
+    press(7);
     await later(0);
     await later(15_100);
     expect(screen.getByText('Your saved answers changed.')).toBeInTheDocument();

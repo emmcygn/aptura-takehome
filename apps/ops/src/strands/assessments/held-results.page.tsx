@@ -7,20 +7,26 @@ import {
   ErrorState,
   Field,
   formatDateTime,
+  cursorBarProps,
+  LoadMoreBar,
+  TableToolbar,
   Textarea,
+  useCursorQuery,
+  useTableParams,
 } from '@aptura/ui';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRef, useState } from 'react';
 import { AccessBoundary, watchAccess } from '../../access';
 import { describeProblem } from '../../problems';
 import { usePrivateApi } from '../../router';
 import type { ApiScope } from '../../trpc';
+import { useUrlParams } from '../../url-params';
 
 type Held = Awaited<
   ReturnType<ApiScope['rpc']['assessments']['heldResults']['list']['query']>
->[number];
+>['items'][number];
 
-const heldKey = ['assessments', 'held'] as const;
+/** The server's floor for a note on a fail (compliance C63). */
+const FAIL_NOTE_MIN = 10;
 
 /**
  * Quiz attempts on a job set to "Hold results for review". The expert sees no score until ops
@@ -35,38 +41,66 @@ export default function Page() {
 }
 
 function HeldResults() {
-  const { query } = usePrivateApi();
-  const held = useQuery(
-    query(heldKey, (api, signal) => api.assessments.heldResults.list.query(undefined, { signal })),
-  );
+  const scope = usePrivateApi();
+  const params = useTableParams(useUrlParams());
+  const held = useCursorQuery<Held>({
+    key: ['assessments', 'held', params.search],
+    owner: scope,
+    getId: (row) => row.attemptId,
+    fetchPage: (cursor, signal) =>
+      watchAccess(
+        scope.queryClient,
+        scope.rpc.assessments.heldResults.list.query({ cursor, search: params.search }, { signal }),
+        signal,
+      ),
+  });
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <p className="text-ink-muted">
-        These experts handed in a quiz whose results are held for review. They see “Awaiting review”
-        until you release a pass or fail. The score is a suggestion; you decide.
+        These experts scored below the pass mark on a quiz that holds fails for review. They see
+        “Waiting for your result” until you release a pass or fail. The score is a suggestion; you
+        decide.
       </p>
-      {held.isPending ? (
+      <TableToolbar
+        search={{
+          label: 'Search by expert or quiz',
+          value: params.searchText,
+          onChange: params.setSearch,
+        }}
+      />
+      {held.status === 'loading' && held.items.length === 0 ? (
         <p role="status">Loading held results…</p>
-      ) : held.isError ? (
-        <ErrorState message={describeProblem(held.error).message} onRetry={() => held.refetch()} />
-      ) : held.data.length === 0 ? (
-        <EmptyState title="Nothing waiting for review." titleAs="p" />
+      ) : held.status === 'error' ? (
+        <ErrorState message={describeProblem(held.error).message} onRetry={held.reload} />
+      ) : held.items.length === 0 ? (
+        <EmptyState
+          title={params.search ? 'No held results match.' : 'Nothing waiting for review.'}
+          titleAs="p"
+        />
       ) : (
-        <ul aria-label="Held results" className="flex list-none flex-col gap-3 p-0">
-          {held.data.map((row) => (
-            <li key={row.attemptId}>
-              <HeldRow row={row} />
-            </li>
-          ))}
-        </ul>
+        <>
+          <ul aria-label="Held results" className="flex list-none flex-col gap-3 p-0">
+            {held.items.map((row) => (
+              <li key={row.attemptId}>
+                <HeldRow row={row} onReleased={held.reload} />
+              </li>
+            ))}
+          </ul>
+          <LoadMoreBar
+            {...cursorBarProps(
+              held,
+              'More held results',
+              (error) => describeProblem(error).message,
+            )}
+          />
+        </>
       )}
     </div>
   );
 }
 
-function HeldRow({ row }: { row: Held }) {
+function HeldRow({ row, onReleased }: { row: Held; onReleased: () => void }) {
   const { rpc, queryClient } = usePrivateApi();
-  const cache = useQueryClient();
   const [note, setNote] = useState('');
   const [sending, setSending] = useState<'pass' | 'fail' | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -74,6 +108,10 @@ function HeldRow({ row }: { row: Held }) {
   const requestId = useRef(crypto.randomUUID());
 
   async function release(passed: boolean) {
+    if (!passed && note.trim().length < FAIL_NOTE_MIN) {
+      setProblem(`Say why this is a fail, in at least ${FAIL_NOTE_MIN} characters.`);
+      return;
+    }
     setSending(passed ? 'pass' : 'fail');
     setProblem(null);
     try {
@@ -86,7 +124,7 @@ function HeldRow({ row }: { row: Held }) {
           ...(note.trim() === '' ? {} : { note: note.trim() }),
         }),
       );
-      await cache.invalidateQueries({ queryKey: heldKey });
+      onReleased();
     } catch (error) {
       setProblem(describeProblem(error).message);
     } finally {
@@ -127,7 +165,10 @@ function HeldRow({ row }: { row: Held }) {
           <dt className="text-ink-muted">Handed in</dt>
           <dd>{row.submittedAt ? formatDateTime(row.submittedAt, { timeZone: 'UTC' }) : '—'}</dd>
         </dl>
-        <Field label="Note" hint="For the team only. The expert never sees it." optional>
+        <Field
+          label="Note"
+          hint={`Required to release a fail (at least ${FAIL_NOTE_MIN} characters). The expert isn't shown it in the app, but notes are part of their record and are disclosed if they ask for their data.`}
+        >
           <Textarea
             rows={2}
             maxLength={1000}

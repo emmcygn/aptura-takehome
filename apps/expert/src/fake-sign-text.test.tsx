@@ -48,21 +48,21 @@ it.each([
     `<p>${chars(0x3164, 0x115f, 0x1160, 0xffa0, 0x2800, 0x13441, 0x13442)}</p>`,
   ],
   // The server once accepted these, but a browser reads no letters or numbers in them.
-  ['col', '<col>Terms'],
-  ['hidden between quotes in names', '<p a" hidden b">Terms</p>'],
-  ['a quoted value that never closes', '<p a" b=">Terms'],
-  ['a comment that closes at once', '<!--><p hidden>-->Terms'],
-  ['a comment that closes with --!>', '<!-- --!><p hidden>-->Terms'],
-  ['a comment in style', '<style><!--</style><p hidden>--></style>Terms'],
-  ['a comment in title', '<title><!--</title><p hidden>-->Terms'],
-  ['a longer style closing tag', '<style></style->Terms'],
-  ['a longer style tag', '<style.x><script></style>Terms'],
-  ['CDATA in SVG', '<svg><style><![CDATA[></style>Terms]]>'],
-  ['hidden text', '<p hidden>Terms</p>'],
-  ['a template', '<template>Terms</template>'],
-  ['noscript text', '<noscript>Terms</noscript>'],
-  ['a comment', '<!-- Terms -->'],
-  ['a script and styles', '<script>Terms</script><style>Terms</style>'],
+  ['col', '<col>Clauses'],
+  ['hidden between quotes in names', '<p a" hidden b">Clauses</p>'],
+  ['a quoted value that never closes', '<p a" b=">Clauses'],
+  ['a comment that closes at once', '<!--><p hidden>-->Clauses'],
+  ['a comment that closes with --!>', '<!-- --!><p hidden>-->Clauses'],
+  ['a comment in style', '<style><!--</style><p hidden>--></style>Clauses'],
+  ['a comment in title', '<title><!--</title><p hidden>-->Clauses'],
+  ['a longer style closing tag', '<style></style->Clauses'],
+  ['a longer style tag', '<style.x><script></style>Clauses'],
+  ['CDATA in SVG', '<svg><style><![CDATA[></style>Clauses]]>'],
+  ['hidden text', '<p hidden>Clauses</p>'],
+  ['a template', '<template>Clauses</template>'],
+  ['noscript text', '<noscript>Clauses</noscript>'],
+  ['a comment', '<!-- Clauses -->'],
+  ['a script and styles', '<script>Clauses</script><style>Clauses</style>'],
 ])('cannot sign an agreement with %s, but can decline it', async (_name, html) => {
   const sent = open(html);
   expect(await screen.findByText(missing)).toBeVisible();
@@ -72,32 +72,36 @@ it.each([
 
   fireEvent.click(screen.getByRole('button', { name: 'Decline demo contract' }));
   fireEvent.click(await screen.findByRole('button', { name: 'Decline' }));
-  expect(await screen.findByText('Demo contract declined.')).toBeVisible();
+  expect(
+    await screen.findByText('Demo contract declined (demo). To reopen it, contact us.'),
+  ).toBeVisible();
   expect(sent).toEqual(['fakeProviders.esign.decline']);
   // The finished page still says why there's no text.
   expect(await screen.findByText(missing)).toBeVisible();
-  expect(screen.queryByText('Contract details')).toBeNull();
+  expect(screen.queryByText('Placeholder agreement (demo)')).toBeNull();
 });
 
 it('hides text that the server will not accept, but can decline it', async () => {
-  const sent = open('<p hidden>No</p><p>Terms</p>', false);
+  const sent = open('<p hidden>No</p><p>Clauses</p>', false);
   expect(await screen.findByText(missing)).toBeVisible();
   expect(screen.getByRole('note', { name: 'Practice provider' })).toHaveTextContent(
-    'In production: DocuSign',
+    'Demo only: nothing here is real. This is a placeholder agreement, not a contract.',
   );
-  expect(screen.queryByText('Terms')).toBeNull();
+  expect(screen.queryByText('Clauses')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Sign demo contract' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Decline demo contract' }));
   fireEvent.click(await screen.findByRole('button', { name: 'Decline' }));
-  expect(await screen.findByText('Demo contract declined.')).toBeVisible();
+  expect(
+    await screen.findByText('Demo contract declined (demo). To reopen it, contact us.'),
+  ).toBeVisible();
   expect(sent).toEqual(['fakeProviders.esign.decline']);
 });
 
 it.each([
-  ['the server will not accept it', { html: '<p>Terms</p>', canSign: false }],
+  ['the server will not accept it', { html: '<p>Clauses</p>', canSign: false }],
   ['it has no text', { html: '<p> </p>' }],
 ])('cannot retry a signature with no reply, or decline, once %s', async (_name, changed) => {
-  let view: { html: string; canSign?: boolean } = { html: '<p>Terms</p>' };
+  let view: { html: string; canSign?: boolean } = { html: '<p>Clauses</p>' };
   const sent: string[] = [];
   network((path) => {
     if (path === 'auth.me') return { data: { user: account } };
@@ -123,7 +127,7 @@ it.each([
   expect(screen.getByRole('button', { name: 'Check status again' })).toBeVisible();
   expect(screen.queryByRole('button', { name: 'Sign demo contract' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Decline demo contract' })).toBeNull();
-  expect(screen.queryByText('Terms')).toBeNull();
+  expect(screen.queryByText('Clauses')).toBeNull();
   // The earlier signature might still be saved, so keep its marker.
   expect(savedMarker()).toBe(marker);
   expect(sent).toEqual(['fakeProviders.esign.sign']);
@@ -135,7 +139,7 @@ it('keeps an uncertain signature when its retry gets a 404', async () => {
     if (path === 'auth.me') return { data: { user: account } };
     if (path === 'fakeProviders.esign.get')
       return {
-        data: { status: 'sent', signerName: account.fullName, returnUrl, html: '<p>Terms</p>' },
+        data: { status: 'sent', signerName: account.fullName, returnUrl, html: '<p>Clauses</p>' },
       };
     if (path === 'fakeProviders.esign.status') return { data: { status: 'sent', returnUrl } };
     sent.push(input);
@@ -165,7 +169,7 @@ it('keeps an uncertain signature when its retry gets a 404', async () => {
 it.each([
   ['one letter', 'A', 'A'],
   ['another script', '<p>契約</p>', '契約'],
-  ['simple tags', '<h2>Terms</h2>', 'Terms'],
+  ['simple tags', '<h2>Clauses</h2>', 'Clauses'],
 ])('can sign an agreement with %s', async (_name, html, text) => {
   open(html);
   expect(await screen.findByRole('button', { name: 'Sign demo contract' })).toBeVisible();

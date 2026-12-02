@@ -1,5 +1,6 @@
 import { PROJECT_STATUSES, RATE_UNITS } from '@aptura/db/enums';
 import { z } from 'zod';
+import { pageFields } from '../../core/paging.js';
 import { canonicalTag, isKnownTerm, normalizeTag } from '../../talent/taxonomy/index.js';
 
 /** Skills and fields come from the taxonomy only, saved in their standard form, each once. */
@@ -88,6 +89,8 @@ export const reactivationQuerySchema = z.strictObject({
   keyword: z.string().trim().max(100).optional(),
   /** Only people with an approved identity check that has not expired. */
   identityVerified: z.boolean().optional(),
+  cursor: pageFields(50).cursor,
+  limit: pageFields(50).limit,
 });
 
 export const reactivateSchema = z.strictObject({

@@ -29,6 +29,7 @@ import {
   useRefreshWhenAccepted,
 } from './parts';
 import type { Guard } from './delivery-api';
+import { REVIEW_EMAIL } from './human-review';
 
 /** Said in place of every extra-time button and status while `EXTRA_TIME_OPEN` is off. */
 const EXTRA_TIME_CLOSED =
@@ -385,6 +386,12 @@ function StartBody({
             If an answer isn&apos;t marked Saved, it may not count. The timer keeps going if you
             leave.
           </p>
+          {assessment.kind === 'quiz' && (
+            <p data-testid="marking-notice">
+              This quiz is marked automatically against fixed answers. If you think the marking is
+              wrong, you can ask a person to review your result.
+            </p>
+          )}
         </div>
       </Card>
 
@@ -419,7 +426,10 @@ function StartBody({
         <Card title="Extra time">
           <div className="flex flex-col gap-2">
             {extra?.status === 'requested' && (
-              <p role="status">Your request is with the Aptura team. Next step: the Aptura team.</p>
+              <p role="status">
+                Request received. Your request is with the Aptura team, and a person will set up
+                your extra time and email you. Next step: the Aptura team.
+              </p>
             )}
             {extra?.status === 'approved' && (
               <p>
@@ -433,9 +443,15 @@ function StartBody({
             {(extra === null || extra.status === 'none' || extra.status === 'declined') && (
               <div>
                 <Button onClick={askForTime}>Ask for extra time</Button>
-                <p className="mt-1 text-sm text-ink-muted">You do not need to give a reason.</p>
+                <p className="mt-1 text-sm text-ink-muted">
+                  You do not need to give a reason. Ask before you start.
+                </p>
               </div>
             )}
+            <p className="text-sm text-ink-muted">
+              Need another adjustment? Email {REVIEW_EMAIL} before you start. You don&apos;t need to
+              tell us why.
+            </p>
             {extraError && <p role="alert">{extraError}</p>}
           </div>
         </Card>

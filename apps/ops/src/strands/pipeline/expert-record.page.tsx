@@ -285,7 +285,10 @@ function ExpertRecord({ expertId }: { expertId: string }) {
 
       <Card className="flex flex-col gap-3">
         <h2 className="font-heading text-xl">Private notes</h2>
-        <p className="text-ink-muted">Experts never see these notes.</p>
+        <p className="text-ink-muted">
+          Experts aren&apos;t shown these notes in the app, but notes are part of their record and
+          are disclosed if they ask for their data. Stick to facts.
+        </p>
         <NoteForm
           busy={busy}
           onAdd={(body) =>
@@ -325,6 +328,7 @@ function ExpertRecord({ expertId }: { expertId: string }) {
           <RemovalForm
             label="Remove from pool"
             subject="the pool"
+            noteRequired
             busy={busy}
             onSubmit={(reason, note) =>
               mutate(
@@ -393,22 +397,35 @@ function NoteForm({ busy, onAdd }: { busy: boolean; onAdd: (body: string) => Pro
 }
 
 /** Removal is final, so the first press asks for a second, explicit one. */
+/** The server's floor for a note on a pool removal (compliance C42). */
+const REMOVAL_NOTE_MIN = 10;
+
 function RemovalForm({
   label,
   subject,
+  noteRequired = false,
   busy,
   onSubmit,
 }: {
   label: string;
   subject: string;
+  /** Removal from the pool always says why. */
+  noteRequired?: boolean;
   busy: boolean;
   onSubmit: (reason: Reason, note: string) => Promise<boolean>;
 }) {
   const [reason, setReason] = useState<Reason>('availability');
   const [note, setNote] = useState('');
   const [confirming, setConfirming] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
   async function submit(event: FormEvent) {
     event.preventDefault();
+    if (noteRequired && note.trim().length < REMOVAL_NOTE_MIN) {
+      setConfirming(false);
+      setProblem(`Say why, in at least ${REMOVAL_NOTE_MIN} characters.`);
+      return;
+    }
+    setProblem(null);
     if (!confirming) {
       setConfirming(true);
       return;
@@ -428,7 +445,15 @@ function RemovalForm({
           }}
         />
       </Field>
-      <Field label={`Private note on removal from ${subject} (optional)`}>
+      <Field
+        label={`Private note on removal from ${subject}${noteRequired ? '' : ' (optional)'}`}
+        hint={
+          noteRequired
+            ? `Required, at least ${REMOVAL_NOTE_MIN} characters. Experts aren't shown it in the app, but notes are disclosed if they ask for their data.`
+            : undefined
+        }
+        error={problem ?? undefined}
+      >
         <Textarea
           maxLength={5_000}
           value={note}

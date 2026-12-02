@@ -165,6 +165,10 @@ const cases: Case[] = [
       delivery.submit.mutate.mockImplementation(never);
       await show(<ReviewPage params={{ attemptId: ATTEMPT }} />, 'Pick one colour');
       button('Submit revision 7').click();
+      await pause();
+      [...document.querySelectorAll('button')]
+        .find((each) => each.textContent === 'Hand in')
+        ?.click();
     },
   },
   {
@@ -180,6 +184,10 @@ const cases: Case[] = [
       delivery.getResult.mutate.mockImplementation(never);
       await show(<ReviewPage params={{ attemptId: ATTEMPT }} />, 'Pick one colour');
       button('Submit revision 7').click();
+      await pause();
+      [...document.querySelectorAll('button')]
+        .find((each) => each.textContent === 'Hand in')
+        ?.click();
     },
   },
   {

@@ -10,8 +10,18 @@ import {
   users,
   type Db,
 } from '@aptura/db';
-import { and, asc, eq, isNull } from 'drizzle-orm';
+import { and, eq, ilike, isNotNull, isNull, or, sql } from 'drizzle-orm';
 import { AppError } from '../../core/errors/app-error.js';
+import {
+  cappedCount,
+  clampLimit,
+  containsPattern,
+  keysetAfter,
+  keysetKey,
+  keysetOrder,
+  toPage,
+  type Keyset,
+} from '../../core/paging.js';
 import { recordModuleEvent } from '../../core/events/record-event.js';
 import { queueAttemptChange } from '../../core/steps.js';
 import { retryableTransaction } from '../../core/transaction.js';
@@ -25,9 +35,15 @@ export type ReleaseInput = {
   attemptId: string;
   requestId: string;
   passed: boolean;
-  /** Ops only, kept with the decision. Never shown to the expert. */
+  /**
+   * Kept with the decision, for the team. Required to release a fail (compliance C63). The expert
+   * is not shown it in the app, but it is part of their record if they ask for their data.
+   */
   note?: string | undefined;
 };
+
+/** The shortest note that can explain a fail. */
+export const FAIL_NOTE_MIN = 10;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -59,6 +75,15 @@ export function releaseHeldResult(
   actorId: string,
   input: ReleaseInput,
 ): Promise<{ attemptId: string; passed: boolean }> {
+  if (!input.passed && (input.note?.trim().length ?? 0) < FAIL_NOTE_MIN) {
+    return Promise.reject(
+      new AppError({
+        code: 'BAD_REQUEST',
+        reason: 'note_required',
+        message: `Say why this is a fail, in at least ${FAIL_NOTE_MIN} characters.`,
+      }),
+    );
+  }
   return retryableTransaction(deps.db, async (tx) => {
     // Users first: find the expert, then lock both users in ID order.
     const [found] = await tx
@@ -148,10 +173,41 @@ export function releaseHeldResult(
   });
 }
 
-/** Ops: attempts waiting for a review before their result is shared, oldest first. */
-export async function listHeldResults(db: Db) {
+/** Oldest hand-in first, so the longest wait is at the top. Uses the grading-queue index. */
+const HELD_ORDER: Keyset = {
+  sort: assessmentAttempts.submittedAt,
+  cast: 'timestamptz',
+  id: assessmentAttempts.id,
+  direction: 'asc',
+};
+
+/**
+ * Ops: one page (25 by default) of attempts waiting for a review before their result is shared,
+ * oldest first. Search matches the expert's name or the quiz title. The first page also carries
+ * how many are waiting.
+ */
+export async function listHeldResults(
+  db: Db,
+  input: { cursor?: string | undefined; limit?: number; search?: string | undefined } = {},
+) {
+  const limit = clampLimit(input.limit, 25);
+  const search = input.search?.trim();
+  const waiting = and(
+    eq(assessmentVersions.holdResultsForReview, true),
+    eq(assessmentAttempts.status, 'submitted'),
+    eq(assessmentAttempts.awaiting, 'ops'),
+    isNull(assessmentAttempts.failureCode),
+    isNotNull(assessmentAttempts.submittedAt),
+    search
+      ? or(
+          ilike(users.fullName, containsPattern(search)),
+          ilike(assessments.title, containsPattern(search)),
+        )
+      : undefined,
+  );
   const rows = await db
     .select({
+      pageKey: keysetKey(HELD_ORDER),
       attemptId: assessmentAttempts.id,
       expertName: users.fullName,
       title: assessments.title,
@@ -172,22 +228,36 @@ export async function listHeldResults(db: Db) {
     )
     .leftJoin(applications, eq(applications.id, assessmentAttempts.applicationId))
     .leftJoin(jobs, eq(jobs.id, applications.jobId))
-    .where(
-      and(
-        eq(assessmentVersions.holdResultsForReview, true),
-        eq(assessmentAttempts.status, 'submitted'),
-        eq(assessmentAttempts.awaiting, 'ops'),
-        isNull(assessmentAttempts.failureCode),
-      ),
-    )
-    .orderBy(asc(assessmentAttempts.submittedAt))
-    .limit(100);
-  return rows.map(({ content, responses, ...row }) => ({
-    ...row,
-    ...answerSummary(content, responses),
-    autoScore: row.autoScore === null ? null : Number(row.autoScore),
-    passScore: Number(row.passScore),
-    suggestedPass: row.autoScore !== null && Number(row.autoScore) >= Number(row.passScore),
-    submittedAt: row.submittedAt?.toISOString() ?? null,
-  }));
+    .where(and(waiting, keysetAfter(HELD_ORDER, input.cursor)))
+    .orderBy(...keysetOrder(HELD_ORDER))
+    .limit(limit + 1);
+  const page = toPage(rows, limit, (row) => [row.pageKey, row.attemptId]);
+  const total =
+    input.cursor === undefined
+      ? await cappedCount(
+          db,
+          db
+            .select({ one: sql`1` })
+            .from(assessmentAttempts)
+            .innerJoin(users, eq(users.id, assessmentAttempts.expertId))
+            .innerJoin(assessments, eq(assessments.id, assessmentAttempts.assessmentId))
+            .innerJoin(
+              assessmentVersions,
+              eq(assessmentVersions.id, assessmentAttempts.assessmentVersionId),
+            )
+            .where(waiting),
+        )
+      : null;
+  return {
+    items: page.items.map(({ content, responses, pageKey: _pageKey, ...row }) => ({
+      ...row,
+      ...answerSummary(content, responses),
+      autoScore: row.autoScore === null ? null : Number(row.autoScore),
+      passScore: Number(row.passScore),
+      suggestedPass: row.autoScore !== null && Number(row.autoScore) >= Number(row.passScore),
+      submittedAt: row.submittedAt?.toISOString() ?? null,
+    })),
+    nextCursor: page.nextCursor,
+    total,
+  };
 }

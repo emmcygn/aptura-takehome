@@ -1,3 +1,4 @@
+import { CURRENT_PRIVACY_VERSION, CURRENT_TERMS_VERSION } from '@aptura/domain';
 import {
   contactSuppressions,
   events,
@@ -263,6 +264,8 @@ describe('outreach and sign-up', () => {
       email: 'lena.new-account@example.com',
       password: TEST_PASSWORD,
       fullName: 'Lena Ortiz',
+      termsVersion: CURRENT_TERMS_VERSION,
+      privacyVersion: CURRENT_PRIVACY_VERSION,
     });
     expect(signUp.status).toBe(200);
     const claim = await browser.mutate<{ linked: boolean }>('expert', 'outreach.claimInvite', {

@@ -8,9 +8,10 @@ import {
   projects,
   users,
   type Db,
+  type ProjectInvitationStatus,
   type Tx,
 } from '@aptura/db';
-import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, eq, ilike, inArray, isNull, sql } from 'drizzle-orm';
 import type { Context } from '../../context.js';
 import { claimProjectOutreach } from '../../core/email/project-outreach.js';
 import {
@@ -22,6 +23,16 @@ import { sendTemplatedEmail } from '../../core/email/send-templated-email.js';
 import { AppError } from '../../core/errors/app-error.js';
 import { rethrowDatabaseError } from '../../core/errors/database-connection.js';
 import { recordModuleEvent } from '../../core/events/record-event.js';
+import {
+  cappedCount,
+  clampLimit,
+  containsPattern,
+  keysetAfter,
+  keysetKey,
+  keysetOrder,
+  toPage,
+  type Keyset,
+} from '../../core/paging.js';
 import { checkRequestDeadline } from '../../core/http/deadline.js';
 import { consumeRateLimit, type RateLimit } from '../../core/rate-limit.js';
 import { retryableTransaction } from '../../core/transaction.js';
@@ -265,12 +276,28 @@ export async function sendInvitations(
 }
 
 /** Pending, but past its date, reads as expired. The row changes the next time anyone writes. */
-const statusSql = sql<string>`CASE WHEN ${projectInvitations.status} = 'pending' AND ${projectInvitations.expiresAt} <= now() THEN 'expired' ELSE ${projectInvitations.status}::text END`;
+const statusSql = sql<ProjectInvitationStatus>`CASE WHEN ${projectInvitations.status} = 'pending' AND ${projectInvitations.expiresAt} <= now() THEN 'expired' ELSE ${projectInvitations.status}::text END`;
 
-/** The signed-in expert's own invitations, newest first. Nobody else's are ever read. */
-export async function readMyInvitations(db: Db, expertId: string) {
-  const rows = await db
+const PROJECT_INVITATION_ORDER: Keyset = {
+  sort: projectInvitations.createdAt,
+  cast: 'timestamptz',
+  id: projectInvitations.id,
+  direction: 'desc',
+};
+
+/**
+ * The signed-in expert's own invitations, newest first, 20 at a time. Nobody else's are ever
+ * read. Backed by `project_invitations_expert_idx`.
+ */
+export async function readMyInvitations(
+  db: Db,
+  expertId: string,
+  input: { cursor?: string | undefined; limit?: number } = {},
+) {
+  const limit = clampLimit(input.limit, 20);
+  const found = await db
     .select({
+      pageKey: keysetKey(PROJECT_INVITATION_ORDER),
       id: projectInvitations.id,
       projectId: projectInvitations.projectId,
       projectName: projects.name,
@@ -287,9 +314,15 @@ export async function readMyInvitations(db: Db, expertId: string) {
     })
     .from(projectInvitations)
     .innerJoin(projects, eq(projects.id, projectInvitations.projectId))
-    .where(eq(projectInvitations.expertId, expertId))
-    .orderBy(desc(projectInvitations.createdAt), desc(projectInvitations.id))
-    .limit(50);
+    .where(
+      and(
+        eq(projectInvitations.expertId, expertId),
+        keysetAfter(PROJECT_INVITATION_ORDER, input.cursor),
+      ),
+    )
+    .orderBy(...keysetOrder(PROJECT_INVITATION_ORDER))
+    .limit(limit + 1);
+  const { items: rows, nextCursor } = toPage(found, limit, (row) => [row.pageKey, row.id]);
   const projectIds = [...new Set(rows.map((row) => row.projectId))];
   const openJobs =
     projectIds.length === 0
@@ -300,7 +333,8 @@ export async function readMyInvitations(db: Db, expertId: string) {
           .where(and(inArray(jobs.projectId, projectIds), eq(jobs.status, 'published')))
           .orderBy(asc(jobs.title), asc(jobs.id));
   return {
-    invitations: rows.map(({ projectId, projectStatus, ...row }) => ({
+    nextCursor,
+    invitations: rows.map(({ projectId, projectStatus, pageKey: _pageKey, ...row }) => ({
       ...row,
       open: projectStatus === 'active',
       jobs: openJobs
@@ -427,10 +461,32 @@ async function publishedJobs(tx: Tx, projectId: string) {
     .orderBy(asc(jobs.title), asc(jobs.id));
 }
 
-/** Ops view of one project's invitations: who, what state, opened or not, and how it was sent. */
-export async function readProjectInvitations(db: Db, projectId: string) {
+/**
+ * Ops view of one project's invitations, newest first, 50 at a time: who, what state, opened
+ * or not, and how it was sent. Search matches the expert's name; `status` includes "expired".
+ */
+export async function readProjectInvitations(
+  db: Db,
+  input: {
+    projectId: string;
+    cursor?: string | undefined;
+    limit?: number;
+    search?: string | undefined;
+    status?: string | undefined;
+  },
+) {
+  const limit = clampLimit(input.limit);
+  const search = input.search?.trim();
+  const matching = and(
+    eq(projectInvitations.projectId, input.projectId),
+    search
+      ? and(isNull(users.anonymizedAt), ilike(users.fullName, containsPattern(search)))
+      : undefined,
+    input.status ? sql`${statusSql} = ${input.status}` : undefined,
+  );
   const rows = await db
     .select({
+      pageKey: keysetKey(PROJECT_INVITATION_ORDER),
       id: projectInvitations.id,
       expertId: projectInvitations.expertId,
       expertName: users.fullName,
@@ -445,8 +501,28 @@ export async function readProjectInvitations(db: Db, projectId: string) {
     })
     .from(projectInvitations)
     .innerJoin(users, eq(users.id, projectInvitations.expertId))
-    .where(eq(projectInvitations.projectId, projectId))
-    .orderBy(desc(projectInvitations.createdAt), desc(projectInvitations.id))
-    .limit(200);
-  return { invitations: rows };
+    .where(and(matching, keysetAfter(PROJECT_INVITATION_ORDER, input.cursor)))
+    .orderBy(...keysetOrder(PROJECT_INVITATION_ORDER))
+    .limit(limit + 1);
+  const page = toPage(
+    rows,
+    limit,
+    (row) => [row.pageKey, row.id],
+    ({ pageKey: _key, ...row }) => row,
+  );
+  return {
+    items: page.items,
+    nextCursor: page.nextCursor,
+    total:
+      input.cursor === undefined
+        ? await cappedCount(
+            db,
+            db
+              .select({ one: sql`1` })
+              .from(projectInvitations)
+              .innerJoin(users, eq(users.id, projectInvitations.expertId))
+              .where(matching),
+          )
+        : null,
+  };
 }

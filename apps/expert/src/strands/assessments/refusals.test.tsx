@@ -202,6 +202,7 @@ describe.each(refusals)('a %i on a request about the attempt', (status, code, re
     renderPage(<ReviewPage params={{ attemptId: ATTEMPT }} />);
     await later(0);
     fireEvent.click(screen.getByRole('button', { name: 'Submit revision 7' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Hand in' }));
     await later(0);
     expect(screen.getByRole('alert')).toHaveTextContent(/hand-in request was refused/);
     expect(delivery.submit.mutate).toHaveBeenCalledTimes(1);

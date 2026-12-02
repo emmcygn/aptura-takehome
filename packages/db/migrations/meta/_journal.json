@@ -218,6 +218,13 @@
       "when": 1796229977743,
       "tag": "20261202164617_expert_availability_preferences",
       "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1796236412274,
+      "tag": "20261202183332_table_scale_indexes",
+      "breakpoints": true
     }
   ]
 }

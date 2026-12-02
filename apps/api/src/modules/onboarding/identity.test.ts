@@ -602,7 +602,7 @@ describe('refreshing an identity check', () => {
       status: 412,
       // It can't promise another try, because reopening is off.
       error: {
-        message: 'You can’t start this again. Contact the team.',
+        message: 'You can’t start this again. Contact the team at experts@aptura.example.',
         data: { reason: 'step_locked' },
       },
     });

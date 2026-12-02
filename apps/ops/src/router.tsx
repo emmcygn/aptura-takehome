@@ -4,6 +4,13 @@ import {
   ButtonLink,
   EmptyState,
   ErrorState,
+  LegalFooter,
+  LegalPage,
+  LEGAL_PAGE_NAMES,
+  type LegalPageName,
+  navEntries,
+  navTabs,
+  TabNav,
   UiProvider,
   type LinkComponent,
 } from '@aptura/ui';
@@ -36,11 +43,12 @@ import {
 } from 'react';
 import { AuthForm, ProblemText } from './auth';
 import { PageFocus, PageFrame, PageLoading, RouteContent } from './page-view';
-import { pageRegistry, strandPages, type NavGroup, type Page } from './pages';
+import { NAV, REDIRECTS } from './nav';
+import { pageRegistry, strandPages, type Page } from './pages';
 import { describeProblem } from './problems';
 import { contractedSearch, safeReturnPath } from './return-path';
 import { createSession, useSession, type Session } from './session';
-import { DENSITY, HOME, PRODUCT } from './site';
+import { DENSITY, HOME, PRODUCT, SITE } from './site';
 import { BadgeSource, NotificationsSlot } from './slots';
 import type { ApiScope } from './trpc';
 
@@ -67,11 +75,15 @@ function stringifySearch(search: Record<string, unknown>) {
   return query ? `?${query}` : '';
 }
 
-// Exact matching only: the menu decides which item is current, so the router
-// must not also mark /assessments as current on /assessments/held.
+// The router marks a link `aria-current` when its path is a prefix of this one. Only an exact
+// match may do that, so the menu (nav.ts) decides which of /outreach and /outreach/sequences is
+// current, and /sourcing is not current on /sourcing?tab=duplicates.
+const EXACT = { exact: true, includeSearch: true } as const;
+
 const AppLink: LinkComponent = ({ href, ...props }) => {
-  if (!href.startsWith('/') || href.startsWith('//'))
-    return <Link {...props} to={href} activeOptions={{ exact: true }} />;
+  if (!href.startsWith('/') || href.startsWith('//')) {
+    return <Link {...props} to={href} activeOptions={EXACT} />;
+  }
   const url = new URL(href, location.origin);
   return (
     <Link
@@ -79,7 +91,7 @@ const AppLink: LinkComponent = ({ href, ...props }) => {
       to={url.pathname}
       search={parseSearch(url.search)}
       hash={url.hash.slice(1)}
-      activeOptions={{ exact: true }}
+      activeOptions={EXACT}
     />
   );
 };
@@ -157,6 +169,13 @@ function loadingOrError(status: ReturnType<Session['getSnapshot']>, session: Ses
   return <PageLoading title="your session" />;
 }
 
+/** Where an old link now lives, from REDIRECTS in nav.ts. */
+function movedTo(href: string) {
+  const [path = ''] = href.split(/[?#]/, 1);
+  const hash = href.includes('#') ? href.slice(href.indexOf('#')) : '';
+  return REDIRECTS[path + hash] ?? REDIRECTS[path];
+}
+
 function Root() {
   const focus = useRef({});
   const { session } = useAppContext();
@@ -202,6 +221,7 @@ function AuthPage() {
           {status.state !== 'signed-out' && loadingOrError(status, session)}
         </PageFrame>
       </main>
+      <LegalFooter />
     </UiProvider>
   );
 }
@@ -262,6 +282,8 @@ function SignedInLayout() {
 
   const canonical = contractedSearch(href);
   if (canonical !== href) return <Replace to={canonical} />;
+  const moved = movedTo(href);
+  if (moved !== undefined) return <Replace to={moved} />;
   if (status.state === 'signed-out') {
     if (pathname === '/sign-in' || pathname === '/sign-up') return null;
     const returnTo = safeReturnPath(href) ?? safeReturnPath(href.split(/[?#]/, 1)[0]);
@@ -363,45 +385,20 @@ function PrivateShell({
       Number.isSafeInteger(count) && count !== undefined && count >= 0 ? count : undefined;
     setCounts((current) => (current[path] === value ? current : { ...current, [path]: value }));
   }, []);
-  const navigation = pages.filter(({ navOrder }) => navOrder !== undefined);
-  // The deepest menu path that holds this page is the one marked current, so
-  // /assessments/held marks Held results and not Assessments too.
-  const current = navigation
-    .map(({ path }) => path)
-    .filter((path) => pathname === path || pathname.startsWith(`${path}/`))
-    .sort((a, b) => b.length - a.length)[0];
+  const { searchStr } = useLocation();
+  const badges = pages.filter(({ loadBadge }) => loadBadge !== undefined);
   return (
     <AppShell
       productName={PRODUCT}
       logoSrc="/brand/aptura-mark.svg"
       homeHref={HOME}
-      navItems={[
-        ...navigation.map(({ path, title, navOrder, navGroup, navLabel }) => ({
-          order: navOrder ?? 0,
-          item: {
-            label: navLabel ?? title,
-            href: path,
-            count: counts[path],
-            active: path === current,
-            ...(navGroup === undefined ? {} : { group: navGroup }),
-          },
-        })),
-        // Possible duplicates is a tab on /sourcing, not its own route.
-        {
-          order: 30,
-          item: {
-            label: 'Duplicates',
-            href: '/sourcing?tab=duplicates',
-            group: 'Internal tools' satisfies NavGroup,
-          },
-        },
-      ]
-        .sort((a, b) => a.order - b.order)
-        .map(({ item }) => item)}
+      navItems={navEntries(NAV, { pathname, search: searchStr }, counts)}
+      navStorageKey={`aptura:${SITE}:nav-open`}
       userMenu={{ name, detail: email, items: [{ label: 'Sign out', onSelect: onSignOut }] }}
       notifications={<NotificationsSlot />}
+      footer={<LegalFooter />}
     >
-      {navigation.map(
+      {badges.map(
         ({ path, loadBadge }) =>
           loadBadge && <NavBadgeLoader key={path} path={path} load={loadBadge} report={report} />,
       )}
@@ -430,7 +427,7 @@ function NotFound() {
       <EmptyState
         title="We could not find that page."
         titleAs="p"
-        action={<ButtonLink href={HOME}>Back to jobs</ButtonLink>}
+        action={<ButtonLink href={HOME}>Back to Home</ButtonLink>}
       />
     </PageFrame>
   );
@@ -441,6 +438,24 @@ function makeRoot() {
     component: Root,
     notFoundComponent: NotFound,
   });
+}
+
+function LegalRoute({ name }: { name: LegalPageName }) {
+  return (
+    <UiProvider density={DENSITY} linkComponent={AppLink}>
+      <LegalPage name={name} homeHref={HOME} />
+    </UiProvider>
+  );
+}
+
+function legalRoutes(root: ReturnType<typeof makeRoot>) {
+  return LEGAL_PAGE_NAMES.map((name) =>
+    createRoute({
+      getParentRoute: () => root,
+      path: `/legal/${name}`,
+      component: () => <LegalRoute name={name} />,
+    }),
+  );
 }
 
 function makePrivate(root: ReturnType<typeof makeRoot>) {
@@ -454,8 +469,13 @@ function createPageRoute(page: Page, layout: ReturnType<typeof makePrivate>) {
     component: function StrandPage() {
       const pathname = useMatch({ strict: false, select: (match) => match.pathname });
       const params = useParams({ strict: false });
+      const tabs = navTabs(NAV, page.path);
       return (
-        <PageFrame pathname={pathname} title={page.title}>
+        <PageFrame
+          pathname={pathname}
+          title={page.title}
+          tabs={tabs && <TabNav label={tabs.label} items={tabs.items} />}
+        >
           <RouteContent key={pathname} page={page} params={params} />
         </PageFrame>
       );
@@ -483,6 +503,7 @@ export function createAppRouter(history?: RouterHistory, pages: readonly Page[] 
       component: () => <AuthPage />,
     }),
 
+    ...legalRoutes(root),
     privateRoutes,
   ]);
   return createRouter({

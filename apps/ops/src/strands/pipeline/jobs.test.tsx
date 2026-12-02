@@ -270,7 +270,7 @@ describe('the job editor', () => {
     open(`/jobs/${jobId}`);
     await screen.findByDisplayValue('Senior analyst');
     expect(screen.getByText(/Experts have already applied/)).toBeVisible();
-    expect(screen.getByLabelText(/^Project/)).toBeDisabled();
+    expect(screen.getByRole('combobox', { name: /^Project/ })).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Add quiz' })).toBeNull();
     expect(screen.getByLabelText(/^Upload CV \(minutes\)/)).toBeEnabled();
   });
@@ -330,7 +330,9 @@ describe('a new job', () => {
 
     fireEvent.change(screen.getByLabelText(/^Title/), { target: { value: 'New role' } });
     fireEvent.change(screen.getByLabelText(/^Description/), { target: { value: 'Do things.' } });
-    fireEvent.change(screen.getByLabelText(/^Project/), { target: { value: projectId } });
+    fireEvent.change(screen.getByRole('combobox', { name: /^Project/ }), {
+      target: { value: projectId },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Create job' }));
     expect(await screen.findByText('Choose hour, task or case', { exact: false })).toBeDefined();
     expect(created).toHaveLength(0);
@@ -376,7 +378,9 @@ describe('a new job', () => {
     expect(await screen.findByText(/Choose a project, or Always open/)).toBeVisible();
     expect(created).toHaveLength(0);
 
-    fireEvent.change(screen.getByLabelText(/^Project/), { target: { value: 'talent-pool' } });
+    fireEvent.change(screen.getByRole('combobox', { name: /^Project/ }), {
+      target: { value: 'talent-pool' },
+    });
     // Swarm minor 7: the error clears as soon as the field changes.
     expect(screen.queryByText(/Choose a project, or Always open/)).toBeNull();
     expect(screen.getByText(/You cannot staff them from here/)).toBeVisible();

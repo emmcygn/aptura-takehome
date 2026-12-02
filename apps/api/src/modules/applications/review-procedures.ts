@@ -1,5 +1,6 @@
 import { APPLICATION_STATUSES } from '@aptura/db/enums';
 import { z } from 'zod';
+import { pageFields } from '../../core/paging.js';
 import { opsProcedure } from '../../trpc.js';
 import { listApplicants, passApplication, readApplicationReview } from './review.js';
 
@@ -16,8 +17,7 @@ export const reviewProcedures = {
       z.strictObject({
         jobId: z.uuid().optional(),
         status: z.enum(APPLICATION_STATUSES).optional(),
-        cursor: z.string().max(256).optional(),
-        limit: z.int().min(1).max(100).default(25),
+        ...pageFields(50),
       }),
     )
     .query(({ ctx, input }) => listApplicants(ctx.db, input)),

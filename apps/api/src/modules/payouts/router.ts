@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { pageFields } from '../../core/paging.js';
 import { expertProcedure, opsProcedure, router } from '../../trpc.js';
 import { opsPayoutsPage, PAY_STATES, payAllReady, readyPreview } from './bulk.js';
 import {
@@ -7,7 +8,7 @@ import {
   fakeSetupPage,
   fakeSetupSubmit,
   invoiceView,
-  myPayments,
+  myPaymentsPage,
   myPayoutStatus,
   opsAssignments,
   retryPayout,
@@ -55,7 +56,12 @@ export const payoutsRouter = router({
     return myPayoutStatus(ctx.db, ctx.user.id);
   }),
 
-  myPayments: expertProcedure.query(({ ctx }) => myPayments(ctx.db, ctx.user.id)),
+  /** The expert's own invoices and payouts, 20 at a time, newest first. */
+  myPayments: expertProcedure
+    .input(
+      z.strictObject({ cursor: pageFields(20).cursor, limit: pageFields(20).limit }).optional(),
+    )
+    .query(({ ctx, input }) => myPaymentsPage(ctx.db, ctx.user.id, input)),
 
   myInvoice: expertProcedure
     .input(z.strictObject({ invoiceId: id }))
@@ -92,18 +98,22 @@ export const payoutsRouter = router({
     )
     .query(({ ctx, input }) => opsPayoutsPage(ctx.db, input.filter, input.page)),
 
-  /** Ops: what "Pay all ready" would queue for the filter (count and totals). */
+  /** Ops: every approved work item bulk pay would bill for the filter, totals and hash. */
   readyPreview: opsProcedure
     .input(z.strictObject({ filter: payoutFilter.default({}), quantity: bulkQuantity }))
     .query(({ ctx, input }) => readyPreview(ctx.db, input.filter, input.quantity)),
 
-  /** Ops: queues a payout for every ready assignment in the filter. Same batchId = same batch. */
+  /**
+   * Ops: pays every approved work item in the preview ops confirmed. Refused unless
+   * `previewHash` still matches (C49). Same batchId = same batch.
+   */
   payAllReady: opsProcedure
     .input(
       z.strictObject({
         filter: payoutFilter.default({}),
         quantity: bulkQuantity,
         batchId: id,
+        previewHash: z.string().regex(/^[0-9a-f]{64}$/),
       }),
     )
     .mutation(({ ctx, input }) => payAllReady(ctx, ctx.user.id, input)),

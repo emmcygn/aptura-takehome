@@ -3,8 +3,8 @@ import { z } from 'zod';
 
 /*
  * The shapes the expert quiz procedures take and return. Expert views are
- * strict allow-lists: an answer key, score, rubric guidance or private note
- * has nowhere to go. Build each one field by field and parse it on the way out.
+ * strict allow-lists: an answer key, rubric guidance or private note has
+ * nowhere to go. A decided result's own score and pass mark are shown (C6). Build each one field by field and parse it on the way out.
  */
 
 export const uuid = z.uuid().transform((value) => value.toLowerCase());
@@ -213,6 +213,13 @@ export const resultView = z.strictObject({
   kind: z.enum(ASSESSMENT_KINDS),
   content: expertContent,
   passed: z.boolean().nullable(),
+  /**
+   * Once the result is decided: the score and the pass mark, both in percent (compliance C6).
+   * Null while waiting, so a held fail shows no score before a person releases it.
+   */
+  marks: z
+    .strictObject({ percent: z.number().min(0).max(100), passMark: z.number().min(0).max(100) })
+    .nullable(),
   feedback: z.string().nullable(),
   /** Whether the application step already shows this result. */
   application: z
@@ -223,7 +230,7 @@ export const resultView = z.strictObject({
   /** The start page, when another try might be possible. */
   startPath: z.string().nullable(),
   retryAt: instant.nullable(),
-  /** The Aptura team reviews every result for this quiz before it is shared. */
+  /** A person checks every fail on this quiz before it is shared. Passes are shared at once. */
   heldForReview: z.boolean(),
 });
 export type ResultView = z.infer<typeof resultView>;

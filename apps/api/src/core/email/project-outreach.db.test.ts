@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest';
 import { insertAccount } from '../../testing/app.js';
 import { useTestDatabase } from '../../testing/database.js';
 import { insertProject, signInOps } from '../../testing/jobs.js';
+import { saveContactPreferences } from './contact-preferences.js';
 import { projectOutreachKey } from './project-outreach.js';
 
 /*
@@ -32,6 +33,12 @@ async function setup() {
   const { db } = database;
   const session = await signInOps(db);
   const expert = await insertAccount(db, 'expert');
+  // Bring back and invites are optional topics, off until the expert ticks them (C33).
+  await saveContactPreferences(db, expert.id, {
+    channels: ['email'],
+    frequency: 'any',
+    topics: ['new_projects', 'bring_back', 'reminders'],
+  });
   const past = await insertProject(db, session.ops.id, 'completed');
   const next = await insertProject(db, session.ops.id, 'active');
   const assignmentId = newId();

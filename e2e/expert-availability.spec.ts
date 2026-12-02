@@ -39,7 +39,7 @@ test('an expert who is not available drops out of Bring back', async ({ context,
   const expert = await context.newPage();
   await test.step('the expert says they are not available right now', async () => {
     await signIn(expert, 'expert', TAMSIN);
-    await expert.goto(origin('expert') + '/profile');
+    await expert.goto(origin('expert') + '/profile/availability');
     const card = expert.getByRole('form', { name: 'Availability' });
     await card.getByRole('checkbox', { name: /Not available right now/ }).check();
     await card.getByLabel(/Back on/).fill('2027-03-01');

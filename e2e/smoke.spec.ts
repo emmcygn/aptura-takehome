@@ -11,38 +11,55 @@ import {
 } from './fixtures.js';
 import { origin, type App } from './runtime.js';
 
+/** [path, page title, menu label, menu group]. A page with no group is a top-level link. */
+type MenuPage = readonly [path: string, title: string, label: string, group?: string];
+
 const apps = {
   expert: {
     product: 'Aptura Expert portal',
     pages: [
-      ['/opportunities', 'Opportunities'],
-      ['/applications', 'My applications'],
-      ['/onboarding', 'Onboarding'],
-      ['/projects', 'Projects'],
-      ['/profile', 'Profile'],
-      ['/assessments', 'My assessments'],
+      ['/home', 'Home', 'Home'],
+      ['/applications', 'My applications', 'Applications', 'My work'],
+      ['/opportunities', 'Opportunities', 'Opportunities'],
+      ['/onboarding', 'Onboarding', 'Onboarding', 'My work'],
+      ['/projects', 'Projects', 'Projects and invites', 'My work'],
+      ['/profile', 'Profile', 'Profile'],
+      ['/assessments', 'My assessments', 'Assessments', 'My work'],
     ],
+    // A page with sibling tabs, and the tab the walk follows.
+    tab: {
+      from: ['/profile', 'Profile'],
+      bar: 'Profile',
+      to: ['/profile/availability', 'Availability'],
+    },
   },
   ops: {
     product: 'Aptura Operations',
     pages: [
-      ['/jobs', 'Jobs'],
-      ['/applicants', 'Experts in review'],
-      ['/onboarding', 'Who is stuck'],
-      ['/assessments', 'Assessments'],
-      ['/projects', 'Projects'],
-      ['/search', 'Search'],
-      // The Sourcing and Internal tools groups (menu only; routes are unchanged).
-      ['/sources', 'Sources'],
-      ['/prospects', 'Prospects'],
-      ['/outreach', 'Outreach'],
-      ['/assessments/held', 'Held results'],
-      ['/about-demo', 'About this demo'],
+      // The first page is where ops lands after sign-in.
+      ['/onboarding', 'Who is stuck', 'Who is stuck'],
+      ['/applicants', 'Experts in review', 'Experts in review', 'Pipeline'],
+      ['/jobs', 'Jobs', 'Jobs', 'Pipeline'],
+      ['/assessments', 'Assessments', 'Assessments', 'Pipeline'],
+      ['/projects', 'Projects', 'Projects', 'Projects'],
+      ['/search', 'Search', 'Expert search'],
+      ['/sources', 'Sources', 'Sources and keys', 'Sourcing'],
+      ['/prospects', 'Prospects', 'Prospects', 'Sourcing'],
+      ['/outreach', 'Outreach', 'Outreach', 'Sourcing'],
     ],
+    tab: {
+      from: ['/assessments', 'Assessments'],
+      bar: 'Assessments',
+      to: ['/assessments/held', 'Held results'],
+    },
   },
 } as const satisfies Record<
   App,
-  { product: string; pages: readonly (readonly [string, string])[] }
+  {
+    product: string;
+    pages: readonly MenuPage[];
+    tab: { from: readonly [string, string]; bar: string; to: readonly [string, string] };
+  }
 >;
 
 const sites = ['expert', 'ops'] as const;
@@ -66,7 +83,18 @@ const accountNames = {
   ],
   ops: ['Olivia Park', 'Marcus Reid'],
 } as const;
-const primaryName = { expert: accountNames.expert[0], ops: accountNames.ops[0] } as const;
+/*
+ * Amara (expert 1) has no CV or details yet, so the guided setup at /welcome opens instead of
+ * Home. The page-by-page checks sign in as Benedikt (expert 2), whose setup is finished.
+ */
+const primaryIndex = { expert: 1, ops: 0 } as const;
+const primaryAccount = (app: App) => seededAccount(app, primaryIndex[app]);
+const primaryName = {
+  expert: accountNames.expert[primaryIndex.expert],
+  ops: accountNames.ops[primaryIndex.ops],
+} as const;
+const setupUnfinished: Readonly<Record<App, readonly number[]>> = { expert: [0], ops: [] };
+const WELCOME = ['/welcome', 'Welcome to Aptura'] as const;
 const privateShell = (page: Page) => page.locator('[data-private-page]');
 
 async function awaitVerification(page: Page, app: App) {
@@ -95,7 +123,11 @@ const heading = (page: Page, name: string) =>
   page.getByRole('main').getByRole('heading', { name, exact: true, level: 1 });
 const nav = (page: Page) => page.getByRole('navigation', { name: 'Main', exact: true });
 
-async function expectPage(page: Page, app: App, [path, title]: readonly [string, string]) {
+async function expectPage(
+  page: Page,
+  app: App,
+  [path, title]: readonly [string, string, ...unknown[]],
+) {
   await expect(page).toHaveURL(origin(app) + path);
   await expect(heading(page, title)).toBeVisible();
   await expect(page).toHaveTitle(`${title} | ${apps[app].product}`);
@@ -148,7 +180,11 @@ for (const app of sites) {
       await expect(page).toHaveURL(origin(other) + '/sign-in');
       await expect(page.getByRole('banner')).toBeHidden();
       await signIn(page, app, { email });
-      await expectPage(page, app, apps[app].pages[0]);
+      await expectPage(
+        page,
+        app,
+        setupUnfinished[app].includes(index) ? WELCOME : apps[app].pages[0],
+      );
       const name = accountNames[app][index];
       if (name === undefined) throw new Error('Expected name for this seed account');
       const account = page.getByRole('banner').getByRole('button', { name, exact: true });
@@ -178,7 +214,7 @@ for (const app of sites) {
         const menu = nav(page);
         await openSignIn(page, app);
         if (mobile) await expectNoOverflow(page);
-        await submitSignIn(page, seededAccount(app));
+        await submitSignIn(page, primaryAccount(app));
         await expectPage(page, app, pages[0]);
 
         const expectCurrent = async (path: string, title: string) => {
@@ -197,33 +233,63 @@ for (const app of sites) {
         // The first menu item also needs a click that changes the route.
         await page.goto(origin(app) + pages[1][0]);
         await expectPage(page, app, pages[1]);
-        for (const [path, title] of pages) {
+        const tabTo = async (target: Locator) => {
+          for (let i = 0; i < 60; i++) {
+            if (await target.evaluate((element) => element === document.activeElement)) break;
+            await page.keyboard.press('Tab');
+          }
+          await expect(target).toBeFocused();
+        };
+        for (const [path, title, label, group] of pages as readonly MenuPage[]) {
           await test.step(title, async () => {
+            // A closed group hides its links. Open it the way a person would.
+            const heading =
+              group === undefined
+                ? undefined
+                : menu.getByRole('button', { name: new RegExp(`^${group}(?: \\d+)?$`) });
             if (mobile) {
               await menuButton.press('Enter');
               await expect(close).toBeFocused();
-              // Grouped items sit after others, so Tab until the link has focus.
-              const destination = navLink(menu, path, title);
-              for (let i = 0; i < 40; i++) {
-                await page.keyboard.press('Tab');
-                if (await destination.evaluate((link) => link === document.activeElement)) break;
+              if (heading && (await heading.getAttribute('aria-expanded')) === 'false') {
+                await tabTo(heading);
+                await page.keyboard.press('Enter');
+                await expect(heading).toHaveAttribute('aria-expanded', 'true');
               }
-              await expect(destination).toBeFocused();
+              await tabTo(navLink(menu, path, label));
               await page.keyboard.press('Enter');
               await expect(dialog).toBeHidden();
             } else {
-              await navLink(menu, path, title).click();
+              if (heading && (await heading.getAttribute('aria-expanded')) === 'false') {
+                await heading.click();
+              }
+              await navLink(menu, path, label).click();
             }
             await expectPage(page, app, [path, title]);
-            await expectCurrent(path, title);
+            await expectCurrent(path, label);
             if (mobile) await expectNoOverflow(page);
 
             await page.goto(origin(app) + path);
             await expectPage(page, app, [path, title]);
-            await expectCurrent(path, title);
+            await expectCurrent(path, label);
             if (mobile) await expectNoOverflow(page);
           });
         }
+
+        await test.step('sibling tabs', async () => {
+          const { from, bar, to } = apps[app].tab;
+          await page.goto(origin(app) + from[0]);
+          await expectPage(page, app, from);
+          const tabs = page.getByRole('navigation', { name: bar, exact: true });
+          await tabs.getByRole('link', { name: to[1], exact: true }).click();
+          await expectPage(page, app, to);
+          await expect(tabs.getByRole('link', { name: to[1], exact: true })).toHaveAttribute(
+            'aria-current',
+            'page',
+          );
+          // The menu still marks the item that owns the tab.
+          await expectCurrent(from[0], from[1]);
+          if (mobile) await expectNoOverflow(page);
+        });
 
         await page.goto(origin(app) + '/missing-smoke-page');
         await expectPage(page, app, ['/missing-smoke-page', 'Page not found']);
@@ -238,7 +304,7 @@ for (const app of sites) {
         await expect
           .poll(() => new URL(page.url()).searchParams.get('returnTo'))
           .toBe(privatePage[0]);
-        await submitSignIn(page, seededAccount(app));
+        await submitSignIn(page, primaryAccount(app));
         await expectPage(page, app, privatePage);
 
         const second = await context.newPage();
@@ -288,8 +354,8 @@ for (const app of sites) {
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
       const request = await started;
       response = page.waitForEvent('requestfinished', (finished) => finished === request);
-      await page.keyboard.type(seededAccount(app).email);
-      await expect(email).toHaveValue(seededAccount(app).email);
+      await page.keyboard.type(primaryAccount(app).email);
+      await expect(email).toHaveValue(primaryAccount(app).email);
       await expect(email).toBeFocused();
     } finally {
       release();
@@ -298,9 +364,9 @@ for (const app of sites) {
     await response;
     expect((await request.response())?.ok()).toBe(true);
     await awaitVerification(page, app);
-    await expect(email).toHaveValue(seededAccount(app).email);
+    await expect(email).toHaveValue(primaryAccount(app).email);
     await expect(email).toBeFocused();
-    await submitSignIn(page, seededAccount(app));
+    await submitSignIn(page, primaryAccount(app));
     await expectPage(page, app, apps[app].pages[0]);
   });
 
@@ -325,7 +391,7 @@ for (const app of sites) {
     expect((await failed).failure()?.errorText).toBe('net::ERR_INTERNET_DISCONNECTED');
     await page.getByRole('button', { name: 'Try again', exact: true }).click();
     await expect(heading(page, 'Sign in')).toBeVisible();
-    await submitSignIn(page, seededAccount(app));
+    await submitSignIn(page, primaryAccount(app));
     await expectPage(page, app, [path, title]);
   });
 
@@ -343,7 +409,7 @@ for (const app of sites) {
     });
     page.on('requestfinished', (request) => running.delete(request));
     page.on('requestfailed', (request) => running.delete(request));
-    await signIn(page, app);
+    await signIn(page, app, primaryAccount(app));
     await expectPage(page, app, apps[app].pages[0]);
     await expect(privateShell(page)).toBeVisible();
 
@@ -465,7 +531,7 @@ for (const app of sites) {
       return result;
     };
 
-    await signIn(page, app);
+    await signIn(page, app, primaryAccount(app));
     await expectPage(page, app, [path, title]);
     // Start from a private document navigation so Back exercises the document lifecycle.
     await page.reload();
@@ -494,7 +560,7 @@ for (const app of sites) {
 }
 
 test('expert and ops sessions coexist in one browser context', async ({ page, context }) => {
-  await signIn(page, 'expert');
+  await signIn(page, 'expert', primaryAccount('expert'));
   const ops = await context.newPage();
   await ops.bringToFront();
   await signIn(ops, 'ops');

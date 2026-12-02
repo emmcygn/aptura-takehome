@@ -75,8 +75,10 @@ it('says "still open right now" only before the cutoff', async () => {
     .mockReturnValueOnce(new Promise(() => undefined))
     .mockRejectedValueOnce(badRequest());
   fireEvent.click(screen.getByRole('button', { name: 'Submit revision 7' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Hand in' }));
   await later(15_000);
   fireEvent.click(screen.getByRole('button', { name: 'Submit revision 7' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Hand in' }));
   await later(0);
   expect(notice()).toHaveTextContent(STILL_OPEN);
   expect(notice()).toHaveTextContent(MAY_GO_THROUGH);

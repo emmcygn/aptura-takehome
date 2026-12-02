@@ -196,6 +196,12 @@ export const outreachSequenceEnrollments = pgTable(
     ),
     index('outreach_sequence_enrollments_prospect_idx').on(t.prospectId),
     index('outreach_sequence_enrollments_enrolled_by_idx').on(t.enrolledBy),
+    // A sequence's enrolments, newest first.
+    index('outreach_sequence_enrollments_sequence_enrolled_idx').on(
+      t.sequenceId,
+      t.enrolledAt.desc().nullsFirst(),
+      t.id.desc().nullsFirst(),
+    ),
     index('outreach_sequence_enrollments_due_idx')
       .on(t.nextDueAt)
       .where(sql`state = 'active'`),

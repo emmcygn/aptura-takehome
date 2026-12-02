@@ -21,6 +21,7 @@ function expert(over: Record<string, unknown>) {
     matchCount: null,
     pendingInvite: false,
     idVerified: false,
+    idProvider: null,
     contactedAt: null,
     ...over,
   };
@@ -284,18 +285,46 @@ it('asks only for identity-verified people when the box is ticked, and badges th
     const filter = (input as { identityVerified?: boolean }).identityVerified === true;
     asked.push(input as Record<string, unknown>);
     return {
-      experts: filter ? [expert({ idVerified: true })] : [expert({ idVerified: true }), experts[1]],
+      experts: filter
+        ? [expert({ idVerified: true, idProvider: 'fake' })]
+        : [expert({ idVerified: true, idProvider: 'fake' }), experts[1]],
+      nextCursor: null,
+      total: { count: filter ? 1 : 2, exact: true },
     };
   });
   await screen.findByRole('checkbox', { name: 'Choose Tamsin Vale' });
   const table = screen.getByRole('table', { name: 'Past experts' });
-  expect(within(table).getAllByText('ID verified')).toHaveLength(1);
+  // Compliance C32: the badge says who checked, and a fake check says it is practice.
+  expect(within(table).getAllByText('ID checked: practice check (not real)')).toHaveLength(1);
   expect(asked.at(-1)).not.toHaveProperty('identityVerified');
 
-  fireEvent.click(screen.getByRole('checkbox', { name: 'Identity verified' }));
-  await waitFor(() => expect(asked.at(-1)).toMatchObject({ identityVerified: true }));
+  // Compliance C31: the filter says what it is for, and how many it hides.
+  fireEvent.click(
+    screen.getByRole('checkbox', { name: 'ID check still valid (needed before an offer)' }),
+  );
+  await waitFor(() => expect(asked.some((input) => input['identityVerified'] === true)).toBe(true));
   await waitFor(() =>
     expect(screen.queryByRole('checkbox', { name: 'Choose Tamsin Vale' })).not.toBeInTheDocument(),
   );
   expect(screen.getByRole('checkbox', { name: 'Choose Liora Venn' })).toBeInTheDocument();
+  expect(
+    await screen.findByText(/1 more expert has no valid ID check and is hidden/),
+  ).toBeVisible();
+});
+
+it('loads the next 50 past experts from the server and says how many there are', async () => {
+  const asked: Record<string, unknown>[] = [];
+  open((path, input) => {
+    if (path !== 'projects.dormant') return undefined;
+    asked.push(input as Record<string, unknown>);
+    return (input as { cursor?: string }).cursor === 'next'
+      ? { experts: [experts[1]], nextCursor: null, total: null }
+      : { experts: [experts[0]], nextCursor: 'next', total: { count: 2, exact: true } };
+  });
+  await screen.findByRole('checkbox', { name: 'Choose Liora Venn' });
+  const more = screen.getByRole('navigation', { name: 'More past experts' });
+  expect(within(more).getByText('Showing 1 of 2')).toBeInTheDocument();
+  fireEvent.click(within(more).getByRole('button', { name: 'Load more past experts' }));
+  await waitFor(() => expect(asked.at(-1)).toMatchObject({ cursor: 'next' }));
+  expect(await within(more).findByText('Showing 2 of 2')).toBeInTheDocument();
 });

@@ -82,6 +82,7 @@ async function openReview(attemptId = ATTEMPT) {
 async function lostReply() {
   delivery.submit.mutate.mockReturnValueOnce(never());
   click('Submit revision 7');
+  click('Hand in');
   await later(15_000);
   expect(screen.getByRole('alert')).toHaveTextContent(COULD_NOT_CONFIRM);
 }
@@ -98,6 +99,7 @@ describe('what Review says after a hand-in whose reply was lost', () => {
       ),
     );
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     expect(screen.getByRole('alert')).not.toHaveTextContent(NOT_HANDED_IN);
     expect(screen.getByRole('alert')).toHaveTextContent(COULD_NOT_CONFIRM);
@@ -108,6 +110,7 @@ describe('what Review says after a hand-in whose reply was lost', () => {
     await lostReply();
     delivery.submit.mutate.mockRejectedValueOnce(forbidden());
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     expect(screen.getByText(COULD_NOT_CONFIRM)).toBeInTheDocument();
     delivery.getAttempt.mutate.mockResolvedValue(saved());
@@ -121,6 +124,7 @@ describe('what Review says after a hand-in whose reply was lost', () => {
       ),
     );
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     expect(screen.getByRole('alert')).not.toHaveTextContent(NOT_HANDED_IN);
     expect(screen.getByRole('alert')).toHaveTextContent(COULD_NOT_CONFIRM);
@@ -134,6 +138,7 @@ describe('what Review says after a hand-in whose reply was lost', () => {
     await openReview();
     delivery.submit.mutate.mockReturnValueOnce(never());
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     expect(handInMaybe(currentScope() as never, 'account-1', ATTEMPT)).toBe(true);
     cleanup();
@@ -146,6 +151,7 @@ describe('what Review says after a hand-in whose reply was lost', () => {
       ),
     );
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     expect(screen.getByRole('alert')).not.toHaveTextContent(NOT_HANDED_IN);
   });
@@ -158,6 +164,7 @@ describe('what Review says after a hand-in whose reply was lost', () => {
       attempt: progress({ revision: 8, answers: { q1: choices('a') } }),
     });
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     expect(handInMaybe(currentScope() as never, 'account-1', ATTEMPT)).toBe(true);
     delivery.submit.mutate.mockRejectedValueOnce(bad());
@@ -170,6 +177,7 @@ describe('what Review says after a hand-in whose reply was lost', () => {
     // The new revision must be confirmed, or nothing is sent.
     fireEvent.click(screen.getByRole('checkbox', { name: /They are revision 8/ }));
     click('Submit revision 8');
+    click('Hand in');
     await later(0);
     expect(delivery.submit.mutate).toHaveBeenCalledTimes(3);
     expect(screen.getByRole('alert')).not.toHaveTextContent(NOT_HANDED_IN);
@@ -187,6 +195,7 @@ describe('what Review says after a hand-in whose reply was lost', () => {
       delivery.submit.mutate.mockRejectedValueOnce(bad());
       delivery.getResult.mutate.mockRejectedValue(failure(status, code, reason));
       click('Submit revision 7');
+      click('Hand in');
       await later(0);
       expect(screen.getByText(COULD_NOT_CONFIRM)).toBeInTheDocument();
       expect(screen.queryByText(NOT_HANDED_IN)).not.toBeInTheDocument();
@@ -197,6 +206,7 @@ describe('what Review says after a hand-in whose reply was lost', () => {
     await openReview();
     delivery.submit.mutate.mockRejectedValueOnce(forbidden());
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     expect(screen.getByText(REFUSED)).toBeInTheDocument();
     expect(handInMaybe(currentScope() as never, 'account-1', ATTEMPT)).toBe(false);
@@ -209,6 +219,7 @@ describe('what Review says after a hand-in whose reply was lost', () => {
     delivery.submit.mutate.mockRejectedValueOnce(bad());
     await openReview(OTHER);
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     expect(screen.getByRole('alert')).toHaveTextContent(REFUSED);
   });
@@ -222,6 +233,7 @@ describe('what Review says after a hand-in whose reply was lost', () => {
     await openReview();
     delivery.submit.mutate.mockRejectedValueOnce(bad());
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     expect(screen.getByRole('alert')).toHaveTextContent(REFUSED);
   });
@@ -244,6 +256,7 @@ describe('what Review says after a hand-in whose reply was lost', () => {
     await later(0);
     delivery.submit.mutate.mockReturnValueOnce(never());
     click('Submit revision 7');
+    click('Hand in');
     await later(30_000);
     expect(handInMaybe(currentScope() as never, 'account-1', ATTEMPT)).toBe(true);
   });
@@ -254,6 +267,7 @@ describe('a clear final error that is not a refusal', () => {
     await openReview();
     delivery.submit.mutate.mockRejectedValueOnce(bad());
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     expect(screen.getByRole('alert')).toHaveTextContent(REFUSED);
     expect(handInMaybe(currentScope() as never, 'account-1', ATTEMPT)).toBe(false);
@@ -271,6 +285,7 @@ describe('a clear final error that is not a refusal', () => {
     delivery.submit.mutate.mockRejectedValueOnce(bad());
     delivery.getResult.mutate.mockRejectedValue(new Error('offline'));
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     expect(screen.getByRole('alert')).toHaveTextContent(
       /We could not tell whether your answers were handed in/,

@@ -664,7 +664,7 @@ describe('bringing experts back', () => {
     await check(expired.id, -1);
     const ask = async (filters: Record<string, unknown>) => {
       const list = await ops.browser.query<{
-        experts: { expertId: string; idVerified: boolean }[];
+        experts: { expertId: string; idVerified: boolean; idProvider: string | null }[];
       }>('ops', 'projects.dormant', { inactiveDays: 30, fromProjectIds: [past], ...filters });
       expect(list.error, JSON.stringify(list.error)).toBeUndefined();
       return list.data?.experts ?? [];
@@ -673,11 +673,12 @@ describe('bringing experts back', () => {
       verified.id,
     ]);
     const all = await ask({});
-    expect(all.map((row) => [row.expertId, row.idVerified]).sort()).toEqual(
+    // Compliance C32: the provider comes with a valid check only.
+    expect(all.map((row) => [row.expertId, row.idVerified, row.idProvider]).sort()).toEqual(
       [
-        [verified.id, true],
-        [expired.id, false],
-        [none.id, false],
+        [verified.id, true, 'fake'],
+        [expired.id, false, null],
+        [none.id, false, null],
       ].sort(),
     );
   });

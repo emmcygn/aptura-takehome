@@ -489,7 +489,8 @@ async function requireActiveExpert(tx: Tx, expertId: string, agreeing: boolean):
     throw new AppError({
       code: 'FORBIDDEN',
       reason: 'account_blocked',
-      message: 'Your account cannot be changed right now. Contact the team if you need help.',
+      message:
+        'Your account cannot be changed right now. Contact the team at experts@aptura.example if you need help.',
     });
   }
 }

@@ -77,6 +77,7 @@ async function leaveWhileRunning() {
   const reply = held<unknown>();
   delivery.submit.mutate.mockReturnValueOnce(reply.promise);
   click('Submit revision 7');
+  click('Hand in');
   await later(0);
   cleanup();
   return reply;
@@ -135,10 +136,12 @@ describe('the message follows the store', () => {
     await later(0);
     delivery.submit.mutate.mockReturnValueOnce(new Promise(() => undefined));
     click('Submit revision 7');
+    click('Hand in');
     await later(15_000);
     const second = held<unknown>();
     delivery.submit.mutate.mockReturnValueOnce(second.promise);
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     cleanup();
     renderPage(<AttemptPage params={{ attemptId: ATTEMPT }} />);
@@ -258,6 +261,7 @@ describe('at the deadline, with a hand-in that may have gone through', () => {
     await later(0);
     delivery.submit.mutate.mockReturnValueOnce(new Promise(() => undefined));
     click('Submit revision 7');
+    click('Hand in');
     await later(30_000);
     expect(document.body).not.toHaveTextContent(NOT_HANDED_IN);
     expect(screen.getAllByText(/Time is up/).length).toBeGreaterThan(0);

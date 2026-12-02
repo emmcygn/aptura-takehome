@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { createMemoryHistory } from '@tanstack/react-router';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { expect, it } from 'vitest';
 import { App, createAppRouter } from '../../router';
 import { account, network } from '../../test/network';
@@ -9,10 +9,10 @@ const applicationId = '0198b3c4-0000-7000-8000-000000000001';
 const jobId = '0198b3c4-0000-7000-8000-000000000002';
 const expertId = '0198b3c4-0000-7000-8000-000000000003';
 
-function open(path: string, respond: (path: string) => unknown) {
-  network((called) => {
+function open(path: string, respond: (path: string, input: unknown) => unknown) {
+  network((called, input) => {
     if (called === 'auth.me') return { data: { user: account } };
-    return { data: respond(called) };
+    return { data: respond(called, input) };
   });
   const router = createAppRouter(createMemoryHistory({ initialEntries: [path] }));
   render(<App router={router} />, { onCaughtError: () => undefined });
@@ -124,7 +124,11 @@ const listed = {
 const names = () => screen.getAllByRole('rowheader').map((cell) => cell.textContent);
 
 it('sorts by a column header and filters by who acts next and by name or job', async () => {
-  open('/applicants', () => listed);
+  const searches: unknown[] = [];
+  open('/applicants', (path, input) => {
+    if (path === 'applications.opsList') searches.push((input as { search?: string }).search);
+    return listed;
+  });
   await screen.findByText('Hugo Almeida');
   // Newest status change first by default.
   expect(names()).toEqual(['Hugo Almeida', 'Amara Okafor', 'Benedikt Larsen']);
@@ -142,12 +146,19 @@ it('sorts by a column header and filters by who acts next and by name or job', a
   expect(names()).toEqual(['Amara Okafor']);
   fireEvent.change(screen.getByLabelText('Next to act'), { target: { value: '' } });
 
+  // The search goes to the server (it covers every application, not only loaded ones).
   fireEvent.change(screen.getByLabelText('Find expert or job'), {
     target: { value: 'financial' },
   });
-  expect(names()).toEqual(['Benedikt Larsen']);
+  await waitFor(() => expect(names()).toEqual(['Benedikt Larsen']));
+  expect(searches).toContain('financial');
   fireEvent.change(screen.getByLabelText('Find expert or job'), { target: { value: 'nobody' } });
-  expect(screen.getByText('No loaded applications match.')).toBeInTheDocument();
+  expect(await screen.findByText('No loaded applications match.')).toBeInTheDocument();
+});
+
+it('shows how many match out of the server total', async () => {
+  open('/applicants', () => ({ ...listed, total: { count: 120, exact: true } }));
+  expect(await screen.findByText('Showing 3 of 120')).toBeInTheDocument();
 });
 
 it('shows status and next to act as coloured badges', async () => {

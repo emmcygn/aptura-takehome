@@ -158,9 +158,37 @@ it('says the result waits for a review when the quiz holds results', async () =>
   );
   await open();
   expect(screen.getByTestId('held-for-review')).toHaveTextContent(
-    /reviews every result for this quiz before it’s shared/,
+    /checks every fail on this quiz before it’s shared/,
   );
   expect(screen.getByText(/The Aptura team will look at this next/)).toBeInTheDocument();
+});
+
+// Compliance C6: the expert sees their score against the pass mark, and how to ask a person.
+it('shows the score against the pass mark, and how to ask a person to review a fail', async () => {
+  getResult.mockResolvedValue(
+    resultView(
+      { passed: false, next: 'nobody', heldForReview: true, marks: { percent: 60, passMark: 70 } },
+      { state: 'not_passed', ...counted },
+    ),
+  );
+  await open();
+  expect(screen.getByTestId('marks')).toHaveTextContent('You scored 60%. The pass mark is 70%.');
+  expect(screen.getByText(/checked this result before it was shared/)).toBeInTheDocument();
+  const ask = screen.getByTestId('ask-for-review');
+  expect(ask).toHaveTextContent(/ask a person to review it/);
+  expect(ask.querySelector('a')?.getAttribute('href')).toMatch(/^mailto:experts@aptura\.example\?/);
+});
+
+it('shows the score on a pass, with no review prompt', async () => {
+  getResult.mockResolvedValue(
+    resultView(
+      { passed: true, next: 'nobody', marks: { percent: 90, passMark: 70 } },
+      { state: 'passed', ...counted },
+    ),
+  );
+  await open();
+  expect(screen.getByTestId('marks')).toHaveTextContent('You scored 90%. The pass mark is 70%.');
+  expect(screen.queryByTestId('ask-for-review')).not.toBeInTheDocument();
 });
 
 it('says nothing about a review for a normal quiz', async () => {

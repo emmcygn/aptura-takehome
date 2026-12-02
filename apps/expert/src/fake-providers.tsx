@@ -7,7 +7,6 @@ import {
   Field,
   Form,
   Input,
-  PracticeNotice,
   TextLink,
 } from '@aptura/ui';
 import {
@@ -23,6 +22,7 @@ import { ProblemText } from './auth';
 import { PageLoading } from './page-view';
 import type { PageProps } from './pages';
 import { SessionFenceError, describeProblem } from './problems';
+import { ProviderNotice } from './provider-modes';
 import { safeReturnPath } from './return-path';
 import { usePrivateAccountId, usePrivateApi } from './router';
 import type { ApiScope } from './trpc';
@@ -147,10 +147,10 @@ function returnLink(value: unknown) {
 }
 
 const results = {
-  approved: 'Identity check approved.',
-  rejected: 'Identity check failed.',
-  signed: 'Demo contract signed.',
-  declined: 'Demo contract declined.',
+  approved: 'Identity check approved (demo).',
+  rejected: 'Identity check failed (demo).',
+  signed: 'Demo contract signed (demo only, not a real agreement).',
+  declined: 'Demo contract declined (demo). To reopen it, contact us.',
 };
 
 function isResult(status: Answer['status']): status is keyof typeof results {
@@ -794,16 +794,29 @@ function Unavailable() {
 }
 
 /** Marks the page as a practice step, so nobody mistakes it for a real provider. */
-function DemoNotice({ lead, children }: { lead: string; children: string }) {
-  return <PracticeNotice lead={lead}>{children}</PracticeNotice>;
+function DemoNotice({ kind, children }: { kind: 'identity' | 'esign'; children: string }) {
+  return (
+    <ProviderNotice kind={kind} lead="Demo only: nothing here is real.">
+      {children}
+    </ProviderNotice>
+  );
 }
+
+/** NFKD, case-folded, spaces collapsed; the server compares the same way. */
+function normalizeName(value: string): string {
+  return value.normalize('NFKD').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+/** What typing a name means here. Shown above the box (C28). */
+const SIGN_INTENT = 'By typing my name I agree to sign this agreement electronically.';
 
 export function FakeIdentity({ params }: PageProps) {
   const { ref } = params;
   return (
     <div className="flex w-full min-w-0 max-w-2xl flex-col gap-5">
-      <DemoNotice lead="Practice provider. In production: Stripe Identity.">
-        This is a demo simulation. You do not need to provide identity documents.
+      <DemoNotice kind="identity">
+        This is a practice identity check, so you do not provide any documents here. In production,
+        Stripe Identity asks for a photo ID and a selfie.
       </DemoNotice>
       {validRef(ref) ? <IdentityPage providerRef={ref} /> : <Unavailable />}
     </div>
@@ -882,8 +895,9 @@ export function FakeSign({ params }: PageProps) {
   const { ref } = params;
   return (
     <div className="flex w-full min-w-0 max-w-2xl flex-col gap-5">
-      <DemoNotice lead="Practice provider. In production: DocuSign.">
-        This is a demo simulation. Your answer only applies to this demo contract.
+      <DemoNotice kind="esign">
+        This is a placeholder agreement, not a contract. Your answer only applies to this demo. In
+        production, agreements are signed through DocuSign.
       </DemoNotice>
       {validRef(ref) ? <SignPage providerRef={ref} /> : <Unavailable />}
     </div>
@@ -948,7 +962,7 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
         open={declining && state.phase === 'open'}
         onOpenChange={setDeclining}
         title="Decline this agreement?"
-        description="This is your final answer for all your applications. You can’t change it. They can’t go ahead without a signed agreement."
+        description="This is your answer for all your applications, and they can’t go ahead without a signed agreement. If you change your mind, contact us to reopen it."
         confirmLabel="Decline"
         tone="danger"
         // Closes before anything is saved. A Cancel button could look as if it
@@ -990,7 +1004,7 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
                 !signature ||
                 signature.length > 200 ||
                 (state.phase === 'open' &&
-                  signature.toLowerCase() !== state.view.signerName.trim().toLowerCase())
+                  normalizeName(signature) !== normalizeName(state.view.signerName))
               ) {
                 setInvalidSignature('Type your name as it is shown (up to 200 characters).');
                 return;
@@ -999,6 +1013,7 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
               return answer('signed', signature);
             }}
           >
+            <p>{SIGN_INTENT}</p>
             <Field
               label="Your name"
               hint={`Type your name as shown: ${view.signerName}`}
@@ -1061,7 +1076,7 @@ function ContractDetails({ contract }: { contract: Contract }) {
     );
   }
   return (
-    <Card title="Contract details">
+    <Card title="Placeholder agreement (demo)">
       <p className="rounded-lg border border-line bg-subtle p-4 text-[0.875rem] leading-relaxed whitespace-pre-wrap wrap-anywhere">
         {contractText(contract.html)}
       </p>

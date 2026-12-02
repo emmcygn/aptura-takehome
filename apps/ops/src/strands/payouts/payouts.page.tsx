@@ -7,10 +7,10 @@ import {
   ErrorState,
   Field,
   formatAmount,
+  formatDate,
   formatPay,
   Input,
   Loading,
-  PracticeNotice,
   Select,
   TextSkeleton,
   useToast,
@@ -18,6 +18,7 @@ import {
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { describeProblem } from '../../problems';
+import { ProviderNotice } from '../../provider-modes';
 import { usePrivateApi } from '../../router';
 import type { ApiScope } from '../../trpc';
 
@@ -70,16 +71,51 @@ const STATES: readonly { value: PayState; label: string }[] = [
   { value: 'closed', label: 'Removed' },
 ];
 
-/** The practice-provider notice (F12). The expert Payments page has its own. */
+/** The practice-provider notice (F12, C21): only while payouts are a stand-in. */
 export function PracticeProviderNotice() {
   return (
-    <PracticeNotice lead="Practice provider: no real money moves.">
+    <ProviderNotice kind="payouts" lead="Practice provider: no real money moves.">
       Every payout here goes to a made-up account. In production, a payout provider such as Trolley
       or Stripe Connect sends the money and holds the bank details, so we never see them (see{' '}
       <code>docs/payouts.md</code>).
-    </PracticeNotice>
+    </ProviderNotice>
   );
 }
+
+const UTC = { timeZone: 'UTC' } as const;
+
+/** Above this, in major units of the payout's currency, a second person should approve. */
+const SECOND_APPROVER_MAJOR = 1_000;
+
+function minorDigits(currency: string): number {
+  return (
+    new Intl.NumberFormat('en-GB', { style: 'currency', currency }).resolvedOptions()
+      .maximumFractionDigits ?? 2
+  );
+}
+
+/** Same rule as the API's `needsSecondApprover`: shown only; real four-eyes is structural. */
+function overApproverLimit(amountMinor: number, currency: string): boolean {
+  return amountMinor > SECOND_APPROVER_MAJOR * 10 ** minorDigits(currency);
+}
+
+function SecondApproverFlag() {
+  return <Badge tone="warning">Needs second approver</Badge>;
+}
+
+/** The exact text ops types to confirm a batch: each currency's total, in plain digits. */
+function typedTotal(totals: readonly { currency: string; totalMinor: number }[]): string {
+  return totals
+    .map(
+      ({ currency, totalMinor }) =>
+        `${currency} ${(totalMinor / 10 ** minorDigits(currency)).toFixed(minorDigits(currency))}`,
+    )
+    .join(' + ');
+}
+
+/** Spaces, commas and case don't matter; every digit does. */
+const sameTotal = (typed: string, expected: string) =>
+  typed.replace(/[\s,]/g, '').toUpperCase() === expected.replace(/[\s,]/g, '').toUpperCase();
 
 function clean(filter: Filter): Filter {
   return Object.fromEntries(
@@ -126,17 +162,14 @@ export default function PayoutsPage() {
     <div className="flex min-w-0 flex-col gap-4">
       <PracticeProviderNotice />
       <p className="max-w-prose">
-        Marking work complete writes a self-billing invoice and pays it through the payout provider.
-        The expert gets a &ldquo;You&apos;ve been paid&rdquo; email.
+        Marking work complete writes an invoice and pays it through the payout provider. The expert
+        gets a &ldquo;You&apos;ve been paid&rdquo; email. Bulk pay bills only approved work items
+        (submitted tasks ops has reviewed), each one once.
       </p>
 
       <Filters data={data} filter={filter} onChange={change} />
       <Totals data={data} />
-      <PayAllReady
-        filter={applied}
-        ready={data.counts.ready}
-        onQueued={() => void list.refetch()}
-      />
+      <PayApprovedWork filter={applied} onQueued={() => void list.refetch()} />
 
       {data.rows.length === 0 ? (
         <EmptyState title="No assignments match these filters" titleAs="p" />
@@ -250,6 +283,9 @@ function Totals({ data }: { data: PageData }) {
   if (data.totals.length === 0) return null;
   return (
     <Card title="Totals for these filters">
+      <p className="mb-2 text-sm text-ink-muted">
+        In each expert&apos;s agreed currency. No conversion.
+      </p>
       <table className="w-full text-sm" aria-label="Totals per currency">
         <thead>
           <tr className="text-left text-ink-muted">
@@ -282,103 +318,182 @@ function newBatchId(): string {
   return crypto.randomUUID();
 }
 
-/** "Pay all ready" for the current filter: confirm with the count and totals, then queue. */
-function PayAllReady({
-  filter,
-  ready,
-  onQueued,
-}: {
-  filter: Filter;
-  ready: number;
-  onQueued: () => void;
-}) {
+/**
+ * Bulk pay for the current filter (C17–C20, C49): preview every approved work item, then
+ * type the exact total to confirm. The server pays only if the batch still matches the
+ * preview's hash.
+ */
+function PayApprovedWork({ filter, onQueued }: { filter: Filter; onQueued: () => void }) {
   const scope = usePrivateApi();
   const toast = useToast();
-  const [quantity, setQuantity] = useState('1');
+  // No default: ops says how many hours or days each item took (C17).
+  const [quantity, setQuantity] = useState('');
+  const [asked, setAsked] = useState<{ filter: Filter; quantity: number } | null>(null);
   const [open, setOpen] = useState(false);
   // One batch ID per dialog: a double click or a retry queues the same batch.
   const [batchId, setBatchId] = useState(newBatchId);
   const amount = Number(quantity);
-  const validQuantity = Number.isFinite(amount) && amount > 0 && amount <= 10_000;
+  const validQuantity =
+    quantity.trim() !== '' && Number.isFinite(amount) && amount > 0 && amount <= 10_000;
   const preview = useQuery({
-    ...scope.query(['payouts', 'readyPreview', filter, amount], (rpc, signal) =>
-      rpc.payouts.readyPreview.query({ filter, quantity: amount }, { signal }),
+    ...scope.query(['payouts', 'readyPreview', asked], (rpc, signal) =>
+      rpc.payouts.readyPreview.query(asked!, { signal }),
     ),
-    enabled: open && validQuantity,
+    enabled: asked !== null,
   });
-  const totals =
-    preview.data?.totals
-      .map(({ currency, totalMinor }) => formatAmount(totalMinor, currency))
-      .join(' + ') ?? '…';
+  // A preview for other filters or another quantity is no longer what would be paid.
+  const current =
+    asked !== null &&
+    JSON.stringify(asked.filter) === JSON.stringify(filter) &&
+    asked.quantity === amount;
+  const data = current ? preview.data : undefined;
+  const expected = data === undefined ? '' : typedTotal(data.totals);
 
   return (
-    <section aria-label="Pay all ready" className="flex flex-wrap items-end gap-2">
-      <Field
-        label="Units per assignment"
-        hint="Hours, days or tasks, at each agreed rate"
-        className="w-48"
-      >
-        <Input
-          inputMode="decimal"
-          value={quantity}
-          onChange={(event) => setQuantity(event.target.value)}
-        />
-      </Field>
-      <Button
-        variant="primary"
-        disabled={ready === 0 || !validQuantity}
-        onClick={() => {
-          setBatchId(newBatchId());
-          setOpen(true);
-        }}
-      >
-        Pay all ready ({ready})
-      </Button>
-      <ConfirmDialog
-        open={open}
-        onOpenChange={setOpen}
-        title="Pay all ready assignments?"
-        description={
-          preview.data === undefined ? (
-            'Counting…'
+    <section aria-label="Pay approved work" className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-end gap-2">
+        <Field
+          label="Hours or days per item"
+          hint="For hourly and daily rates. Task and case rates pay one unit per item."
+          className="w-56"
+        >
+          <Input
+            inputMode="decimal"
+            value={quantity}
+            onChange={(event) => setQuantity(event.target.value)}
+          />
+        </Field>
+        <Button disabled={!validQuantity} onClick={() => setAsked({ filter, quantity: amount })}>
+          Preview approved work
+        </Button>
+      </div>
+      {current && preview.isError && <p role="alert">{describeProblem(preview.error).message}</p>}
+      {data !== undefined && (
+        <Card title="Preview: what would be paid">
+          {data.count === 0 ? (
+            <p>No approved, unpaid work items match these filters.</p>
           ) : (
-            <>
-              This queues {preview.data.count} payout{preview.data.count === 1 ? '' : 's'} for{' '}
-              {totals}: {quantity} unit{amount === 1 ? '' : 's'} each at the agreed rate. Each
-              assignment is paid once, even if you click twice. Practice provider: no real money
-              moves.
-            </>
-          )
-        }
-        confirmLabel={
-          preview.data === undefined ? 'Pay all ready' : `Pay ${preview.data.count} now`
-        }
-        onConfirm={async () => {
-          const result = await scope.rpc.payouts.payAllReady.mutate({
-            filter,
-            quantity: amount,
-            batchId,
-          });
-          toast({
-            tone: 'success',
-            title: `${result.queued} payout${result.queued === 1 ? '' : 's'} queued`,
-          });
-          onQueued();
-        }}
-        getErrorMessage={(error) => describeProblem(error).message}
-      />
+            <div className="flex flex-col gap-3">
+              <p>
+                {data.count} item{data.count === 1 ? '' : 's'} for{' '}
+                {data.totals
+                  .map(({ currency, totalMinor }) => formatAmount(totalMinor, currency))
+                  .join(' + ')}
+                . In each expert&apos;s agreed currency. No conversion.
+                {data.remaining > 0 &&
+                  ` ${data.remaining} more wait: one batch pays at most ${data.max}, so pay again after this one.`}
+              </p>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm" aria-label="Work items to pay">
+                  <thead>
+                    <tr className="text-left text-ink-muted">
+                      <th scope="col">Expert</th>
+                      <th scope="col">Project</th>
+                      <th scope="col">Work item</th>
+                      <th scope="col">Units</th>
+                      <th scope="col">Amount</th>
+                      <th scope="col">Last paid on</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.items.map((item) => (
+                      <tr key={item.itemId}>
+                        <th scope="row" className="text-left font-normal">
+                          {item.expertName}
+                        </th>
+                        <td>{item.projectName}</td>
+                        <td>
+                          {item.taskRef}
+                          {item.submittedAt !== null && ` (${formatDate(item.submittedAt, UTC)})`}
+                        </td>
+                        <td>
+                          {item.quantity} {item.rateUnit}
+                        </td>
+                        <td>
+                          {formatAmount(item.amountMinor, item.currency)}{' '}
+                          {item.needsSecondApprover && <SecondApproverFlag />}
+                        </td>
+                        <td>
+                          {item.lastPaidAt === null ? 'Never' : formatDate(item.lastPaidAt, UTC)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div>
+                <Button
+                  variant="primary"
+                  onClick={() => {
+                    setBatchId(newBatchId());
+                    setOpen(true);
+                  }}
+                >
+                  Pay {data.count} item{data.count === 1 ? '' : 's'}
+                </Button>
+              </div>
+            </div>
+          )}
+        </Card>
+      )}
+      {data !== undefined && (
+        <ConfirmDialog
+          open={open}
+          onOpenChange={setOpen}
+          title={`Pay ${data.count} approved work item${data.count === 1 ? '' : 's'}?`}
+          description={`This pays ${expected}: each item once, as previewed. If anything changed since the preview, nothing is paid. Practice provider: no real money moves.`}
+          reason={{
+            label: `Type the total to confirm: ${expected}`,
+            required: true,
+            requiredMessage: 'Type the total exactly as shown.',
+          }}
+          confirmLabel={`Pay ${data.count} now`}
+          onConfirm={async (typed) => {
+            if (!sameTotal(typed, expected)) {
+              throw new Error(`That total doesn't match. Type ${expected} exactly.`);
+            }
+            const result = await scope.rpc.payouts.payAllReady.mutate({
+              filter,
+              quantity: amount,
+              batchId,
+              previewHash: data.previewHash,
+            });
+            toast({
+              tone: 'success',
+              title: `${result.queued} payout${result.queued === 1 ? '' : 's'} queued`,
+            });
+            setAsked(null);
+            onQueued();
+          }}
+          getErrorMessage={(error) =>
+            error instanceof Error && error.message.startsWith('That total')
+              ? error.message
+              : describeProblem(error).message
+          }
+        />
+      )}
     </section>
   );
 }
 
 function AssignmentCard({ row, onChanged }: { row: Row; onChanged: () => void }) {
   const scope = usePrivateApi();
-  const [quantity, setQuantity] = useState('7.5');
+  // No default amount (C17): ops says what was delivered and how much.
+  const [quantity, setQuantity] = useState('');
+  const [description, setDescription] = useState('');
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const readiness = READINESS[row.payoutReadiness];
   const nextRef = `deliverable_${row.payouts.filter(({ workRef }) => workRef.startsWith('deliverable_')).length + 1}`;
   const hasTerms = row.rateMinor !== null && row.currency !== null && row.rateUnit !== null;
+  const units = row.rateUnit === 'fixed' ? 1 : Number(quantity);
+  const validUnits =
+    row.rateUnit === 'fixed' || (quantity.trim() !== '' && units > 0 && units <= 10_000);
+  const estimate = hasTerms && validUnits ? Math.round(row.rateMinor! * units) : null;
+  const lastPaid = row.payouts
+    .filter(({ payoutStatus }) => payoutStatus === 'paid')
+    .map(({ issuedAt }) => issuedAt)
+    .at(-1);
 
   async function run(action: () => Promise<unknown>) {
     setBusy(true);
@@ -414,6 +529,8 @@ function AssignmentCard({ row, onChanged }: { row: Row; onChanged: () => void })
                 rateUnit: row.rateUnit!,
               })
             : 'No agreed pay terms'}
+          {' · '}
+          {lastPaid === undefined ? 'Never paid' : `Last paid on ${formatDate(lastPaid, UTC)}`}
         </p>
         {row.payouts.length > 0 && (
           <ul className="flex flex-col gap-1">
@@ -434,16 +551,31 @@ function AssignmentCard({ row, onChanged }: { row: Row; onChanged: () => void })
             className="flex flex-wrap items-end gap-2"
             onSubmit={(event) => {
               event.preventDefault();
+              if (!validUnits || description.trim() === '') {
+                setProblem('Enter what was delivered and, for hourly or daily rates, how much.');
+                return;
+              }
               void run(() =>
                 scope.rpc.payouts.completeWork.mutate({
                   assignmentId: row.assignmentId,
                   workRef: nextRef,
-                  quantity: Number(quantity),
-                  description: `${row.projectName}: ${nextRef.replace('_', ' ')}`,
+                  quantity: units,
+                  description: `${row.projectName} – ${description.trim()}`.slice(0, 200),
                 }),
               );
             }}
           >
+            <Field
+              label="What was delivered"
+              hint="Which work, for which period"
+              className="min-w-64 flex-1"
+            >
+              <Input
+                value={description}
+                maxLength={150}
+                onChange={(event) => setDescription(event.target.value)}
+              />
+            </Field>
             {row.rateUnit !== 'fixed' && (
               <Field label={row.rateUnit === 'hour' ? 'Hours' : 'Quantity'} className="w-28">
                 <Input
@@ -453,6 +585,13 @@ function AssignmentCard({ row, onChanged }: { row: Row; onChanged: () => void })
                 />
               </Field>
             )}
+            <p className="w-full text-sm text-ink-muted">
+              {estimate !== null && `Total ${formatAmount(estimate, row.currency!)}. `}
+              VAT: not charged (practice).{' '}
+              {estimate !== null && overApproverLimit(estimate, row.currency!) && (
+                <SecondApproverFlag />
+              )}
+            </p>
             <Button type="submit" variant="primary" disabled={busy}>
               Mark {nextRef.replace('_', ' ')} complete and pay
             </Button>

@@ -108,8 +108,12 @@ function EvalSuite() {
           <Card className="flex min-w-0 flex-col gap-2">
             <h2 className="font-heading text-xl">Can we trust the AI judge?</h2>
             <p>
-              <Badge tone={suite.data.trusted ? 'success' : 'danger'}>
-                {suite.data.trusted ? 'Trusted (κ ≥ 0.6)' : 'Not trusted (κ < 0.6)'}
+              <Badge
+                tone={
+                  suite.data.trusted ? 'success' : suite.data.provisional ? 'warning' : 'danger'
+                }
+              >
+                {suite.data.badge}
               </Badge>
             </p>
             <p>
@@ -119,7 +123,7 @@ function EvalSuite() {
                 {suite.data.observedAgreement}%
               </span> of {suite.data.labels} samples. Its agreement score is{' '}
               <span className="font-medium tabular-nums">{suite.data.kappa.toFixed(2)}</span>; we
-              trust it from 0.6.
+              trust it from 0.6, once at least 200 samples are labelled.
             </p>
             <p className="text-ink-muted">
               Scored by: <span className="font-medium">{assessorName(suite.data.assessor)}</span>.
@@ -317,8 +321,8 @@ function ClaudeRunBody({ plan }: { plan: QualityClaudeEval }) {
             Claude against the people&apos;s scores: same pass/fail on{' '}
             {Math.round(agreement.observed * 100)}%, agreement score (κ){' '}
             <span className="font-medium tabular-nums">{agreement.kappa.toFixed(2)}</span>.{' '}
-            <Badge tone={trust.trusted ? 'success' : 'danger'}>
-              {trust.trusted ? 'Claude trusted (κ ≥ 0.6)' : 'Claude not trusted (κ < 0.6)'}
+            <Badge tone={trust.trusted ? 'success' : trust.provisional ? 'warning' : 'danger'}>
+              Claude: {trust.badge}
             </Badge>
           </p>
           <p className="text-ink-muted">{trust.summary}</p>

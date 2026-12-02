@@ -336,9 +336,11 @@ describe('the assessor port', () => {
     expect(await gradeEvalSampleWithClaude(broken.grader, 'nope')).toBeNull();
   });
 
-  it('keeps the fake eval suite trusted, and the injection sample failing', async () => {
+  it('keeps the fake eval suite agreeing, provisional on its few labels, and the injection sample failing', async () => {
     const suite = await runEvalSuite(new FakeAssessor());
-    expect(suite.trusted).toBe(true);
+    // Under 200 labels the judge is provisional, never trusted, whatever κ says (C9).
+    expect(suite).toMatchObject({ trusted: false, provisional: true, enoughLabels: false });
+    expect(suite.kappa).toBeGreaterThanOrEqual(0.6);
     expect(suite.rows.find(({ id }) => id === 'injection_01')).toMatchObject({
       aiPass: false,
       agree: true,

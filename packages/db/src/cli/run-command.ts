@@ -2,7 +2,7 @@ import { loadEnv, type Env } from '@aptura/config';
 import { createDb, type Db } from '../client.js';
 
 export async function runDbCommand(
-  command: 'migrate' | 'seed' | 'reset',
+  command: 'migrate' | 'seed' | 'reset' | 'backfill:agreements',
   run: (db: Db, env: Env) => Promise<string>,
 ): Promise<void> {
   let db: Db | undefined;

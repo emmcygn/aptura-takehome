@@ -1,6 +1,7 @@
-import { PROSPECT_STATUSES } from '@aptura/db';
+import { PROSPECT_STATUSES, SEQUENCE_ENROLLMENT_STATES } from '@aptura/db';
 import { z } from 'zod';
 import { AppError } from '../../../core/errors/app-error.js';
+import { pageFields } from '../../../core/paging.js';
 import { checkRequestDeadline } from '../../../core/http/deadline.js';
 import { consumeRateLimit } from '../../../core/rate-limit.js';
 import { retryableTransaction } from '../../../core/transaction.js';
@@ -23,6 +24,7 @@ import {
   saveBuilderTemplate,
   saveFilter,
   setSequenceStatus,
+  listSequenceEnrollments,
 } from './engine.js';
 
 /*
@@ -92,6 +94,17 @@ export const sequencesRouter = router({
     if (sequence === null) throw notFound('sequence');
     return sequence;
   }),
+
+  /** One page (50) of a sequence's enrolments, newest first. */
+  enrollments: opsProcedure
+    .input(
+      z.strictObject({
+        sequenceId: id,
+        ...pageFields(50),
+        state: z.enum(SEQUENCE_ENROLLMENT_STATES).optional(),
+      }),
+    )
+    .query(({ ctx, input }) => listSequenceEnrollments(ctx.db, input)),
 
   create: opsProcedure
     .input(

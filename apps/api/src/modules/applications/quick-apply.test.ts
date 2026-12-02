@@ -79,6 +79,8 @@ async function world(
       timezone: options.details === false ? null : 'Europe/London',
       weeklyHoursAvailable: options.details === false ? null : 10,
       detailsCompletedAt: options.details === false ? null : new Date(),
+      headline: options.details === false ? null : 'Clinical pharmacologist',
+      domains: options.details === false ? [] : ['healthcare'],
     })
     .where(eq(expertProfiles.userId, expert.id));
   if (options.identity !== undefined) {
@@ -202,5 +204,20 @@ describe('quick apply', () => {
     expect(await ready.status()).toEqual({ available: true, reason: null });
     await ready.apply();
     expect(await ready.status()).toEqual({ available: false, reason: 'already_applied' });
+  });
+
+  it('uses the guided setup rule: no headline or field means the setup is not finished', async () => {
+    const made = await world({ identity: 'approved' });
+    await made.db
+      .update(expertProfiles)
+      .set({ domains: [] })
+      .where(eq(expertProfiles.userId, made.expert.id));
+    expect(await made.status()).toEqual({ available: false, reason: 'details_incomplete' });
+    expect(await reasonOf(made.apply())).toBe('steps_unfinished');
+    await made.db
+      .update(expertProfiles)
+      .set({ domains: ['healthcare'], headline: '  ' })
+      .where(eq(expertProfiles.userId, made.expert.id));
+    expect(await made.status()).toEqual({ available: false, reason: 'details_incomplete' });
   });
 });

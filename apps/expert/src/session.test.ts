@@ -547,7 +547,13 @@ it.each(['signIn', 'signUp', 'signOut'] as const)(
         method === 'signOut'
           ? () => writer.signOut()
           : method === 'signUp'
-            ? () => writer.signUp({ ...input, fullName: account.fullName })
+            ? () =>
+                writer.signUp({
+                  ...input,
+                  fullName: account.fullName,
+                  termsVersion: 'terms_2026_12_draft_1',
+                  privacyVersion: 'privacy_2026_12_draft_1',
+                })
             : () => writer.signIn(input);
       const change = writerAction();
       await started.promise;

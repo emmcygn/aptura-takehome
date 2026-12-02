@@ -1,3 +1,4 @@
+import { CURRENT_PRIVACY_VERSION, CURRENT_TERMS_VERSION } from '@aptura/domain';
 import {
   contactSuppressions,
   outboxMessages,
@@ -26,6 +27,7 @@ import {
   enroll,
   getBuilderTemplate,
   getSequence,
+  listSequenceEnrollments,
   markReplied,
   queueTemplateTest,
   sendTemplateTest,
@@ -407,6 +409,8 @@ describe('stop rules through the links', () => {
       email: 'price.joined@example.com',
       password: TEST_PASSWORD,
       fullName: 'Daniel Price',
+      termsVersion: CURRENT_TERMS_VERSION,
+      privacyVersion: CURRENT_PRIVACY_VERSION,
     });
     const claim = await browser.mutate<{ linked: boolean }>('expert', 'outreach.claimInvite', {
       token,
@@ -456,8 +460,11 @@ describe('stop rules through the links', () => {
       state: 'stopped',
       stopReason: 'replied',
     });
-    const view = await getSequence(db, sequenceId);
-    expect(view?.enrollments[0]).toMatchObject({ stopReason: 'replied', sent: 1 });
+    const view = await listSequenceEnrollments(db, { sequenceId });
+    expect(view.items[0]).toMatchObject({ stopReason: 'replied', sent: 1 });
+    expect(view.total).toEqual({ count: view.items.length, exact: true });
+    const stopped = await listSequenceEnrollments(db, { sequenceId, state: 'stopped' });
+    expect(stopped.items.every((row) => row.state === 'stopped')).toBe(true);
   });
 });
 

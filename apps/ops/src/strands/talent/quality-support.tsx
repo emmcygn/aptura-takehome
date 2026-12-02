@@ -59,6 +59,10 @@ export function BandWhisker({
         />
         <span className="absolute -top-0.5 h-3 w-0.5 bg-ink" style={{ left: `${composite}%` }} />
       </span>
+      {/* Said inline as well as in the tooltip, which touch and keyboard users can't reach (C62). */}
+      <span className="text-xs text-ink-muted tabular-nums">
+        band {bandLow.toFixed(0)}–{bandHigh.toFixed(0)}
+      </span>
     </span>
   );
 }

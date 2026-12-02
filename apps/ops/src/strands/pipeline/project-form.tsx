@@ -138,7 +138,12 @@ export function ProjectForm({
     <Form onSubmit={submit} className="flex flex-col gap-6" noValidate>
       <Card>
         <div className="flex flex-col gap-4">
-          <Field label="Project name" required error={errors.name}>
+          <Field
+            label="Project name"
+            required
+            hint="Use a codename. Experts see this name before they sign anything, so leave out the client and anything not yet public."
+            error={errors.name}
+          >
             <Input value={name} maxLength={160} onChange={(e) => setName(e.target.value)} />
           </Field>
           <Field label="Client" required error={errors.clientName}>

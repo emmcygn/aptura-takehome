@@ -65,9 +65,9 @@ function open(path: string, routes: Record<string, unknown>) {
   return calls;
 }
 
-describe('availability check-in on the home page', () => {
+describe('availability check-in on Home', () => {
   it('asks "Is your availability still right?" when it is stale, and confirms in place', async () => {
-    const calls = open('/opportunities', {
+    const calls = open('/home', {
       'experts.myAvailability': { ...freshAvailability, stale: true },
       'experts.confirmMyAvailability': freshAvailability,
     });
@@ -77,7 +77,7 @@ describe('availability check-in on the home page', () => {
     ).toBeInTheDocument();
     expect(within(list).getByRole('link', { name: 'Update your availability' })).toHaveAttribute(
       'href',
-      '/profile#availability',
+      '/profile/availability',
     );
     await userEvent.click(within(list).getByRole('button', { name: 'Yes, still right' }));
     await waitFor(() =>
@@ -94,9 +94,9 @@ describe('availability check-in on the home page', () => {
   });
 });
 
-describe('availability card on the profile page', () => {
+describe('availability and contact tabs on Profile', () => {
   it('saves "not available right now" with a return date', async () => {
-    const calls = open('/profile', {
+    const calls = open('/profile/availability', {
       'experts.saveMyAvailability': (body: unknown) => ({
         ...freshAvailability,
         ...(body as object),
@@ -121,7 +121,7 @@ describe('availability card on the profile page', () => {
   });
 
   it('shows contact channels other than email as coming soon, and says unsubscribe still wins', async () => {
-    open('/profile', {});
+    open('/profile/contact', {});
     const card = await screen.findByRole('form', { name: 'Contact preferences' });
     expect(within(card).getByRole('checkbox', { name: 'Email' })).toBeChecked();
     expect(within(card).getByRole('checkbox', { name: 'WhatsApp (coming soon)' })).toBeDisabled();

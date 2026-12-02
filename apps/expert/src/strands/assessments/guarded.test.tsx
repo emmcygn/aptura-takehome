@@ -272,8 +272,10 @@ describe.each(lateKinds)('a late %s from before the page was refused and opened 
     const check = held<unknown>();
     delivery.getResult.mutate.mockReturnValueOnce(check.promise);
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     click('Submit revision 7');
+    click('Hand in');
     await later(0);
     await refuseNow();
     delivery.getAttempt.mutate.mockResolvedValue(untimed());

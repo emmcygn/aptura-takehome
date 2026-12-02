@@ -10,9 +10,11 @@ const suite = {
   kappa: 0.87,
   observedAgreement: 93.8,
   labels: 16,
-  trusted: true,
+  trusted: false,
   enoughLabels: false,
-  summary: 'Judge trusted for this project.',
+  provisional: true,
+  badge: 'Provisional (16 of 200 labels)',
+  summary: 'Judge provisional for this project.',
   byCategory: [{ category: 'mediocre', humanMean: 2.5, aiMean: 3.2, agreement: 100 }],
   rows: [
     {
@@ -52,11 +54,13 @@ function open() {
   render(<App router={router} />, { onCaughtError: () => undefined });
 }
 
+// Compliance C9: below 200 labels the page says provisional, never trusted.
 it('explains the verdict and the numbers in plain words', async () => {
   open();
-  expect(await screen.findByText('Trusted (κ ≥ 0.6)')).toBeVisible();
+  expect(await screen.findByText('Provisional (16 of 200 labels)')).toBeVisible();
+  expect(screen.queryByText(/^Trusted/)).not.toBeInTheDocument();
   expect(screen.getByText(/The AI gave the same pass or fail as a person on/)).toHaveTextContent(
-    'The AI gave the same pass or fail as a person on 93.8% of 16 samples. Its agreement score is 0.87; we trust it from 0.6.',
+    'Not yet. The AI gave the same pass or fail as a person on 93.8% of 16 samples. Its agreement score is 0.87; we trust it from 0.6, once at least 200 samples are labelled.',
   );
   expect(screen.getByText('fake-v1 (a rules-based stand-in, not a real AI)')).toBeVisible();
   expect(screen.getByText('What these numbers mean')).toBeInTheDocument();

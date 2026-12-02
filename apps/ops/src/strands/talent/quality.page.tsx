@@ -1,5 +1,17 @@
-import { Badge, Card, Field, Loading, Select, TextLink, TextSkeleton } from '@aptura/ui';
-import { useQuery } from '@tanstack/react-query';
+import {
+  Badge,
+  Card,
+  Field,
+  formatShowing,
+  Input,
+  Loading,
+  LoadMoreBar,
+  Select,
+  TextLink,
+  TextSkeleton,
+  useDebouncedValue,
+} from '@aptura/ui';
+import { keepPreviousData, useInfiniteQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import type { PageProps } from '../../pages';
 import { usePrivateApi } from '../../router';
@@ -37,18 +49,29 @@ function Roster() {
   const scope = usePrivateApi();
   const [projectId, setProjectId] = useState('');
   const [tier, setTier] = useState<Tier | ''>('');
-  const roster = useQuery({
-    ...scope.query(['quality', 'roster', projectId, tier], (rpc, signal) =>
-      rpc.quality.roster.query(
+  const [searchText, setSearchText] = useState('');
+  const search = useDebouncedValue(searchText.trim());
+  // 50 at a time, highest score first; filters and search run on the server.
+  const roster = useInfiniteQuery({
+    queryKey: ['quality', 'roster', projectId, tier, search],
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam, signal }) =>
+      scope.rpc.quality.roster.query(
         {
           ...(projectId === '' ? {} : { projectId }),
           ...(tier === '' ? {} : { tier }),
+          ...(search === '' ? {} : { search }),
+          ...(pageParam === undefined ? {} : { cursor: pageParam }),
         },
         { signal },
       ),
-    ),
+    getNextPageParam: (page) => page.nextCursor ?? undefined,
+    // Keep the filters and last rows on screen while a new filter loads.
+    placeholderData: keepPreviousData,
     gcTime: 0,
   });
+  const firstPage = roster.data?.pages[0];
+  const rows = roster.data?.pages.flatMap((page) => page.rows) ?? [];
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
@@ -56,34 +79,46 @@ function Roster() {
       <p className="text-ink-muted">
         Each assignment&apos;s review turns gold accuracy, reviewer scores, AI-assessed depth,
         reliability, responsiveness and throughput into a score with an 80% band. Small samples and
-        late joiners are pulled toward the project average. Experts never see this page.
+        late joiners are pulled toward the project average. Experts aren&apos;t shown tier names in
+        the app, but tiers, scores and reasons are part of their record and are disclosed if they
+        ask for their data.
       </p>
-      {roster.isPending ? (
-        <Loading label="Loading reviews…">
-          <TextSkeleton />
-        </Loading>
-      ) : roster.isError ? (
+      {roster.isError && firstPage === undefined ? (
         <LoadProblem
           error={roster.error}
           subject="quality reviews"
           onRetry={() => roster.refetch()}
         />
+      ) : firstPage === undefined ? (
+        <Loading label="Loading reviews…">
+          <TextSkeleton />
+        </Loading>
       ) : (
         <>
           <div className="flex flex-wrap gap-2" aria-label="Tier counts">
-            {roster.data.tiers.map((entry) => (
+            {firstPage.tiers.map((entry) => (
               <span key={entry.tier} className="inline-flex items-center gap-1">
                 <TierBadge tier={entry} />
-                <span className="tabular-nums">{roster.data.counts[entry.tier]}</span>
+                <span className="tabular-nums">
+                  {firstPage.counts?.[entry.tier] ?? '–'}
+                  {firstPage.countsExact ? '' : '+'}
+                </span>
               </span>
             ))}
           </div>
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid gap-3 sm:grid-cols-3">
+            <Field label="Search by expert">
+              <Input
+                type="search"
+                value={searchText}
+                onChange={(event) => setSearchText(event.target.value)}
+              />
+            </Field>
             <Field label="Project">
               <Select
                 options={[
                   { value: '', label: 'All projects' },
-                  ...roster.data.projects.map(({ id, name }) => ({ value: id, label: name })),
+                  ...firstPage.projects.map(({ id, name }) => ({ value: id, label: name })),
                 ]}
                 value={projectId}
                 onChange={(event) => setProjectId(event.target.value)}
@@ -93,18 +128,18 @@ function Roster() {
               <Select
                 options={[
                   { value: '', label: 'All tiers' },
-                  ...roster.data.tiers.map(({ tier: value, label }) => ({ value, label })),
+                  ...firstPage.tiers.map(({ tier: value, label }) => ({ value, label })),
                 ]}
                 value={tier}
                 onChange={(event) => setTier(event.target.value as Tier | '')}
               />
             </Field>
           </div>
-          {roster.data.rows.length === 0 ? (
+          {rows.length === 0 ? (
             <p className="text-ink-muted">No reviews match these filters.</p>
           ) : (
             <ul aria-label="Quality reviews" className="flex list-none flex-col gap-3 p-0">
-              {roster.data.rows.map((row) => (
+              {rows.map((row) => (
                 <li key={row.assignmentId}>
                   <Card className="flex min-w-0 flex-col gap-2">
                     <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -130,9 +165,8 @@ function Roster() {
                       <ul aria-label="Reasons" className="flex list-none flex-wrap gap-2 p-0">
                         {row.reasons.map((reason) => (
                           <li key={reason.code}>
-                            <Badge tone="neutral">
-                              <span title={reason.label}>{reason.code}</span>
-                            </Badge>
+                            <Badge tone="neutral">{reason.code}</Badge>{' '}
+                            <span className="text-sm text-ink-muted">{reason.label}</span>
                           </li>
                         ))}
                       </ul>
@@ -141,6 +175,15 @@ function Roster() {
                 </li>
               ))}
             </ul>
+          )}
+          {rows.length > 0 && (
+            <LoadMoreBar
+              label="More quality reviews"
+              summary={formatShowing(rows.length, firstPage.total)}
+              hasMore={roster.hasNextPage}
+              loading={roster.isFetchingNextPage}
+              onLoadMore={() => void roster.fetchNextPage()}
+            />
           )}
         </>
       )}

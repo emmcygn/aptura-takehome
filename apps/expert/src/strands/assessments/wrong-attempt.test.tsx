@@ -162,6 +162,7 @@ describe('Submit', () => {
         attempt: wrongProgress({ state: 'passed' }),
       });
       click('Submit revision 7');
+      click('Hand in');
       await later(0);
       expect(screen.getByRole('alert')).toHaveTextContent(
         'We could not confirm whether your answers were handed in.',

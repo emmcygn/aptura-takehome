@@ -15,12 +15,23 @@ import {
   prospects,
   type Db,
   type ProspectStatus,
+  type SequenceEnrollmentState,
   type Tx,
 } from '@aptura/db';
 import { prospectDisplayId } from '@aptura/domain';
 import type { EmailMessage } from '@aptura/ports';
-import { and, asc, desc, eq, inArray, isNotNull, lte, ne, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, isNotNull, lte, ne, or, sql } from 'drizzle-orm';
 import { demoAllowed } from '../../../core/demo.js';
+import {
+  cappedCount,
+  clampLimit,
+  containsPattern,
+  keysetAfter,
+  keysetKey,
+  keysetOrder,
+  toPage,
+  type Keyset,
+} from '../../../core/paging.js';
 import { renderTemplate, TEMPLATE_KEYS } from '../../../core/email/templates/catalog.js';
 import { SAMPLE_VARS } from '../../../core/email/templates/samples.js';
 import { recordModuleEvent } from '../../../core/events/record-event.js';
@@ -466,8 +477,42 @@ export async function getSequence(db: Db, sequenceId: string) {
     .leftJoin(projects, eq(projects.id, outreachSequences.projectId))
     .where(eq(outreachSequences.id, sequenceId));
   if (row === undefined) return null;
-  const enrollments = await db
+  return {
+    ...row,
+    steps: await stepsOf(db, sequenceId),
+    funnel: await sequenceFunnel(db, sequenceId),
+  };
+}
+
+/** Newest enrolment first. Backed by `outreach_sequence_enrollments_sequence_enrolled_idx`. */
+const SEQUENCE_ENROLLMENT_ORDER: Keyset = {
+  sort: outreachSequenceEnrollments.enrolledAt,
+  cast: 'timestamptz',
+  id: outreachSequenceEnrollments.id,
+  direction: 'desc',
+};
+
+/** Ops: one page (50) of a sequence's enrolments, with name search and a state filter. */
+export async function listSequenceEnrollments(
+  db: Db,
+  input: {
+    sequenceId: string;
+    cursor?: string | undefined;
+    limit?: number;
+    search?: string | undefined;
+    state?: SequenceEnrollmentState | undefined;
+  },
+) {
+  const limit = clampLimit(input.limit);
+  const search = input.search?.trim();
+  const matching = and(
+    eq(outreachSequenceEnrollments.sequenceId, input.sequenceId),
+    search ? ilike(prospects.displayName, containsPattern(search)) : undefined,
+    input.state ? eq(outreachSequenceEnrollments.state, input.state) : undefined,
+  );
+  const rows = await db
     .select({
+      pageKey: keysetKey(SEQUENCE_ENROLLMENT_ORDER),
       id: outreachSequenceEnrollments.id,
       prospectId: outreachSequenceEnrollments.prospectId,
       name: prospects.displayName,
@@ -482,18 +527,28 @@ export async function getSequence(db: Db, sequenceId: string) {
     })
     .from(outreachSequenceEnrollments)
     .innerJoin(prospects, eq(prospects.id, outreachSequenceEnrollments.prospectId))
-    .where(eq(outreachSequenceEnrollments.sequenceId, sequenceId))
-    .orderBy(asc(prospects.displayName), asc(outreachSequenceEnrollments.id))
-    .limit(500);
+    .where(and(matching, keysetAfter(SEQUENCE_ENROLLMENT_ORDER, input.cursor)))
+    .orderBy(...keysetOrder(SEQUENCE_ENROLLMENT_ORDER))
+    .limit(limit + 1);
+  const page = toPage(rows, limit, (row) => [row.pageKey, row.id]);
   return {
-    ...row,
-    steps: await stepsOf(db, sequenceId),
-    funnel: await sequenceFunnel(db, sequenceId),
-    enrollments: enrollments.map((enrollment) => ({
+    items: page.items.map(({ pageKey: _pageKey, ...enrollment }) => ({
       ...enrollment,
       displayId: prospectDisplayId(enrollment.prospectId),
       nextDueAt: enrollment.nextDueAt?.toISOString() ?? null,
     })),
+    nextCursor: page.nextCursor,
+    total:
+      input.cursor === undefined
+        ? await cappedCount(
+            db,
+            db
+              .select({ one: sql`1` })
+              .from(outreachSequenceEnrollments)
+              .innerJoin(prospects, eq(prospects.id, outreachSequenceEnrollments.prospectId))
+              .where(matching),
+          )
+        : null,
   };
 }
 
@@ -559,6 +614,9 @@ async function timeZoneOf(tx: Tx, rootId: string): Promise<string | null> {
 export type EnrollOutcome =
   'enrolled' | 'already_enrolled' | 'not_found' | 'sequence_not_found' | StopReason;
 
+/** The most people one "enrol from saved filter" click adds. */
+const ENROLL_FROM_FILTER_MAX = 200;
+
 /** Enrolls people by ID, or everyone a saved filter finds (up to 200). */
 export async function enroll(
   db: Db,
@@ -576,12 +634,18 @@ export async function enroll(
       .from(outreachSavedFilters)
       .where(eq(outreachSavedFilters.id, input.filterId));
     if (filter !== undefined) {
-      const found = await listProspects(db, {
-        ...(filter.search === null ? {} : { search: filter.search }),
-        ...(filter.status === null ? {} : { status: filter.status }),
-        limit: 200,
-      });
-      prospectIds.push(...found.items.map(({ id }) => id));
+      // The first 200 matches, newest first, as before paging (a page is at most 100).
+      let cursor: string | undefined;
+      do {
+        const found = await listProspects(db, {
+          ...(filter.search === null ? {} : { search: filter.search }),
+          ...(filter.status === null ? {} : { status: filter.status }),
+          limit: Math.min(100, ENROLL_FROM_FILTER_MAX - prospectIds.length),
+          cursor,
+        });
+        prospectIds.push(...found.items.map(({ id }) => id));
+        cursor = found.nextCursor ?? undefined;
+      } while (cursor !== undefined && prospectIds.length < ENROLL_FROM_FILTER_MAX);
     }
   }
   prospectIds = [...new Set(prospectIds)].sort();
