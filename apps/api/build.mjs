@@ -18,6 +18,8 @@ export function buildApi({ write = true, includeLocalChecker = false } = {}) {
       'scale-seed': 'src/scale-seed.ts',
       // M3 one-off: missing seed agreements. Local and the approved AWS demo only.
       'backfill-agreements': 'src/backfill-agreements.ts',
+      // C69: erase swarm test experts, close jobs, archive projects. Dry run without --yes.
+      'demo-purge': 'src/demo-purge.ts',
       // Local databases and the approved AWS demo only (`live.sh reset`).
       'demo-reset': 'src/demo-reset.ts',
       ...(includeLocalChecker ? { 'check-local-cvs': 'src/core/files/check-local-cvs.ts' } : {}),
