@@ -18,7 +18,9 @@ test('ops publishes a job quiz and an expert passes it', async ({ context, page:
     await ops.getByRole('link', { name: 'New job' }).click();
     await ops.getByLabel(/^Title/).fill(JOB);
     await ops.getByLabel(/^Description/).fill('Review made-up insurance claims.');
-    await ops.getByLabel(/^Project/).selectOption({ label: `${PROJECT} (active)` });
+    await ops
+      .getByRole('combobox', { name: /^Project/ })
+      .selectOption({ label: `${PROJECT} (active)` });
     await ops.getByLabel(/^Skills/).fill('claims review');
     for (const name of ['Upload CV', 'Personal details', 'Identity check', 'Contract']) {
       await ops.getByLabel(`${name} (minutes)`).fill('5');
@@ -55,6 +57,7 @@ test('ops publishes a job quiz and an expert passes it', async ({ context, page:
     await expert.getByLabel(/^Full name/).fill(EXPERT.name);
     await expert.getByLabel(/^Email/).fill(EXPERT.email);
     await expert.getByLabel(/^Password/).fill(seedPassword);
+    await expert.getByRole('checkbox', { name: /I agree to the Terms/ }).check();
     await expert.getByRole('button', { name: 'Create account' }).click();
     await finishSetupLater(expert);
     await expert.getByRole('link', { name: `View ${JOB}` }).click();

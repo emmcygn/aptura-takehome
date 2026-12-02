@@ -23,7 +23,9 @@ test('an expert with a saved profile applies in one click', async ({ context, pa
     await ops.getByRole('link', { name: 'New job' }).click();
     await ops.getByLabel(/^Title/).fill(JOB);
     await ops.getByLabel(/^Description/).fill('Review made-up protocol deviations.');
-    await ops.getByLabel(/^Project/).selectOption({ label: `${PROJECT} (active)` });
+    await ops
+      .getByRole('combobox', { name: /^Project/ })
+      .selectOption({ label: `${PROJECT} (active)` });
     await ops.getByLabel(/^Skills/).fill('protocol review');
     for (const name of ['Upload CV', 'Personal details', 'Identity check', 'Contract']) {
       await ops.getByLabel(`${name} (minutes)`).fill('5');

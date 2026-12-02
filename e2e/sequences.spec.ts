@@ -113,6 +113,7 @@ test('build a template, run a 2-step sequence, and a sign-up stops one person', 
     await expert.getByLabel(/^Full name/).fill(`${PEOPLE[0]} Quarrington`);
     await expert.getByLabel(/^Email/).fill(`joined.${tag}@example.com`);
     await expert.getByLabel(/^Password/).fill(seedPassword);
+    await expert.getByRole('checkbox', { name: /I agree to the Terms/ }).check();
     await expert.getByRole('button', { name: 'Create account' }).click();
     await expect(expert).toHaveURL(/\/welcome$/);
     await expect(expert.getByText('Your account is set up.')).toBeVisible();

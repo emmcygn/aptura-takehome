@@ -26,7 +26,7 @@ test('ops reuses a library quiz on an evergreen job and an expert takes it', asy
     await ops.getByLabel(/^Title/).fill(JOB);
     await ops.getByLabel(/^Description/).fill('Always open. Get vetted once.');
     await ops
-      .getByLabel(/^Project/)
+      .getByRole('combobox', { name: /^Project/ })
       .selectOption({ label: 'Always open: talent pool (no project)' });
     await ops.getByLabel(/^Skills/).fill('clinical trials');
     for (const name of ['Upload CV', 'Personal details', 'Identity check', 'Contract']) {
@@ -65,6 +65,7 @@ test('ops reuses a library quiz on an evergreen job and an expert takes it', asy
     await expert.getByLabel(/^Full name/).fill(EXPERT.name);
     await expert.getByLabel(/^Email/).fill(EXPERT.email);
     await expert.getByLabel(/^Password/).fill(seedPassword);
+    await expert.getByRole('checkbox', { name: /I agree to the Terms/ }).check();
     await expert.getByRole('button', { name: 'Create account' }).click();
     await finishSetupLater(expert);
     await expert.getByRole('link', { name: `View ${JOB}` }).click();

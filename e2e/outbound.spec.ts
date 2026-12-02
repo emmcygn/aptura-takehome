@@ -59,8 +59,8 @@ test('import, dedup, outreach, sign-up, and ops sees a linked expert', async ({
 
   await test.step('the dedup job merges them into one person', async () => {
     await ops.goto(origin('ops') + '/prospects');
+    // The search box filters on the server as you type (paged table, no Search button).
     await ops.getByLabel('Search by name').fill(FIRST);
-    await ops.getByRole('button', { name: 'Search', exact: true }).click();
     await expect
       .poll(
         async () => {
@@ -95,6 +95,7 @@ test('import, dedup, outreach, sign-up, and ops sees a linked expert', async ({
     await expert.getByLabel(/^Full name/).fill(`${FIRST} Vellanova`);
     await expert.getByLabel(/^Email/).fill(`joined.${tag}@example.com`);
     await expert.getByLabel(/^Password/).fill(seedPassword);
+    await expert.getByRole('checkbox', { name: /I agree to the Terms/ }).check();
     await expert.getByRole('button', { name: 'Create account' }).click();
     await expect(expert).toHaveURL(/\/welcome$/);
     await expect(expert.getByText('Your account is set up.')).toBeVisible();
@@ -102,8 +103,8 @@ test('import, dedup, outreach, sign-up, and ops sees a linked expert', async ({
 
   await test.step('ops sees the prospect converted and the expert record says where they came from', async () => {
     await ops.goto(origin('ops') + '/prospects');
+    // The search box filters on the server as you type (paged table, no Search button).
     await ops.getByLabel('Search by name').fill(FIRST);
-    await ops.getByRole('button', { name: 'Search', exact: true }).click();
     await ops.getByRole('row').filter({ hasText: FIRST }).getByRole('link').first().click();
     await expect(ops.getByText('Converted', { exact: true })).toBeVisible();
     await ops.getByRole('link', { name: 'Open expert record' }).click();

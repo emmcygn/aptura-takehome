@@ -64,7 +64,7 @@ test('ops reviews an expert record, adds a note and removes the expert', async (
 
   await test.step('ops removes the expert from the pool, once', async () => {
     await ops.getByLabel('Reason for removal from the pool').selectOption('expert_request');
-    await ops.getByLabel('Private note on removal from the pool (optional)').fill(POOL_NOTE);
+    await ops.getByLabel(/^Private note on removal from the pool/).fill(POOL_NOTE);
     await ops.getByRole('button', { name: 'Remove from pool' }).click();
     await ops.getByRole('button', { name: 'Confirm: remove from pool' }).click();
     await expect(ops.getByText(/Removed from pool for Expert request on /)).toBeVisible();
