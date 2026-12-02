@@ -1,4 +1,5 @@
-import type { Env } from '@aptura/config';
+import type { DemoEnv } from '@aptura/config';
+import { demoAllowed } from '../demo.js';
 import type { Db } from '@aptura/db';
 import { getDemoContractPdfs } from '@aptura/db/seed';
 import type { BlobStore } from '@aptura/ports';
@@ -22,10 +23,10 @@ export async function storeDemoContractPdfs({
   blob,
 }: {
   db: Db;
-  env: Pick<Env, 'NODE_ENV'>;
+  env: DemoEnv;
   blob: Pick<BlobStore, 'get' | 'head' | 'put'>;
 }): Promise<void> {
-  if (env.NODE_ENV === 'production') throw new Error('Demo PDFs are disabled in production');
+  if (!demoAllowed(env)) throw new Error('Demo PDFs are disabled in production');
   const pdfs = await getDemoContractPdfs(db);
   const isSaved = async ({ storageKey, bytes }: (typeof pdfs)[number]): Promise<boolean> => {
     const found = await blob.head(storageKey, AbortSignal.timeout(TIMEOUT_MS));

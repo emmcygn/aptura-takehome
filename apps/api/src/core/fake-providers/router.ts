@@ -10,6 +10,7 @@ import { z } from 'zod';
 import type { Context } from '../../context.js';
 import { expertProcedure, router } from '../../trpc.js';
 import { AppError } from '../errors/app-error.js';
+import { demoAllowed, runAsDemo } from '../demo.js';
 import { readAllowedFakeState } from './store.js';
 
 /*
@@ -24,7 +25,7 @@ const notFound = () =>
 function fakeIdentity(ctx: Context): FakeIdentity {
   const { identity } = ctx.ports;
   if (
-    ctx.env.NODE_ENV === 'production' ||
+    !demoAllowed(ctx.env) ||
     ctx.env.IDENTITY_PROVIDER !== 'fake' ||
     !(identity instanceof FakeIdentity)
   ) {
@@ -35,11 +36,7 @@ function fakeIdentity(ctx: Context): FakeIdentity {
 
 function fakeESign(ctx: Context): FakeESign {
   const { esign } = ctx.ports;
-  if (
-    ctx.env.NODE_ENV === 'production' ||
-    ctx.env.ESIGN_PROVIDER !== 'fake' ||
-    !(esign instanceof FakeESign)
-  ) {
+  if (!demoAllowed(ctx.env) || ctx.env.ESIGN_PROVIDER !== 'fake' || !(esign instanceof FakeESign)) {
     throw notFound();
   }
   return esign;
@@ -65,14 +62,16 @@ async function readAllowed(
 
 async function readSession(ctx: Context, expertId: string, ref: string): Promise<IdentitySession> {
   const options = await readAllowed(ctx, expertId, ref, 'identity');
-  const session = await new FakeIdentity(options).getSession(ref);
+  const session = await runAsDemo(ctx.env, () => new FakeIdentity(options).getSession(ref));
   if (session === undefined) throw notFound();
   return session;
 }
 
 async function readEnvelope(ctx: Context, expertId: string, ref: string): Promise<Envelope> {
   const options = await readAllowed(ctx, expertId, ref, 'esign');
-  const envelope = await new FakeESign({ ...options, blob: ctx.ports.blob }).getEnvelope(ref);
+  const envelope = await runAsDemo(ctx.env, () =>
+    new FakeESign({ ...options, blob: ctx.ports.blob }).getEnvelope(ref),
+  );
   if (envelope === undefined) throw notFound();
   return envelope;
 }

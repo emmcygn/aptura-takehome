@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { demoProblems } from './demo.js';
 import { resolveEnvSource, type EnvSource } from './env-files.js';
 
 /** Treat empty strings (as left in `.env` files) as unset. */
@@ -61,6 +62,13 @@ const envSchema = z
     IDENTITY_PROVIDER: z.string().min(1),
     ESIGN_PROVIDER: z.string().min(1),
     TRANSCRIPTION_PROVIDER: z.string().min(1),
+
+    /**
+     * Off unless set. Only for the short AWS demo (docs/demo-mode-proposal.md):
+     * allows the built-in fakes and demo data in production, for one exact
+     * deployment. Every other production protection stays on.
+     */
+    DEMO_DEPLOYMENT_ID: optionalString,
   })
   .superRefine((env, ctx) => {
     if (env.LLM_PROVIDER === 'anthropic' && env.ANTHROPIC_API_KEY === undefined) {
@@ -76,6 +84,16 @@ const envSchema = z
         path: ['CV_PARSING'],
         message: 'can only be anthropic when LLM_PROVIDER=anthropic',
       });
+    }
+    if (env.DEMO_DEPLOYMENT_ID !== undefined) {
+      const problems = demoProblems(env);
+      if (problems.length > 0) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['DEMO_DEPLOYMENT_ID'],
+          message: problems.join('; '),
+        });
+      }
     }
     if (env.CV_PARSING === 'demo' && env.NODE_ENV === 'production') {
       ctx.addIssue({

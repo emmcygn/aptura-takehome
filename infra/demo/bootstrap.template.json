@@ -1,0 +1,1021 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Sign-in, limited roles and image storage for the short Aptura demo. DO NOT RUN WITHOUT APPROVAL.",
+  "Parameters": {
+    "GitHubOwner": {
+      "Type": "String",
+      "Description": "GitHub owner name",
+      "AllowedPattern": "^[A-Za-z0-9-]{1,39}$"
+    },
+    "GitHubOwnerId": {
+      "Type": "String",
+      "Description": "GitHub owner's number",
+      "AllowedPattern": "^[0-9]{1,12}$"
+    },
+    "GitHubRepository": {
+      "Type": "String",
+      "Description": "GitHub repository name",
+      "AllowedPattern": "^[A-Za-z0-9._-]{1,100}$"
+    },
+    "GitHubRepositoryId": {
+      "Type": "String",
+      "Description": "GitHub repository's number",
+      "AllowedPattern": "^[0-9]{1,12}$"
+    },
+    "SubjectFormat": {
+      "Type": "String",
+      "AllowedValues": ["immutable", "names"],
+      "Description": "immutable for repositories created, renamed or transferred after 15 July 2026, or that opted in"
+    },
+    "ExistingProviderArn": {
+      "Type": "String",
+      "Description": "The account's existing GitHub sign-in provider, or empty to create one",
+      "AllowedPattern": "^$|^arn:aws:iam::[0-9]+:oidc-provider/token\\.actions\\.githubusercontent\\.com$"
+    }
+  },
+  "Conditions": {
+    "CreateProvider": {
+      "Fn::Equals": [
+        {
+          "Ref": "ExistingProviderArn"
+        },
+        ""
+      ]
+    },
+    "ImmutableSubject": {
+      "Fn::Equals": [
+        {
+          "Ref": "SubjectFormat"
+        },
+        "immutable"
+      ]
+    }
+  },
+  "Resources": {
+    "GitHubProvider": {
+      "Type": "AWS::IAM::OIDCProvider",
+      "Condition": "CreateProvider",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "Url": "https://token.actions.githubusercontent.com",
+        "ClientIdList": ["sts.amazonaws.com"],
+        "Tags": [
+          {
+            "Key": "project",
+            "Value": "aptura-demo"
+          }
+        ]
+      }
+    },
+    "ApiRepository": {
+      "Type": "AWS::ECR::Repository",
+      "DeletionPolicy": "Delete",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "RepositoryName": "aptura-demo/api",
+        "ImageTagMutability": "IMMUTABLE",
+        "EmptyOnDelete": false,
+        "EncryptionConfiguration": {
+          "EncryptionType": "AES256"
+        },
+        "LifecyclePolicy": {
+          "LifecyclePolicyText": "{\"rules\": [{\"rulePriority\": 1, \"description\": \"Keep the last 3 images\", \"selection\": {\"tagStatus\": \"any\", \"countType\": \"imageCountMoreThan\", \"countNumber\": 3}, \"action\": {\"type\": \"expire\"}}]}"
+        },
+        "Tags": [
+          {
+            "Key": "project",
+            "Value": "aptura-demo"
+          }
+        ]
+      }
+    },
+    "WorkerRepository": {
+      "Type": "AWS::ECR::Repository",
+      "DeletionPolicy": "Delete",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "RepositoryName": "aptura-demo/worker",
+        "ImageTagMutability": "IMMUTABLE",
+        "EmptyOnDelete": false,
+        "EncryptionConfiguration": {
+          "EncryptionType": "AES256"
+        },
+        "LifecyclePolicy": {
+          "LifecyclePolicyText": "{\"rules\": [{\"rulePriority\": 1, \"description\": \"Keep the last 3 images\", \"selection\": {\"tagStatus\": \"any\", \"countType\": \"imageCountMoreThan\", \"countNumber\": 3}, \"action\": {\"type\": \"expire\"}}]}"
+        },
+        "Tags": [
+          {
+            "Key": "project",
+            "Value": "aptura-demo"
+          }
+        ]
+      }
+    },
+    "Boundary": {
+      "Type": "AWS::IAM::ManagedPolicy",
+      "Properties": {
+        "ManagedPolicyName": "aptura-demo-boundary",
+        "Description": "The most any role in the demo stack can do",
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "Agent",
+              "Effect": "Allow",
+              "Action": [
+                "ssm:UpdateInstanceInformation",
+                "ssmmessages:CreateControlChannel",
+                "ssmmessages:CreateDataChannel",
+                "ssmmessages:OpenControlChannel",
+                "ssmmessages:OpenDataChannel",
+                "ec2messages:AcknowledgeMessage",
+                "ec2messages:DeleteMessage",
+                "ec2messages:FailMessage",
+                "ec2messages:GetEndpoint",
+                "ec2messages:GetMessages",
+                "ec2messages:SendReply",
+                "ecr:GetAuthorizationToken"
+              ],
+              "Resource": "*",
+              "Condition": {
+                "StringEquals": {
+                  "aws:RequestedRegion": {
+                    "Ref": "AWS::Region"
+                  }
+                }
+              }
+            },
+            {
+              "Sid": "Images",
+              "Effect": "Allow",
+              "Action": [
+                "ecr:BatchCheckLayerAvailability",
+                "ecr:BatchGetImage",
+                "ecr:GetDownloadUrlForLayer"
+              ],
+              "Resource": [
+                {
+                  "Fn::GetAtt": ["ApiRepository", "Arn"]
+                },
+                {
+                  "Fn::GetAtt": ["WorkerRepository", "Arn"]
+                }
+              ]
+            },
+            {
+              "Sid": "Secrets",
+              "Effect": "Allow",
+              "Action": ["secretsmanager:GetSecretValue"],
+              "Resource": [
+                {
+                  "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:aptura-demo-app/*"
+                }
+              ]
+            },
+            {
+              "Sid": "Files",
+              "Effect": "Allow",
+              "Action": ["s3:DeleteObject", "s3:GetObject", "s3:PutObject"],
+              "Resource": [
+                {
+                  "Fn::Sub": "arn:${AWS::Partition}:s3:::aptura-demo-app-*/*"
+                }
+              ]
+            },
+            {
+              "Sid": "FileChecks",
+              "Effect": "Allow",
+              "Action": ["s3:ListBucket"],
+              "Resource": [
+                {
+                  "Fn::Sub": "arn:${AWS::Partition}:s3:::aptura-demo-app-*"
+                }
+              ]
+            },
+            {
+              "Sid": "Queues",
+              "Effect": "Allow",
+              "Action": [
+                "sqs:DeleteMessage",
+                "sqs:GetQueueAttributes",
+                "sqs:ReceiveMessage",
+                "sqs:SendMessage"
+              ],
+              "Resource": [
+                {
+                  "Fn::Sub": "arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:aptura-demo-app-*"
+                }
+              ]
+            },
+            {
+              "Sid": "AppRoles",
+              "Effect": "Allow",
+              "Action": ["sts:AssumeRole"],
+              "Resource": [
+                {
+                  "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aptura-demo-app-*"
+                }
+              ]
+            },
+            {
+              "Sid": "Stop",
+              "Effect": "Allow",
+              "Action": ["ec2:StopInstances"],
+              "Resource": [
+                {
+                  "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                }
+              ],
+              "Condition": {
+                "StringEquals": {
+                  "aws:ResourceTag/project": "aptura-demo"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "CloudFormationRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": "aptura-demo-cloudformation",
+        "Description": "Used by CloudFormation to manage only the demo stack",
+        "MaxSessionDuration": 3600,
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "cloudformation.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "access",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "CreateNetworkAndServer",
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:AllocateAddress",
+                    "ec2:AssociateAddress",
+                    "ec2:AssociateRouteTable",
+                    "ec2:AttachInternetGateway",
+                    "ec2:AuthorizeSecurityGroupIngress",
+                    "ec2:CreateInternetGateway",
+                    "ec2:CreateLaunchTemplate",
+                    "ec2:CreateRoute",
+                    "ec2:CreateRouteTable",
+                    "ec2:CreateSecurityGroup",
+                    "ec2:CreateSubnet",
+                    "ec2:CreateTags",
+                    "ec2:CreateVpc"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": {
+                        "Ref": "AWS::Region"
+                      }
+                    }
+                  }
+                },
+                {
+                  "Sid": "RunApprovedServer",
+                  "Effect": "Allow",
+                  "Action": ["ec2:RunInstances"],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                    }
+                  ],
+                  "Condition": {
+                    "StringEquals": {
+                      "ec2:InstanceType": ["t3.medium", "c7i-flex.large"],
+                      "ec2:MetadataHttpTokens": "required"
+                    }
+                  }
+                },
+                {
+                  "Sid": "RunServerParts",
+                  "Effect": "Allow",
+                  "Action": ["ec2:RunInstances"],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}::image/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/*"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "RunEncryptedVolume",
+                  "Effect": "Allow",
+                  "Action": ["ec2:RunInstances"],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+                    }
+                  ],
+                  "Condition": {
+                    "Bool": {
+                      "ec2:Encrypted": "true"
+                    },
+                    "NumericLessThanEquals": {
+                      "ec2:VolumeSize": "20"
+                    }
+                  }
+                },
+                {
+                  "Sid": "ChangeTaggedNetworkAndServer",
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:CreateLaunchTemplateVersion",
+                    "ec2:DeleteInternetGateway",
+                    "ec2:DeleteLaunchTemplate",
+                    "ec2:DeleteRoute",
+                    "ec2:DeleteRouteTable",
+                    "ec2:DeleteSecurityGroup",
+                    "ec2:DeleteSubnet",
+                    "ec2:DeleteVpc",
+                    "ec2:DetachInternetGateway",
+                    "ec2:DisassociateAddress",
+                    "ec2:DisassociateRouteTable",
+                    "ec2:ModifyInstanceAttribute",
+                    "ec2:ModifyInstanceCreditSpecification",
+                    "ec2:ModifyLaunchTemplate",
+                    "ec2:ReleaseAddress",
+                    "ec2:RevokeSecurityGroupIngress",
+                    "ec2:StartInstances",
+                    "ec2:StopInstances",
+                    "ec2:TerminateInstances"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/project": "aptura-demo",
+                      "aws:RequestedRegion": {
+                        "Ref": "AWS::Region"
+                      }
+                    }
+                  }
+                },
+                {
+                  "Sid": "ReadEc2",
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:DescribeAddresses",
+                    "ec2:DescribeAvailabilityZones",
+                    "ec2:DescribeIamInstanceProfileAssociations",
+                    "ec2:DescribeImages",
+                    "ec2:DescribeInstanceAttribute",
+                    "ec2:DescribeInstanceCreditSpecifications",
+                    "ec2:DescribeInstances",
+                    "ec2:DescribeInstanceStatus",
+                    "ec2:DescribeInternetGateways",
+                    "ec2:DescribeLaunchTemplates",
+                    "ec2:DescribeLaunchTemplateVersions",
+                    "ec2:DescribeNetworkInterfaces",
+                    "ec2:DescribeRouteTables",
+                    "ec2:DescribeSecurityGroups",
+                    "ec2:DescribeSecurityGroupRules",
+                    "ec2:DescribeSubnets",
+                    "ec2:DescribeTags",
+                    "ec2:DescribeVolumes",
+                    "ec2:DescribeVpcAttribute",
+                    "ec2:DescribeVpcs"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": {
+                        "Ref": "AWS::Region"
+                      }
+                    }
+                  }
+                },
+                {
+                  "Sid": "CreateLimitedRoles",
+                  "Effect": "Allow",
+                  "Action": ["iam:CreateRole", "iam:DeleteRolePolicy", "iam:PutRolePolicy"],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aptura-demo-app-*"
+                    }
+                  ],
+                  "Condition": {
+                    "StringEquals": {
+                      "iam:PermissionsBoundary": {
+                        "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/aptura-demo-boundary"
+                      }
+                    }
+                  }
+                },
+                {
+                  "Sid": "ManageDemoRoles",
+                  "Effect": "Allow",
+                  "Action": [
+                    "iam:DeleteRole",
+                    "iam:GetRole",
+                    "iam:GetRolePolicy",
+                    "iam:ListAttachedRolePolicies",
+                    "iam:ListRolePolicies",
+                    "iam:TagRole",
+                    "iam:UntagRole",
+                    "iam:UpdateAssumeRolePolicy"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aptura-demo-app-*"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "ManageDemoProfiles",
+                  "Effect": "Allow",
+                  "Action": [
+                    "iam:AddRoleToInstanceProfile",
+                    "iam:CreateInstanceProfile",
+                    "iam:DeleteInstanceProfile",
+                    "iam:GetInstanceProfile",
+                    "iam:RemoveRoleFromInstanceProfile",
+                    "iam:TagInstanceProfile"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/aptura-demo-app-*"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "PassDemoRoles",
+                  "Effect": "Allow",
+                  "Action": ["iam:PassRole"],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aptura-demo-app-*"
+                    }
+                  ],
+                  "Condition": {
+                    "StringEquals": {
+                      "iam:PassedToService": ["ec2.amazonaws.com", "scheduler.amazonaws.com"]
+                    }
+                  }
+                },
+                {
+                  "Sid": "ManageDemoBuckets",
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:CreateBucket",
+                    "s3:DeleteBucket",
+                    "s3:DeleteBucketPolicy",
+                    "s3:GetBucketCORS",
+                    "s3:GetBucketPolicy",
+                    "s3:GetBucketPublicAccessBlock",
+                    "s3:GetBucketTagging",
+                    "s3:GetEncryptionConfiguration",
+                    "s3:GetLifecycleConfiguration",
+                    "s3:PutBucketCORS",
+                    "s3:PutBucketPolicy",
+                    "s3:PutBucketPublicAccessBlock",
+                    "s3:PutBucketTagging",
+                    "s3:PutEncryptionConfiguration",
+                    "s3:PutLifecycleConfiguration"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:s3:::aptura-demo-app-*"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "ManageDemoQueues",
+                  "Effect": "Allow",
+                  "Action": [
+                    "sqs:CreateQueue",
+                    "sqs:DeleteQueue",
+                    "sqs:GetQueueAttributes",
+                    "sqs:GetQueueUrl",
+                    "sqs:ListQueueTags",
+                    "sqs:SetQueueAttributes",
+                    "sqs:TagQueue",
+                    "sqs:UntagQueue"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:aptura-demo-app-*"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "ManageDemoSecrets",
+                  "Effect": "Allow",
+                  "Action": [
+                    "secretsmanager:CreateSecret",
+                    "secretsmanager:DeleteSecret",
+                    "secretsmanager:DescribeSecret",
+                    "secretsmanager:GetSecretValue",
+                    "secretsmanager:PutSecretValue",
+                    "secretsmanager:TagResource",
+                    "secretsmanager:UntagResource",
+                    "secretsmanager:UpdateSecret"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:aptura-demo-app/*"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "MakePasswords",
+                  "Effect": "Allow",
+                  "Action": ["secretsmanager:GetRandomPassword"],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": {
+                        "Ref": "AWS::Region"
+                      }
+                    }
+                  }
+                },
+                {
+                  "Sid": "ManageReleaseCommand",
+                  "Effect": "Allow",
+                  "Action": [
+                    "ssm:AddTagsToResource",
+                    "ssm:CreateDocument",
+                    "ssm:DeleteDocument",
+                    "ssm:DescribeDocument",
+                    "ssm:GetDocument",
+                    "ssm:ListTagsForResource",
+                    "ssm:UpdateDocument",
+                    "ssm:UpdateDocumentDefaultVersion"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/aptura-demo-release"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "ManageStopSchedule",
+                  "Effect": "Allow",
+                  "Action": [
+                    "scheduler:CreateSchedule",
+                    "scheduler:DeleteSchedule",
+                    "scheduler:GetSchedule",
+                    "scheduler:UpdateSchedule"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/aptura-demo-app-*"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "CreateSites",
+                  "Effect": "Allow",
+                  "Action": [
+                    "cloudfront:CreateDistribution",
+                    "cloudfront:CreateFunction",
+                    "cloudfront:CreateKeyValueStore",
+                    "cloudfront:CreateOriginAccessControl",
+                    "cloudfront:TagResource"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Sid": "ChangeTaggedSites",
+                  "Effect": "Allow",
+                  "Action": [
+                    "cloudfront:DeleteDistribution",
+                    "cloudfront:GetDistribution",
+                    "cloudfront:GetDistributionConfig",
+                    "cloudfront:ListTagsForResource",
+                    "cloudfront:UpdateDistribution"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*"
+                    }
+                  ],
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/project": "aptura-demo"
+                    }
+                  }
+                },
+                {
+                  "Sid": "ManageAccessCheck",
+                  "Effect": "Allow",
+                  "Action": [
+                    "cloudfront:DeleteFunction",
+                    "cloudfront:DescribeFunction",
+                    "cloudfront:GetFunction",
+                    "cloudfront:PublishFunction",
+                    "cloudfront:UpdateFunction"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:function/*apturademoappAccessCheck*"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "ManageSiteParts",
+                  "Effect": "Allow",
+                  "Action": [
+                    "cloudfront:DeleteKeyValueStore",
+                    "cloudfront:DeleteOriginAccessControl",
+                    "cloudfront:DescribeKeyValueStore",
+                    "cloudfront:GetOriginAccessControl",
+                    "cloudfront:UpdateKeyValueStore",
+                    "cloudfront:UpdateOriginAccessControl"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:key-value-store/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:origin-access-control/*"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "project",
+            "Value": "aptura-demo"
+          }
+        ]
+      }
+    },
+    "PlanRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": "aptura-demo-plan",
+        "Description": "Pushes images and plans changes, but cannot make them",
+        "MaxSessionDuration": 3600,
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Federated": {
+                  "Fn::If": [
+                    "CreateProvider",
+                    {
+                      "Ref": "GitHubProvider"
+                    },
+                    {
+                      "Ref": "ExistingProviderArn"
+                    }
+                  ]
+                }
+              },
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Condition": {
+                "StringEquals": {
+                  "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+                  "token.actions.githubusercontent.com:sub": {
+                    "Fn::If": [
+                      "ImmutableSubject",
+                      {
+                        "Fn::Sub": "repo:${GitHubOwner}@${GitHubOwnerId}/${GitHubRepository}@${GitHubRepositoryId}:environment:demo-plan"
+                      },
+                      {
+                        "Fn::Sub": "repo:${GitHubOwner}/${GitHubRepository}:environment:demo-plan"
+                      }
+                    ]
+                  },
+                  "token.actions.githubusercontent.com:ref": "refs/heads/main",
+                  "token.actions.githubusercontent.com:environment": "demo-plan",
+                  "token.actions.githubusercontent.com:workflow": "deploy-demo",
+                  "token.actions.githubusercontent.com:repository_id": {
+                    "Ref": "GitHubRepositoryId"
+                  },
+                  "token.actions.githubusercontent.com:repository_owner_id": {
+                    "Ref": "GitHubOwnerId"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "access",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "SignInToRegistry",
+                  "Effect": "Allow",
+                  "Action": ["ecr:GetAuthorizationToken"],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": {
+                        "Ref": "AWS::Region"
+                      }
+                    }
+                  }
+                },
+                {
+                  "Sid": "PushImages",
+                  "Effect": "Allow",
+                  "Action": [
+                    "ecr:BatchCheckLayerAvailability",
+                    "ecr:BatchGetImage",
+                    "ecr:CompleteLayerUpload",
+                    "ecr:DescribeImages",
+                    "ecr:DescribeRepositories",
+                    "ecr:GetDownloadUrlForLayer",
+                    "ecr:InitiateLayerUpload",
+                    "ecr:PutImage",
+                    "ecr:UploadLayerPart"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::GetAtt": ["ApiRepository", "Arn"]
+                    },
+                    {
+                      "Fn::GetAtt": ["WorkerRepository", "Arn"]
+                    }
+                  ]
+                },
+                {
+                  "Sid": "PlanChanges",
+                  "Effect": "Allow",
+                  "Action": ["cloudformation:CreateChangeSet"],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/aptura-demo-app/*"
+                    }
+                  ],
+                  "Condition": {
+                    "StringEquals": {
+                      "cloudformation:RoleArn": {
+                        "Fn::GetAtt": ["CloudFormationRole", "Arn"]
+                      }
+                    }
+                  }
+                },
+                {
+                  "Sid": "ReadPlan",
+                  "Effect": "Allow",
+                  "Action": ["cloudformation:DescribeChangeSet", "cloudformation:DescribeStacks"],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/aptura-demo-app/*"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "TagStack",
+                  "Effect": "Allow",
+                  "Action": ["cloudformation:TagResource"],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/aptura-demo-app/*"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "CheckImageParameter",
+                  "Effect": "Allow",
+                  "Action": ["ec2:DescribeImages"],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": {
+                        "Ref": "AWS::Region"
+                      }
+                    }
+                  }
+                },
+                {
+                  "Sid": "UseCloudFormationRole",
+                  "Effect": "Allow",
+                  "Action": ["iam:PassRole"],
+                  "Resource": [
+                    {
+                      "Fn::GetAtt": ["CloudFormationRole", "Arn"]
+                    }
+                  ],
+                  "Condition": {
+                    "StringEquals": {
+                      "iam:PassedToService": "cloudformation.amazonaws.com"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "project",
+            "Value": "aptura-demo"
+          }
+        ]
+      }
+    },
+    "DeployRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": "aptura-demo-deploy",
+        "Description": "Makes planned changes and releases the demo",
+        "MaxSessionDuration": 3600,
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Federated": {
+                  "Fn::If": [
+                    "CreateProvider",
+                    {
+                      "Ref": "GitHubProvider"
+                    },
+                    {
+                      "Ref": "ExistingProviderArn"
+                    }
+                  ]
+                }
+              },
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Condition": {
+                "StringEquals": {
+                  "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+                  "token.actions.githubusercontent.com:sub": {
+                    "Fn::If": [
+                      "ImmutableSubject",
+                      {
+                        "Fn::Sub": "repo:${GitHubOwner}@${GitHubOwnerId}/${GitHubRepository}@${GitHubRepositoryId}:environment:demo"
+                      },
+                      {
+                        "Fn::Sub": "repo:${GitHubOwner}/${GitHubRepository}:environment:demo"
+                      }
+                    ]
+                  },
+                  "token.actions.githubusercontent.com:ref": "refs/heads/main",
+                  "token.actions.githubusercontent.com:environment": "demo",
+                  "token.actions.githubusercontent.com:workflow": "deploy-demo",
+                  "token.actions.githubusercontent.com:repository_id": {
+                    "Ref": "GitHubRepositoryId"
+                  },
+                  "token.actions.githubusercontent.com:repository_owner_id": {
+                    "Ref": "GitHubOwnerId"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "access",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "MakePlannedChanges",
+                  "Effect": "Allow",
+                  "Action": [
+                    "cloudformation:DescribeChangeSet",
+                    "cloudformation:DescribeStacks",
+                    "cloudformation:ExecuteChangeSet"
+                  ],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/aptura-demo-app/*"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "ListSiteFiles",
+                  "Effect": "Allow",
+                  "Action": ["s3:ListBucket"],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:s3:::aptura-demo-app-expertsite*"
+                    },
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:s3:::aptura-demo-app-opssite*"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "PublishSiteFiles",
+                  "Effect": "Allow",
+                  "Action": ["s3:GetObject", "s3:PutObject"],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:s3:::aptura-demo-app-expertsite*/*"
+                    },
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:s3:::aptura-demo-app-opssite*/*"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "UseReleaseCommand",
+                  "Effect": "Allow",
+                  "Action": ["ssm:SendCommand"],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/aptura-demo-release"
+                    }
+                  ]
+                },
+                {
+                  "Sid": "UseItOnDemoServer",
+                  "Effect": "Allow",
+                  "Action": ["ssm:SendCommand"],
+                  "Resource": [
+                    {
+                      "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                    }
+                  ],
+                  "Condition": {
+                    "StringEquals": {
+                      "ssm:resourceTag/project": "aptura-demo"
+                    }
+                  }
+                },
+                {
+                  "Sid": "ReadReleaseResult",
+                  "Effect": "Allow",
+                  "Action": ["ssm:GetCommandInvocation"],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestedRegion": {
+                        "Ref": "AWS::Region"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "project",
+            "Value": "aptura-demo"
+          }
+        ]
+      }
+    }
+  },
+  "Outputs": {
+    "BoundaryArn": {
+      "Value": {
+        "Ref": "Boundary"
+      }
+    },
+    "ApiRepositoryUri": {
+      "Value": {
+        "Fn::GetAtt": ["ApiRepository", "RepositoryUri"]
+      }
+    },
+    "WorkerRepositoryUri": {
+      "Value": {
+        "Fn::GetAtt": ["WorkerRepository", "RepositoryUri"]
+      }
+    }
+  }
+}

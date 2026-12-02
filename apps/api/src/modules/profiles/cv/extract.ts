@@ -16,6 +16,9 @@ const replySchema = z.discriminatedUnion('ok', [
 /** Reading one file at a time limits how much memory bad files can use together. */
 let running = false;
 
+/** How long a thread started from TypeScript source may take to be ready (tests only). */
+const SOURCE_START_MS = 60_000;
+
 /** Try again later. This says nothing about the file. */
 export class ExtractBusyError extends Error {
   constructor() {
@@ -93,7 +96,9 @@ async function runThread(
       };
       onAbort = stop;
       signal.addEventListener('abort', stop, { once: true });
-      timer = setTimeout(stop, CV_LIMITS.startMs);
+      // From source, the thread compiles TypeScript before it's ready, which is slow on a
+      // busy test machine. Built code (production) starts quickly and keeps the short limit.
+      timer = setTimeout(stop, isSource ? SOURCE_START_MS : CV_LIMITS.startMs);
       worker.once('error', crash);
       worker.once('exit', crash);
       worker.on('message', (message: unknown) => {

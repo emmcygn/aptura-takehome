@@ -10,6 +10,7 @@ export type { EmailMessage, EmailPort, EmailSendResult } from './email.js';
 export * from './seams.js';
 export * from './logger.js';
 export * from './container.js';
+export { inApprovedDemo } from './adapters/fake-environment.js';
 export { MemoryBlobStore } from './adapters/memory-blob.js';
 export { S3BlobStore } from './adapters/s3-blob.js';
 export { MemoryQueue, type MemoryQueueOptions } from './adapters/memory-queue.js';

@@ -1,3 +1,4 @@
+import { demoAllowed } from '../../core/demo.js';
 import {
   expertCvAttachments,
   expertProfiles,
@@ -123,7 +124,7 @@ export async function materializeDemoCv(
   ctx: Pick<Context, 'db' | 'env'> & { ports: Pick<Context['ports'], 'blob'> },
   input: { fileId: string; bytes: Uint8Array; contentType: string },
 ): Promise<void> {
-  if (ctx.env.NODE_ENV === 'production') throw new Error('Demo CVs are disabled in production');
+  if (!demoAllowed(ctx.env)) throw new Error('Demo CVs are disabled in production');
   const [file] = await ctx.db
     .select({
       ownerId: files.ownerUserId,
