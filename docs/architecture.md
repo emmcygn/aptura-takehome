@@ -219,15 +219,6 @@ Production allows it only on the short AWS demo (`DEMO_DEPLOYMENT_ID`).
   a larger Multi-AZ database for resilience. S3 task traffic uses a gateway
   endpoint to avoid NAT processing. Request volume, stored objects and
   versions, transfer and log retention drive variable costs.
-- Bulk imports queue at most one background dedup job per 10-second window
-  (`enqueueDedup`: dedupe key `outreach.resolve_identities:<window>`, payload
-  the window's start, delayed one window so it starts after every record in
-  its window). The job (`runDedupJob`) takes the merge lock with
-  `pg_try_advisory_xact_lock`: if another pass holds it, it succeeds with
-  nothing done. It works in chunks of 100 and stops starting chunks after
-  40 s, inside the worker's 60 s limit. `prospects.dedup_checked_at` is the
-  cursor, and when work is left or the lock was busy it queues one follow-up
-  keyed on its own job ID. "Run dedup now" and the seed still use the blocking lock.
 - CV text extraction reads one file per process at a time
   (`CV_EXTRACT_QUEUE` in `profiles/cv/limits.ts`: 1 running, 8 waiting, a
   6 s wait cap). A file that finds the queue full, or waits too long, is
