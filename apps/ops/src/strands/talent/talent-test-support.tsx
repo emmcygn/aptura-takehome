@@ -182,6 +182,7 @@ export function matchRow(over: Partial<MatchRow> = {}): MatchRow {
     expertId: DANA,
     name: 'Dana Voss',
     position: 1,
+    availability: { status: 'available', returnsOn: null, weeklyHours: null },
     score: 72.1,
     parts: [
       { key: 'skills', label: 'Skills', points: 26.7, maxPoints: 44.4 },

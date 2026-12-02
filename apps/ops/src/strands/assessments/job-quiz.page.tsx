@@ -1,4 +1,5 @@
 import {
+  ActionRow,
   Badge,
   Button,
   ButtonLink,
@@ -293,7 +294,10 @@ export default function Page({ params }: PageProps) {
             </Card>
           ))}
 
-          <div className="flex flex-wrap gap-3">
+          <ActionRow>
+            <Button variant="primary" loading={busy} onClick={save}>
+              Save draft
+            </Button>
             {form.questions.length < 10 && (
               <Button
                 onClick={() =>
@@ -303,9 +307,6 @@ export default function Page({ params }: PageProps) {
                 Add question
               </Button>
             )}
-            <Button variant="primary" loading={busy} onClick={save}>
-              Save draft
-            </Button>
             {active !== null && (
               <Button
                 loading={busy}
@@ -328,7 +329,7 @@ export default function Page({ params }: PageProps) {
                 Publish quiz
               </Button>
             )}
-          </div>
+          </ActionRow>
         </>
       )}
       {message !== null && (

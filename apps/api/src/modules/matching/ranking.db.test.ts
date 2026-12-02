@@ -1,3 +1,4 @@
+import { expertAvailability } from '@aptura/db';
 import {
   applications,
   applicationSteps,
@@ -459,7 +460,11 @@ describe('newest assessment decisions', () => {
       selects.mockClear();
       executes.mockClear();
       const rows = await loadRows(tx, scope, experts, 0);
-      expect([selects.mock.calls.length, executes.mock.calls.length]).toEqual(counts);
+      // Plus one read of availability for the whole page, whatever its size.
+      expect([selects.mock.calls.length, executes.mock.calls.length]).toEqual([
+        (counts[0] ?? 0) + 1,
+        counts[1],
+      ]);
       // One raw read for quality tiers (past performance), the same for any batch size.
       expect(counts).toEqual([4, 1]);
       expect(
@@ -735,6 +740,21 @@ describe('ranking', () => {
         ).toBeUndefined();
       }
     }
+  });
+
+  it('leaves out an expert who is not available right now, unless ops asks to include them', async () => {
+    const projectId = await makeProject();
+    const expert = await makeExpert(tags(['financial modelling']));
+    expect(await rowOf(projectId, expert)).toMatchObject({ availability: { status: 'available' } });
+    await db
+      .insert(expertAvailability)
+      .values({ expertId: expert, unavailable: true, returnsOn: '2099-01-01' });
+    expect(await rowOf(projectId, expert)).toBeUndefined();
+    const flagged = await rowOf(projectId, expert, { includeUnavailable: true });
+    expect(flagged).toMatchObject({
+      availability: { status: 'unavailable', returnsOn: '2099-01-01' },
+    });
+    expect(flagged?.reasons.map(({ label }) => label)).toContain('Not available right now');
   });
 
   it('never ranks someone who is blocked, paused, deactivated or already on the project', async () => {

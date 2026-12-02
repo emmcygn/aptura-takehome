@@ -1,4 +1,15 @@
-import { Button, Card, ConfirmDialog, ErrorState, Field, Form, Input, TextLink } from '@aptura/ui';
+import {
+  ActionRow,
+  Button,
+  Card,
+  ConfirmDialog,
+  ErrorState,
+  Field,
+  Form,
+  Input,
+  PracticeNotice,
+  TextLink,
+} from '@aptura/ui';
 import {
   useCallback,
   useEffect,
@@ -783,25 +794,15 @@ function Unavailable() {
 }
 
 /** Marks the page as a practice step, so nobody mistakes it for a real provider. */
-function DemoNotice({ children }: { children: string }) {
-  return (
-    <div className="flex items-start gap-3 rounded-xl border border-dashed border-control bg-subtle px-4 py-3">
-      <span
-        aria-hidden="true"
-        className="mt-0.5 shrink-0 rounded-md bg-warning-tint px-1.5 py-0.5 font-mono text-[0.6875rem] font-medium tracking-wide text-warning-ink uppercase"
-      >
-        Demo
-      </span>
-      <p className="min-w-0">{children}</p>
-    </div>
-  );
+function DemoNotice({ lead, children }: { lead: string; children: string }) {
+  return <PracticeNotice lead={lead}>{children}</PracticeNotice>;
 }
 
 export function FakeIdentity({ params }: PageProps) {
   const { ref } = params;
   return (
     <div className="flex w-full min-w-0 max-w-2xl flex-col gap-5">
-      <DemoNotice>
+      <DemoNotice lead="Practice provider. In production: Stripe Identity.">
         This is a demo simulation. You do not need to provide identity documents.
       </DemoNotice>
       {validRef(ref) ? <IdentityPage providerRef={ref} /> : <Unavailable />}
@@ -859,14 +860,14 @@ function IdentityPage({ providerRef: ref }: { providerRef: string }) {
       {state.phase === 'open' && (
         <Card>
           <div className="flex flex-col items-start gap-4">
-            <div className="flex flex-wrap gap-3">
+            <ActionRow>
               <Button variant="primary" aria-disabled={busy} onClick={() => answer('approved')}>
                 {choices.approved}
               </Button>
               <Button aria-disabled={busy} onClick={() => !busy && setFailing(true)}>
                 {choices.rejected}
               </Button>
-            </div>
+            </ActionRow>
             {saving && <p role="status">Saving your answer…</p>}
             {state.problem && <ProblemText problem={state.problem} />}
             <BackLink href={returnLink(state.view.returnUrl)} />
@@ -881,7 +882,7 @@ export function FakeSign({ params }: PageProps) {
   const { ref } = params;
   return (
     <div className="flex w-full min-w-0 max-w-2xl flex-col gap-5">
-      <DemoNotice>
+      <DemoNotice lead="Practice provider. In production: DocuSign.">
         This is a demo simulation. Your answer only applies to this demo contract.
       </DemoNotice>
       {validRef(ref) ? <SignPage providerRef={ref} /> : <Unavailable />}

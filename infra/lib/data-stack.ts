@@ -34,6 +34,32 @@ export const API_PUT_PREFIXES = [
 
 export const MAX_RECEIVE_COUNT = 5;
 
+/** Where the DocuSign and Stripe Identity adapters keep small status records (PROVIDER_STATE_PREFIX). */
+export const PROVIDER_STATE_PREFIX = 'provider-state/';
+
+/** `[env var, secret name under aptura/<stage>/]` for each selected sandbox provider. */
+export function sandboxProviderSecretNames(
+  config: Pick<InfraConfig, 'esignProvider' | 'identityProvider'>,
+): [string, string][] {
+  return [
+    ...(config.esignProvider === 'docusign'
+      ? ([
+          ['DOCUSIGN_INTEGRATION_KEY', 'docusign-integration-key'],
+          ['DOCUSIGN_USER_ID', 'docusign-user-id'],
+          ['DOCUSIGN_ACCOUNT_ID', 'docusign-account-id'],
+          ['DOCUSIGN_PRIVATE_KEY', 'docusign-private-key'],
+          ['DOCUSIGN_HMAC_KEY', 'docusign-hmac-key'],
+        ] as [string, string][])
+      : []),
+    ...(config.identityProvider === 'stripe_identity'
+      ? ([
+          ['STRIPE_SECRET_KEY', 'stripe-secret-key'],
+          ['STRIPE_WEBHOOK_SECRET', 'stripe-webhook-secret'],
+        ] as [string, string][])
+      : []),
+  ];
+}
+
 /** Postgres, the uploads bucket, the job queue, secrets, image repos and SES. */
 export class DataStack extends Stack {
   readonly database: rds.DatabaseInstance;
@@ -53,6 +79,12 @@ export class DataStack extends Stack {
   readonly anthropicKeySecret: secretsmanager.Secret | undefined;
   /** `RESEND_API_KEY` for the demo's redirected email, when `emailRedirectTo` is set. */
   readonly resendKeySecret: secretsmanager.Secret | undefined;
+  /**
+   * DocuSign and Stripe Identity sandbox keys by env var, when `esignProvider=docusign`
+   * or `identityProvider=stripe_identity` (docs/compliance.md). Each starts as the
+   * placeholder, which the app treats as unset and so falls back to the fake.
+   */
+  readonly sandboxProviderSecrets: Record<string, secretsmanager.Secret> = {};
   /** Shared token CloudFront sends so the ALB only answers CloudFront. */
   readonly originVerifySecret: secretsmanager.Secret;
 
@@ -196,6 +228,13 @@ export class DataStack extends Stack {
         'AnthropicKeySecret',
         'anthropic-api-key',
         'ANTHROPIC_API_KEY for CV_PARSING=claude. REPLACE_ME = demo suggestions.',
+      );
+    }
+    for (const [env, name] of sandboxProviderSecretNames(config)) {
+      this.sandboxProviderSecrets[env] = keySecret(
+        `SandboxKey-${name}`,
+        name,
+        `${env} for the ${env.startsWith('DOCUSIGN') ? 'DocuSign sandbox' : 'Stripe Identity (test mode only)'}. REPLACE_ME = the fake.`,
       );
     }
     if (config.emailRedirectTo !== undefined) {

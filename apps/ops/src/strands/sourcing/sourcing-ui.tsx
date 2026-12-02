@@ -22,9 +22,14 @@ const STATUS: Record<string, { label: string; tone: BadgeTone }> = {
 
 export function SourceChips({ sources }: { sources: readonly { kind: string; label: string }[] }) {
   return (
-    <span className="flex flex-wrap gap-1">
+    <span className="flex min-w-0 flex-wrap gap-1">
       {sources.map((source) => (
-        <Badge key={`${source.kind}:${source.label}`} tone="neutral">
+        // Source labels are free text, so a long one wraps instead of widening the page.
+        <Badge
+          key={`${source.kind}:${source.label}`}
+          tone="neutral"
+          className="max-w-full whitespace-normal [overflow-wrap:anywhere]"
+        >
           {KIND_LABELS[source.kind] ?? source.kind}: {source.label}
         </Badge>
       ))}

@@ -7,6 +7,7 @@ export { cn } from './cn.js';
 export { AppShell, type AppShellProps, type NavItem, type UserMenu } from './app-shell.js';
 export { PageHeader, type PageHeaderProps } from './page-header.js';
 export { Card, type CardProps } from './card.js';
+export { PracticeNotice, type PracticeNoticeProps } from './practice-notice.js';
 export { TextLink, type LinkComponent, type LinkProps } from './link.js';
 
 // Status and progress
@@ -52,6 +53,7 @@ export {
   type ButtonProps,
   type IconButtonProps,
 } from './button.js';
+export { ActionRow, type ActionRowProps } from './action-row.js';
 export { Form, type FormProps } from './form.js';
 export { Field, type FieldProps } from './field.js';
 export { Input, Select, Textarea, type SelectOption, type SelectProps } from './input.js';

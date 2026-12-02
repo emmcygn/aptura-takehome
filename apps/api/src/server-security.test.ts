@@ -225,6 +225,7 @@ it('rejects an invalid job before delivery tracking or handler execution, with a
       'email.send': () => Promise.resolve(),
       'payouts.send_payout': () => Promise.resolve(),
       'payouts.check_payout': () => Promise.resolve(),
+      'payouts.bulk_pay': () => Promise.resolve(),
       'quality.recompute_review': () => Promise.resolve(),
     }),
   ]);
@@ -318,6 +319,7 @@ it('does not start a handler or write delivery completion after the delivery dea
         'email.send': () => Promise.resolve(),
         'payouts.send_payout': () => Promise.resolve(),
         'payouts.check_payout': () => Promise.resolve(),
+        'payouts.bulk_pay': () => Promise.resolve(),
         'quality.recompute_review': () => Promise.resolve(),
       }),
     ],

@@ -17,7 +17,7 @@ import {
   runRelay,
   validateModuleHooks,
 } from '@aptura/api/worker';
-import { registerAnthropicLlm } from '@aptura/ports';
+import { registerAnthropicLlm, registerSandboxProviders } from '@aptura/ports';
 import { buildJobHandlers } from './handlers.js';
 
 // In-flight jobs have a 60-second deadline. Give them time to finish on a restart.
@@ -31,6 +31,7 @@ try {
 }
 const env = loadEnvOrExit();
 registerAnthropicLlm();
+registerSandboxProviders();
 const deps = createProcessDeps('worker', () => createDeps('worker', env));
 const args = process.argv.slice(2);
 

@@ -112,6 +112,7 @@ describe('job handlers', () => {
       'outreach.send_template_test': () => Promise.resolve(),
       'payouts.send_payout': () => Promise.resolve(),
       'payouts.check_payout': () => Promise.resolve(),
+      'payouts.bulk_pay': () => Promise.resolve(),
       'email.send': () => Promise.resolve(),
       'quality.recompute_review': () => Promise.resolve(),
     });
@@ -297,6 +298,7 @@ describe('legacy profile.parse deliveries', () => {
           'outreach.send_template_test': () => Promise.resolve(),
           'payouts.send_payout': () => Promise.resolve(),
           'payouts.check_payout': () => Promise.resolve(),
+          'payouts.bulk_pay': () => Promise.resolve(),
           'email.send': () => Promise.resolve(),
           'quality.recompute_review': () => Promise.resolve(),
           'profile.parse': handler,

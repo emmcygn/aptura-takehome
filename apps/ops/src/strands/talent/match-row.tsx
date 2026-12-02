@@ -66,6 +66,15 @@ export function MatchRowCard({ row }: { row: MatchRow }) {
             : `${row.freeHours} hours available for ranking each week`}
         </span>
         {!row.onboarded && <Badge tone="info">No ready or staffed application</Badge>}
+        {row.availability !== undefined && row.availability.status !== 'available' && (
+          <Badge tone={row.availability.status === 'unavailable' ? 'danger' : 'warning'}>
+            {row.availability.status === 'unavailable'
+              ? row.availability.returnsOn === null
+                ? 'Not available'
+                : `Not available until ${row.availability.returnsOn}`
+              : 'Outside their available dates'}
+          </Badge>
+        )}
       </div>
 
       {attention.length > 0 && (

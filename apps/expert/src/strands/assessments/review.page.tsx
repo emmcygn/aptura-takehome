@@ -1,4 +1,4 @@
-import { Button, ButtonLink, Card, CardSkeleton, Checkbox, Loading } from '@aptura/ui';
+import { ActionRow, Button, ButtonLink, Card, CardSkeleton, Checkbox, Loading } from '@aptura/ui';
 import {
   useCallback,
   useEffect,
@@ -538,15 +538,15 @@ function ReviewBody({
           <p role="alert">Time is up. Checking what counted…</p>
         )}
         <p>Handing in cannot be undone, and you cannot change answers afterwards.</p>
-        <div className="flex flex-wrap gap-2">
-          <ButtonLink href={attemptPath(attemptId)}>Back to answers</ButtonLink>
+        <ActionRow>
           {/* Not `disabled`: that would drop keyboard focus while a hand-in is working. A click or
               Enter on it does nothing while it is off: the shared Button ignores it, and `submit`
               checks everything again. */}
           <Button variant="primary" aria-disabled={canSubmit ? undefined : true} onClick={submit}>
             {`Submit revision ${progress.revision}`}
           </Button>
-        </div>
+          <ButtonLink href={attemptPath(attemptId)}>Back to answers</ButtonLink>
+        </ActionRow>
       </div>
     </div>
   );

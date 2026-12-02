@@ -1,4 +1,5 @@
 import {
+  ActionRow,
   Button,
   ButtonLink,
   Card,
@@ -16,6 +17,7 @@ import type { PageProps } from '../../pages';
 import { describeProblem } from '../../problems';
 import { usePrivateApi } from '../../router';
 import { PageSlot } from '../../slots';
+import { AvailabilityBadge } from './availability';
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const reasons = [
@@ -27,6 +29,16 @@ const reasons = [
   ['other', 'Other'],
 ] as const;
 type Reason = (typeof reasons)[number][0];
+const FREQUENCY = {
+  any: 'Whenever there is something',
+  weekly_digest: 'At most once a week',
+  matching_only: 'Only matching projects',
+} as const;
+const TOPIC = {
+  new_projects: 'New projects',
+  bring_back: 'Bring back',
+  reminders: 'Reminders',
+} as const;
 const reasonOptions = reasons.map(([value, label]) => ({ value, label }));
 const reasonLabel = (value: string | null) =>
   reasons.find(([reason]) => reason === value)?.[1] ??
@@ -123,6 +135,33 @@ function ExpertRecord({ expertId }: { expertId: string }) {
           <dd>{data.profile.timezone ?? 'Not given'}</dd>
           <dt>Weekly availability</dt>
           <dd>{data.profile.weeklyHoursAvailable ?? 'Not given'}</dd>
+        </dl>
+      </Card>
+
+      <Card className="flex flex-col gap-2 wrap-anywhere">
+        <h2 className="font-heading text-xl">Availability and contact</h2>
+        <div>
+          <AvailabilityBadge availability={data.availability} />
+        </div>
+        <dl className="grid gap-1 sm:grid-cols-[12rem_1fr]">
+          <dt>Available from</dt>
+          <dd>{data.availability.availableFrom ?? 'Any time'}</dd>
+          <dt>Available until</dt>
+          <dd>{data.availability.availableUntil ?? 'No end date'}</dd>
+          <dt>Last confirmed</dt>
+          <dd>
+            {data.availability.confirmedAt === null ? 'Never' : at(data.availability.confirmedAt)}
+            {data.availability.stale && ' (check-in due)'}
+          </dd>
+          <dt>Channels</dt>
+          <dd>{data.contactPreferences.channels.join(', ') || 'None'}</dd>
+          <dt>How often</dt>
+          <dd>{FREQUENCY[data.contactPreferences.frequency]}</dd>
+          <dt>Topics</dt>
+          <dd>
+            {data.contactPreferences.topics.map((topic) => TOPIC[topic]).join(', ') ||
+              'None (only offers and payments)'}
+          </dd>
         </dl>
       </Card>
 
@@ -401,7 +440,7 @@ function RemovalForm({
           This is recorded with the reason and time, and can't be undone. Press again to confirm.
         </p>
       )}
-      <div className="flex flex-wrap gap-2">
+      <ActionRow>
         <Button type="submit" variant={confirming ? 'danger' : 'secondary'} disabled={busy}>
           {confirming ? `Confirm: ${label.toLowerCase()}` : label}
         </Button>
@@ -410,7 +449,7 @@ function RemovalForm({
             Cancel
           </Button>
         )}
-      </div>
+      </ActionRow>
     </form>
   );
 }

@@ -25,6 +25,8 @@ export const matchingRouter = router({
         group: z.enum(['ranked', 'needs_checking', 'excluded']),
         /** Also consider people whose application has not finished onboarding. */
         includePipeline: z.boolean(),
+        /** Search filter: also show experts who said "not available right now". */
+        includeUnavailable: z.boolean().optional(),
         limit: z.int().min(1).max(50),
         cursor: z.string().min(1).max(2048).optional(),
       }),

@@ -82,6 +82,9 @@ it.each([
 it('hides text that the server will not accept, but can decline it', async () => {
   const sent = open('<p hidden>No</p><p>Terms</p>', false);
   expect(await screen.findByText(missing)).toBeVisible();
+  expect(screen.getByRole('note', { name: 'Practice provider' })).toHaveTextContent(
+    'In production: DocuSign',
+  );
   expect(screen.queryByText('Terms')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Sign demo contract' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Decline demo contract' }));

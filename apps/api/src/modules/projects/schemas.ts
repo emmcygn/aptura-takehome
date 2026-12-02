@@ -82,6 +82,12 @@ export const reactivationQuerySchema = z.strictObject({
   /** Not active for at least this many days. */
   inactiveDays: z.number().int().min(1).max(3650).default(30),
   projectId: z.uuid().optional(),
+  /** Bring back from: only people who finished work on one of these projects. */
+  fromProjectIds: z.array(z.uuid()).max(50).optional(),
+  /** Matches skills, fields (domains), name, or the names of their past projects. */
+  keyword: z.string().trim().max(100).optional(),
+  /** Only people with an approved identity check that has not expired. */
+  identityVerified: z.boolean().optional(),
 });
 
 export const reactivateSchema = z.strictObject({

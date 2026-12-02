@@ -1,4 +1,4 @@
-import { Button, Card, Field, Input, Select, Textarea } from '@aptura/ui';
+import { ActionRow, Button, Card, Field, Input, Select, Textarea } from '@aptura/ui';
 import { useQuery } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { describeProblem } from '../../problems';
@@ -289,7 +289,7 @@ function Editor({ templateId, onSaved }: { templateId?: string; onSaved: () => v
             ))}
           </ul>
         )}
-        <div className="flex flex-wrap gap-2">
+        <ActionRow>
           <Button
             variant="primary"
             loading={saving}
@@ -301,7 +301,7 @@ function Editor({ templateId, onSaved }: { templateId?: string; onSaved: () => v
           <Button disabled={versionId === null} onClick={testSend}>
             Send test to the redirect inbox
           </Button>
-        </div>
+        </ActionRow>
         {message && <p role="status">{message}</p>}
       </Card>
       <Card className="flex min-w-0 flex-col gap-3">

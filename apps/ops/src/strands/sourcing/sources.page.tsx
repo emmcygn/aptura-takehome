@@ -1,4 +1,5 @@
 import {
+  ActionRow,
   Badge,
   Button,
   Card,
@@ -227,14 +228,14 @@ export default function SourcesPage() {
             }))}
           />
         </Field>
-        <div className="flex flex-wrap gap-2">
+        <ActionRow>
           <Button size="sm" onClick={() => setText(selected?.samples.valid ?? '')}>
             Load valid sample
           </Button>
           <Button size="sm" onClick={() => setText(selected?.samples.invalid ?? '')}>
             Load invalid sample
           </Button>
-        </div>
+        </ActionRow>
         <Field label={selected?.format === 'csv' ? 'CSV text' : 'Payload (JSON)'}>
           <Textarea
             rows={12}

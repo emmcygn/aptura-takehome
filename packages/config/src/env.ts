@@ -7,6 +7,9 @@ const emptyToUndefined = (value: unknown): unknown => (value === '' ? undefined 
 
 const optionalString = z.preprocess(emptyToUndefined, z.string().min(1).optional());
 
+/** DocuSign's developer sandbox. The only base URI the docusign adapter accepts. */
+export const DOCUSIGN_SANDBOX_BASE_URI = 'https://demo.docusign.net';
+
 const appUrl = z.url().refine((value) => {
   const url = URL.parse(value);
   return (
@@ -110,6 +113,31 @@ const envSchema = z
     TRANSCRIPTION_PROVIDER: z.string().min(1),
 
     /**
+     * DocuSign sandbox for `ESIGN_PROVIDER=docusign` (docs/compliance.md). Read
+     * from Secrets Manager on AWS. Missing or invalid values fall back to the
+     * fake with a warning. Only the developer sandbox base URI is accepted.
+     */
+    DOCUSIGN_INTEGRATION_KEY: optionalString,
+    DOCUSIGN_USER_ID: optionalString,
+    DOCUSIGN_ACCOUNT_ID: optionalString,
+    /** RSA private key (PEM) for the JWT grant. */
+    DOCUSIGN_PRIVATE_KEY: optionalString,
+    DOCUSIGN_BASE_URI: z.preprocess(
+      emptyToUndefined,
+      z.string().default(DOCUSIGN_SANDBOX_BASE_URI),
+    ),
+    /** Connect HMAC key: verifies `X-DocuSign-Signature-*` on the webhook. */
+    DOCUSIGN_HMAC_KEY: optionalString,
+    /**
+     * Stripe Identity in test mode for `IDENTITY_PROVIDER=stripe_identity`.
+     * Only a test-mode key (`sk_test_...`) is accepted; a live key falls back
+     * to the fake.
+     */
+    STRIPE_SECRET_KEY: optionalString,
+    /** Verifies the `Stripe-Signature` header on the webhook (`whsec_...`). */
+    STRIPE_WEBHOOK_SECRET: optionalString,
+
+    /**
      * Off unless set. Only for the short AWS demo (docs/demo-mode-proposal.md):
      * allows the built-in fakes and demo data in production, for one exact
      * deployment. Every other production protection stays on.
@@ -180,6 +208,17 @@ const envSchema = z
 
 export type Env = z.infer<typeof envSchema>;
 
+/** Settings that hold provider keys. A placeholder value counts as unset. */
+const PROVIDER_KEY_SETTINGS = [
+  'DOCUSIGN_INTEGRATION_KEY',
+  'DOCUSIGN_USER_ID',
+  'DOCUSIGN_ACCOUNT_ID',
+  'DOCUSIGN_PRIVATE_KEY',
+  'DOCUSIGN_HMAC_KEY',
+  'STRIPE_SECRET_KEY',
+  'STRIPE_WEBHOOK_SECRET',
+] as const;
+
 /**
  * What the AWS stacks put in a key secret until someone pastes the real key
  * (docs/deploy-production.md). A key with this value counts as unset.
@@ -198,6 +237,9 @@ const NO_SEND_SMTP_URL = 'smtps://mail.invalid:465';
 function dropPlaceholderSecrets(configured: EnvSource): void {
   const isPlaceholder = (value: string | undefined) => value?.trim() === SECRET_PLACEHOLDER;
   if (isPlaceholder(configured['ANTHROPIC_API_KEY'])) delete configured['ANTHROPIC_API_KEY'];
+  for (const name of PROVIDER_KEY_SETTINGS) {
+    if (isPlaceholder(configured[name])) delete configured[name];
+  }
   if (isPlaceholder(configured['RESEND_API_KEY'])) {
     delete configured['RESEND_API_KEY'];
     if (configured['EMAIL_TRANSPORT'] === 'resend') configured['EMAIL_TRANSPORT'] = 'smtp';

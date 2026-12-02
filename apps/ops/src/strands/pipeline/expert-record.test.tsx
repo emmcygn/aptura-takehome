@@ -34,6 +34,22 @@ function record(state: { removed: boolean; blocked: boolean; notes: string[] }) 
       cvFilename: 'ada-cv.txt',
       cvUploadedAt: when,
     },
+    availability: {
+      weeklyHours: 20,
+      timezone: 'Europe/London',
+      availableFrom: null,
+      availableUntil: null,
+      unavailable: true,
+      returnsOn: '2027-01-15',
+      confirmedAt: when,
+      stale: false,
+      status: 'unavailable',
+    },
+    contactPreferences: {
+      channels: ['email'],
+      frequency: 'weekly_digest',
+      topics: ['new_projects'],
+    },
     applications: [
       {
         id: applicationId,
@@ -139,6 +155,8 @@ it('shows the whole record: profile, skills, CV, stage history, quiz results and
   expect(await screen.findByRole('heading', { name: 'Ada Expert' })).toBeInTheDocument();
   expect(screen.getByText('clinical trials', { exact: false })).toBeInTheDocument();
   expect(screen.getByText('ada-cv.txt')).toBeInTheDocument();
+  expect(screen.getByText('Not available until 15 Jan 2027')).toBeInTheDocument();
+  expect(screen.getByText('At most once a week')).toBeInTheDocument();
   expect(screen.getByText(/application\.submitted/)).toBeInTheDocument();
   expect(screen.getByText(/attempt 1: graded, 100\/100, passed/)).toBeInTheDocument();
   expect(screen.getByText('Trial review')).toBeInTheDocument();

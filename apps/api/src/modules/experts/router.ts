@@ -5,6 +5,17 @@ import { checkRequestDeadline } from '../../core/http/deadline.js';
 import { expertProcedure, opsProcedure, router } from '../../trpc.js';
 import { readMyDetails, saveDetails } from './details.js';
 import { detailsInputSchema } from '../../core/expert-details.js';
+import {
+  availabilityInputSchema,
+  confirmAvailability,
+  readAvailability,
+  saveAvailability,
+} from '../../core/expert-availability.js';
+import {
+  contactPreferencesSchema,
+  readContactPreferences,
+  saveContactPreferences,
+} from '../../core/email/contact-preferences.js';
 import { addExpertNote, readExpertRecord, removeExpertFromPool } from './record.js';
 
 const ATTACH_LIMIT = { name: 'experts.attach_cv', limit: 60, windowSeconds: 15 * 60 };
@@ -44,4 +55,24 @@ export const expertsRouter = router({
   saveMyDetails: expertProcedure
     .input(detailsInputSchema)
     .mutation(({ ctx, input }) => saveDetails(ctx, ctx.user.id, input)),
+
+  /** Hours, time zone, dates and "not available right now". */
+  myAvailability: expertProcedure.query(({ ctx }) => readAvailability(ctx.db, ctx.user.id)),
+
+  saveMyAvailability: expertProcedure
+    .input(availabilityInputSchema)
+    .mutation(({ ctx, input }) => saveAvailability(ctx.db, ctx.user.id, input)),
+
+  /** "Yes, still right" on the 30-day check-in. */
+  confirmMyAvailability: expertProcedure.mutation(({ ctx }) =>
+    confirmAvailability(ctx.db, ctx.user.id),
+  ),
+
+  myContactPreferences: expertProcedure.query(({ ctx }) =>
+    readContactPreferences(ctx.db, ctx.user.id),
+  ),
+
+  saveMyContactPreferences: expertProcedure
+    .input(contactPreferencesSchema)
+    .mutation(({ ctx, input }) => saveContactPreferences(ctx.db, ctx.user.id, input)),
 });

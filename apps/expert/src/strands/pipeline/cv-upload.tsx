@@ -1,4 +1,4 @@
-import { Button, Field, FilePicker } from '@aptura/ui';
+import { ActionRow, Button, Field, FilePicker } from '@aptura/ui';
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { describeProblem } from '../../problems';
@@ -491,7 +491,7 @@ function CvFields({ onAttached, onDirtyChange, locked, lockRef }: CvUploadProps)
             another CV or submit an application yet. Try saving that same CV again, or check which
             CV is saved. If this message stays, you cannot continue, so contact the team.
           </p>
-          <div className="flex flex-wrap gap-2">
+          <ActionRow>
             <Button
               onClick={retryAttach}
               loadingLabel="Saving…"
@@ -502,7 +502,7 @@ function CvFields({ onAttached, onDirtyChange, locked, lockRef }: CvUploadProps)
             <Button onClick={checkCurrent} disabled={busy || checkState === 'checking'}>
               Check which CV is saved
             </Button>
-          </div>
+          </ActionRow>
           {checkState === 'unchanged' && (
             <p role="status">We still cannot confirm that this CV was saved.</p>
           )}

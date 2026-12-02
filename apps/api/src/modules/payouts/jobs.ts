@@ -7,4 +7,11 @@ export const jobs = defineJobs({
   'payouts.send_payout': { payoutId: f.id(), attempt: f.number() },
   /** Reads a processing payment until the bank settles it. */
   'payouts.check_payout': { payoutId: f.id(), attempt: f.number(), check: f.number() },
+  /** One assignment of a "Pay all ready" batch. Repeat-safe: the batch's work ref bills once. */
+  'payouts.bulk_pay': {
+    assignmentId: f.id(),
+    opsId: f.id(),
+    batchId: f.id(),
+    quantity: f.number(),
+  },
 });

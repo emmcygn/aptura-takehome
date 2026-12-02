@@ -1,4 +1,4 @@
-import { Button, ButtonLink, Card, CardSkeleton, EmptyState, Loading } from '@aptura/ui';
+import { ActionRow, Button, ButtonLink, Card, CardSkeleton, EmptyState, Loading } from '@aptura/ui';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   opportunitiesPath,
@@ -363,7 +363,7 @@ function AssessmentsList() {
       </Card>
       {moreError && <p role="alert">{moreError}</p>}
       {refreshError && !outOfDate && <p role="alert">Could not refresh. {refreshError}</p>}
-      <div className="flex flex-wrap gap-2">
+      <ActionRow>
         {rows.nextCursor !== null && (
           <Button aria-disabled={busy || undefined} onClick={more}>
             {moreError ? 'Try loading more again' : 'Load more'}
@@ -372,7 +372,7 @@ function AssessmentsList() {
         <Button variant="ghost" onClick={first}>
           Refresh
         </Button>
-      </div>
+      </ActionRow>
     </div>
   );
 }

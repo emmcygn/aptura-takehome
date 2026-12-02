@@ -58,7 +58,7 @@ export default function ProspectsPage() {
             id: 'name',
             header: 'Name',
             cell: (row) => (
-              <span className="flex flex-col">
+              <span className="flex min-w-0 flex-col [overflow-wrap:anywhere]">
                 <span>
                   {row.name}
                   {row.sources.length > 1 && ` (${row.sources.length} sources)`}

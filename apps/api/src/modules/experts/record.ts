@@ -1,3 +1,5 @@
+import { readAvailability } from '../../core/expert-availability.js';
+import { readContactPreferences } from '../../core/email/contact-preferences.js';
 import {
   applications,
   applicationSteps,
@@ -238,8 +240,13 @@ export async function readExpertRecord(db: Db, actorId: string, expertId: string
         .orderBy(desc(eventRows.occurredAt), desc(eventRows.id))
         .limit(1);
 
+      const availability = await readAvailability(tx, expertId);
+      const contactPreferences = await readContactPreferences(tx, expertId);
+
       return {
         profile,
+        availability,
+        contactPreferences,
         applications: applicationRows.map((application) => ({
           ...application,
           stages: stages.filter((step) => step.applicationId === application.id),

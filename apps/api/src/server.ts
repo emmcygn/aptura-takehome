@@ -12,6 +12,7 @@ import { trustCloudFrontAndLoadBalancer } from './core/http/client-ip.js';
 import { checkReadiness } from './core/http/readiness.js';
 import { isAllowedOrigin, siteOf } from './core/http/site.js';
 import { runWithRequestId } from './core/request-context.js';
+import { registerProviderWebhookRoutes } from './modules/onboarding/webhooks.js';
 import { registerIntakeRoutes } from './modules/outreach/intake/http.js';
 import { registerSequenceRoutes } from './modules/outreach/sequences/http.js';
 import { appRouterFor, type AppRouter } from './router.js';
@@ -239,6 +240,7 @@ export function buildServer(deps: AppDeps): FastifyInstance {
   });
 
   registerIntakeRoutes(app, deps);
+  registerProviderWebhookRoutes(app, deps);
   registerSequenceRoutes(app, deps);
 
   void app.register(fastifyTRPCPlugin, {

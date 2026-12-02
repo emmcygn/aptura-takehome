@@ -1,4 +1,4 @@
-import { Button, Card } from '@aptura/ui';
+import { ActionRow, Button, Card } from '@aptura/ui';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useId, useRef, useState } from 'react';
 import { usePrivateApi } from '../../router';
@@ -352,7 +352,7 @@ function Quiz({
       </div>
       {error && <p role="alert">{error}</p>}
       {message && <p role="status">{message}</p>}
-      <div className="mt-3 flex flex-wrap gap-2">
+      <ActionRow className="mt-3">
         <Button
           type="button"
           disabled={busy || !dirty || ended || conflict || uncertain}
@@ -385,7 +385,7 @@ function Quiz({
             Load saved answers
           </Button>
         )}
-      </div>
+      </ActionRow>
     </Card>
   );
 }

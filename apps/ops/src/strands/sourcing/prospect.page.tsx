@@ -1,4 +1,13 @@
-import { Badge, Button, ButtonLink, Card, EmptyState, ErrorState, TextLink } from '@aptura/ui';
+import {
+  ActionRow,
+  Badge,
+  Button,
+  ButtonLink,
+  Card,
+  EmptyState,
+  ErrorState,
+  TextLink,
+} from '@aptura/ui';
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import type { PageProps } from '../../pages';
@@ -177,7 +186,7 @@ function Prospect({ prospectId }: { prospectId: string }) {
             Clears the name, contact details and list rows from every record. The IDs and merge
             history stay, and the email goes on the suppression list as a hash.
           </p>
-          <div className="flex gap-2">
+          <ActionRow>
             {!confirming ? (
               <Button variant="danger" onClick={() => setConfirming(true)}>
                 Erase prospect
@@ -202,7 +211,7 @@ function Prospect({ prospectId }: { prospectId: string }) {
                 <Button onClick={() => setConfirming(false)}>Cancel</Button>
               </>
             )}
-          </div>
+          </ActionRow>
         </Card>
       )}
     </div>

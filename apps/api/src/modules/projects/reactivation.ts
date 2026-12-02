@@ -1,4 +1,5 @@
 import type { Db } from '@aptura/db';
+import { isUnavailableSql, readAvailabilityMap } from '../../core/expert-availability.js';
 import { sql } from 'drizzle-orm';
 import { readProjectOutreach } from '../../core/email/project-outreach.js';
 import type { Context } from '../../context.js';
@@ -22,8 +23,16 @@ export interface DormantExpert {
   /** Skills or fields they share with the chosen project. Null when no project is chosen. */
   matchCount: number | null;
   pendingInvite: boolean;
+  /** Newest decided identity check is approved and inside its reuse window (IDENTITY_VALID_DAYS). */
+  idVerified: boolean;
   /** When either Bring back or the re-staff list emailed them about the chosen project, in the last 7 days. */
   contactedAt: Date | null;
+  /** What they told us about when they can work. "Not available right now" never shows here. */
+  availability: {
+    status: 'available' | 'unavailable' | 'outside_window';
+    returnsOn: string | null;
+    weeklyHours: number | null;
+  };
 }
 
 const TIER_RANK: Record<QualityTierName, number> = {
@@ -43,7 +52,15 @@ interface Row extends Record<string, unknown> {
   quiz: string | number | null;
   matches: number | null;
   pending: boolean;
+  id_verified: boolean;
 }
+
+/** Same rule as `readIdentityProof`: the newest decided check is approved and has not expired. */
+const ID_VERIFIED = sql`COALESCE((SELECT iv.status = 'approved'
+  AND (iv.expires_at IS NULL OR iv.expires_at > clock_timestamp())
+  FROM identity_verifications iv
+  WHERE iv.expert_id = u.id AND iv.status IN ('approved', 'rejected') AND iv.completed_at IS NOT NULL
+  ORDER BY iv.completed_at DESC, iv.id DESC LIMIT 1), false)`;
 
 /**
  * Experts who worked well with us before and have not been on a project for `inactiveDays`.
@@ -52,8 +69,27 @@ interface Row extends Record<string, unknown> {
  */
 export async function listDormantExperts(
   db: Db,
-  { inactiveDays, projectId }: { inactiveDays: number; projectId?: string | undefined },
+  {
+    inactiveDays,
+    projectId,
+    fromProjectIds,
+    keyword,
+    expertIds,
+    identityVerified,
+  }: {
+    inactiveDays: number;
+    projectId?: string | undefined;
+    fromProjectIds?: readonly string[] | undefined;
+    keyword?: string | undefined;
+    /** Only these people. Reactivate uses it so the 200-row cap never drops someone ops chose. */
+    expertIds?: readonly string[] | undefined;
+    /** True keeps only people with an approved, unexpired identity check. */
+    identityVerified?: boolean | undefined;
+  },
 ): Promise<{ experts: DormantExpert[] }> {
+  const from = fromProjectIds ?? [];
+  const term = (keyword ?? '').trim();
+  const pattern = `%${term.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
   const rows = await db.execute<Row>(sql`
     SELECT u.id AS expert_id, u.full_name,
       max(coalesce(a.ended_at, a.assigned_at)) AS last_active,
@@ -76,12 +112,43 @@ export async function listDormantExperts(
           ? sql`false`
           : sql`EXISTS (SELECT 1 FROM project_invitations i WHERE i.expert_id = u.id
               AND i.project_id = ${projectId} AND i.status = 'pending' AND i.expires_at > now())`
-      } AS pending
+      } AS pending,
+      ${ID_VERIFIED} AS id_verified
     FROM users u
     JOIN expert_profiles ep ON ep.user_id = u.id
     JOIN project_assignments a ON a.expert_id = u.id
     ${projectId === undefined ? sql`` : sql`JOIN projects pr ON pr.id = ${projectId}`}
     WHERE u.status = 'active' AND u.anonymized_at IS NULL AND ep.pool_status = 'active'
+      AND NOT ${isUnavailableSql(sql`u.id`)}
+      ${
+        from.length === 0
+          ? sql``
+          : sql`AND EXISTS (SELECT 1 FROM project_assignments f WHERE f.expert_id = u.id
+              AND f.status = 'completed' AND f.project_id IN (${sql.join(
+                from.map((id) => sql`${id}`),
+                sql`, `,
+              )}))`
+      }
+      ${
+        term === ''
+          ? sql``
+          : sql`AND (u.full_name ILIKE ${pattern}
+              OR EXISTS (SELECT 1 FROM unnest(ep.skills || ep.domains) t WHERE t ILIKE ${pattern})
+              OR EXISTS (SELECT 1 FROM project_assignments k JOIN projects kp ON kp.id = k.project_id
+                WHERE k.expert_id = u.id AND k.status = 'completed'
+                  AND (kp.name ILIKE ${pattern} OR kp.description ILIKE ${pattern})))`
+      }
+      ${identityVerified === true ? sql`AND ${ID_VERIFIED}` : sql``}
+      ${
+        expertIds === undefined
+          ? sql``
+          : expertIds.length === 0
+            ? sql`AND false`
+            : sql`AND u.id IN (${sql.join(
+                expertIds.map((id) => sql`${id}`),
+                sql`, `,
+              )})`
+      }
     GROUP BY u.id, u.full_name, ep.skills, ep.domains${projectId === undefined ? sql`` : sql`, pr.required_skills, pr.required_domains`}
     HAVING count(*) FILTER (WHERE a.status = 'completed') >= 1
       AND count(*) FILTER (WHERE a.status = 'active') = 0
@@ -91,6 +158,10 @@ export async function listDormantExperts(
   `);
   const list = [...rows];
   const tiers = await readQualityTiers(
+    db,
+    list.map((row) => row.expert_id),
+  );
+  const availability = await readAvailabilityMap(
     db,
     list.map((row) => row.expert_id),
   );
@@ -114,7 +185,13 @@ export async function listDormantExperts(
       qualityReviewId: tiers.get(row.expert_id)?.assignmentId ?? null,
       matchCount: row.matches,
       pendingInvite: row.pending,
+      idVerified: row.id_verified,
       contactedAt: contacted.get(row.expert_id) ?? null,
+      availability: {
+        status: availability.get(row.expert_id)?.status ?? 'available',
+        returnsOn: availability.get(row.expert_id)?.returnsOn ?? null,
+        weeklyHours: availability.get(row.expert_id)?.weeklyHours ?? null,
+      },
     }))
     .filter((expert) => expert.tier !== 'do_not_restaff')
     .sort(
@@ -143,6 +220,7 @@ export async function reactivateExperts(
   const { experts } = await listDormantExperts(ctx.db, {
     inactiveDays: input.inactiveDays,
     projectId: input.projectId,
+    expertIds: [...new Set(input.expertIds)],
   });
   const eligible = new Map(experts.map((expert) => [expert.expertId, expert]));
   const wanted = [...new Set(input.expertIds)];

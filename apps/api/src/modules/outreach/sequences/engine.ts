@@ -26,6 +26,10 @@ import { SAMPLE_VARS } from '../../../core/email/templates/samples.js';
 import { recordModuleEvent } from '../../../core/events/record-event.js';
 import type { JobContext } from '../../../core/jobs/handler.js';
 import { enqueueInTx } from '../../../core/jobs/outbox.js';
+import {
+  contactPreferenceBlock,
+  expertIdForEmail,
+} from '../../../core/email/contact-preferences.js';
 import { retryableTransaction } from '../../../core/transaction.js';
 import { events } from '../events.js';
 import { clusterIds, clusterRecords, resolveRoot } from '../identity.js';
@@ -524,12 +528,18 @@ async function personState(
       ),
     );
   const reasons = new Set(rows.map(({ reason }) => reason));
+  const expertId =
+    root.primaryEmail === null ? undefined : await expertIdForEmail(tx, root.primaryEmail);
+  const preferenceBlocked =
+    expertId !== undefined &&
+    (await contactPreferenceBlock(tx, { expertId, template: 'sequence.step' })) !== null;
   return {
     state: {
       erased: false,
       status: root.status,
       hasEmail: root.primaryEmail !== null,
       suppression: SUPPRESSION_ORDER.find((reason) => reasons.has(reason)) ?? null,
+      preferenceBlocked,
     },
     ids,
     root,

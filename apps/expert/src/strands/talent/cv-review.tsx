@@ -1,4 +1,4 @@
-import { Badge, Button, Card, Checkbox, Field, Form, Input, Textarea } from '@aptura/ui';
+import { ActionRow, Badge, Button, Card, Checkbox, Field, Form, Input, Textarea } from '@aptura/ui';
 import { useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { describeProblem } from '../../problems';
@@ -428,7 +428,7 @@ function SuggestionSection({
         </p>
       )}
       {isOpen && rows === null && (
-        <div className="flex flex-wrap gap-2">
+        <ActionRow>
           <Button
             variant="primary"
             aria-label={`Accept ${title}`}
@@ -454,7 +454,7 @@ function SuggestionSection({
           >
             Reject
           </Button>
-        </div>
+        </ActionRow>
       )}
       {isOpen && rows !== null && (
         <Form
@@ -477,12 +477,12 @@ function SuggestionSection({
               }
             />
           ))}
-          <div className="flex flex-wrap gap-2">
+          <ActionRow>
             <Button type="submit" aria-disabled={disabled}>
               Save my version
             </Button>
             <Button onClick={() => setRows(null)}>Cancel</Button>
-          </div>
+          </ActionRow>
         </Form>
       )}
     </section>

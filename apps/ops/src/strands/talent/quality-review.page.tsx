@@ -1,4 +1,5 @@
 import {
+  ActionRow,
   Badge,
   Button,
   Card,
@@ -292,7 +293,7 @@ function OverrideForm({ data, onSaved }: { data: QualityReview; onSaved: () => u
       <Field label="Why" hint="At least 10 characters.">
         <Textarea value={reason} onChange={(event) => setReason(event.target.value)} />
       </Field>
-      <div className="flex flex-wrap gap-2">
+      <ActionRow>
         <Button onClick={() => save(false)} loadingLabel="Saving…" disabled={tier === ''}>
           Save override
         </Button>
@@ -301,7 +302,7 @@ function OverrideForm({ data, onSaved }: { data: QualityReview; onSaved: () => u
             Clear override
           </Button>
         )}
-      </div>
+      </ActionRow>
     </Card>
   );
 }

@@ -141,15 +141,13 @@ We put one complete journey first, then ranking, search and CV suggestions.
 These aren't finished:
 
 - video interviews, written tests and project tests
-- jobs with no project, even though the database supports them
-- creating or editing projects, and invitations
 - an ops page for contract templates
 - an expert list page and full event history, notification delivery and
   duplicate-account checks
 
 Unfinished ops pages aren't in the menu. The hosted demo runs on AWS at
 https://app.apturademo.emmanuelcuyugan.com (experts) and
-https://ops.apturademo.emmanuelcuyugan.com (ops, IP allow-list), with made-up data only
+https://ops.apturademo.emmanuelcuyugan.com (ops, open, sign-in is the gate), with made-up data only
 ([production-shaped deploy](docs/deploy-production.md)).
 The [architecture note](docs/architecture.md) covers the AWS plan, data model
 and what we'd do next.

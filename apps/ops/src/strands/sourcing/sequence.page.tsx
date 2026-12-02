@@ -1,4 +1,5 @@
 import {
+  ActionRow,
   Button,
   Card,
   Checkbox,
@@ -7,6 +8,7 @@ import {
   ErrorState,
   Field,
   Input,
+  PracticeNotice,
   Select,
 } from '@aptura/ui';
 import { useQuery } from '@tanstack/react-query';
@@ -101,6 +103,10 @@ function Sequence({ sequenceId }: { sequenceId: string }) {
   const { funnel } = data;
   return (
     <div className="flex min-w-0 flex-col gap-4">
+      <PracticeNotice lead="Practice provider: sequence sends are a stand-in.">
+        Steps run on the demo clock, and every email lands in the redirect inbox, not with a real
+        prospect. In production, sends go out on our own domain with suppressions and send caps.
+      </PracticeNotice>
       <Card className="flex flex-col gap-2">
         <h2 className="font-heading text-2xl">{data.name}</h2>
         <p>
@@ -151,7 +157,7 @@ function Sequence({ sequenceId }: { sequenceId: string }) {
               .join(', ') || 'None'}
           </dd>
         </dl>
-        <div className="flex flex-wrap gap-2">
+        <ActionRow>
           <Button
             onClick={() =>
               act(async () => {
@@ -191,7 +197,7 @@ function Sequence({ sequenceId }: { sequenceId: string }) {
             {data.status === 'active' ? 'Pause sequence' : 'Resume sequence'}
           </Button>
           <Button onClick={() => void view.refetch()}>Refresh</Button>
-        </div>
+        </ActionRow>
         {message && <p role="status">{message}</p>}
       </Card>
 

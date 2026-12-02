@@ -1,0 +1,130 @@
+// @vitest-environment jsdom
+import { createMemoryHistory } from '@tanstack/react-router';
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import { App, createAppRouter } from '../../router';
+import { account, network, requestId } from '../../test/network';
+import { buildActions } from './pending-actions';
+
+const freshAvailability = {
+  weeklyHours: 10,
+  timezone: 'UTC',
+  availableFrom: null,
+  availableUntil: null,
+  unavailable: false,
+  returnsOn: null,
+  confirmedAt: '2026-11-30T10:00:00.000Z',
+  stale: false,
+  status: 'available',
+};
+const preferences = {
+  channels: ['email'],
+  frequency: 'any',
+  topics: ['new_projects', 'bring_back', 'reminders'],
+};
+const quiet: Record<string, unknown> = {
+  'jobs.list': { jobs: [], nextCursor: null },
+  'onboarding.myOffers': [],
+  'onboarding.myProof': {
+    identity: { state: 'current', nextAction: null, canContinue: false },
+    contract: {
+      state: 'current',
+      nextAction: null,
+      canContinue: false,
+      missingDetails: false,
+      available: true,
+    },
+  },
+  'projects.myInvitations': { invitations: [] },
+  'assessments.listMine': { steps: [], attempts: [], nextCursor: null },
+  'applications.mine': { applications: [], nextCursor: null },
+  'payouts.myStatus': { status: 'ready', waitingOn: null, method: null },
+  'experts.myAvailability': freshAvailability,
+  'experts.myContactPreferences': preferences,
+};
+
+/** Opens the app at `path`; every call after sign-in is answered from `routes` and recorded. */
+function open(path: string, routes: Record<string, unknown>) {
+  const calls: { procedure: string; body: unknown }[] = [];
+  const base = network((p) => ({ data: p === 'auth.me' ? { user: account } : null }));
+  vi.stubGlobal('fetch', async (resource: RequestInfo | URL, init?: RequestInit) => {
+    const procedure = new URL(String(resource), location.origin).pathname.slice(
+      '/api/trpc/'.length,
+    );
+    if (procedure === 'auth.me') return base(resource, init);
+    const body: unknown = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+    calls.push({ procedure, body });
+    const answer = { ...quiet, ...routes }[procedure];
+    return Response.json(
+      { result: { data: typeof answer === 'function' ? answer(body) : answer } },
+      { headers: { 'x-request-id': requestId } },
+    );
+  });
+  render(<App router={createAppRouter(createMemoryHistory({ initialEntries: [path] }))} />);
+  return calls;
+}
+
+describe('availability check-in on the home page', () => {
+  it('asks "Is your availability still right?" when it is stale, and confirms in place', async () => {
+    const calls = open('/opportunities', {
+      'experts.myAvailability': { ...freshAvailability, stale: true },
+      'experts.confirmMyAvailability': freshAvailability,
+    });
+    const list = await screen.findByTestId('pending-actions');
+    expect(
+      within(list).getByRole('heading', { name: 'Is your availability still right?' }),
+    ).toBeInTheDocument();
+    expect(within(list).getByRole('link', { name: 'Update your availability' })).toHaveAttribute(
+      'href',
+      '/profile#availability',
+    );
+    await userEvent.click(within(list).getByRole('button', { name: 'Yes, still right' }));
+    await waitFor(() =>
+      expect(calls.map((call) => call.procedure)).toContain('experts.confirmMyAvailability'),
+    );
+    await waitFor(() => expect(screen.queryByTestId('pending-actions')).toBeNull());
+  });
+
+  it('says nothing when availability was confirmed recently', () => {
+    expect(buildActions({ availability: { stale: false } })).toEqual([]);
+    expect(buildActions({ availability: { stale: true } }).map((a) => a.id)).toEqual([
+      'availability',
+    ]);
+  });
+});
+
+describe('availability card on the profile page', () => {
+  it('saves "not available right now" with a return date', async () => {
+    const calls = open('/profile', {
+      'experts.saveMyAvailability': (body: unknown) => ({
+        ...freshAvailability,
+        ...(body as object),
+        status: 'unavailable',
+      }),
+    });
+    const card = await screen.findByRole('form', { name: 'Availability' });
+    await userEvent.click(within(card).getByRole('checkbox', { name: /Not available right now/ }));
+    const back = within(card).getByLabelText(/Back on/);
+    await userEvent.type(back, '2027-01-15');
+    await userEvent.click(within(card).getByRole('button', { name: 'Save availability' }));
+    await within(card).findByText('Availability saved.');
+    const save = calls.find((call) => call.procedure === 'experts.saveMyAvailability');
+    expect(save?.body).toEqual({
+      weeklyHours: 10,
+      timezone: 'UTC',
+      availableFrom: null,
+      availableUntil: null,
+      unavailable: true,
+      returnsOn: '2027-01-15',
+    });
+  });
+
+  it('shows contact channels other than email as coming soon, and says unsubscribe still wins', async () => {
+    open('/profile', {});
+    const card = await screen.findByRole('form', { name: 'Contact preferences' });
+    expect(within(card).getByRole('checkbox', { name: 'Email' })).toBeChecked();
+    expect(within(card).getByRole('checkbox', { name: 'WhatsApp (coming soon)' })).toBeDisabled();
+    expect(within(card).getByText(/unsubscribe link in any email still stops/)).toBeInTheDocument();
+  });
+});

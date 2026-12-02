@@ -5,6 +5,7 @@ import {
   ErrorState,
   Field,
   Input,
+  PracticeNotice,
   Tabs,
   TextLink,
   Textarea,
@@ -113,6 +114,10 @@ export default function SourcingPage() {
                       <dd>{dedup.unchecked}</dd>
                     </dl>
                   )}
+                  <PracticeNotice lead="Practice provider: the sourcing agent is a stub.">
+                    It adds made-up rows and does not search the web. In production, an agent
+                    searches public sources and pushes leads through intake.
+                  </PracticeNotice>
                   <div className="flex flex-wrap gap-2">
                     <Button
                       variant="primary"

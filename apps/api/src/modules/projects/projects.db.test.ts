@@ -1,7 +1,9 @@
+import { expertAvailability } from '@aptura/db';
 import {
   assignmentQualityReviews,
   events,
   expertProfiles,
+  identityVerifications,
   jobs,
   newId,
   notifications,
@@ -530,6 +532,27 @@ describe('bringing experts back', () => {
     );
   });
 
+  it('leaves out an expert who set "not available right now", and shows availability', async () => {
+    const ops = await setup();
+    const past = await insertProject(ops.db, ops.ops.id, 'completed');
+    const away = await insertAccount(ops.db, 'expert');
+    await stint(ops, ops.expert.id, past);
+    await stint(ops, away.id, past);
+    await ops.db
+      .insert(expertAvailability)
+      .values({ expertId: away.id, unavailable: true, returnsOn: '2099-01-01' });
+    const list = await ops.browser.query<{
+      experts: { expertId: string; availability: { status: string } }[];
+    }>('ops', 'projects.dormant', { inactiveDays: 30 });
+    expect(list.error, JSON.stringify(list.error)).toBeUndefined();
+    const ids = list.data?.experts.map(({ expertId }) => expertId) ?? [];
+    expect(ids).toContain(ops.expert.id);
+    expect(ids).not.toContain(away.id);
+    expect(list.data?.experts.find(({ expertId }) => expertId === ops.expert.id)).toMatchObject({
+      availability: { status: 'available' },
+    });
+  });
+
   it("shows each person's quality tier from W4 and leaves out do-not-re-staff", async () => {
     const ops = await setup();
     const past = await insertProject(ops.db, ops.ops.id, 'completed');
@@ -576,6 +599,117 @@ describe('bringing experts back', () => {
     expect(list.data?.experts[0]?.expertId).toBe(ops.expert.id);
   });
 
+  it('brings people back from chosen past projects, and narrows by keyword', async () => {
+    const ops = await setup();
+    const trial = await insertProject(ops.db, ops.ops.id, 'completed');
+    const audit = await insertProject(ops.db, ops.ops.id, 'completed');
+    await ops.db
+      .update(projects)
+      .set({ name: 'Cardiology evidence audit' })
+      .where(eq(projects.id, audit));
+    const oncologist = ops.expert;
+    const lawyer = await insertAccount(ops.db, 'expert');
+    const cardiologist = await insertAccount(ops.db, 'expert');
+    await ops.db
+      .update(expertProfiles)
+      .set({ skills: ['oncology'], domains: ['healthcare'] })
+      .where(eq(expertProfiles.userId, oncologist.id));
+    await ops.db
+      .update(expertProfiles)
+      .set({ skills: ['contract law'], domains: ['legal'] })
+      .where(eq(expertProfiles.userId, lawyer.id));
+    await stint(ops, oncologist.id, trial);
+    await stint(ops, lawyer.id, trial);
+    await stint(ops, cardiologist.id, audit);
+    const ids = async (filters: Record<string, unknown>) => {
+      const list = await ops.browser.query<{ experts: { expertId: string }[] }>(
+        'ops',
+        'projects.dormant',
+        { inactiveDays: 30, ...filters },
+      );
+      expect(list.error, JSON.stringify(list.error)).toBeUndefined();
+      return (list.data?.experts ?? []).map((row) => row.expertId).sort();
+    };
+    expect(await ids({ fromProjectIds: [trial] })).toEqual([oncologist.id, lawyer.id].sort());
+    expect(await ids({ fromProjectIds: [trial, audit] })).toEqual(
+      [oncologist.id, lawyer.id, cardiologist.id].sort(),
+    );
+    // A skill, a field (domain), and a past project's name all match, case-insensitively.
+    expect(await ids({ fromProjectIds: [trial, audit], keyword: 'ONCO' })).toEqual([oncologist.id]);
+    expect(await ids({ fromProjectIds: [trial, audit], keyword: 'legal' })).toEqual([lawyer.id]);
+    expect(await ids({ fromProjectIds: [trial, audit], keyword: 'cardiology' })).toEqual([
+      cardiologist.id,
+    ]);
+    // Wildcards are typed text, not patterns.
+    expect(await ids({ fromProjectIds: [trial, audit], keyword: '%' })).toEqual([]);
+  });
+
+  it('filters to experts with an approved, unexpired identity check', async () => {
+    const ops = await setup();
+    const past = await insertProject(ops.db, ops.ops.id, 'completed');
+    const verified = ops.expert;
+    const expired = await insertAccount(ops.db, 'expert');
+    const none = await insertAccount(ops.db, 'expert');
+    for (const person of [verified, expired, none]) await stint(ops, person.id, past);
+    const check = (expertId: string, expiresInDays: number) =>
+      ops.db.insert(identityVerifications).values({
+        expertId,
+        provider: 'fake',
+        providerReference: newId(),
+        status: 'approved',
+        completedAt: new Date(Date.now() - 10 * 86_400_000),
+        expiresAt: new Date(Date.now() + expiresInDays * 86_400_000),
+      });
+    await check(verified.id, 700);
+    await check(expired.id, -1);
+    const ask = async (filters: Record<string, unknown>) => {
+      const list = await ops.browser.query<{
+        experts: { expertId: string; idVerified: boolean }[];
+      }>('ops', 'projects.dormant', { inactiveDays: 30, fromProjectIds: [past], ...filters });
+      expect(list.error, JSON.stringify(list.error)).toBeUndefined();
+      return list.data?.experts ?? [];
+    };
+    expect((await ask({ identityVerified: true })).map((row) => row.expertId)).toEqual([
+      verified.id,
+    ]);
+    const all = await ask({});
+    expect(all.map((row) => [row.expertId, row.idVerified]).sort()).toEqual(
+      [
+        [verified.id, true],
+        [expired.id, false],
+        [none.id, false],
+      ].sort(),
+    );
+  });
+
+  it('keeps the 7-day outreach rule when bringing people back in bulk', async () => {
+    const ops = await setup();
+    const past = await insertProject(ops.db, ops.ops.id, 'completed');
+    const next = await insertProject(ops.db, ops.ops.id, 'active');
+    const second = await insertAccount(ops.db, 'expert');
+    await stint(ops, ops.expert.id, past);
+    await stint(ops, second.id, past);
+    const send = (expertIds: string[]) =>
+      ops.browser.mutate<{ outcomes: { expertId: string; result: string }[] }>(
+        'ops',
+        'projects.reactivate',
+        { projectId: next, expertIds, pay, inactiveDays: 30, idempotencyKey: newId() },
+      );
+    expect((await send([ops.expert.id])).data?.outcomes).toEqual([
+      expect.objectContaining({ expertId: ops.expert.id, result: 'sent' }),
+    ]);
+    // A new click (new key) the same week: the first person is skipped, the second is sent.
+    const results = Object.fromEntries(
+      ((await send([ops.expert.id, second.id])).data?.outcomes ?? []).map((row) => [
+        row.expertId,
+        row.result,
+      ]),
+    );
+    expect(results[second.id]).toBe('sent');
+    expect(results[ops.expert.id]).not.toBe('sent');
+    expect(await emailsTo(ops.expert.id, 'expert.reactivation')).toHaveLength(1);
+  });
+
   it('sends the reactivation email once and tracks it', async () => {
     const ops = await setup();
     const past = await insertProject(ops.db, ops.ops.id, 'completed');
@@ -620,7 +754,7 @@ describe('bringing experts back', () => {
       opened: number;
       accepted: number;
       reApplied: number;
-    }>('ops', 'projects.reactivationReport', {});
+    }>('ops', 'projects.reactivationReport', { projectId: next });
     expect(report.data).toMatchObject({ sent: 1, opened: 1, accepted: 1, reApplied: 0 });
   });
 });

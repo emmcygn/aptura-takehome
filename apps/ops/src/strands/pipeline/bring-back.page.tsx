@@ -1,8 +1,10 @@
 import {
+  ActionRow,
   Badge,
   Button,
   Card,
   Checkbox,
+  ConfirmDialog,
   DataTable,
   Field,
   Input,
@@ -13,11 +15,12 @@ import {
   type SortState,
 } from '@aptura/ui';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useRef, useState } from 'react';
+import { useDeferredValue, useRef, useState } from 'react';
 import { AccessBoundary, watchAccess } from '../../access';
 import { describeProblem } from '../../problems';
 import { usePrivateApi } from '../../router';
 import { defaultPay, PayFields, payFromJobs, payOf, type PayDraft } from './invite-panel';
+import { AvailabilityBadge, type AvailabilitySummary } from './availability';
 import { RoleSummary } from './role-summary';
 
 const TIERS: Record<string, { label: string; tone: BadgeTone }> = {
@@ -75,6 +78,8 @@ type Candidate = {
   matchCount: number | null;
   lastActiveAt: Date | string;
   lastProjectName: string | null;
+  /** Unavailable experts are left out by the server; outside their dates is still shown. */
+  availability?: AvailabilitySummary;
 };
 
 const atLeast = (value: number | null, min: string) =>
@@ -124,6 +129,15 @@ export function applyConditions<Row extends Candidate>(
   });
 }
 
+/** The reactivate call takes at most this many people, so bulk sends go in chunks. */
+export const CHUNK = 20;
+
+export function chunks<T>(items: readonly T[], size = CHUNK): T[][] {
+  const out: T[][] = [];
+  for (let at = 0; at < items.length; at += size) out.push(items.slice(at, at + size));
+  return out;
+}
+
 /** One outreach per expert and project in 7 days, shared with the quality re-staff list. */
 function contactedText(at: Date | string) {
   return `Already contacted on ${formatDate(at, { timeZone: 'UTC' })}`;
@@ -142,11 +156,18 @@ function BringBack() {
   const { rpc, query, queryClient } = usePrivateApi();
   const cache = useQueryClient();
   const [projectId, setProjectId] = useState('');
+  const [fromIds, setFromIds] = useState<Set<string>>(new Set());
+  const [keyword, setKeyword] = useState('');
+  const term = useDeferredValue(keyword.trim());
+  const [idOnly, setIdOnly] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [days, setDays] = useState('30');
   const [picked, setPicked] = useState<Set<string>>(new Set());
   // Null until ops changes a field, so the chosen project's pay shows by default.
   const [draft, setDraft] = useState<PayDraft | null>(null);
-  const key = useRef(crypto.randomUUID());
+  // One key per chunk of a send, so a retry never emails anyone twice.
+  const keys = useRef<string[]>([]);
   const inactiveDays = Math.max(1, Math.min(3650, Math.floor(Number(days)) || 30));
 
   const projects = useQuery(
@@ -154,11 +175,27 @@ function BringBack() {
       api.projects.opsList.query(undefined, { signal }),
     ),
   );
-  const active = (projects.data?.projects ?? []).filter((project) => project.status === 'active');
+  const all = projects.data?.projects ?? [];
+  const active = all.filter((project) => project.status === 'active');
+  // Finished work first; a live project can still have people who finished a stint on it.
+  const past = all
+    .filter((project) => project.status !== 'draft' && project.id !== projectId)
+    .sort(
+      (a, b) =>
+        Number(a.status === 'active') - Number(b.status === 'active') ||
+        a.name.localeCompare(b.name),
+    );
+  const from = [...fromIds].filter((id) => past.some((project) => project.id === id)).sort();
   const dormant = useQuery(
-    query(['projects', 'dormant', projectId, inactiveDays], (api, signal) =>
+    query(['projects', 'dormant', projectId, inactiveDays, from, term, idOnly], (api, signal) =>
       api.projects.dormant.query(
-        { inactiveDays, ...(projectId === '' ? {} : { projectId }) },
+        {
+          inactiveDays,
+          ...(projectId === '' ? {} : { projectId }),
+          ...(from.length === 0 ? {} : { fromProjectIds: from }),
+          ...(term === '' ? {} : { keyword: term }),
+          ...(idOnly ? { identityVerified: true } : {}),
+        },
         { signal },
       ),
     ),
@@ -185,27 +222,46 @@ function BringBack() {
   const chosenIds = experts.map((row) => row.expertId).filter((id) => picked.has(id));
   const set = (change: Partial<Conditions>) => setConditions((now) => ({ ...now, ...change }));
   const names = new Map(experts.map((expert) => [expert.expertId, expert.name]));
+  const selectable = experts.filter((row) => !row.pendingInvite && row.contactedAt === null);
+  const contactedCount = experts.filter(
+    (row) => !row.pendingInvite && row.contactedAt !== null,
+  ).length;
+  const invitedCount = experts.filter((row) => row.pendingInvite).length;
+  const allPicked = selectable.length > 0 && selectable.every((row) => picked.has(row.expertId));
 
   const send = useMutation({
     mutationFn: async () => {
       const amount = payOf(pay);
       if (amount === null) throw new Error('Enter the rate as a number.');
-      return watchAccess(
-        queryClient,
-        rpc.projects.reactivate.mutate({
-          projectId,
-          expertIds: chosenIds,
-          pay: amount,
-          inactiveDays,
-          idempotencyKey: key.current,
-        }),
-      );
+      const batches = chunks(chosenIds);
+      while (keys.current.length < batches.length) keys.current.push(crypto.randomUUID());
+      const outcomes = [];
+      setProgress({ done: 0, total: chosenIds.length });
+      for (const [index, batch] of batches.entries()) {
+        const result = await watchAccess(
+          queryClient,
+          rpc.projects.reactivate.mutate({
+            projectId,
+            expertIds: batch,
+            pay: amount,
+            inactiveDays,
+            idempotencyKey: keys.current[index]!,
+          }),
+        );
+        outcomes.push(...result.outcomes);
+        setProgress({
+          done: Math.min(chosenIds.length, (index + 1) * CHUNK),
+          total: chosenIds.length,
+        });
+      }
+      return { outcomes };
     },
     onSuccess: () => {
-      key.current = crypto.randomUUID();
+      keys.current = [];
       setPicked(new Set());
       void cache.invalidateQueries({ queryKey: ['projects'] });
     },
+    onSettled: () => setProgress(null),
   });
 
   return (
@@ -215,7 +271,64 @@ function BringBack() {
         removed. Choose a project to see who matches it.
       </p>
       <Card>
-        <div className="grid gap-4 sm:grid-cols-2">
+        <h2 className="font-heading text-xl">Bring them back from</h2>
+        <div className="mt-4 grid gap-4 md:grid-cols-2">
+          <fieldset className="min-w-0">
+            <legend className="text-sm font-medium">Past projects</legend>
+            <p className="text-sm text-ink-muted">
+              {from.length === 0
+                ? 'Any project. Tick one or more to narrow.'
+                : `${from.length} chosen`}
+            </p>
+            <div className="mt-2 flex max-h-48 flex-col gap-2 overflow-y-auto rounded-md border border-line p-3">
+              {past.length === 0 ? (
+                <p className="text-sm text-ink-muted">No past projects yet.</p>
+              ) : (
+                past.map((project) => (
+                  <Checkbox
+                    key={project.id}
+                    label={project.name}
+                    checked={fromIds.has(project.id)}
+                    onCheckedChange={(on) => {
+                      setPicked(new Set());
+                      setFromIds((current) => {
+                        const next = new Set(current);
+                        if (on) next.add(project.id);
+                        else next.delete(project.id);
+                        return next;
+                      });
+                    }}
+                  />
+                ))
+              )}
+            </div>
+          </fieldset>
+          <div className="flex min-w-0 flex-col gap-4">
+            <Field label="Keyword" hint="Searches skills, fields, names and past project names.">
+              <Input
+                type="search"
+                value={keyword}
+                placeholder="For example oncology"
+                onChange={(e) => {
+                  setKeyword(e.target.value);
+                  setPicked(new Set());
+                }}
+              />
+            </Field>
+            <Checkbox
+              label="Identity verified"
+              checked={idOnly}
+              onCheckedChange={(on) => {
+                setIdOnly(on);
+                setPicked(new Set());
+              }}
+            />
+          </div>
+        </div>
+      </Card>
+      <Card>
+        <h2 className="font-heading text-xl">Bring them back to</h2>
+        <div className="mt-4 grid gap-4 sm:grid-cols-2">
           <Field label="Bring them back to">
             <Select
               value={projectId}
@@ -286,6 +399,22 @@ function BringBack() {
           />
           <p role="status" className="text-sm text-ink-muted">
             {`Showing ${experts.length} of ${everyone.length}`}
+            {projectId !== '' && selectable.length > 0 && (
+              <>
+                {' · '}
+                <button
+                  type="button"
+                  className="underline underline-offset-2 hover:text-ink"
+                  onClick={() =>
+                    setPicked(
+                      allPicked ? new Set() : new Set(selectable.map((row) => row.expertId)),
+                    )
+                  }
+                >
+                  {allPicked ? 'Clear selection' : `Select all ${selectable.length} matching`}
+                </button>
+              </>
+            )}
             {hidden > 0 && (
               <>
                 {' · '}
@@ -328,7 +457,12 @@ function BringBack() {
               <Checkbox
                 className="items-center"
                 aria-label={`Choose ${row.name}`}
-                label={<span className="font-medium">{row.name}</span>}
+                label={
+                  <span className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium">{row.name}</span>
+                    {row.idVerified && <Badge tone="success">ID verified</Badge>}
+                  </span>
+                }
                 disabled={projectId === '' || row.pendingInvite || row.contactedAt !== null}
                 checked={picked.has(row.expertId)}
                 onCheckedChange={(on) =>
@@ -381,6 +515,16 @@ function BringBack() {
             cell: (row) => formatDate(row.lastActiveAt, { timeZone: 'UTC' }),
           },
           {
+            id: 'availability',
+            header: 'Availability',
+            cell: (row) =>
+              row.availability === undefined ? (
+                ''
+              ) : (
+                <AvailabilityBadge availability={row.availability} />
+              ),
+          },
+          {
             id: 'quiz',
             header: 'Best quiz',
             sortable: true,
@@ -428,13 +572,6 @@ function BringBack() {
               }}
             />
           )}
-          {draft !== null && projectPay !== null && (
-            <div>
-              <Button variant="ghost" onClick={() => setDraft(null)}>
-                Use the project&apos;s pay
-              </Button>
-            </div>
-          )}
           {send.isError && (
             <p role="alert" className="font-medium text-danger">
               {send.error instanceof Error && !('data' in send.error)
@@ -454,17 +591,44 @@ function BringBack() {
               ))}
             </ul>
           )}
-          <div>
+          {progress !== null && (
+            <p role="status" className="text-sm text-ink-muted">
+              {`Sending ${progress.done} of ${progress.total}…`}
+            </p>
+          )}
+          <ActionRow>
             <Button
               variant="primary"
               disabled={projectId === '' || chosenIds.length === 0}
               loading={send.isPending}
               loadingLabel="Sending…"
-              onClick={() => send.mutate()}
+              onClick={() => setConfirming(true)}
             >
               {`Send bring-back email${chosenIds.length > 1 ? `s (${chosenIds.length})` : ''}`}
             </Button>
-          </div>
+            {draft !== null && projectPay !== null && (
+              <Button variant="ghost" onClick={() => setDraft(null)}>
+                Use the project&apos;s pay
+              </Button>
+            )}
+          </ActionRow>
+          <ConfirmDialog
+            open={confirming}
+            onOpenChange={setConfirming}
+            title={`Email ${chosenIds.length} ${chosenIds.length === 1 ? 'person' : 'people'}?`}
+            description={
+              <span data-testid="send-preview">
+                {`${chosenIds.length} will get the bring-back email`}
+                {chosenIds.length > CHUNK ? `, sent in ${chunks(chosenIds).length} batches` : ''}
+                {'. '}
+                {contactedCount + invitedCount > 0
+                  ? `Skipped: ${contactedCount} contacted about this project in the last 7 days, ${invitedCount} with an open invite.`
+                  : 'Nobody on the list was contacted about this project in the last 7 days.'}
+              </span>
+            }
+            confirmLabel="Send"
+            onConfirm={() => send.mutateAsync().catch(() => undefined)}
+          />
         </div>
       </Card>
       <Card>

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { expertProcedure, opsProcedure, router } from '../../trpc.js';
+import { opsPayoutsPage, PAY_STATES, payAllReady, readyPreview } from './bulk.js';
 import {
   completeWork,
   expertPayoutSummary,
@@ -21,6 +22,22 @@ const returnPath = z
   .string()
   .max(200)
   .regex(/^\/[A-Za-z0-9/_-]*$/);
+
+const payoutFilter = z.strictObject({
+  status: z.enum(PAY_STATES).optional(),
+  projectId: id.optional(),
+  country: z
+    .string()
+    .regex(/^[A-Z]{2}$/)
+    .optional(),
+  currency: z
+    .string()
+    .regex(/^[A-Z]{3}$/)
+    .optional(),
+  from: z.iso.date().optional(),
+  to: z.iso.date().optional(),
+});
+const bulkQuantity = z.number().positive().max(10_000);
 
 /** Payouts. Experts see only their own; bank details never reach us at all. */
 export const payoutsRouter = router({
@@ -64,6 +81,32 @@ export const payoutsRouter = router({
 
   /** Ops: payout status per assignment. */
   assignments: opsProcedure.query(({ ctx }) => opsAssignments(ctx.db)),
+
+  /** Ops: one page (50) of assignments for the filter, with counts and totals per currency. */
+  page: opsProcedure
+    .input(
+      z.strictObject({
+        filter: payoutFilter.default({}),
+        page: z.number().int().min(1).max(10_000).default(1),
+      }),
+    )
+    .query(({ ctx, input }) => opsPayoutsPage(ctx.db, input.filter, input.page)),
+
+  /** Ops: what "Pay all ready" would queue for the filter (count and totals). */
+  readyPreview: opsProcedure
+    .input(z.strictObject({ filter: payoutFilter.default({}), quantity: bulkQuantity }))
+    .query(({ ctx, input }) => readyPreview(ctx.db, input.filter, input.quantity)),
+
+  /** Ops: queues a payout for every ready assignment in the filter. Same batchId = same batch. */
+  payAllReady: opsProcedure
+    .input(
+      z.strictObject({
+        filter: payoutFilter.default({}),
+        quantity: bulkQuantity,
+        batchId: id,
+      }),
+    )
+    .mutation(({ ctx, input }) => payAllReady(ctx, ctx.user.id, input)),
 
   /** Ops: marks a piece of work complete. Issues the invoice and queues the payout. */
   completeWork: opsProcedure

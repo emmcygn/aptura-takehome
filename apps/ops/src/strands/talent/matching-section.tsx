@@ -1,4 +1,13 @@
-import { Button, CardSkeleton, Checkbox, EmptyState, Loading, Tabs, TextLink } from '@aptura/ui';
+import {
+  ActionRow,
+  Button,
+  CardSkeleton,
+  Checkbox,
+  EmptyState,
+  Loading,
+  Tabs,
+  TextLink,
+} from '@aptura/ui';
 import { useQuery } from '@tanstack/react-query';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { usePrivateApi } from '../../router';
@@ -65,6 +74,7 @@ function Ranking({ projectId, currentPath }: { projectId: string; currentPath: s
   const scope = usePrivateApi();
   const [group, setGroup] = useState<MatchGroup>('ranked');
   const [includePipeline, setIncludePipeline] = useState(false);
+  const [includeUnavailable, setIncludeUnavailable] = useState(false);
   // One entry per page we have visited. The last one is the page on show.
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
   // Refreshing changes this, which asks for a brand new page 1.
@@ -82,10 +92,26 @@ function Ranking({ projectId, currentPath }: { projectId: string; currentPath: s
 
   const matches = useQuery({
     ...scope.query(
-      ['talent', 'matches', projectId, group, includePipeline, cursor ?? null, generation],
+      [
+        'talent',
+        'matches',
+        projectId,
+        group,
+        includePipeline,
+        includeUnavailable,
+        cursor ?? null,
+        generation,
+      ],
       (rpc, signal) =>
         rpc.matching.list.query(
-          { projectId, group, includePipeline, limit: PAGE_SIZE, ...(cursor ? { cursor } : {}) },
+          {
+            projectId,
+            group,
+            includePipeline,
+            ...(includeUnavailable ? { includeUnavailable: true } : {}),
+            limit: PAGE_SIZE,
+            ...(cursor ? { cursor } : {}),
+          },
           { signal },
         ),
     ),
@@ -112,7 +138,7 @@ function Ranking({ projectId, currentPath }: { projectId: string; currentPath: s
 
   // Remember the counts and project name from the last page of this view, so the tabs do not
   // go blank while another tab loads.
-  const view = `${String(includePipeline)}:${generation}`;
+  const view = `${String(includePipeline)}:${String(includeUnavailable)}:${generation}`;
   const [known, setKnown] = useState<{
     view: string;
     counts: NonNullable<typeof page>['counts'];
@@ -165,6 +191,11 @@ function Ranking({ projectId, currentPath }: { projectId: string; currentPath: s
   function changePipeline(next: boolean) {
     if (!matches.isPending) setRefreshAfterSave(false);
     setIncludePipeline(next);
+    setCursors([undefined]);
+  }
+  function changeUnavailable(next: boolean) {
+    if (!matches.isPending) setRefreshAfterSave(false);
+    setIncludeUnavailable(next);
     setCursors([undefined]);
   }
 
@@ -275,10 +306,10 @@ function Ranking({ projectId, currentPath }: { projectId: string; currentPath: s
           </h2>
           {page && <p className="text-ink-muted">As of {when(page.asOf)}.</p>}
         </div>
-        <div className="flex flex-wrap gap-2">
+        <ActionRow>
           {!isUnsupported && <Button onClick={() => setRulesOpen(true)}>Edit rules</Button>}
           <Button onClick={() => refresh()}>Refresh</Button>
-        </div>
+        </ActionRow>
       </div>
 
       <p className="text-ink-muted">
@@ -334,6 +365,11 @@ function Ranking({ projectId, currentPath }: { projectId: string; currentPath: s
         label="Include people without a ready or staffed application"
         checked={includePipeline}
         onCheckedChange={changePipeline}
+      />
+      <Checkbox
+        label="Include people who said they’re not available right now"
+        checked={includeUnavailable}
+        onCheckedChange={changeUnavailable}
       />
 
       <Tabs

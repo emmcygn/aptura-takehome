@@ -1,7 +1,9 @@
-import { ButtonLink, Card } from '@aptura/ui';
-import { useQuery } from '@tanstack/react-query';
+import { Button, ButtonLink, Card } from '@aptura/ui';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useState } from 'react';
 import type { PageProps } from '../../pages';
 import { usePrivateAccountId, usePrivateApi } from '../../router';
+import { problemText } from './application-text';
 import { buildActions } from './pending-actions';
 
 /**
@@ -36,6 +38,20 @@ export default function PendingActionsSlot({ params }: PageProps) {
   const payout = useRead('payout', (rpc, signal) =>
     rpc.payouts.myStatus.query(undefined, { signal }),
   );
+  const availability = useRead('availability', (rpc, signal) =>
+    rpc.experts.myAvailability.query(undefined, { signal }),
+  );
+  const cache = useQueryClient();
+  const [confirmProblem, setConfirmProblem] = useState<string | null>(null);
+  async function confirmAvailability() {
+    setConfirmProblem(null);
+    try {
+      const next = await scope.forWrite(() => {}).experts.confirmMyAvailability.mutate();
+      cache.setQueryData(['pipeline', 'actions', accountId, 'availability'], next);
+    } catch (error) {
+      setConfirmProblem(problemText(error));
+    }
+  }
 
   const actions = buildActions({
     offers: offers.data,
@@ -44,6 +60,7 @@ export default function PendingActionsSlot({ params }: PageProps) {
     steps: steps.data?.steps,
     applications: applications.data?.applications,
     payout: payout.data,
+    availability: availability.data,
   });
   if (actions.length === 0) return null;
   return (
@@ -60,14 +77,26 @@ export default function PendingActionsSlot({ params }: PageProps) {
                   <h3 className="font-heading text-lg wrap-anywhere">{action.title}</h3>
                   <p className="text-ink-muted wrap-anywhere">{action.text}</p>
                 </div>
-                <ButtonLink className="self-start" href={action.href} aria-label={action.label}>
-                  {action.button}
-                </ButtonLink>
+                <div className="flex flex-wrap gap-2 self-start">
+                  {action.confirm === 'availability' && (
+                    <Button variant="secondary" onClick={confirmAvailability}>
+                      Yes, still right
+                    </Button>
+                  )}
+                  <ButtonLink href={action.href} aria-label={action.label}>
+                    {action.button}
+                  </ButtonLink>
+                </div>
               </div>
             </Card>
           </li>
         ))}
       </ul>
+      {confirmProblem !== null && (
+        <p role="alert" className="font-medium text-danger">
+          {confirmProblem}
+        </p>
+      )}
     </section>
   );
 }
