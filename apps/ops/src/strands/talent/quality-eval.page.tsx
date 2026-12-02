@@ -1,4 +1,5 @@
 import {
+  ActionRow,
   Badge,
   Button,
   Card,
@@ -288,7 +289,7 @@ function ClaudeRunBody({ plan }: { plan: QualityClaudeEval }) {
           ANTHROPIC_API_KEY to turn it on.
         </p>
       )}
-      <div className="flex flex-wrap gap-2">
+      <ActionRow>
         <Button
           variant="primary"
           onClick={run}
@@ -302,7 +303,7 @@ function ClaudeRunBody({ plan }: { plan: QualityClaudeEval }) {
             Stop after this sample
           </Button>
         )}
-      </div>
+      </ActionRow>
       {problem !== null && <p role="alert">{problem}</p>}
       {rows.length > 0 && (
         <>

@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createMemoryHistory } from '@tanstack/react-router';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useEffect } from 'react';
 import { Dialog, useToast } from '@aptura/ui';
@@ -133,6 +133,34 @@ describe('session and navigation', () => {
     expect(screen.getByRole('link', { name: 'Skip to main content' })).toHaveFocus();
     await act(() => router.navigate({ to: '/missing-page' }));
     expect(await screen.findByRole('heading', { name: 'Page not found' })).toBeVisible();
+  });
+
+  it('groups Sourcing and Internal tools in the menu, and keeps their routes', async () => {
+    network(() => ({ data: { user: account } }));
+    open(home);
+    await screen.findByRole('heading', { name: homeTitle, level: 1 });
+    const nav = screen.getByRole('navigation', { name: 'Main' });
+    const group = (name: string) =>
+      within(within(nav).getByRole('list', { name }))
+        .getAllByRole('link')
+        .map((link) => [link.textContent, link.getAttribute('href')]);
+    expect(group('Sourcing')).toEqual([
+      ['Overview', '/sourcing'],
+      ['Sources', '/sources'],
+      ['Prospects', '/prospects'],
+      ['Outreach', '/outreach'],
+    ]);
+    expect(group('Internal tools')).toEqual([
+      ['Duplicates', '/sourcing?tab=duplicates'],
+      ['Quality eval', '/quality/eval'],
+      ['Held results', '/assessments/held'],
+      ['Rubrics', '/quality/rubrics'],
+      ['About this demo', '/about-demo'],
+    ]);
+    // Day-to-day pages stay at the top level.
+    const top = within(nav).getAllByRole('list')[0]!;
+    expect(within(top).getByRole('link', { name: 'Bring back' })).toBeInTheDocument();
+    expect(within(top).queryByRole('link', { name: 'Held results' })).toBeNull();
   });
 
   it.each([false, true])('handles sign-out (failure: %s)', async (failed) => {

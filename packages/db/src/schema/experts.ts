@@ -1,7 +1,9 @@
 import { sql } from 'drizzle-orm';
 import {
+  boolean,
   char,
   check,
+  date,
   foreignKey,
   index,
   integer,
@@ -146,3 +148,86 @@ export const expertCvAttachments = pgTable(
     index('expert_cv_attachments_file_idx').on(t.fileId, t.expertId),
   ],
 );
+
+/*
+ * Experts are a long-term relationship, not one application. These two tables hold
+ * what they tell us between projects: when they can work, and how we may contact them.
+ * Hours per week and time zone stay on `expert_profiles` (`weekly_hours_available`,
+ * `timezone`). One row per expert; no row means "never set" (treated as available,
+ * default contact preferences).
+ */
+
+/** Availability check-in: older than this, the expert home asks "Is your availability still right?". */
+export const AVAILABILITY_STALE_DAYS = 30;
+
+export const expertAvailability = pgTable(
+  'expert_availability',
+  {
+    expertId: uuid('expert_id')
+      .primaryKey()
+      .references(() => expertProfiles.userId, { onDelete: 'cascade' }),
+    availableFrom: date('available_from', { mode: 'string' }),
+    availableUntil: date('available_until', { mode: 'string' }),
+    /** "Not available right now". Ranking and Bring back leave the expert out. */
+    unavailable: boolean('unavailable').notNull().default(false),
+    /** When an unavailable expert expects to be back. Only set with `unavailable`. */
+    returnsOn: date('returns_on', { mode: 'string' }),
+    /** Last time the expert saved or confirmed this. Drives the 30-day check-in prompt. */
+    confirmedAt: timestamptz('confirmed_at').notNull().defaultNow(),
+    updatedAt: updatedAt(),
+  },
+  () => [
+    check(
+      'expert_availability_window_check',
+      sql`available_from IS NULL OR available_until IS NULL OR available_until >= available_from`,
+    ),
+    check('expert_availability_returns_on_check', sql`returns_on IS NULL OR unavailable`),
+  ],
+);
+
+export type ExpertAvailability = typeof expertAvailability.$inferSelect;
+
+/** Only email is live; the rest show as "coming soon". */
+export const CONTACT_CHANNELS = ['email', 'sms', 'whatsapp', 'slack'] as const;
+export type ContactChannel = (typeof CONTACT_CHANNELS)[number];
+export const CONTACT_FREQUENCIES = ['any', 'weekly_digest', 'matching_only'] as const;
+export type ContactFrequency = (typeof CONTACT_FREQUENCIES)[number];
+/** What an optional email is about. Transactional email (offers, payouts) has no topic. */
+export const CONTACT_TOPICS = ['new_projects', 'bring_back', 'reminders'] as const;
+export type ContactTopic = (typeof CONTACT_TOPICS)[number];
+
+export const expertContactPreferences = pgTable(
+  'expert_contact_preferences',
+  {
+    expertId: uuid('expert_id').primaryKey(),
+    channels: text('channels')
+      .array()
+      .notNull()
+      .default(sql`'{email}'::text[]`),
+    frequency: text('frequency', { enum: CONTACT_FREQUENCIES }).notNull().default('any'),
+    topics: text('topics')
+      .array()
+      .notNull()
+      .default(sql`'{new_projects,bring_back,reminders}'::text[]`),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    // Named by hand: the generated name is 63 characters, past the schema's limit.
+    foreignKey({
+      name: 'expert_contact_preferences_expert_fk',
+      columns: [t.expertId],
+      foreignColumns: [expertProfiles.userId],
+    }).onDelete('cascade'),
+    check(
+      'expert_contact_preferences_channels_check',
+      sql`channels <@ ARRAY['email','sms','whatsapp','slack']::text[]`,
+    ),
+    check('expert_contact_preferences_frequency_check', inList('frequency', CONTACT_FREQUENCIES)),
+    check(
+      'expert_contact_preferences_topics_check',
+      sql`topics <@ ARRAY['new_projects','bring_back','reminders']::text[]`,
+    ),
+  ],
+);
+
+export type ExpertContactPreferences = typeof expertContactPreferences.$inferSelect;

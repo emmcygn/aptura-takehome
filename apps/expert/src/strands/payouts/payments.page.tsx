@@ -8,6 +8,7 @@ import {
   formatAmount,
   formatDate,
   Loading,
+  PracticeNotice,
 } from '@aptura/ui';
 import { useQuery } from '@tanstack/react-query';
 import { describeProblem } from '../../problems';
@@ -31,6 +32,10 @@ export default function PaymentsPage() {
   });
   return (
     <div className="flex w-full min-w-0 max-w-3xl flex-col gap-5">
+      <PracticeNotice lead="Practice provider: no real money moves.">
+        This demo pays a made-up account. In production, our payout provider sends your pay and
+        keeps your bank details, so we never see them.
+      </PracticeNotice>
       <WhileYouWaitCard />
       {payments.data === undefined ? (
         payments.isError ? (

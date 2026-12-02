@@ -1,4 +1,5 @@
 import {
+  ActionRow,
   Button,
   Card,
   CardSkeleton,
@@ -227,7 +228,7 @@ function OfferCard({
                 <span>I have read the full agreement and the offer details above.</span>
               </label>
             )}
-            <div className="flex flex-wrap gap-3">
+            <ActionRow>
               <Button
                 variant="primary"
                 disabled={!canAccept || reviewed !== version}
@@ -239,7 +240,7 @@ function OfferCard({
               <Button loadingLabel="Declining…" onClick={() => answer('decline')}>
                 Decline offer
               </Button>
-            </div>
+            </ActionRow>
             <p className="text-[0.8125rem] text-ink-muted">
               Both answers are final. Declining closes this application.
             </p>

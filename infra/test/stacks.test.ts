@@ -1079,6 +1079,18 @@ describe('infrastructure (dev defaults)', () => {
       expect(envKeys.length).toBeGreaterThanOrEqual(22);
     });
 
+    // Wired only with esignProvider=docusign / identityProvider=stripe_identity (tested there).
+    const sandboxProviderKeys = new Set([
+      'DOCUSIGN_INTEGRATION_KEY',
+      'DOCUSIGN_USER_ID',
+      'DOCUSIGN_ACCOUNT_ID',
+      'DOCUSIGN_PRIVATE_KEY',
+      'DOCUSIGN_BASE_URI',
+      'DOCUSIGN_HMAC_KEY',
+      'STRIPE_SECRET_KEY',
+      'STRIPE_WEBHOOK_SECRET',
+    ]);
+
     for (const family of ['api', 'worker']) {
       it(`wires every env.ts variable into the ${family} container`, () => {
         const names = containerNames(dev.services, family);
@@ -1086,6 +1098,7 @@ describe('infrastructure (dev defaults)', () => {
           (key) =>
             !names.has(key) &&
             !intentionallyUnset.has(key) &&
+            !sandboxProviderKeys.has(key) &&
             key !== 'ANTHROPIC_API_KEY' &&
             // Only the api seals and opens intake partner keys (test above).
             !(family === 'worker' && key === 'INTAKE_KEY_ENCRYPTION_KEY'),

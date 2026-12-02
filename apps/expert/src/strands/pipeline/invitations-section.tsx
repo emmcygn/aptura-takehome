@@ -1,4 +1,4 @@
-import { Badge, Button, Card, formatDate, formatPay, type BadgeTone } from '@aptura/ui';
+import { ActionRow, Badge, Button, Card, formatDate, formatPay, type BadgeTone } from '@aptura/ui';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import { useEffect, useRef, useState } from 'react';
@@ -122,7 +122,7 @@ export function InvitationsSection() {
                   </p>
                 ))}
                 {invitation.status === 'pending' && invitation.open && (
-                  <div className="flex flex-wrap gap-2">
+                  <ActionRow>
                     <Button
                       variant="primary"
                       loading={busy === invitation.id}
@@ -137,7 +137,7 @@ export function InvitationsSection() {
                     >
                       Decline
                     </Button>
-                  </div>
+                  </ActionRow>
                 )}
               </div>
             </Card>

@@ -1,4 +1,5 @@
 import {
+  ActionRow,
   Badge,
   blankLevels,
   Button,
@@ -236,7 +237,7 @@ function Design({
   return (
     <div className="flex min-w-0 flex-col gap-4 pt-4">
       <Checks check={check} total={total} />
-      <div className="flex flex-wrap gap-2">
+      <ActionRow>
         {version.locked ? (
           <Button variant="primary" onClick={newVersion} loadingLabel="Copying…">
             New version from v{version.version}
@@ -247,7 +248,7 @@ function Design({
           </Button>
         )}
         {dirty && <Badge tone="warning">Unsaved changes</Badge>}
-      </div>
+      </ActionRow>
       <fieldset disabled={version.locked} className="flex min-w-0 flex-col gap-4">
         <legend className="sr-only">Rubric v{version.version}</legend>
         <Card className="flex min-w-0 flex-col gap-3">

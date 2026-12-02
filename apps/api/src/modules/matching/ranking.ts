@@ -1,4 +1,10 @@
-import { assessments, type Db, type Tx } from '@aptura/db';
+import { assessments, expertAvailability, type Db, type Tx } from '@aptura/db';
+import type { RankReason } from '@aptura/ports';
+import {
+  isUnavailableSql,
+  readAvailabilityMap,
+  type Availability,
+} from '../../core/expert-availability.js';
 import { asc, inArray, sql } from 'drizzle-orm';
 import { createHash } from 'node:crypto';
 import { AppError } from '../../core/errors/app-error.js';
@@ -56,6 +62,18 @@ export interface Scope extends CandidateScope {
   rules: SavedRules;
   /** Only for the wording of reasons. Scores never use them. */
   assessmentTitles: AssessmentTitles;
+  /** When false (the default), experts who said "not available right now" are left out. */
+  includeUnavailable: boolean;
+}
+
+/** Experts who said "not available right now" and aren't back yet, sorted for the digest. */
+async function loadUnavailableIds(tx: Tx): Promise<Set<string>> {
+  const rows = await tx
+    .select({ id: expertAvailability.expertId })
+    .from(expertAvailability)
+    .where(isUnavailableSql(expertAvailability.expertId))
+    .orderBy(expertAvailability.expertId);
+  return new Set(rows.map(({ id }) => id));
 }
 
 /** The titles of this project's assessments, in ID order, so the digest stays the same. */
@@ -71,7 +89,12 @@ async function loadAssessmentTitles(tx: Tx, ids: readonly string[]): Promise<Ass
 
 export async function loadScope(
   tx: Tx,
-  input: { projectId: string; includePipeline: boolean; asOf: string },
+  input: {
+    projectId: string;
+    includePipeline: boolean;
+    asOf: string;
+    includeUnavailable?: boolean;
+  },
 ): Promise<Scope> {
   const { name, rules } = await loadRules(tx, input.projectId);
   // With no rules, everyone would look like a match.
@@ -95,6 +118,7 @@ export async function loadScope(
     assessmentTitles: await loadAssessmentTitles(tx, project.assessmentIds),
     includePipeline: input.includePipeline,
     asOf: input.asOf,
+    includeUnavailable: input.includeUnavailable ?? false,
   };
 }
 
@@ -146,7 +170,10 @@ export async function rankGroup(tx: Tx, scope: Scope, group: MatchGroup): Promis
     ]),
   );
   const slots: MatchScore[] = [];
+  const unavailable = scope.includeUnavailable ? new Set<string>() : await loadUnavailableIds(tx);
+  digest.update(JSON.stringify([scope.includeUnavailable, [...unavailable]]));
   await eachCandidate(tx, scope, (candidate) => {
+    if (unavailable.has(candidate.facts.expertId)) return;
     digest.update('\n').update(JSON.stringify(candidate));
     const person = checkEligibility(project, candidate.facts).group;
     counts[person] += 1;
@@ -228,6 +255,7 @@ export async function loadRows(
   const loaded = new Map(
     (await loadCandidates(tx, scope, expertIds)).map((row) => [row.facts.expertId, row]),
   );
+  const availability = await readAvailabilityMap(tx, expertIds);
   return expertIds.map((expertId, index) => {
     const candidate = loaded.get(expertId);
     if (candidate === undefined) throw new Error('A ranked expert is missing from the snapshot');
@@ -244,10 +272,55 @@ export async function loadRows(
         points: applies ? points : null,
         maxPoints: applies ? shownMaximum(maxPoints, points) : null,
       })),
-      reasons: toReasons(match, scope.assessmentTitles),
+      reasons: [
+        ...toReasons(match, scope.assessmentTitles),
+        ...availabilityReason(availability.get(expertId)),
+      ],
+      availability: availabilityView(availability.get(expertId)),
       checks: checksOf(scope.project, eligibility),
       freeHours: eligibility.freeHours,
       onboarded: candidate.facts.onboarded,
     };
   });
+}
+
+function availabilityView(a: Availability | undefined): MatchRow['availability'] {
+  return {
+    status: a?.status ?? 'available',
+    returnsOn: a?.returnsOn ?? null,
+    weeklyHours: a?.weeklyHours ?? null,
+  };
+}
+
+/** A ranking reason about availability. Weight 0: it never changes the score. */
+function availabilityReason(a: Availability | undefined): RankReason[] {
+  if (a === undefined || a.confirmedAt === null) return [];
+  if (a.status === 'unavailable') {
+    return [
+      {
+        label: 'Not available right now',
+        detail: a.returnsOn === null ? 'No return date given.' : `Back on ${a.returnsOn}.`,
+        weight: 0,
+      },
+    ];
+  }
+  if (a.status === 'outside_window') {
+    return [
+      {
+        label: 'Outside their available dates',
+        detail: `Available ${a.availableFrom ?? '…'} to ${a.availableUntil ?? '…'}.`,
+        weight: 0,
+      },
+    ];
+  }
+  return [
+    {
+      label: 'Available',
+      detail:
+        a.weeklyHours === null
+          ? 'Confirmed their availability.'
+          : `${a.weeklyHours} hours a week${a.timezone === null ? '' : `, ${a.timezone}`}.`,
+      weight: 0,
+    },
+  ];
 }

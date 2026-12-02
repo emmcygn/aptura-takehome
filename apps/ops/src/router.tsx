@@ -36,7 +36,7 @@ import {
 } from 'react';
 import { AuthForm, ProblemText } from './auth';
 import { PageFocus, PageFrame, PageLoading, RouteContent } from './page-view';
-import { pageRegistry, strandPages, type Page } from './pages';
+import { pageRegistry, strandPages, type NavGroup, type Page } from './pages';
 import { describeProblem } from './problems';
 import { contractedSearch, safeReturnPath } from './return-path';
 import { createSession, useSession, type Session } from './session';
@@ -375,14 +375,29 @@ function PrivateShell({
       productName={PRODUCT}
       logoSrc="/brand/aptura-mark.svg"
       homeHref={HOME}
-      navItems={navigation
-        .sort((a, b) => (a.navOrder ?? 0) - (b.navOrder ?? 0))
-        .map(({ path, title }) => ({
-          label: title,
-          href: path,
-          count: counts[path],
-          active: path === current,
-        }))}
+      navItems={[
+        ...navigation.map(({ path, title, navOrder, navGroup, navLabel }) => ({
+          order: navOrder ?? 0,
+          item: {
+            label: navLabel ?? title,
+            href: path,
+            count: counts[path],
+            active: path === current,
+            ...(navGroup === undefined ? {} : { group: navGroup }),
+          },
+        })),
+        // Possible duplicates is a tab on /sourcing, not its own route.
+        {
+          order: 30,
+          item: {
+            label: 'Duplicates',
+            href: '/sourcing?tab=duplicates',
+            group: 'Internal tools' satisfies NavGroup,
+          },
+        },
+      ]
+        .sort((a, b) => a.order - b.order)
+        .map(({ item }) => item)}
       userMenu={{ name, detail: email, items: [{ label: 'Sign out', onSelect: onSignOut }] }}
       notifications={<NotificationsSlot />}
     >

@@ -1,4 +1,4 @@
-import { Button, ButtonLink, Card, CardSkeleton, Loading, TextLink } from '@aptura/ui';
+import { ActionRow, Button, ButtonLink, Card, CardSkeleton, Loading, TextLink } from '@aptura/ui';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { PageProps } from '../../pages';
 import { usePrivateAccountId, usePrivateApi } from '../../router';
@@ -642,7 +642,7 @@ function RunnerBody({
                   <p>Your version: {text(conflict.mine)}</p>
                   <p>Saved version: {text(conflict.saved)}</p>
                   {!afterCutoff && (
-                    <div className="mt-2 flex flex-wrap gap-2">
+                    <ActionRow className="mt-2">
                       <Button
                         aria-label={`Use saved answer for question ${position + 1}`}
                         {...(conflict === snap.conflicts[0] ? { 'data-conflict-first': '' } : {})}
@@ -662,7 +662,7 @@ function RunnerBody({
                       >
                         Keep mine
                       </Button>
-                    </div>
+                    </ActionRow>
                   )}
                 </li>
               );

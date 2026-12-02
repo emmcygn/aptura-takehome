@@ -77,7 +77,7 @@ const FAKE_IMPLEMENTATIONS = {
 const providerKinds = Object.keys(PROVIDER_VARS) as AdapterKind[];
 const registry = new Map<
   string,
-  { factory: AdapterFactory<AdapterKind>; productionApproved: boolean }
+  { factory: AdapterFactory<AdapterKind>; productionApproved: boolean; demoSandbox: boolean }
 >();
 
 function registryKey(kind: AdapterKind, name: string): string {
@@ -92,12 +92,23 @@ export function registerAdapter<K extends AdapterKind>(
   kind: K,
   name: string,
   factory: AdapterFactory<K>,
-  options?: { productionApproved: true },
+  options?: { productionApproved?: true; demoSandbox?: true },
 ): void {
   const key = registryKey(kind, name);
   if (registry.has(key)) throw new Error(`adapter already registered: ${kind} "${name}"`);
-  registry.set(key, { factory, productionApproved: options?.productionApproved === true });
+  registry.set(key, {
+    factory,
+    productionApproved: options?.productionApproved === true,
+    // Only the names the demo check allows (SANDBOX_PROVIDERS in @aptura/config).
+    demoSandbox: options?.demoSandbox === true && DEMO_SANDBOX_NAMES[kind] === name,
+  });
 }
+
+/** The sandbox adapters the AWS demo may use besides the built-in fakes. */
+const DEMO_SANDBOX_NAMES: Partial<Record<AdapterKind, string>> = {
+  esign: 'docusign',
+  identity: 'stripe_identity',
+};
 
 /** The only factories the AWS demo may use. A custom name can't stand in for them. */
 const BUILT_IN_FAKES: { [K in AdapterKind]: AdapterFactory<K> } = {
@@ -149,7 +160,11 @@ function resolveAdapter<K extends AdapterKind>(kind: K, ctx: AdapterContext): Ad
       error instanceof FakeInProductionError ? 'fake' : 'initialization',
     );
   }
-  if (demo && Object.getPrototypeOf(adapter) !== FAKE_IMPLEMENTATIONS[kind].prototype) {
+  if (
+    demo &&
+    !entry.demoSandbox &&
+    Object.getPrototypeOf(adapter) !== FAKE_IMPLEMENTATIONS[kind].prototype
+  ) {
     throw new ProviderConfigurationError(variable, 'demo');
   }
   if (production && !demo && adapter instanceof FAKE_IMPLEMENTATIONS[kind]) {
@@ -189,7 +204,8 @@ export function buildContainer(env: Env, opts: ContainerOptions = {}): Ports {
       const setting = PROVIDER_VARS[kind];
       if (demo) {
         // The demo allows only the built-in fakes, and nothing that stands in for them.
-        if (registry.get(registryKey(kind, env[setting]))?.factory !== BUILT_IN_FAKES[kind]) {
+        const entry = registry.get(registryKey(kind, env[setting]));
+        if (entry?.factory !== BUILT_IN_FAKES[kind] && entry?.demoSandbox !== true) {
           throw new ProviderConfigurationError(setting, 'demo');
         }
         continue;

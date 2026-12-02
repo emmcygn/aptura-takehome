@@ -122,6 +122,12 @@ export async function nudgeExpert(
       },
       dedupeKey,
     });
+    if (result.blockedBy !== undefined) {
+      throw refused(
+        'expert_unavailable',
+        'This expert turned off reminder emails in their contact preferences.',
+      );
+    }
     if (!result.queued) {
       throw refused('expert_unavailable', 'This expert cannot be emailed.');
     }

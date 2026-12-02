@@ -16,6 +16,7 @@ import { isProd, type InfraConfig } from './config.js';
 import {
   API_PUT_PREFIXES,
   FINAL_UPLOAD_PREFIXES,
+  PROVIDER_STATE_PREFIX,
   STAGING_UPLOAD_PREFIXES,
   type DataStack,
 } from './data-stack.js';
@@ -94,6 +95,14 @@ export class ServicesStack extends Stack {
       environment['EMAIL_REDIRECT_TO'] = config.emailRedirectTo;
       environment['EMAIL_FROM'] = config.resendFrom;
       secrets['RESEND_API_KEY'] = ecs.Secret.fromSecretsManager(data.resendKeySecret);
+    }
+    // DocuSign and Stripe Identity sandboxes. The worker's recovery sweep asks the same
+    // provider, so both tasks get the keys. Placeholders fall back to the fakes.
+    for (const [env, secret] of Object.entries(data.sandboxProviderSecrets)) {
+      secrets[env] = ecs.Secret.fromSecretsManager(secret);
+    }
+    if (config.esignProvider === 'docusign') {
+      environment['DOCUSIGN_BASE_URI'] = 'https://demo.docusign.net';
     }
     if (config.llmProvider === 'anthropic') {
       secrets['ANTHROPIC_API_KEY'] = ecs.Secret.fromSecretsManager(
@@ -248,6 +257,27 @@ export class ServicesStack extends Stack {
         resources: objectArns(cleanupPrefixes),
       }),
     );
+    if (Object.keys(data.sandboxProviderSecrets).length > 0) {
+      for (const task of [apiTask, workerTask]) {
+        task.addToTaskRolePolicy(
+          new iam.PolicyStatement({
+            actions: ['s3:GetObject', 's3:PutObject', 's3:DeleteObject'],
+            resources: objectArns([PROVIDER_STATE_PREFIX]),
+          }),
+        );
+        // A missing record must read as 404, not 403.
+        task.addToTaskRolePolicy(
+          new iam.PolicyStatement({
+            actions: ['s3:ListBucket'],
+            resources: [data.uploadsBucket.bucketArn],
+            conditions: {
+              StringLike: { 's3:prefix': [`${PROVIDER_STATE_PREFIX}*`] },
+              NumericEquals: { 's3:max-keys': 1 },
+            },
+          }),
+        );
+      }
+    }
     // HEAD on a missing key needs a one-key existence probe.
     for (const [task, prefixes] of [
       [apiTask, STAGING_UPLOAD_PREFIXES],

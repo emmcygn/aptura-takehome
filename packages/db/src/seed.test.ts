@@ -87,6 +87,17 @@ it('only publishes a job that an expert can finish with just the quiz', async ()
     .leftJoin(assessments, eq(assessments.id, jobSteps.assessmentId))
     .where(eq(jobSteps.jobId, job.id))
     .orderBy(jobSteps.position);
+  // Timers fit the work: the 2-question quiz gets 5 minutes, not 45.
+  const timers = await db
+    .select({ kind: assessments.kind, seconds: assessmentVersions.timeLimitSeconds })
+    .from(assessmentVersions)
+    .innerJoin(assessments, eq(assessments.id, assessmentVersions.assessmentId))
+    .orderBy(assessments.kind);
+  expect(Object.fromEntries(timers.map((row) => [row.kind, row.seconds]))).toEqual({
+    quiz: 5 * 60,
+    written: 20 * 60,
+    video_interview: 6 * 60,
+  });
   expect(steps).toEqual([
     { kind: 'cv', assessment: null },
     { kind: 'details', assessment: null },

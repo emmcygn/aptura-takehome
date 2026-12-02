@@ -53,6 +53,9 @@ export function openSourcing(
 it('keeps possible duplicates on their own tab, with a count', async () => {
   const { router } = openSourcing('/sourcing');
   expect(await screen.findByText('Referral CSV (November)')).toBeVisible();
+  expect(screen.getByRole('note', { name: 'Practice provider' })).toHaveTextContent(
+    'the sourcing agent is a stub',
+  );
   expect(screen.queryByText('Priyanka Fernsby')).not.toBeInTheDocument();
   const tab = await screen.findByRole('tab', { name: 'Possible duplicates 1' });
 

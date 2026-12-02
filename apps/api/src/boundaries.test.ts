@@ -483,6 +483,8 @@ it('keeps direct personal-data writes in the reviewed writer functions', () => {
     'core/demo-reset/writes.ts:updateApplication:applications',
     'core/demo-reset/writes.ts:updateStep:applicationSteps',
     'core/email/send-templated-email.ts:sendTemplatedEmail:notifications',
+    // Hours and time zone. Locks the expert for personal data first, like saveDetails.
+    'core/expert-availability.ts:saveAvailability:expertProfiles',
     'core/fake-providers/store.ts:abandonArtifact:fakePdfArtifacts',
     'core/fake-providers/store.ts:cleanup:fakePdfArtifacts',
     'core/fake-providers/store.ts:cleanup:fakeProviderStates',
@@ -589,6 +591,14 @@ it('keeps direct personal-data writes in the reviewed writer functions', () => {
     'modules/staffing/consent.ts:saveAgreement:projectConsents',
     'modules/staffing/consent.ts:saveEarlierText:agreementAddenda',
     'modules/staffing/ending.ts:removeAssignment:projectAssignments',
+    // The made-up 500-expert scale seed (local and the AWS demo only, refused in production).
+    'scale-seed-data.ts:seedScale:applications',
+    'scale-seed-data.ts:seedScale:assessmentAttempts',
+    'scale-seed-data.ts:seedScale:assignmentWorkSamples',
+    'scale-seed-data.ts:seedScale:expertProfiles',
+    'scale-seed-data.ts:seedScale:offers',
+    'scale-seed-data.ts:seedScale:projectAssignments',
+    'scale-seed-data.ts:seedScale:users',
   ]);
   // This also type-checks the source, so it needs the same limit.
 }, 120_000);

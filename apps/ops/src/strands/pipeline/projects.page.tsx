@@ -1,4 +1,4 @@
-import { Badge, ButtonLink, DataTable, formatDate, type BadgeTone } from '@aptura/ui';
+import { ActionRow, Badge, ButtonLink, DataTable, formatDate, type BadgeTone } from '@aptura/ui';
 import { useQuery } from '@tanstack/react-query';
 import { AccessBoundary } from '../../access';
 import type { PageProps } from '../../pages';
@@ -33,12 +33,12 @@ function ProjectTable() {
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-ink-muted">Create a project, add jobs to it, then invite experts.</p>
-        <div className="flex gap-2">
-          <ButtonLink href="/bring-back">Bring back past experts</ButtonLink>
+        <ActionRow>
           <ButtonLink href="/projects/new" variant="primary">
             New project
           </ButtonLink>
-        </div>
+          <ButtonLink href="/bring-back">Bring back past experts</ButtonLink>
+        </ActionRow>
       </div>
       <DataTable
         label="Projects"

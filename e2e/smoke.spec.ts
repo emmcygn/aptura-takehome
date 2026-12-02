@@ -30,9 +30,14 @@ const apps = {
       ['/applicants', 'Experts in review'],
       ['/onboarding', 'Who is stuck'],
       ['/assessments', 'Assessments'],
-      ['/assessments/held', 'Held results'],
       ['/projects', 'Projects'],
       ['/search', 'Search'],
+      // The Sourcing and Internal tools groups (menu only; routes are unchanged).
+      ['/sources', 'Sources'],
+      ['/prospects', 'Prospects'],
+      ['/outreach', 'Outreach'],
+      ['/assessments/held', 'Held results'],
+      ['/about-demo', 'About this demo'],
     ],
   },
 } as const satisfies Record<
@@ -192,13 +197,17 @@ for (const app of sites) {
         // The first menu item also needs a click that changes the route.
         await page.goto(origin(app) + pages[1][0]);
         await expectPage(page, app, pages[1]);
-        for (const [index, [path, title]] of pages.entries()) {
+        for (const [path, title] of pages) {
           await test.step(title, async () => {
             if (mobile) {
               await menuButton.press('Enter');
               await expect(close).toBeFocused();
-              for (let i = 0; i <= index; i++) await page.keyboard.press('Tab');
+              // Grouped items sit after others, so Tab until the link has focus.
               const destination = navLink(menu, path, title);
+              for (let i = 0; i < 40; i++) {
+                await page.keyboard.press('Tab');
+                if (await destination.evaluate((link) => link === document.activeElement)) break;
+              }
               await expect(destination).toBeFocused();
               await page.keyboard.press('Enter');
               await expect(dialog).toBeHidden();

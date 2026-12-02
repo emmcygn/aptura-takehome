@@ -23,6 +23,7 @@ import {
   contractTemplates,
   contracts,
   events,
+  expertAvailability,
   expertProfiles,
   expertStepResults,
   files,
@@ -1150,6 +1151,8 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       description: string;
       passScore: number;
       maxAttempts: number;
+      /** Sized to the work: about 2.5 minutes per quiz question, longer for written answers. */
+      timeLimitMinutes: number;
       content: Record<string, unknown>;
     }[] = [
       {
@@ -1158,6 +1161,8 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         description: 'Multiple-choice quiz on trial design and good clinical practice.',
         passScore: 70,
         maxAttempts: 2,
+        // Two multiple-choice questions.
+        timeLimitMinutes: 5,
         content: {
           questions: [
             {
@@ -1186,6 +1191,8 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         description: 'Written analysis of a flawed three-statement model.',
         passScore: 65,
         maxAttempts: 2,
+        // One short written answer.
+        timeLimitMinutes: 20,
         content: {
           prompts: [
             {
@@ -1207,6 +1214,8 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         description: 'Ten-minute AI-led interview about background and communication.',
         passScore: 60,
         maxAttempts: 1,
+        // Two spoken answers of about 3 minutes each.
+        timeLimitMinutes: 6,
         content: {
           script: [
             { id: 's1', question: 'Walk me through the project you are most proud of.' },
@@ -1237,7 +1246,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         passScore: item.passScore,
         maxAttempts: item.maxAttempts,
         retakeCooldownHours: 72,
-        timeLimitSeconds: 45 * 60,
+        timeLimitSeconds: item.timeLimitMinutes * 60,
         resultValidDays: 365,
         publishedAt: daysAgo(80),
         createdBy: olivia,
@@ -1756,6 +1765,10 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
                 detailsCompletedAt: at,
               })
               .where(eq(expertProfiles.userId, expertId));
+            await tx
+              .insert(expertAvailability)
+              .values({ expertId, ...seedAvailability(expert.fullName, index) })
+              .onConflictDoNothing();
           } else if (isAssessmentKind(step.kind)) {
             sourceAttemptId = newId();
             await tx.insert(assessmentAttempts).values({
@@ -2684,4 +2697,33 @@ async function addCarriedOverApplication(
     },
   });
   return 1;
+}
+
+/*
+ * Realistic availability for the named experts: most confirmed recently, some stale
+ * (the home page asks "Is your availability still right?"), a few with an end date,
+ * and one away on leave so ranking and Bring back show the "not available" rule.
+ */
+function seedAvailability(
+  fullName: string,
+  index: number,
+): Omit<typeof expertAvailability.$inferInsert, 'expertId'> {
+  const now = Date.now();
+  const daysAgo = (days: number) => new Date(now - days * 86_400_000);
+  const inDays = (days: number) => new Date(now + days * 86_400_000).toISOString().slice(0, 10);
+  if (fullName === 'Keiko Tanaka') {
+    return { unavailable: true, returnsOn: inDays(21), confirmedAt: daysAgo(3) };
+  }
+  switch (index % 5) {
+    case 0:
+      return { confirmedAt: daysAgo(4) };
+    case 1:
+      return { confirmedAt: daysAgo(45) };
+    case 2:
+      return { availableUntil: inDays(90), confirmedAt: daysAgo(12) };
+    case 3:
+      return { availableFrom: inDays(-30), confirmedAt: daysAgo(20) };
+    default:
+      return { confirmedAt: daysAgo(8) };
+  }
 }

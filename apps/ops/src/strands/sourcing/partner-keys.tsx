@@ -1,4 +1,5 @@
 import {
+  ActionRow,
   Badge,
   Button,
   Card,
@@ -268,7 +269,7 @@ export function PartnerKeys({
         title={`New key for ${labelOf(creating ?? '') ?? ''}`}
         description="The secret is shown once, right after you create the key."
         footer={
-          <div className="flex justify-end gap-2">
+          <ActionRow align="end">
             <Button onClick={() => setCreating(null)} disabled={busy}>
               Cancel
             </Button>
@@ -280,7 +281,7 @@ export function PartnerKeys({
             >
               Create key
             </Button>
-          </div>
+          </ActionRow>
         }
       >
         <div className="flex flex-col gap-3">

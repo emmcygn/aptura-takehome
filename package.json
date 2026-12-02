@@ -14,6 +14,7 @@
     "db:generate": "pnpm --filter @aptura/db run db:generate",
     "db:migrate": "pnpm --filter @aptura/db run db:migrate",
     "db:seed": "pnpm --filter @aptura/db run db:seed",
+    "db:seed:scale": "pnpm --filter @aptura/api exec tsx src/scale-seed.ts",
     "db:url": "node --import tsx scripts/db-url.mjs",
     "db:reset": "pnpm --filter @aptura/db run db:reset",
     "demo:reset": "pnpm --filter @aptura/api exec tsx src/demo-reset.ts",

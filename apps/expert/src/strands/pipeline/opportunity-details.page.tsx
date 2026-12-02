@@ -1,4 +1,12 @@
-import { Button, ButtonLink, CardSkeleton, ErrorState, Loading, TextLink } from '@aptura/ui';
+import {
+  ActionRow,
+  Button,
+  ButtonLink,
+  CardSkeleton,
+  ErrorState,
+  Loading,
+  TextLink,
+} from '@aptura/ui';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import { useState } from 'react';
@@ -138,7 +146,7 @@ function Opportunity({ jobId }: { jobId: string }) {
           {problem}
         </p>
       )}
-      <div className="flex flex-wrap gap-2">
+      <ActionRow>
         {mode === 'start' && !gone && quick.data?.available === true && (
           <Button variant="primary" loadingLabel="Applying…" onClick={applyWithSavedProfile}>
             Apply with saved profile
@@ -159,7 +167,7 @@ function Opportunity({ jobId }: { jobId: string }) {
             View application
           </ButtonLink>
         )}
-      </div>
+      </ActionRow>
     </>
   );
 }

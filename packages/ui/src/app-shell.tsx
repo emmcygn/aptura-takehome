@@ -1,6 +1,6 @@
 import { CircleUserRound, Menu, X } from 'lucide-react';
 import { Dialog as RadixDialog } from 'radix-ui';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Button, IconButton } from './button.js';
 import { cn } from './cn.js';
 import { useDensity } from './density.js';
@@ -16,6 +16,11 @@ export type NavItem = {
   icon?: ReactNode;
   /** A number shown after the label, such as items waiting. */
   count?: number;
+  /**
+   * Items with the same group sit together under a small heading, after the ungrouped items.
+   * Groups keep the order their first item appears in.
+   */
+  group?: string;
 };
 
 export type UserMenu = {
@@ -152,9 +157,46 @@ function Wordmark({ productName }: { productName: string }) {
 }
 
 function NavList({ items, onChoose }: { items: readonly NavItem[]; onChoose?: () => void }) {
+  const loose = items.filter((item) => item.group === undefined);
+  const groups = [
+    ...new Set(items.flatMap((item) => (item.group === undefined ? [] : [item.group]))),
+  ];
+  const idBase = useId();
+  if (groups.length === 0) return <NavLinks items={items} onChoose={onChoose} />;
+  return (
+    <div className="flex flex-col gap-4">
+      <NavLinks items={loose} onChoose={onChoose} />
+      {groups.map((group, index) => (
+        <div key={group} className="flex flex-col gap-1">
+          <p
+            id={`${idBase}-group-${index}`}
+            className="px-3 text-xs font-medium tracking-wide text-ink-muted uppercase"
+          >
+            {group}
+          </p>
+          <NavLinks
+            items={items.filter((item) => item.group === group)}
+            onChoose={onChoose}
+            labelledBy={`${idBase}-group-${index}`}
+          />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function NavLinks({
+  items,
+  onChoose,
+  labelledBy,
+}: {
+  items: readonly NavItem[];
+  onChoose?: (() => void) | undefined;
+  labelledBy?: string;
+}) {
   return (
     // Safari ignores lists without bullets unless the role is written out.
-    <ul role="list" className="flex flex-col gap-0.5">
+    <ul role="list" aria-labelledby={labelledBy} className="flex flex-col gap-0.5">
       {items.map((item) => (
         <li key={item.href}>
           <BaseLink

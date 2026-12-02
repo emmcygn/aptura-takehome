@@ -66,6 +66,9 @@ const expectClosed = () => waitFor(() => expect(screen.queryByRole('alertdialog'
 describe('failing the identity check', () => {
   it('warns first, and Cancel or Escape sends nothing', async () => {
     const { server } = openPage();
+    expect(await screen.findByRole('note', { name: 'Practice provider' })).toHaveTextContent(
+      'In production: Stripe Identity',
+    );
     for (const close of ['Cancel', 'Escape'] as const) {
       const { warning } = await askToFail();
       const dialog = within(warning);

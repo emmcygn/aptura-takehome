@@ -191,6 +191,11 @@ function assertDeployable(config: InfraConfig): void {
   if (config.opsAccess === 'open') {
     throw new Error('stage=prod keeps the ops allow-list: remove context "opsAccess"');
   }
+  if (config.esignProvider === 'docusign' || config.identityProvider === 'stripe_identity') {
+    throw new Error(
+      'stage=prod has no sandbox providers: DocuSign and Stripe Identity here are sandbox-only (docs/compliance.md)',
+    );
+  }
   if (config.qualityAssessor === 'claude') {
     throw new Error(
       'stage=prod keeps the fake quality assessor until the data review: remove context "qualityAssessor"',

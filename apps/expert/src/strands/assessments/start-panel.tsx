@@ -1,4 +1,4 @@
-import { Button, ButtonLink, Card, CardSkeleton, Loading } from '@aptura/ui';
+import { ActionRow, Button, ButtonLink, Card, CardSkeleton, Loading } from '@aptura/ui';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   applicationPath,
@@ -393,7 +393,7 @@ function StartBody({
           <Status view={view} />
           {(view.state.status === 'ready' || view.applicationId) && (
             // One row, main action first, so the buttons line up instead of stacking at odd widths.
-            <div className="flex flex-wrap items-center gap-2" data-testid="start-actions">
+            <ActionRow data-testid="start-actions">
               {view.state.status === 'ready' && (
                 <Button variant="primary" onClick={start}>
                   Start {kindName[assessment.kind].toLowerCase()}
@@ -404,7 +404,7 @@ function StartBody({
                   View your application
                 </ButtonLink>
               )}
-            </div>
+            </ActionRow>
           )}
           {startError && <p role="alert">{startError}</p>}
         </div>

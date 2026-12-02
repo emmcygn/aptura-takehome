@@ -39,9 +39,23 @@ no sign-up anywhere, and no real bank details are ever collected.
 | State written twice           | Every status change is a conditional update on `(status, attempt)`, with its event in the same transaction |
 | Retry clicked twice           | The retry locks the payout; the second call finds it `queued` and changes nothing                          |
 | Paid email sent twice         | One `notifications` row per payout (dedupe key); `email.send` never resends an unknown outcome             |
+| "Pay all ready" clicked twice | Each dialog has one batch ID; jobs dedupe on `(batch, assignment)` and bill work ref `bulk_<batch>` once   |
 
 Invoice numbers come from `expert_invoice_counters`, one row per year, incremented inside the
 invoice's transaction: a rolled-back invoice gives its number back, so there are no gaps.
+
+## Paying at scale (ops Payouts page)
+
+The page loads 50 assignments at a time (`payouts.page`), filtered on the server by state
+(ready, failed or returned, waiting on expert setup, on the way, no pay terms, removed),
+project, expert country, currency and assigned date. It shows a count per state and totals per
+currency (paid, on the way, failed) for the filter.
+
+**Pay all ready** works on the current filter. The confirm dialog shows the count and the
+total per currency (`payouts.readyPreview`). Confirming queues one `payouts.bulk_pay` job per
+ready assignment, 100 per transaction, at most 5,000 per click; the request itself pays
+nothing. The worker then runs `completeWork` for each, so invoices, payouts and emails are the
+same as a single click.
 
 ## Data we keep
 

@@ -1,4 +1,5 @@
 import {
+  ActionRow,
   Button,
   ButtonLink,
   Card,
@@ -274,12 +275,12 @@ function Editor({
             The expert will also see the project’s required tests.
           </p>
           <Terms target={target} terms={review} />
-          <div className="flex flex-wrap gap-3">
-            <Button onClick={() => setReview(null)}>Change the terms</Button>
+          <ActionRow>
             <Button variant="primary" loadingLabel="Sending…" onClick={() => send(review)}>
               Send offer
             </Button>
-          </div>
+            <Button onClick={() => setReview(null)}>Change the terms</Button>
+          </ActionRow>
         </div>
       </Card>
     );

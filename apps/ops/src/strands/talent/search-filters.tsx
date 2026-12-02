@@ -1,4 +1,4 @@
-import { Button, Checkbox, Field, Form, Input, Select } from '@aptura/ui';
+import { ActionRow, Button, Checkbox, Field, Form, Input, Select } from '@aptura/ui';
 import { useId, useRef, useState, type RefObject } from 'react';
 import type { createApi } from '../../trpc';
 
@@ -239,7 +239,7 @@ export function SearchFiltersForm({
         onCheckedChange={(includeBlocked) => change({ includeBlocked })}
       />
 
-      <div className="flex flex-wrap gap-2">
+      <ActionRow>
         <Button variant="primary" loading={isSearching} loadingLabel="Searching…" onClick={submit}>
           Search
         </Button>
@@ -252,7 +252,7 @@ export function SearchFiltersForm({
         >
           Clear filters
         </Button>
-      </div>
+      </ActionRow>
     </section>
   );
 }

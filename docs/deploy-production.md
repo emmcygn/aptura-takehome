@@ -180,6 +180,34 @@ The reseed enqueues a CV parse for every seeded expert. With the Claude key in p
 about 53 `claude-haiku-5-5` calls (a few cents), and the worker briefly scales out on queue
 depth.
 
+## Scale seed (500 made-up experts)
+
+`scale-seed.js` (source `apps/api/src/scale-seed.ts`) adds made-up volume on top of the core
+seed: 500 experts (`scale-0001.…@example.com`) across healthcare, finance and legal, half of
+them staffed with offer terms, payout setups (mostly ready, some pending, a few needing
+attention), quiz attempts, a little paid history, quality reviews on the completed
+assignments, and 300 prospect rows from one made-up source with about 30 deliberate
+duplicates that the dedup pass merges.
+
+- **No Claude calls, no cost.** It uploads no CVs, so nothing is parsed; profiles are written
+  directly. No S3 writes, so the normal api task role is enough.
+- **Repeat-safe.** Each expert has a fixed email; a rerun adds only missing numbers (a
+  second `--count 500` adds nothing). The prospects source is added once. It never changes
+  the core seed's accounts and never deletes.
+- **Guarded.** Runs only locally or on the approved demo (`demoAllowed`, like `demo-reset`).
+
+Local:
+
+```sh
+pnpm db:seed            # core seed first
+pnpm db:seed:scale --count 500
+```
+
+AWS demo: run it like `demo-seed.js` in step 7 above, from the `aptura-staging-migrate` task
+family, with the command `["node","scale-seed.js","--count","500"]`. Continue only on exit
+code 0; the last log line is `{"msg":"scale seed finished", …}` with the counts. Locally it
+takes about 10 seconds for 500.
+
 ## Claude CV parsing and Resend email
 
 Context `cvParsing=claude` and `emailRedirectTo=<address>` (both need `demoDeploymentId`;

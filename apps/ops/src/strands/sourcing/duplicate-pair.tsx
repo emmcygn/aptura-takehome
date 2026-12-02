@@ -1,4 +1,4 @@
-import { Badge, Button, cn, TextLink } from '@aptura/ui';
+import { ActionRow, Badge, Button, cn, TextLink } from '@aptura/ui';
 import { useQuery } from '@tanstack/react-query';
 import { useId, useState } from 'react';
 import { describeProblem } from '../../problems';
@@ -53,7 +53,7 @@ export function DuplicatePair({
   const left = useProspect(pair.a.id, open);
   const right = useProspect(pair.b.id, open);
   const actions = (
-    <div className="flex flex-wrap gap-2">
+    <ActionRow>
       <Button size="sm" variant="primary" loading={busy} onClick={() => onDecide('merge')}>
         Merge these two
       </Button>
@@ -64,7 +64,7 @@ export function DuplicatePair({
       >
         Keep apart
       </Button>
-    </div>
+    </ActionRow>
   );
 
   return (

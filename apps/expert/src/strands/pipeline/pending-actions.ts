@@ -7,6 +7,8 @@ export type PendingAction = {
   /** Names the card for screen readers, so many "Continue" buttons are told apart. */
   label: string;
   href: string;
+  /** A second, quicker answer done in place, such as "Yes, still right". */
+  confirm?: 'availability';
 };
 
 type Kind = { state: string; nextAction: string | null; canContinue: boolean };
@@ -17,6 +19,8 @@ export type Sources = {
   steps?: { applicationStepId: string; title: string; stepState: string; startPath: string }[];
   applications?: { id: string; status: string; jobTitle: string }[];
   payout?: { status: string; waitingOn: string | null };
+  /** `stale`: never set, or last confirmed more than 30 days ago. */
+  availability?: { stale: boolean };
 };
 
 /** Whether the person still has to start or carry on with this check. */
@@ -118,6 +122,17 @@ export function buildActions(sources: Sources): PendingAction[] {
       button: returned ? 'Check details' : 'Add bank details',
       label: returned ? 'Check your bank details' : 'Add your bank details',
       href: '/payments',
+    });
+  }
+  if (sources.availability?.stale === true) {
+    actions.push({
+      id: 'availability',
+      title: 'Is your availability still right?',
+      text: 'We use it to suggest you for projects. Confirm it or change it in a minute.',
+      button: 'Update',
+      label: 'Update your availability',
+      href: '/profile#availability',
+      confirm: 'availability',
     });
   }
   return actions;

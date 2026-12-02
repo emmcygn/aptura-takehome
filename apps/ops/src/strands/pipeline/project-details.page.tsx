@@ -1,4 +1,5 @@
 import {
+  ActionRow,
   Badge,
   Button,
   ButtonLink,
@@ -260,7 +261,7 @@ function ExistingProject({
               </div>
             ))}
           </dl>
-          <div className="mt-4 flex flex-wrap gap-2">
+          <ActionRow className="mt-4">
             {saved.status !== 'archived' && (
               <Button onClick={() => setEditing(true)}>Edit project</Button>
             )}
@@ -272,7 +273,7 @@ function ExistingProject({
             {saved.status === 'active' && (
               <ButtonLink href={`/projects/${projectId}/staffing`}>Staffing</ButtonLink>
             )}
-          </div>
+          </ActionRow>
         </Card>
       )}
 

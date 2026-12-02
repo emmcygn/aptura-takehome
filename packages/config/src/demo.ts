@@ -9,6 +9,16 @@ const PROVIDERS = [
   'TRANSCRIPTION_PROVIDER',
 ] as const;
 
+/**
+ * Real providers the demo may use, because they only ever talk to the
+ * provider's sandbox: the adapters refuse anything else and fall back to the
+ * fake (docs/compliance.md).
+ */
+export const SANDBOX_PROVIDERS: Partial<Record<(typeof PROVIDERS)[number], string>> = {
+  ESIGN_PROVIDER: 'docusign',
+  IDENTITY_PROVIDER: 'stripe_identity',
+};
+
 /** Every setting the demo check reads. */
 export type DemoEnv = Pick<
   Env,
@@ -62,7 +72,13 @@ export function demoProblems(env: DemoEnv): string[] {
     problems.push('does not match the sites, bucket and queue');
   }
   for (const name of PROVIDERS) {
-    if (env[name] !== 'fake') problems.push(`needs ${name}=fake`);
+    if (env[name] !== 'fake' && SANDBOX_PROVIDERS[name] !== env[name]) {
+      problems.push(
+        SANDBOX_PROVIDERS[name] === undefined
+          ? `needs ${name}=fake`
+          : `needs ${name}=fake or ${SANDBOX_PROVIDERS[name]}`,
+      );
+    }
   }
   // The key is only for the CV reader's `claude` mode and the quality module's
   // Claude assessor. Both fall back to offline fakes without it, and both send

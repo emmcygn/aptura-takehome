@@ -1,7 +1,13 @@
 import { createHash } from 'node:crypto';
-import { notifications, users, type Tx } from '@aptura/db';
+import { notifications, prospects, users, type Tx } from '@aptura/db';
 import { and, eq } from 'drizzle-orm';
 import { enqueueInTx } from '../jobs/outbox.js';
+import {
+  contactPreferenceBlock,
+  expertIdForEmail,
+  topicForTemplate,
+  type PreferenceBlock,
+} from './contact-preferences.js';
 import { claimProjectOutreach, projectOutreachKey } from './project-outreach.js';
 import { parseTemplateVars, renderTemplate } from './templates/catalog.js';
 
@@ -40,6 +46,8 @@ export interface QueuedEmail {
   notificationId?: string;
   /** Set when `outreach` refused it: when this expert was last contacted about the project. */
   alreadyContactedAt?: Date;
+  /** Set when the expert's contact preferences refused it (`contact-preferences.ts`). */
+  blockedBy?: PreferenceBlock;
 }
 
 /**
@@ -83,6 +91,21 @@ export async function sendTemplatedEmail(tx: Tx, email: TemplatedEmail): Promise
     if (prospectSender === undefined) {
       throw new Error('No prospect email sender is registered; the outreach module provides it');
     }
+    // A prospect who is already an expert gets the expert's preferences too.
+    const [prospect] = await tx
+      .select({ email: prospects.primaryEmail })
+      .from(prospects)
+      .where(eq(prospects.id, email.to.prospectId));
+    const expertId =
+      prospect?.email == null ? undefined : await expertIdForEmail(tx, prospect.email);
+    if (expertId !== undefined) {
+      const blockedBy = await contactPreferenceBlock(tx, {
+        expertId,
+        template: email.template,
+        ...(email.outreach === undefined ? {} : { projectId: email.outreach.projectId }),
+      });
+      if (blockedBy !== null) return { queued: false, blockedBy };
+    }
     await prospectSender(tx, { ...email, to: { prospectId: email.to.prospectId } });
     return { queued: true };
   }
@@ -98,6 +121,14 @@ export async function sendTemplatedEmail(tx: Tx, email: TemplatedEmail): Promise
     .where(eq(users.id, userId))
     .for('key share');
   if (recipient === undefined || recipient.anonymizedAt !== null) return { queued: false };
+
+  const blockedBy = await contactPreferenceBlock(tx, {
+    expertId: userId,
+    template: email.template,
+    ...(email.outreach === undefined ? {} : { projectId: email.outreach.projectId }),
+  });
+  if (blockedBy !== null) return { queued: false, blockedBy };
+  const topic = topicForTemplate(email.template);
 
   const id = emailIdFor(key);
   const outreachKey =
@@ -123,6 +154,7 @@ export async function sendTemplatedEmail(tx: Tx, email: TemplatedEmail): Promise
         template: email.template,
         vars,
         ...(outreachKey === undefined ? {} : { outreachKey }),
+        ...(topic === undefined ? {} : { topic }),
       },
     })
     .onConflictDoNothing({ target: notifications.id })

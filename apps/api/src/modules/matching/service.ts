@@ -16,6 +16,8 @@ export interface ListMatchesInput {
   projectId: string;
   group: MatchGroupName;
   includePipeline: boolean;
+  /** Also rank experts who said "not available right now". */
+  includeUnavailable?: boolean | undefined;
   limit: number;
   cursor?: string | undefined;
 }

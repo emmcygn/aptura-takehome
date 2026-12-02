@@ -1,4 +1,5 @@
 import {
+  ActionRow,
   Badge,
   Button,
   Card,
@@ -139,7 +140,7 @@ function HeldRow({ row }: { row: Held }) {
             {problem}
           </p>
         )}
-        <div className="flex flex-wrap gap-2">
+        <ActionRow>
           <Button
             variant="primary"
             loading={sending === 'pass'}
@@ -157,7 +158,7 @@ function HeldRow({ row }: { row: Held }) {
           >
             Release fail
           </Button>
-        </div>
+        </ActionRow>
       </div>
     </Card>
   );

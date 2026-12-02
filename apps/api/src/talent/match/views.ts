@@ -38,6 +38,12 @@ export interface MatchRow {
   freeHours: number | null;
   /** False when their application has not finished onboarding. */
   onboarded: boolean;
+  /** What the expert told us about when they can work (`expert_availability`). */
+  availability: {
+    status: 'available' | 'unavailable' | 'outside_window';
+    returnsOn: string | null;
+    weeklyHours: number | null;
+  };
 }
 
 export interface MatchPage {

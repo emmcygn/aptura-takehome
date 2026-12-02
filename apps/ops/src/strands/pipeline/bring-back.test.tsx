@@ -6,6 +6,7 @@ import { App, createAppRouter } from '../../router';
 import { account, network } from '../../test/network';
 
 const projectId = '0198b3c4-0000-7000-8000-000000000001';
+const pastId = '0198b3c4-0000-7000-8000-000000000002';
 
 function expert(over: Record<string, unknown>) {
   return {
@@ -19,6 +20,7 @@ function expert(over: Record<string, unknown>) {
     qualityReviewId: null,
     matchCount: null,
     pendingInvite: false,
+    idVerified: false,
     contactedAt: null,
     ...over,
   };
@@ -41,7 +43,10 @@ function open(respond: (path: string, input: unknown) => unknown = () => undefin
     if (path === 'projects.opsList') {
       return {
         data: {
-          projects: [{ id: projectId, name: 'Oncology trial protocol review', status: 'active' }],
+          projects: [
+            { id: projectId, name: 'Oncology trial protocol review', status: 'active' },
+            { id: pastId, name: 'Clinical evidence review (Nov)', status: 'completed' },
+          ],
         },
       };
     }
@@ -155,6 +160,10 @@ it("fills the email's pay from the chosen project, marks what was changed, and s
 
   fireEvent.click(await screen.findByRole('checkbox', { name: 'Choose Liora Venn' }));
   fireEvent.click(screen.getByRole('button', { name: 'Send bring-back email' }));
+  // A count preview comes first; nothing is sent until ops confirms.
+  expect(await screen.findByText(/1 will get the bring-back email/)).toBeInTheDocument();
+  expect(sent).toBeUndefined();
+  fireEvent.click(screen.getByRole('button', { name: 'Send' }));
   await waitFor(() =>
     expect(sent).toMatchObject({
       projectId,
@@ -222,4 +231,71 @@ it('narrows the list by quality, projects done and quiz score, and sorts by a co
   const order = shown();
   fireEvent.click(screen.getByRole('button', { name: /Best quiz/ }));
   expect(shown()).toEqual([...order].reverse());
+});
+
+it('brings people back from chosen past projects by keyword, selects all matching, and sends in chunks of 20', async () => {
+  const many = Array.from({ length: 23 }, (_, index) =>
+    expert({
+      expertId: `0198b3c4-0000-7000-8000-0000000001${String(index).padStart(2, '0')}`,
+      name: `Expert ${String(index).padStart(2, '0')}`,
+    }),
+  );
+  const contacted = expert({
+    expertId: '0198b3c4-0000-7000-8000-000000000299',
+    name: 'Already Mailed',
+    contactedAt: '2026-11-30T10:00:00.000Z',
+  });
+  const asked: Record<string, unknown>[] = [];
+  const batches: string[][] = [];
+  open((path, input) => {
+    if (path === 'projects.opsGet') return projectJobs;
+    if (path === 'projects.dormant') {
+      asked.push(input as Record<string, unknown>);
+      return { experts: [...many, contacted] };
+    }
+    if (path === 'projects.reactivate') {
+      const ids = (input as { expertIds: string[] }).expertIds;
+      batches.push(ids);
+      return { outcomes: ids.map((expertId) => ({ expertId, result: 'sent' })) };
+    }
+    return undefined;
+  });
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'Clinical evidence review (Nov)' }));
+  fireEvent.change(screen.getByLabelText('Keyword'), { target: { value: 'oncology' } });
+  await waitFor(() =>
+    expect(asked.at(-1)).toMatchObject({ fromProjectIds: [pastId], keyword: 'oncology' }),
+  );
+  fireEvent.change(screen.getByLabelText('Bring them back to'), { target: { value: projectId } });
+  await waitFor(() => expect(screen.getByLabelText('Rate')).toHaveValue('120'));
+  fireEvent.click(await screen.findByRole('button', { name: 'Select all 23 matching' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Send bring-back emails (23)' }));
+  const preview = await screen.findByTestId('send-preview');
+  expect(preview).toHaveTextContent('23 will get the bring-back email, sent in 2 batches');
+  expect(preview).toHaveTextContent('Skipped: 1 contacted about this project in the last 7 days');
+  fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+  await waitFor(() => expect(batches.map((ids) => ids.length)).toEqual([20, 3]));
+  expect(batches.flat()).not.toContain('0198b3c4-0000-7000-8000-000000000299');
+});
+
+it('asks only for identity-verified people when the box is ticked, and badges them', async () => {
+  const asked: Record<string, unknown>[] = [];
+  open((path, input) => {
+    if (path !== 'projects.dormant') return undefined;
+    const filter = (input as { identityVerified?: boolean }).identityVerified === true;
+    asked.push(input as Record<string, unknown>);
+    return {
+      experts: filter ? [expert({ idVerified: true })] : [expert({ idVerified: true }), experts[1]],
+    };
+  });
+  await screen.findByRole('checkbox', { name: 'Choose Tamsin Vale' });
+  const table = screen.getByRole('table', { name: 'Past experts' });
+  expect(within(table).getAllByText('ID verified')).toHaveLength(1);
+  expect(asked.at(-1)).not.toHaveProperty('identityVerified');
+
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Identity verified' }));
+  await waitFor(() => expect(asked.at(-1)).toMatchObject({ identityVerified: true }));
+  await waitFor(() =>
+    expect(screen.queryByRole('checkbox', { name: 'Choose Tamsin Vale' })).not.toBeInTheDocument(),
+  );
+  expect(screen.getByRole('checkbox', { name: 'Choose Liora Venn' })).toBeInTheDocument();
 });

@@ -238,8 +238,33 @@ export async function renderSignedPdf(input: SignedPdfInput): Promise<Uint8Array
     throw new TypeError('Invalid signed PDF timestamp');
   }
   const signedAt = new Date(input.signedAt.getTime());
+  return renderPdf(input, signedAt.toISOString(), signedAt);
+}
+
+/**
+ * The same agreement layout before signing, for a real e-sign provider that
+ * collects the signature itself (the DocuSign sandbox adapter).
+ */
+export async function renderAgreementPdf(
+  input: ContractText,
+  createdAt: Date = new Date(),
+): Promise<Uint8Array> {
+  checkSignedPdfTextSize(
+    input.contractId,
+    input.contractText,
+    input.signer?.name,
+    input.signer?.email,
+  );
+  return renderPdf(input, 'not yet signed (signature collected by DocuSign)', createdAt);
+}
+
+async function renderPdf(
+  input: ContractText,
+  signedAtText: string,
+  signedAt: Date,
+): Promise<Uint8Array> {
   const assets = await getFont();
-  const pages = layout(input, signedAt.toISOString(), assets);
+  const pages = layout(input, signedAtText, assets);
   const doc = await PDFDocument.create({ updateMetadata: false });
   doc.setCreationDate(signedAt);
   doc.setModificationDate(signedAt);

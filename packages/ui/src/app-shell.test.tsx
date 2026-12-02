@@ -107,6 +107,32 @@ describe('AppShell', () => {
   });
 });
 
+describe('AppShell grouped navigation', () => {
+  it('puts grouped items under a heading after the loose ones, as labelled lists', async () => {
+    renderShell({
+      navItems: [
+        { label: 'Jobs', href: '/jobs', active: true },
+        { label: 'Sources', href: '/sources', group: 'Sourcing' },
+        { label: 'Rubrics', href: '/rubrics', group: 'Internal tools' },
+        { label: 'Outreach', href: '/outreach', group: 'Sourcing' },
+      ],
+    });
+    const nav = screen.getByRole('navigation', { name: 'Main' });
+    const lists = within(nav).getAllByRole('list');
+    expect(
+      lists.map((list) =>
+        within(list)
+          .getAllByRole('link')
+          .map((a) => a.textContent),
+      ),
+    ).toEqual([['Jobs'], ['Sources', 'Outreach'], ['Rubrics']]);
+    expect(within(nav).getByRole('list', { name: 'Sourcing' })).toBe(lists[1]);
+    document.title = 'Jobs';
+    document.documentElement.lang = 'en-GB';
+    await expectAccessible(document.documentElement, { fullPage: true });
+  });
+});
+
 describe('AppShell mobile navigation', () => {
   it('opens as a dialog, keeps focus inside, and returns focus on Escape', async () => {
     renderShell();

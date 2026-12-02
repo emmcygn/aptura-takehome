@@ -33,6 +33,30 @@ export {
   registerAnthropicLlm,
   type LlmUsage,
 } from './adapters/anthropic-llm.js';
+export {
+  DocuSignESign,
+  docuSignSettings,
+  verifyDocuSignSignature,
+  type DocuSignSettings,
+} from './adapters/docusign-esign.js';
+export {
+  StripeIdentity,
+  stripeIdentitySettings,
+  verifyStripeSignature,
+  type StripeIdentitySettings,
+} from './adapters/stripe-identity.js';
+export {
+  createDocuSignOrFake,
+  createStripeIdentityOrFake,
+  registerSandboxProviders,
+} from './adapters/sandbox-providers.js';
+export {
+  isWebhookReceiver,
+  PROVIDER_STATE_PREFIX,
+  type WebhookHeaders,
+  type WebhookReceiver,
+  type WebhookResult,
+} from './adapters/provider-state.js';
 export { FakeEmbedding } from './adapters/fake-embedding.js';
 export {
   FakeIdentity,

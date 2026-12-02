@@ -1,4 +1,5 @@
 import {
+  ActionRow,
   Button,
   ButtonLink,
   Card,
@@ -114,31 +115,29 @@ function NextStep({
       <div className="flex flex-col items-start gap-3">
         <p role="status">{nextText(next, application.quizAvailable)}</p>
         <Problem text={problem} />
-        {testLabel !== undefined && application.quizAvailable && next.stepId !== null && (
-          <Button
-            variant="primary"
-            loadingLabel="Opening…"
-            onClick={() => (next.stepId === null ? undefined : openTest(next.stepId))}
-          >
-            {testLabel}
-          </Button>
-        )}
-        {next.code === 'finish_other_test' && (
-          <ButtonLink variant="primary" href="/assessments">
-            Open My assessments
-          </ButtonLink>
-        )}
-        {next.code === 'view_onboarding' && (
-          <ButtonLink variant="primary" href="/onboarding">
-            Open Onboarding
-          </ButtonLink>
-        )}
-        {stopped && (
-          <>
-            <p>This is taking longer than usual.</p>
-            <Button onClick={checkAgain}>Check again</Button>
-          </>
-        )}
+        {stopped && <p>This is taking longer than usual.</p>}
+        <ActionRow>
+          {testLabel !== undefined && application.quizAvailable && next.stepId !== null && (
+            <Button
+              variant="primary"
+              loadingLabel="Opening…"
+              onClick={() => (next.stepId === null ? undefined : openTest(next.stepId))}
+            >
+              {testLabel}
+            </Button>
+          )}
+          {next.code === 'finish_other_test' && (
+            <ButtonLink variant="primary" href="/assessments">
+              Open My assessments
+            </ButtonLink>
+          )}
+          {next.code === 'view_onboarding' && (
+            <ButtonLink variant="primary" href="/onboarding">
+              Open Onboarding
+            </ButtonLink>
+          )}
+          {stopped && <Button onClick={checkAgain}>Check again</Button>}
+        </ActionRow>
       </div>
     </Card>
   );

@@ -84,6 +84,8 @@ export type PersonState = {
   hasEmail: boolean;
   /** The reason on the strongest matching suppression row, if any. */
   suppression: 'unsubscribed' | 'bounced' | 'complained' | 'manual' | 'erased' | null;
+  /** The person is an expert whose contact preferences refuse new-project email. */
+  preferenceBlocked?: boolean;
 };
 
 /** Why an enrollment must stop now, or null to keep going. Checked before every step. */
@@ -103,6 +105,8 @@ export function stopReasonFor(person: PersonState): StopReason | null {
     case null:
       break;
   }
+  // After unsubscribe, so an unsubscribe is always the reason shown.
+  if (person.preferenceBlocked === true) return 'suppressed';
   if (person.status === 'do_not_contact') return 'do_not_contact';
   if (person.status === 'replied') return 'replied';
   if (!person.hasEmail) return 'no_email';
