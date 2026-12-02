@@ -6,7 +6,11 @@ import { build } from 'esbuild';
 // no node_modules.
 await rm('dist', { recursive: true, force: true });
 await build({
-  entryPoints: ['src/main.ts'],
+  entryPoints: {
+    main: 'src/main.ts',
+    // A separate thread. `extract.ts` loads it from the same folder as `main.js`.
+    'extract-worker': '../api/src/modules/profiles/cv/extract-worker.ts',
+  },
   outdir: 'dist',
   bundle: true,
   platform: 'node',

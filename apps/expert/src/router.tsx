@@ -2,6 +2,7 @@ import {
   AppShell,
   Button,
   ButtonLink,
+  ConfirmDialog,
   EmptyState,
   ErrorState,
   UiProvider,
@@ -43,6 +44,7 @@ import { createSession, useSession, type Session } from './session';
 import { DENSITY, HOME, PRODUCT } from './site';
 import { BadgeSource, NotificationsSlot } from './slots';
 import type { ApiScope } from './trpc';
+import { hasUnsavedWork } from './unsaved-work';
 
 function parseSearch(search: string) {
   const params = new URLSearchParams(search);
@@ -177,7 +179,16 @@ function AuthPage({ mode }: { mode: 'sign-in' | 'sign-up' }) {
   if (status.state === 'ready') return <Replace to={returnTo ?? HOME} />;
   return (
     <UiProvider density={DENSITY} linkComponent={AppLink}>
-      <main className="mx-auto flex w-full max-w-md flex-col gap-stack px-4 py-10">
+      <main className="mx-auto flex w-full max-w-md flex-col gap-stack px-4 pt-16 pb-10 sm:pt-24">
+        {/* The same name is in the page title, so screen readers skip this copy. */}
+        <p aria-hidden="true" className="flex items-baseline gap-2.5">
+          <span className="font-heading text-[1.75rem] leading-none tracking-[-0.02em] text-logo">
+            Aptura
+          </span>
+          <span className="border-l border-line pl-2.5 text-[0.8125rem] font-medium text-ink-muted">
+            {PRODUCT.replace(/^Aptura /, '')}
+          </span>
+        </p>
         <PageFrame
           pathname={pathname}
           title={mode === 'sign-up' ? 'Create an expert account' : 'Sign in'}
@@ -201,8 +212,32 @@ function SignedInLayout() {
   const [signingOut, setSigningOut] = useState(false);
   const [signOutFailure, setSignOutFailure] = useState<{
     accountId: string;
+    revision: number;
     problem: ReturnType<typeof describeProblem>;
   }>();
+  // Every scope has its own revision. Keep that, not the scope, which holds private data.
+  const [signOutQuestion, setSignOutQuestion] = useState<{ revision: number; pathname: string }>();
+  // `next` waits for the next account check to finish. Until then, there may be no account.
+  const [signOutIgnored, setSignOutIgnored] = useState<number | 'next'>();
+  if (
+    signOutQuestion &&
+    (signOutQuestion.revision !== status.revision || signOutQuestion.pathname !== pathname)
+  ) {
+    setSignOutQuestion(undefined);
+  }
+  if (
+    signOutFailure &&
+    (status.state === 'signed-out' ||
+      (status.account && status.account.user.id !== signOutFailure.accountId))
+  ) {
+    setSignOutFailure(undefined);
+  }
+  useEffect(() => {
+    // Adding the text after the empty status is on the page lets screen readers announce it.
+    if (signOutIgnored !== 'next') return;
+    if (status.state === 'ready') setSignOutIgnored(status.revision);
+    else if (status.state === 'signed-out') setSignOutIgnored(undefined);
+  }, [signOutIgnored, status]);
   const revealedRevision = useRef<number | undefined>(undefined);
   const lastFocus = useRef<{ element: HTMLElement; revision: number } | undefined>(undefined);
   useLayoutEffect(() => {
@@ -256,11 +291,46 @@ function SignedInLayout() {
 
   const { scope, revision, account } = status;
   const covered = status.state !== 'ready';
+
+  /** An old menu or question can outlive its sign-in for a moment. Never let it end a newer one. */
+  function isCurrentSignIn() {
+    if (session.getSnapshot().scope === scope) return true;
+    setSignOutIgnored('next');
+    return false;
+  }
+
+  function signOut(accountId: string) {
+    if (!isCurrentSignIn()) return;
+    setSignOutQuestion(undefined);
+    setSignOutIgnored(undefined);
+    setSignOutFailure(undefined);
+    setSigningOut(true);
+    void session
+      .signOut()
+      .catch((error: unknown) => {
+        const problem = describeProblem(error);
+        setSignOutFailure({
+          accountId,
+          revision: session.getSnapshot().revision,
+          problem: {
+            ...problem,
+            message: `We could not confirm you signed out. ${problem.message}`,
+          },
+        });
+      })
+      .finally(() => setSigningOut(false));
+  }
+
   return (
     <>
       {covered && (
         <main className="mx-auto max-w-md px-4 py-10">
-          {signOutFailure && <ProblemText problem={signOutFailure.problem} />}
+          {signOutFailure &&
+            (account
+              ? signOutFailure.accountId === account.user.id
+              : signOutFailure.revision === revision) && (
+              <ProblemText problem={signOutFailure.problem} />
+            )}
           {signingOut ? <p role="status">Signing out…</p> : loadingOrError(status, session)}
         </main>
       )}
@@ -288,23 +358,33 @@ function SignedInLayout() {
                     name={account.user.fullName}
                     email={account.user.email}
                     onSignOut={() => {
-                      setSignOutFailure(undefined);
-                      setSigningOut(true);
-                      void session
-                        .signOut()
-                        .catch((error: unknown) => {
-                          const problem = describeProblem(error);
-                          setSignOutFailure({
-                            accountId: account.user.id,
-                            problem: {
-                              ...problem,
-                              message: `We could not confirm you signed out. ${problem.message}`,
-                            },
-                          });
-                        })
-                        .finally(() => setSigningOut(false));
+                      if (!isCurrentSignIn()) return;
+                      setSignOutIgnored(undefined);
+                      if (hasUnsavedWork(scope.gone)) setSignOutQuestion({ revision, pathname });
+                      else signOut(account.user.id);
                     }}
                   >
+                    {/* Never use `window.confirm` here. It stops this page from noticing that
+                        the sign-in has ended, so private data could stay on screen. */}
+                    <ConfirmDialog
+                      open={
+                        signOutQuestion?.revision === revision &&
+                        signOutQuestion.pathname === pathname
+                      }
+                      onOpenChange={(next) => {
+                        if (!next) setSignOutQuestion(undefined);
+                      }}
+                      title="Sign out without saving?"
+                      description="You have unsaved changes. Signing out will lose them."
+                      confirmLabel="Sign out"
+                      cancelLabel="Stay signed in"
+                      tone="danger"
+                      onConfirm={() => signOut(account.user.id)}
+                    />
+                    <p role="status">
+                      {signOutIgnored === revision &&
+                        'Your session changed. Choose Sign out again if you still want to sign out.'}
+                    </p>
                     <p role="status" className="pointer-events-none fixed right-4 bottom-4 z-40">
                       {status.connectionProblem && (
                         <span className="rounded-md border border-line bg-canvas px-3 py-2 text-sm">

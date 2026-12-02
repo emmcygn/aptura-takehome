@@ -1,0 +1,120 @@
+import { Worker } from 'node:worker_threads';
+import { z } from 'zod';
+import { coverageSchema, EXTRACT_FAILURES, type ExtractResult } from '../../../talent/types.js';
+import { CV_LIMITS } from './limits.js';
+
+const replySchema = z.discriminatedUnion('ok', [
+  z.strictObject({
+    ok: z.literal(true),
+    text: z.string().min(1).max(CV_LIMITS.chars),
+    truncated: z.literal(false),
+    coverage: coverageSchema,
+  }),
+  z.strictObject({ ok: z.literal(false), code: z.enum(EXTRACT_FAILURES) }),
+]);
+
+/** Reading one file at a time limits how much memory bad files can use together. */
+let running = false;
+
+/** Try again later. This says nothing about the file. */
+export class ExtractBusyError extends Error {
+  constructor() {
+    super('CV extraction is busy');
+    this.name = 'ExtractBusyError';
+  }
+}
+
+/**
+ * Reads a CV's text in a separate thread, which is stopped when it runs out of
+ * time.
+ *
+ * REVIEW BEFORE HOSTING: the limits below cover the thread's JavaScript heap
+ * and how long it runs. They don't cover memory outside the heap, such as the
+ * buffers pdf.js unpacks streams into, or the CPU time it uses before it's
+ * stopped. A thread isn't a security sandbox either. The checks on file size,
+ * pages and text reduce the risk, but a bad file could still crash the worker.
+ */
+export async function extractCvText(
+  bytes: Uint8Array,
+  contentType: string,
+  signal: AbortSignal,
+): Promise<ExtractResult> {
+  if (contentType !== 'application/pdf' && contentType !== 'text/plain') {
+    return { ok: false, code: 'type_mismatch' };
+  }
+  if (bytes.byteLength > CV_LIMITS.bytes) return { ok: false, code: 'too_large' };
+  if (running) throw new ExtractBusyError();
+  signal.throwIfAborted();
+  running = true;
+  try {
+    return await runThread(bytes, contentType, signal);
+  } finally {
+    running = false;
+  }
+}
+
+async function runThread(
+  bytes: Uint8Array,
+  contentType: string,
+  signal: AbortSignal,
+): Promise<ExtractResult> {
+  const isSource = import.meta.url.endsWith('.ts');
+  const worker = new Worker(
+    new URL(isSource ? './extract-worker.ts' : './extract-worker.js', import.meta.url),
+    {
+      // It never gets our environment, so it can't read a key or a database URL.
+      env: {},
+      execArgv: isSource ? ['--import', 'tsx'] : [],
+      // pdf.js can print warnings about a file. Don't let them reach our logs.
+      stdout: true,
+      stderr: true,
+      resourceLimits: {
+        maxOldGenerationSizeMb: 128,
+        maxYoungGenerationSizeMb: 32,
+        stackSizeMb: 4,
+      },
+    },
+  );
+  worker.stdout.resume();
+  worker.stderr.resume();
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    return await new Promise<ExtractResult>((resolve, reject) => {
+      // Anything that goes wrong while it reads the file counts as a file problem.
+      let started = false;
+      const stop = () => {
+        if (started) resolve({ ok: false, code: 'timeout' });
+        else reject(new ExtractBusyError());
+      };
+      const crash = () => {
+        if (started) resolve({ ok: false, code: 'corrupt' });
+        else reject(new ExtractBusyError());
+      };
+      onAbort = stop;
+      signal.addEventListener('abort', stop, { once: true });
+      timer = setTimeout(stop, CV_LIMITS.startMs);
+      worker.once('error', crash);
+      worker.once('exit', crash);
+      worker.on('message', (message: unknown) => {
+        if (!started && message === 'ready') {
+          started = true;
+          clearTimeout(timer);
+          timer = setTimeout(stop, CV_LIMITS.extractMs);
+          // The caller keeps its own bytes.
+          const copy = new Uint8Array(bytes);
+          worker.postMessage({ bytes: copy, contentType }, [copy.buffer]);
+          return;
+        }
+        const reply = replySchema.safeParse(message);
+        if (started && reply.success) resolve(reply.data);
+        else crash();
+      });
+    });
+  } finally {
+    clearTimeout(timer);
+    if (onAbort !== undefined) signal.removeEventListener('abort', onAbort);
+    // Wait until it has really stopped before another file can start.
+    await worker.terminate();
+  }
+}

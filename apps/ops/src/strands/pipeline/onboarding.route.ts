@@ -1,3 +1,4 @@
 import { definePage } from '../../pages';
 
-export default definePage({ path: '/onboarding', title: 'Onboarding', navOrder: 3 });
+// Not finished, so it isn't in the menu.
+export default definePage({ path: '/onboarding', title: 'Onboarding' });

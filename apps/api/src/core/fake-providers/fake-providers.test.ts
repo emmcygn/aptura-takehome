@@ -6,14 +6,19 @@ import {
   contractTemplates,
   contractTemplateVersions,
   eraseExpertPersonalData,
+  expertProfiles,
   fakePdfArtifacts,
   fakeOperations,
   files,
   fakeProviderStates,
   identityVerifications,
+  lockExpertForPersonalData,
+  outboxMessages,
   rateLimits,
   newId,
+  users,
   type Db,
+  type Tx,
   type UserRole,
 } from '@aptura/db';
 import { FILE_KINDS } from '@aptura/db/enums';
@@ -33,7 +38,7 @@ import * as cleanupTasks from '../cleanup.js';
 import { createLogger } from '../logger.js';
 import { cleanUpUploads } from '../upload-cleanup.js';
 import { PDF, smallPdf } from '../files/file-test-fixtures.js';
-import { PgFakeStateStore } from './store.js';
+import { PgFakeStateStore, readAllowedFakeState } from './store.js';
 
 const database = useTestDatabase();
 const RETURN_URL = 'http://localhost:5173/onboarding';
@@ -249,6 +254,66 @@ describe('fake signing page', () => {
   });
 });
 
+it.each([
+  ['blank', '<p> &nbsp;</p>'],
+  ['hidden on the page', '<p hidden>Terms</p>'],
+  // The first version of this check accepted the rest.
+  ['inside an unknown attribute', '<p a" hidden b">Terms</p>'],
+  ['after a comment that closes at once', '<!--><p hidden>-->Terms'],
+  ['after a comment in a style', '<style><!--</style><p hidden>--></style>Terms'],
+  ['only blank hieroglyphs', `<p>${String.fromCodePoint(0x13441, 0x13442)}</p>`],
+])('refuses to sign a saved contract that is %s, but lets it be declined', async (_name, html) => {
+  const expert = await signedIn('expert');
+  const other = await signedIn('expert');
+  const ref = await startContract(expert.id);
+  const store = new PgFakeStateStore(database.db);
+  const saved = await store.get(ref);
+  if (!saved) throw new Error('Missing envelope');
+  // Saved before new agreements had to have text.
+  expect(await store.replace(ref, saved, { ...saved, html })).toBe(true);
+  const sign = (browser: TestBrowser) =>
+    browser.mutate('expert', 'fakeProviders.esign.sign', {
+      answerId: newId(),
+      ref,
+      signature: SIGNER.name,
+    });
+  const get = (browser: TestBrowser) => browser.query('expert', 'fakeProviders.esign.get', { ref });
+  const artifacts = () =>
+    database.db.select().from(fakePdfArtifacts).orderBy(fakePdfArtifacts.storageKey);
+  const artifactsBefore = await artifacts();
+  const put = vi.spyOn(target.deps.ports.blob, 'put');
+
+  expect((await get(expert.browser)).data).toEqual({
+    status: 'sent',
+    returnUrl: RETURN_URL,
+    html,
+    signerName: SIGNER.name,
+    canSign: false,
+  });
+  const hiddenFromOthers = await get(other.browser);
+  expect([hiddenFromOthers.status, hiddenFromOthers.error?.data.reason]).toEqual([
+    404,
+    'not_found',
+  ]);
+
+  const refused = await sign(expert.browser);
+  expect(refused.status).toBe(404);
+  expect(refused.error?.data.reason).toBe('not_found');
+  // Another expert gets the same reply.
+  const outsider = await sign(other.browser);
+  expect([outsider.status, outsider.error?.data.reason]).toEqual([404, 'not_found']);
+  expect(await store.get(ref)).toEqual({ ...saved, html });
+  expect(await target.deps.ports.esign.getStatus(ref)).toEqual({ status: 'sent' });
+  expect(put).not.toHaveBeenCalled();
+  expect(await artifacts()).toEqual(artifactsBefore);
+
+  const declined = await expert.browser.mutate('expert', 'fakeProviders.esign.decline', {
+    answerId: newId(),
+    ref,
+  });
+  expect(declined.data).toEqual({ status: 'declined', returnUrl: RETURN_URL });
+});
+
 describe('access to the fake providers', () => {
   it('is only for the expert who owns the check or contract', async () => {
     const owner = await signedIn('expert');
@@ -315,6 +380,285 @@ describe('access to the fake providers', () => {
       identity: await statuses(list.identity),
       esign: await statuses(list.esign),
     }).toEqual(expected);
+  });
+});
+
+describe('an answer from a blocked expert', () => {
+  const ANSWERS = ['approved', 'rejected', 'signed', 'declined'] as const;
+  type AnswerKind = (typeof ANSWERS)[number];
+  const isIdentity = (answer: AnswerKind) => answer === 'approved' || answer === 'rejected';
+
+  const setBlocked = (db: Db | Tx, expertId: string, blocked: boolean) =>
+    db
+      .update(expertProfiles)
+      .set({ poolStatus: blocked ? 'blocked' : 'active' })
+      .where(eq(expertProfiles.userId, expertId));
+
+  const start = (expertId: string, answer: AnswerKind) =>
+    isIdentity(answer) ? startIdentity(expertId) : startContract(expertId);
+
+  function send(browser: TestBrowser, ref: string, answer: AnswerKind, answerId: string) {
+    const input = { ref, answerId };
+    if (isIdentity(answer)) {
+      return browser.mutate('expert', 'fakeProviders.identity.resolve', {
+        ...input,
+        outcome: answer,
+      });
+    }
+    return answer === 'signed'
+      ? browser.mutate('expert', 'fakeProviders.esign.sign', { ...input, signature: SIGNER.name })
+      : browser.mutate('expert', 'fakeProviders.esign.decline', input);
+  }
+
+  /** What we save, and what the fake provider saves. */
+  async function saved() {
+    const { db } = database;
+    return {
+      checks: await db.select().from(identityVerifications).orderBy(identityVerifications.id),
+      contracts: await db.select().from(contracts).orderBy(contracts.id),
+      files: await db.select().from(files).orderBy(files.id),
+      events: await db.select().from(events).orderBy(events.id),
+      jobs: await db.select().from(outboxMessages).orderBy(outboxMessages.id),
+      limits: await db.select().from(rateLimits).orderBy(rateLimits.keyHash),
+      providerRefs: await db.select().from(fakeOperations).orderBy(fakeOperations.ref),
+      providerStates: await db.select().from(fakeProviderStates).orderBy(fakeProviderStates.ref),
+      pdfs: await db.select().from(fakePdfArtifacts).orderBy(fakePdfArtifacts.storageKey),
+    };
+  }
+
+  it.each(ANSWERS)('%s saves nothing, then works once they are unblocked', async (answer) => {
+    const expert = await signedIn('expert');
+    const ref = await start(expert.id, answer);
+    await setBlocked(database.db, expert.id, true);
+    const put = vi.spyOn(target.deps.ports.blob, 'put');
+    const before = await saved();
+    const refused = await send(expert.browser, ref, answer, newId());
+    expect(refused).toMatchObject({ status: 404, error: { data: { reason: 'not_found' } } });
+    expect(await saved()).toEqual(before);
+    expect(put).not.toHaveBeenCalled();
+
+    await setBlocked(database.db, expert.id, false);
+    expect(await send(expert.browser, ref, answer, newId())).toMatchObject({
+      status: 200,
+      data: { status: answer },
+    });
+  });
+
+  const READS = ['identity.get', 'identity.status', 'esign.get', 'esign.status'] as const;
+  const hidden = { status: 404, error: { data: { reason: 'not_found' } } };
+
+  /** Every way an answer or a read could reach the provider's saved text. */
+  function watchProvider() {
+    const { identity, esign, blob } = target.deps.ports;
+    const spies = [
+      vi.spyOn(identity as FakeIdentity, 'getSession'),
+      vi.spyOn(identity as FakeIdentity, 'resolve'),
+      vi.spyOn(esign as FakeESign, 'getEnvelope'),
+      vi.spyOn(esign as FakeESign, 'resolve'),
+      vi.spyOn(blob, 'put'),
+    ];
+    for (const spy of spies) spy.mockClear();
+    return () => spies.reduce((sum, spy) => sum + spy.mock.calls.length, 0);
+  }
+
+  it.each(READS)('%s shows a blocked expert nothing, but still works when paused', async (path) => {
+    const expert = await signedIn('expert');
+    const ref = await (path.startsWith('identity') ? startIdentity : startContract)(expert.id);
+    const read = () => expert.browser.query('expert', `fakeProviders.${path}`, { ref });
+    expect((await read()).status).toBe(200);
+    await database.db
+      .update(expertProfiles)
+      .set({ poolStatus: 'paused' })
+      .where(eq(expertProfiles.userId, expert.id));
+    expect((await read()).status).toBe(200);
+
+    await setBlocked(database.db, expert.id, true);
+    const calls = watchProvider();
+    const before = await saved();
+    const refused = await read();
+    expect(refused).toMatchObject(hidden);
+    expect(refused.data).toBeUndefined();
+    for (const text of ['Terms', SIGNER.name, RETURN_URL, 'pending', 'sent']) {
+      expect(refused.raw).not.toContain(text);
+    }
+    expect(calls()).toBe(0);
+    expect(await saved()).toEqual(before);
+    await setBlocked(database.db, expert.id, false);
+    expect((await read()).status).toBe(200);
+  });
+
+  it.each(
+    (['identity', 'esign'] as const).flatMap((kind) =>
+      (['suspended', 'deactivated', 'erased'] as const).map((to) => ({ kind, to })),
+    ),
+  )('its $kind state is hidden once the account is $to', async ({ kind, to }) => {
+    const owner = await insertUser(database.db, 'expert');
+    const ref = await (kind === 'identity' ? startIdentity : startContract)(owner.id);
+    const read = () => readAllowedFakeState(database.db, ref, owner.id, kind);
+    expect(await read()).toBeDefined();
+    if (to === 'erased') await erase(database.db, owner.id);
+    else await database.db.update(users).set({ status: to }).where(eq(users.id, owner.id));
+    expect(await read()).toBeUndefined();
+  });
+
+  it.each(
+    (['identity', 'esign'] as const).flatMap((kind) =>
+      (['blocked', 'suspended'] as const).flatMap((to) =>
+        (['read', 'change'] as const).map((winner) => ({ kind, to, winner })),
+      ),
+    ),
+  )('reading $kind against $to, when the $winner locks first', async (race) => {
+    const { kind, to, winner } = race;
+    const owner = await insertUser(database.db, 'expert');
+    const ref = await (kind === 'identity' ? startIdentity : startContract)(owner.id);
+    const before = await saved();
+    const read = (db: Db) => readAllowedFakeState(db, ref, owner.id, kind);
+    const change = (db: Db) =>
+      db.transaction(async (tx) => {
+        await lockExpertForPersonalData(tx, owner.id);
+        if (to === 'blocked') await setBlocked(tx, owner.id, true);
+        else await tx.update(users).set({ status: to }).where(eq(users.id, owner.id));
+      });
+    const results = await lockRace<unknown, unknown>(database, {
+      first: winner === 'read' ? read : change,
+      pauseAfter: userForUpdate,
+      userId: owner.id,
+      second: winner === 'read' ? change : read,
+      waitsOn: userForUpdate,
+    });
+    if (winner === 'read') expect(results[0]).toBeDefined();
+    else expect(results[1]).toBeUndefined();
+    expect(await read(database.db)).toBeUndefined();
+    expect(await saved()).toEqual(before);
+  });
+
+  it.each(ANSWERS)('%s never reads the text or makes a PDF once blocked', async (answer) => {
+    const expert = await signedIn('expert');
+    const ref = await start(expert.id, answer);
+    await setBlocked(database.db, expert.id, true);
+    const calls = watchProvider();
+    const before = await saved();
+    expect(await send(expert.browser, ref, answer, newId())).toMatchObject(hidden);
+    expect(calls()).toBe(0);
+    expect(await saved()).toEqual(before);
+  });
+
+  it.each(ANSWERS)(
+    '%s is checked again if they are blocked after its first check',
+    async (answer) => {
+      const expert = await signedIn('expert');
+      const ref = await start(expert.id, answer);
+      const { identity, esign, blob } = target.deps.ports;
+      const put = vi.spyOn(blob, 'put');
+      put.mockClear();
+      const provider = isIdentity(answer) ? (identity as FakeIdentity) : (esign as FakeESign);
+      // The route has checked the account, and is about to ask the provider.
+      const resolve = provider.resolve.bind(provider) as (...args: unknown[]) => Promise<never>;
+      vi.spyOn(provider, 'resolve').mockImplementationOnce(async (...args: unknown[]) => {
+        await setBlocked(database.db, expert.id, true);
+        return resolve(...args);
+      });
+      const before = await saved();
+      expect(await send(expert.browser, ref, answer, newId())).toMatchObject(hidden);
+      expect(await saved()).toEqual(before);
+      expect(put).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(ANSWERS)('%s can’t be repeated while blocked, but is kept', async (answer) => {
+    const expert = await signedIn('expert');
+    const ref = await start(expert.id, answer);
+    const answerId = newId();
+    const first = await send(expert.browser, ref, answer, answerId);
+    expect(first.status, first.raw).toBe(200);
+    await setBlocked(database.db, expert.id, true);
+    const put = vi.spyOn(target.deps.ports.blob, 'put');
+    put.mockClear();
+    const before = await saved();
+    expect(await send(expert.browser, ref, answer, answerId)).toMatchObject(hidden);
+    expect(await saved()).toEqual(before);
+    expect(put).not.toHaveBeenCalled();
+    await setBlocked(database.db, expert.id, false);
+    const repeated = await send(expert.browser, ref, answer, answerId);
+    expect([repeated.status, repeated.data]).toEqual([200, first.data]);
+    await setBlocked(database.db, expert.id, true);
+
+    // Our own code can still read the saved answer. It checks the account itself.
+    const { identity, esign } = target.deps.ports;
+    expect(
+      isIdentity(answer) ? await identity.getResult(ref) : await esign.getStatus(ref),
+    ).toMatchObject({ status: answer });
+    // Cleanup doesn't depend on the account.
+    const operationId = ref.replace(/^fake-(?:idv|env)-/, '');
+    if (isIdentity(answer)) await identity.cleanup(operationId);
+    else await esign.cleanup(operationId, { retainPdfKey: null });
+    expect(await new PgFakeStateStore(database.db).get(ref)).toBeUndefined();
+  });
+
+  // Signing locks the user twice: to reserve its PDF, then to save its answer.
+  const races = ANSWERS.flatMap((answer) =>
+    (answer === 'signed'
+      ? (['block', 'reservation', 'answer'] as const)
+      : (['block', 'answer'] as const)
+    ).map((winner) => ({ answer, winner })),
+  );
+
+  it.each(races)('$answer against a block, when the $winner locks first', async (race) => {
+    const { answer, winner } = race;
+    const owner = await insertUser(database.db, 'expert');
+    const ref = await start(owner.id, answer);
+    const before = await saved();
+    const { blob } = target.deps.ports;
+    const put = blob.put.bind(blob);
+    const keys: string[] = [];
+    const blocked = latch();
+    vi.spyOn(blob, 'put').mockImplementation(async (key, ...rest) => {
+      keys.push(key);
+      await put(key, ...rest);
+      // The block is already waiting, so it's saved before the answer's own lock.
+      if (winner === 'reservation') await blocked.promise;
+    });
+    const block = async (db: Db) => {
+      await db.transaction(async (tx) => {
+        await lockExpertForPersonalData(tx, owner.id);
+        await setBlocked(tx, owner.id, true);
+      });
+      blocked.resolve();
+    };
+    const resolve = (db: Db): Promise<unknown> => {
+      const { identity, esign } = adapters(db);
+      const work: Promise<unknown> =
+        answer === 'approved' || answer === 'rejected'
+          ? identity.resolve(ref, { status: answer })
+          : esign.resolve(ref, answer);
+      return work.then(
+        () => 'saved',
+        (error: unknown) => (error instanceof Error ? error.name : error),
+      );
+    };
+    const results = await lockRace<unknown, unknown>(database, {
+      first: winner === 'block' ? block : resolve,
+      pauseAfter: userForUpdate,
+      userId: owner.id,
+      skipMatches: answer === 'signed' && winner === 'answer' ? 1 : 0,
+      second: winner === 'block' ? resolve : block,
+      waitsOn: userForUpdate,
+    });
+    const result = results[winner === 'block' ? 1 : 0];
+    const { identity, esign } = adapters(database.db);
+    const status = isIdentity(answer)
+      ? (await identity.getResult(ref)).status
+      : (await esign.getStatus(ref)).status;
+    if (winner === 'answer') {
+      expect([result, status]).toEqual(['saved', answer]);
+      return;
+    }
+    expect(result).toBe('FakeStateUnavailable');
+    expect(status).toBe(isIdentity(answer) ? 'pending' : 'sent');
+    expect(await saved()).toEqual(before);
+    // A PDF is only uploaded if it was reserved first. Then it's deleted.
+    expect(keys).toHaveLength(winner === 'reservation' ? 1 : 0);
+    for (const key of keys) expect(await blob.head(key)).toBeUndefined();
   });
 });
 
@@ -1797,6 +2141,102 @@ it.each(['profile', 'contract', 'file'] as const)(
     expect(result.status).toBe(200);
   },
 );
+
+describe('an expert opening their own signed PDF', () => {
+  async function signedPdf() {
+    const { db } = database;
+    const owner = await signedIn('expert');
+    const contractId = await makeContract(owner.id);
+    const fileId = newId();
+    await db.insert(files).values({
+      id: fileId,
+      ownerUserId: owner.id,
+      kind: 'contract',
+      storageKey: `document/contracts/${fileId}.pdf`,
+      contentType: PDF,
+      sizeBytes: 20,
+      uploadedAt: new Date(),
+    });
+    await db
+      .update(contracts)
+      .set({ status: 'signed', signedAt: new Date(), signedFileId: fileId })
+      .where(eq(contracts.id, contractId));
+    const views = async () =>
+      (
+        await db
+          .select({ id: events.id })
+          .from(events)
+          .where(and(eq(events.subjectId, fileId), eq(events.type, 'file.viewed')))
+      ).length;
+    return { owner, contractId, views };
+  }
+
+  const view = (browser: TestBrowser, role: UserRole, contractId: string) =>
+    browser.mutate<{ url: string }>(role, 'files.viewContractPdf', { contractId });
+  const setPool = (db: Db | Tx, expertId: string, poolStatus: 'active' | 'paused' | 'blocked') =>
+    db.update(expertProfiles).set({ poolStatus }).where(eq(expertProfiles.userId, expertId));
+
+  it('gets no new link while blocked, but ops and paused experts still do', async () => {
+    const { owner, contractId, views } = await signedPdf();
+    const ops = await signedIn('ops');
+    expect((await view(owner.browser, 'expert', contractId)).status).toBe(200);
+    await setPool(database.db, owner.id, 'paused');
+    expect((await view(owner.browser, 'expert', contractId)).status).toBe(200);
+    expect(await views()).toBe(2);
+
+    await setPool(database.db, owner.id, 'blocked');
+    const refused = await view(owner.browser, 'expert', contractId);
+    expect(refused).toMatchObject({ status: 404, error: { data: { reason: 'file_not_found' } } });
+    expect(refused.raw).not.toContain('://');
+    expect(await views()).toBe(2);
+    expect((await view(ops.browser, 'ops', contractId)).status).toBe(200);
+    expect(await views()).toBe(3);
+
+    await setPool(database.db, owner.id, 'active');
+    expect((await view(owner.browser, 'expert', contractId)).status).toBe(200);
+  });
+
+  // Some writers lock the user first. The profile's own lock must stop any that
+  // only update the profile.
+  it.each(
+    (['blocked', 'suspended', 'blocked without a user lock'] as const).flatMap((to) =>
+      (['change', 'view'] as const).map((winner) => ({ to, winner })),
+    ),
+  )('is decided by the last check: $to, when the $winner locks first', async ({ to, winner }) => {
+    const { owner, contractId, views } = await signedPdf();
+    const profileOnly = to === 'blocked without a user lock';
+    const change = (db: Db) =>
+      db.transaction(async (tx) => {
+        if (!profileOnly) await lockExpertForPersonalData(tx, owner.id);
+        if (to === 'suspended') {
+          await tx.update(users).set({ status: to }).where(eq(users.id, owner.id));
+        } else {
+          await setPool(tx, owner.id, 'blocked');
+        }
+      });
+    const read = (db: Db) =>
+      withTestReplica(db, owner.browser, (browser) => view(browser, 'expert', contractId));
+    const profileForShare = /select .* from "expert_profiles" .* for share$/i;
+    const [first, second] = await lockRace<unknown, unknown>(
+      database,
+      winner === 'change'
+        ? {
+            first: change,
+            second: read,
+            waitsOn: profileOnly ? profileForShare : /select .* from "users" .* for share$/i,
+          }
+        : {
+            first: read,
+            pauseAfter: profileForShare,
+            second: change,
+            waitsOn: profileOnly ? /^update "expert_profiles"/i : userForUpdate,
+          },
+    );
+    const result = (winner === 'change' ? second : first) as { status: number };
+    expect(result.status).toBe(winner === 'change' ? 404 : 200);
+    expect(await views()).toBe(winner === 'change' ? 0 : 1);
+  });
+});
 
 it('refuses to put a hold on a staging object, even through direct SQL', async () => {
   const { db } = database;

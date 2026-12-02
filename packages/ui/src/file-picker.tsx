@@ -115,7 +115,7 @@ export function FilePicker({
         <label
           htmlFor={control.id}
           className={cn(
-            'inline-flex h-control cursor-pointer items-center gap-2 rounded-md border border-control bg-canvas px-control-x text-ui font-medium hover:bg-hover',
+            'inline-flex h-control cursor-pointer items-center gap-2 rounded-md border border-control bg-canvas px-control-x text-button font-medium transition-colors duration-150 hover:border-ink hover:bg-hover',
             'peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-focus',
             'peer-disabled:cursor-not-allowed peer-disabled:border-line peer-disabled:bg-hover peer-disabled:text-ink-muted',
             'peer-aria-invalid:border-danger',

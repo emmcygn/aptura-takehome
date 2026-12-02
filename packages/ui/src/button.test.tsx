@@ -15,6 +15,16 @@ describe('Button', () => {
     expect(screen.getByRole('button', { name: 'Save' })).toHaveAttribute('type', 'button');
   });
 
+  it.each([
+    ['primary', 'text-on-fill'],
+    ['secondary', 'text-ink'],
+    ['ghost', 'text-ink'],
+    ['danger', 'text-on-fill'],
+  ] as const)('keeps the %s text colour next to the button text size', (variant, colour) => {
+    render(<Button variant={variant}>Save</Button>);
+    expect(screen.getByRole('button', { name: 'Save' })).toHaveClass(colour, 'text-button');
+  });
+
   it('while loading, ignores clicks but keeps keyboard focus', async () => {
     const onClick = vi.fn();
     const { rerender } = render(<Button onClick={onClick}>Save</Button>);

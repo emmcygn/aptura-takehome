@@ -55,7 +55,7 @@ export function PageFrame({
         ref={heading}
         tabIndex={-1}
         data-page-heading
-        className="font-heading text-title text-balance wrap-anywhere"
+        className="border-b border-line pb-5 font-heading text-title text-balance wrap-anywhere motion-safe:animate-enter"
       >
         {title}
       </h1>

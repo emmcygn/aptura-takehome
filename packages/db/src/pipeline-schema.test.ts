@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { eq, sql, type SQL } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createDb, type Db, type Tx } from './client.js';
 import { RATE_UNITS } from './enums.js';
@@ -123,6 +123,10 @@ const consentValues = (values: Partial<typeof projectConsents.$inferInsert>) => 
 
 const consent = (values: Partial<typeof projectConsents.$inferInsert>) =>
   db.insert(projectConsents).values(consentValues(values)).returning();
+
+/** The exact saved time. A JavaScript date would lose its microseconds. */
+const respondedAtOf = (offerId: string) =>
+  sql`(SELECT responded_at FROM public.offers WHERE id = ${offerId})`;
 
 const frozenTerms = { code: SQLSTATE.restrictViolation, constraint: 'agreed_terms_frozen' };
 const linksMustMatch = { code: SQLSTATE.checkViolation, constraint: 'pipeline_links_match' };
@@ -295,7 +299,11 @@ describe('links to other records', () => {
     { startsOn: '2027-01-04' },
   ] as const;
 
-  const addendum = (values: Partial<typeof agreementAddenda.$inferInsert>) =>
+  const addendum = (
+    values: Omit<Partial<typeof agreementAddenda.$inferInsert>, 'acceptedAt'> & {
+      acceptedAt?: Date | SQL;
+    },
+  ) =>
     db
       .insert(agreementAddenda)
       .values({ expertId: expert, termsText: 'Terms', acceptedAt: new Date(), ...values })
@@ -355,8 +363,9 @@ describe('links to other records', () => {
 
   it('accepts text with no project once, for an offer accepted before consent was saved', async () => {
     const old = await makeOffer();
-    expect(await addendum({ offerId: old.id })).toHaveLength(1);
-    expect(await sqlStateOf(addendum({ offerId: old.id }))).toBe(SQLSTATE.checkViolation);
+    const text = { offerId: old.id, acceptedAt: respondedAtOf(old.id) };
+    expect(await addendum(text)).toHaveLength(1);
+    expect(await rejectionOf(addendum(text))).toEqual(linksMustMatch);
     await db.update(offers).set({ status: 'withdrawn' }).where(eq(offers.id, old.id));
 
     const open = await makeOffer({ status: 'sent', respondedAt: null });
@@ -566,7 +575,12 @@ describe('links checked while other work is running', () => {
   const addText = (tx: Db | Tx, offerId: string) =>
     tx
       .insert(agreementAddenda)
-      .values({ expertId: expert, offerId, termsText: 'Terms', acceptedAt: new Date() })
+      .values({
+        expertId: expert,
+        offerId,
+        termsText: 'Terms',
+        acceptedAt: respondedAtOf(offerId),
+      })
       .execute();
 
   /** Checks that `second` waits for `first`, then returns how it ended. */

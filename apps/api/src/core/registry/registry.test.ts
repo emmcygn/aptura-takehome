@@ -73,6 +73,64 @@ describe('payload fields', () => {
   });
 });
 
+describe('lists of fixed values', () => {
+  const schema = payloadSchema('test', { changed: f.enumList(['title', 'pay']) });
+  const parse = (changed: unknown) => parsePayload('test', schema, { changed });
+
+  it('accepts each value once', () => {
+    expect(parse(['pay'])).toEqual({ changed: ['pay'] });
+    expect(parse(['title', 'pay'])).toEqual({ changed: ['title', 'pay'] });
+  });
+
+  it.each([
+    ['an empty list', []],
+    ['a repeated value', ['pay', 'pay']],
+    ['a value outside the list', ['Ines Castillo']],
+    ['a single value', 'pay'],
+    ['null', null],
+  ])('rejects %s', (_name, changed) => {
+    expect(() => parse(changed)).toThrow(/invalid payload/);
+  });
+
+  it('only allows lower-case identifiers', () => {
+    expect(() => f.enumList(['Not enough experience'])).toThrow(/lower-case identifier/);
+  });
+});
+
+describe('listing pay', () => {
+  const schema = payloadSchema('test', { pay: f.nullable(f.jobPay()) });
+  const parse = (pay: unknown) => parsePayload('test', schema, { pay });
+  const single = { currency: 'GBP', rateUnit: 'task', minMinor: 4550, maxMinor: null };
+
+  it.each([
+    ['no pay', null],
+    ['a minimum', single],
+    ['a range per hour', { ...single, rateUnit: 'hour', maxMinor: 9000 }],
+    ['a maximum per case', { ...single, rateUnit: 'case', minMinor: null, maxMinor: 140_000 }],
+  ])('accepts %s', (_name, pay) => {
+    expect(parse(pay)).toEqual({ pay });
+  });
+
+  it.each([
+    ['no unit', { currency: 'GBP', minMinor: 4550, maxMinor: null }],
+    ['no currency', { rateUnit: 'task', minMinor: 4550, maxMinor: null }],
+    ['a missing maximum field', { currency: 'GBP', rateUnit: 'task', minMinor: 4550 }],
+    ['no amounts', { ...single, minMinor: null }],
+    ['an offer-only unit', { ...single, rateUnit: 'day' }],
+    ['a lower-case currency', { ...single, currency: 'gbp' }],
+    ['an unsupported currency', { ...single, currency: 'ZZZ' }],
+    ['text as a currency', { ...single, currency: 'Ines Castillo' }],
+    ['a negative amount', { ...single, minMinor: -1 }],
+    ['part of a minor unit', { ...single, minMinor: 45.5 }],
+    ['an amount too large for its column', { ...single, minMinor: 2_147_483_648 }],
+    ['a maximum below the minimum', { ...single, maxMinor: 1 }],
+    ['an offer amount', { ...single, rateMinor: 4550 }],
+    ['an extra field', { ...single, note: 'she seemed nervous' }],
+  ])('rejects %s', (_name, pay) => {
+    expect(() => parse(pay)).toThrow(/invalid payload/);
+  });
+});
+
 describe('a module cannot register a free-text field', () => {
   it('rejects a plain zod string, in types and at run time', () => {
     expect(() =>

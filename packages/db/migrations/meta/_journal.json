@@ -120,6 +120,27 @@
       "when": 1796134257861,
       "tag": "20261201141057_assessment_delivery",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1796143710621,
+      "tag": "20261201164830_talent_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1796177834719,
+      "tag": "20261202021714_application_decision_requests",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1796177835131,
+      "tag": "20261202021715_pipeline_guards",
+      "breakpoints": true
     }
   ]
 }

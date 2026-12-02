@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { hash } from '@node-rs/argon2';
 import { and, eq, isNull, like, sql } from 'drizzle-orm';
 import { isReservedAccountEmail } from './account-email.js';
@@ -19,6 +20,7 @@ import {
   assessments,
   contractTemplateVersions,
   contractTemplates,
+  contracts,
   events,
   expertProfiles,
   expertStepResults,
@@ -35,6 +37,7 @@ import {
   users,
 } from './schema/index.js';
 import { seedContractPay, type SeedOffer } from './seed-contract-pay.js';
+import { fillSeedContract, renderSeedContractPdf } from './seed-contract-pdf.js';
 
 export interface SeedOptions {
   /** Password every seed account signs in with (`SEED_PASSWORD`). */
@@ -55,7 +58,8 @@ export interface SeedSummary {
   applications: number;
 }
 
-type JobKey = 'clinical' | 'financial' | 'legal' | 'talentPool' | 'clinicalLead';
+type JobKey =
+  'clinical' | 'financial' | 'legal' | 'talentPool' | 'clinicalLead' | 'evidenceReviewer';
 type ProjectKey = 'trials' | 'models' | 'contracts';
 
 interface ExpertSeed {
@@ -69,7 +73,11 @@ interface ExpertSeed {
   domains: string[];
   yearsExperience: number;
   hourlyRateMinor: number;
-  status: ApplicationStatus;
+  /**
+   * Never `onboarding`. Only a real Accept can start it, because that saves the
+   * exact text the expert agreed to. The seed must not make that text up.
+   */
+  status: Exclude<ApplicationStatus, 'onboarding'>;
   job: JobKey;
   /** How many days before "now" the expert signed up. */
   signedUpDaysAgo: number;
@@ -196,11 +204,11 @@ const EXPERTS: readonly ExpertSeed[] = [
     countryCode: 'PT',
     timezone: 'Europe/Lisbon',
     headline: 'Clinical research associate',
-    skills: ['clinical trials', 'gcp', 'site monitoring'],
+    skills: ['clinical trials', 'good clinical practice', 'site monitoring'],
     domains: ['healthcare', 'oncology'],
     yearsExperience: 8,
     hourlyRateMinor: 9000,
-    status: 'onboarding',
+    status: 'offered',
     job: 'clinical',
     signedUpDaysAgo: 18,
   },
@@ -300,21 +308,21 @@ const REACHED_SUBMITTED: readonly ApplicationStatus[] = [
   'passed',
   'declined',
   'offered',
-  'onboarding',
   'ready',
   'staffed',
   'withdrawn',
 ];
-const REACHED_PASSED: readonly ApplicationStatus[] = [
-  'passed',
-  'offered',
-  'onboarding',
-  'ready',
-  'staffed',
-];
-const REACHED_OFFERED: readonly ApplicationStatus[] = ['offered', 'onboarding', 'ready', 'staffed'];
-const REACHED_ONBOARDING: readonly ApplicationStatus[] = ['onboarding', 'ready', 'staffed'];
+const REACHED_PASSED: readonly ApplicationStatus[] = ['passed', 'offered', 'ready', 'staffed'];
+const REACHED_OFFERED: readonly ApplicationStatus[] = ['offered', 'ready', 'staffed'];
 const REACHED_READY: readonly ApplicationStatus[] = ['ready', 'staffed'];
+
+/** The longest that Send allows. A demo used for longer needs a newly created database. */
+const OPEN_OFFER_DAYS = 30;
+/**
+ * Late enough to sign and be assigned after accepting on the offer's last day.
+ * Both projects with open offers end later than this.
+ */
+const OPEN_OFFER_STARTS_IN_DAYS = 45;
 
 const isAssessmentKind = (kind: StepKind): boolean =>
   kind === 'assessment' || kind === 'project_test';
@@ -570,6 +578,8 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
     ]);
 
     // --- Jobs and their steps ----------------------------------------------
+    // The closed jobs need an interview or a project test, and experts can't take
+    // either yet. Their applications stay, but nobody new can apply and get stuck.
     const jobSeeds: Record<
       JobKey,
       {
@@ -587,7 +597,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         project: 'trials',
         title: 'Clinical trial protocol reviewer',
         description: 'Score oncology trial protocols against a client rubric.',
-        status: 'published',
+        status: 'closed',
         skills: ['clinical trials', 'protocol review'],
         domains: ['healthcare', 'oncology'],
         rate: { minMinor: 35000, maxMinor: 65000, currency: 'USD', unit: 'case' },
@@ -634,7 +644,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         project: null,
         title: 'Join the Aptura expert pool',
         description: 'Evergreen listing: get vetted once and be matched to future projects.',
-        status: 'published',
+        status: 'closed',
         skills: [],
         domains: [],
         rate: { minMinor: 6000, maxMinor: 20000, currency: 'USD', unit: 'hour' },
@@ -650,7 +660,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         project: 'trials',
         title: 'Lead protocol reviewer',
         description: 'Resolve disagreements between reviewers and own final scores.',
-        status: 'published',
+        status: 'closed',
         skills: ['clinical trials', 'protocol review', 'oncology'],
         domains: ['healthcare', 'oncology'],
         rate: { minMinor: 14000, maxMinor: 22000, currency: 'USD', unit: 'hour' },
@@ -659,6 +669,23 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
           { kind: 'details' },
           { kind: 'assessment', assessmentId: quiz.id },
           { kind: 'project_test', assessmentId: written.id },
+          { kind: 'identity' },
+          { kind: 'contract' },
+        ],
+      },
+      // The job to use in the demo. Its steps match the job editor's, and it has one amount.
+      evidenceReviewer: {
+        project: 'trials',
+        title: 'Oncology evidence reviewer',
+        description: 'Check the evidence behind oncology trial protocols and explain each score.',
+        status: 'published',
+        skills: ['clinical trials', 'protocol review'],
+        domains: ['healthcare', 'oncology'],
+        rate: { minMinor: 45000, maxMinor: 45000, currency: 'USD', unit: 'case' },
+        steps: [
+          { kind: 'cv' },
+          { kind: 'details' },
+          { kind: 'assessment', assessmentId: quiz.id },
           { kind: 'identity' },
           { kind: 'contract' },
         ],
@@ -686,7 +713,8 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         rateMaxMinor: item.rate.maxMinor,
         rateCurrency: item.rate.currency,
         rateUnit: item.rate.unit,
-        publishedAt: item.status === 'published' ? daysAgo(62) : null,
+        publishedAt: item.status === 'draft' ? null : daysAgo(62),
+        closedAt: item.status === 'closed' ? daysAgo(0) : null,
         createdBy: olivia,
         createdAt: daysAgo(63),
       });
@@ -702,12 +730,16 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
     }
 
     // --- Experts and their applications ------------------------------------
-    const expertIds = new Map<string, string>();
+    // Create IDs oldest first, so their order matches the sign-up times.
+    const expertIds = new Map(
+      [...EXPERTS]
+        .sort((a, b) => b.signedUpDaysAgo - a.signedUpDaysAgo)
+        .map(({ email }) => [email, newId()] as const),
+    );
     let applicationCount = 0;
 
     for (const [index, expert] of EXPERTS.entries()) {
-      const expertId = newId();
-      expertIds.set(expert.email, expertId);
+      const expertId = must(expertIds.get(expert.email), `expert ${expert.email}`);
       const clock = makeClock(daysAgo(expert.signedUpDaysAgo));
       const signedUpAt = clock.tick();
       const actor = { actorUserId: expertId, expertId } as const;
@@ -751,7 +783,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
         type: 'application.created',
         subjectType: 'application',
         subjectId: applicationId,
-        payload: { jobId: jobIds[expert.job] },
+        payload: { jobId: jobIds[expert.job], carriedSteps: 0 },
       });
 
       const update: Partial<typeof applications.$inferInsert> = {};
@@ -810,7 +842,12 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
               type: 'application.submitted',
               subjectType: 'application',
               subjectId: applicationId,
-              payload: { from: 'draft', to: 'submitted' },
+              payload: {
+                jobId: jobIds[expert.job],
+                fileId: must(update.cvFileId ?? undefined, 'submitted CV'),
+                revision: 1,
+                oneClick: false,
+              },
             });
           }
         }
@@ -827,12 +864,14 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
               type: 'application.passed',
               subjectType: 'application',
               subjectId: applicationId,
-              payload: { from: 'in_assessment', to: 'passed' },
+              payload: { from: 'in_assessment', to: 'passed', waivedSteps: 0 },
             });
           }
           if (reached(REACHED_OFFERED)) {
-            const accepted = reached(REACHED_ONBOARDING);
-            const sentAt = clock.tick();
+            const accepted = reached(REACHED_READY);
+            // An open offer is recent, so the expert can still accept it.
+            const sentAt = accepted ? clock.tick() : new Date(now.getTime() - HOUR_MS);
+            const offerDays = accepted ? 7 : OPEN_OFFER_DAYS;
             const respondedAt = accepted ? clock.tick() : null;
             const { project: projectKey, rate } = jobSeeds[expert.job];
             seededOffer = {
@@ -841,17 +880,22 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
               currency: rate.currency,
               rateUnit: rate.unit,
             };
-            const { id: offerId, ...pay } = seededOffer;
+            const { id: offerId } = seededOffer;
+            const offerProjectId = projectKey === null ? null : projectIds[projectKey];
             await tx.insert(offers).values({
               ...seededOffer,
               applicationId,
-              projectId: projectKey === null ? null : projectIds[projectKey],
+              projectId: offerProjectId,
               status: accepted ? 'accepted' : 'sent',
               hoursPerWeek: 20,
-              startsOn: isoDate(new Date(sentAt.getTime() + 14 * DAY_MS)),
+              startsOn: isoDate(
+                accepted
+                  ? new Date(sentAt.getTime() + 14 * DAY_MS)
+                  : daysAgo(-OPEN_OFFER_STARTS_IN_DAYS),
+              ),
               message: 'We would like to bring you onto the project at the rate below.',
               sentAt,
-              expiresAt: new Date(sentAt.getTime() + 7 * DAY_MS),
+              expiresAt: new Date(sentAt.getTime() + offerDays * DAY_MS),
               respondedAt,
               createdBy: byOps.actorUserId,
               createdAt: sentAt,
@@ -863,7 +907,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
               type: 'offer.sent',
               subjectType: 'offer',
               subjectId: offerId,
-              payload: { applicationId, ...pay },
+              payload: { applicationId, projectId: offerProjectId },
             });
             await tx.insert(notifications).values([
               {
@@ -873,7 +917,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
                 channel: 'in_app',
                 status: 'sent',
                 title: 'You have an offer',
-                body: `${jobSeeds[expert.job].title}: review and respond within 7 days.`,
+                body: `${jobSeeds[expert.job].title}: review and respond within ${offerDays} days.`,
                 data: { offerId, applicationId },
                 sentAt,
                 readAt: accepted ? new Date(sentAt.getTime() + 2 * HOUR_MS) : null,
@@ -886,7 +930,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
                 channel: 'email',
                 status: 'sent',
                 title: 'You have an offer from Aptura',
-                body: `${jobSeeds[expert.job].title}: review and respond within 7 days.`,
+                body: `${jobSeeds[expert.job].title}: review and respond within ${offerDays} days.`,
                 data: { offerId, applicationId },
                 attempts: 1,
                 sentAt,
@@ -1125,27 +1169,6 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
           });
           continue;
         }
-        if (expert.status === 'onboarding' && step.kind === 'identity') {
-          const at = clock.tick();
-          state = 'in_progress';
-          stepRow.startedAt = at;
-          stepRow.statusChangedAt = at;
-          await tx.insert(identityVerifications).values({
-            expertId,
-            status: 'pending',
-            provider: 'fake',
-            providerReference: `seed-${expertId}`,
-            createdAt: at,
-          });
-          await recordEvent(tx, {
-            ...actor,
-            occurredAt: at,
-            type: 'step.started',
-            subjectType: 'application_step',
-            subjectId: must(stepRow.id, 'step id'),
-            payload: { applicationId, kind: step.kind },
-          });
-        }
         await tx.insert(applicationSteps).values({ ...stepRow, status: state });
       }
 
@@ -1162,7 +1185,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
           type: 'application.declined',
           subjectType: 'application',
           subjectId: applicationId,
-          payload: { from: 'in_assessment', to: 'declined' },
+          payload: { from: 'in_assessment', to: 'declined', cause: 'ops_decision' },
         });
         await tx.insert(notifications).values({
           recipientUserId: expertId,
@@ -1439,6 +1462,63 @@ export async function getDemoCvContents(db: Db): Promise<
   });
 }
 
+const demoContractKey = (expertId: string, contractId: string) =>
+  `contracts/${expertId}/${contractId}.pdf`;
+
+const sha256Of = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+
+/**
+ * Makes each seeded contract's PDF again, only from its own saved data. Stops
+ * if one doesn't match its saved size and hash. Skips erased experts, and
+ * contracts and files that can't be opened any more.
+ */
+export async function getDemoContractPdfs(
+  db: Db,
+): Promise<readonly { storageKey: string; bytes: Uint8Array }[]> {
+  const rows = await db
+    .select({
+      contractId: contracts.id,
+      expertId: contracts.expertId,
+      mergeData: contracts.mergeData,
+      signedSha256: contracts.signedSha256,
+      body: contractTemplateVersions.body,
+      storageKey: files.storageKey,
+      sizeBytes: files.sizeBytes,
+      sha256: files.sha256,
+    })
+    .from(contracts)
+    .innerJoin(files, eq(files.id, contracts.signedFileId))
+    .innerJoin(users, eq(users.id, contracts.expertId))
+    .innerJoin(
+      contractTemplateVersions,
+      eq(contractTemplateVersions.id, contracts.templateVersionId),
+    )
+    .where(
+      and(
+        eq(contracts.status, 'signed'),
+        eq(contracts.esignProvider, 'fake'),
+        eq(contracts.esignReference, sql`'seed-' || ${contracts.id}::text`),
+        isNull(contracts.holdReleasedAt),
+        isNull(files.deletedAt),
+        isNull(users.anonymizedAt),
+      ),
+    )
+    .orderBy(contracts.id);
+  return rows.map((row) => {
+    const bytes = renderSeedContractPdf(fillSeedContract(row.body, row.mergeData));
+    const sha256 = sha256Of(bytes);
+    if (
+      row.storageKey !== demoContractKey(row.expertId, row.contractId) ||
+      row.sizeBytes !== bytes.byteLength ||
+      row.sha256 !== sha256 ||
+      row.signedSha256 !== sha256
+    ) {
+      throw new Error('A demo contract does not match its saved PDF');
+    }
+    return { storageKey: row.storageKey, bytes };
+  });
+}
+
 function demoCvKey(slot: number): string {
   return `cv/demo/reset-${slot}.txt`;
 }
@@ -1501,35 +1581,48 @@ async function addSignedMsa(
   const pay = seedContractPay(offer);
   const fileId = newId();
   const contractId = newId();
-  await tx.insert(files).values({
-    id: fileId,
-    ownerUserId: expertId,
-    kind: 'contract',
-    storageKey: `contracts/${expertId}/${contractId}.pdf`,
-    contentType: 'application/pdf',
-    sizeBytes: 64_000,
-    originalFilename: 'Master_Services_Agreement.pdf',
-    uploadedAt: at,
-    createdAt: at,
-  });
-  const sentAt = new Date(at.getTime() - 2 * HOUR_MS).toISOString();
-  const mergeData = JSON.stringify({
+  const mergeFields = {
     legal_name: expert.fullName,
     country: expert.countryCode,
     effective_date: isoDate(at),
     signer_name: expert.fullName,
     ...pay.mergeData,
+  };
+  const [template] = await tx
+    .select({ body: contractTemplateVersions.body })
+    .from(contractTemplateVersions)
+    .where(eq(contractTemplateVersions.id, templateVersionId));
+  // A signed contract's hash can't change, so it must be right from the start.
+  // Local setup makes this same file again and saves it after the seed commits.
+  const pdf = renderSeedContractPdf(
+    fillSeedContract(must(template?.body, 'contract template'), mergeFields),
+  );
+  const sha256 = sha256Of(pdf);
+  await tx.insert(files).values({
+    id: fileId,
+    ownerUserId: expertId,
+    kind: 'contract',
+    storageKey: demoContractKey(expertId, contractId),
+    contentType: 'application/pdf',
+    sizeBytes: pdf.byteLength,
+    sha256,
+    originalFilename: 'Master_Services_Agreement.pdf',
+    uploadedAt: at,
+    createdAt: at,
   });
+  const sentAt = new Date(at.getTime() - 2 * HOUR_MS).toISOString();
+  const mergeData = JSON.stringify(mergeFields);
   // Let the hold migration own the release timestamp for newly signed contracts.
   await tx.execute(sql`
     INSERT INTO public.contracts (
       id, expert_id, template_id, template_version_id, application_id, offer_id, status,
       merge_data, esign_provider, esign_reference, sent_at, signed_at, signer_name, signed_file_id,
-      created_at
+      signed_sha256, created_at
     ) VALUES (
       ${contractId}, ${expertId}, ${templateId}, ${templateVersionId}, ${applicationId}, ${pay.offerId},
       'signed', ${mergeData}::jsonb, 'fake', ${`seed-${contractId}`}, ${sentAt}::timestamptz,
-      ${at.toISOString()}::timestamptz, ${expert.fullName}, ${fileId}, ${sentAt}::timestamptz
+      ${at.toISOString()}::timestamptz, ${expert.fullName}, ${fileId}, ${sha256},
+      ${sentAt}::timestamptz
     )
   `);
 }
@@ -1600,7 +1693,12 @@ async function addCarriedOverApplication(
     type: 'application.submitted',
     subjectType: 'application',
     subjectId: applicationId,
-    payload: { from: 'draft', to: 'submitted', carriedOverSteps: steps.length },
+    payload: {
+      jobId,
+      fileId: must(profile?.cvFileId ?? undefined, 'submitted CV'),
+      revision: 1,
+      oneClick: true,
+    },
   });
   return 1;
 }

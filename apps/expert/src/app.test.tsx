@@ -182,7 +182,8 @@ describe('session and navigation', () => {
         path === 'auth.me'
           ? { data: { user } }
           : new Promise<Reply>((resolve) => {
-              answer = resolve;
+              // The page makes its own requests, so only keep this one's reply.
+              if (path === 'files.confirmUpload') answer = resolve;
             }),
       );
       const router = open(home);
@@ -430,6 +431,12 @@ type SignView = Awaited<ReturnType<FakeProviders['esign']['get']['query']>>;
 type IdentityInput = Parameters<FakeProviders['identity']['resolve']['mutate']>[0];
 type SignInput = Parameters<FakeProviders['esign']['sign']['mutate']>[0];
 const identityRef = 'fake-idv-3aadfb1c-cd2e-424d-9848-02db046c8de0';
+
+/** Failing the identity check asks first. This answers that warning. */
+async function confirmFail() {
+  const warning = await screen.findByRole('alertdialog');
+  fireEvent.click(within(warning).getByRole('button', { name: 'Fail check' }));
+}
 const contractRef = 'fake-env-597027fb-1a18-463e-af15-76bfda53137d';
 const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 type SignAnswer = Awaited<ReturnType<FakeProviders['esign']['sign']['mutate']>>;
@@ -462,6 +469,7 @@ describe('fake providers', () => {
         name: result === 'approved' ? 'Approve identity check' : 'Fail identity check',
       }),
     );
+    if (result === 'rejected') await confirmFail();
     const resultMessage =
       result === 'approved' ? 'Identity check approved.' : 'Identity check failed.';
     expect(await screen.findByText(resultMessage)).toBeVisible();
@@ -508,7 +516,13 @@ describe('fake providers', () => {
         name: status === 'signed' ? 'Sign demo contract' : 'Decline demo contract',
       });
       fireEvent.click(button);
-      fireEvent.click(button);
+      if (status === 'signed') fireEvent.click(button);
+      else {
+        // Decline asks first. Both clicks on its Confirm still send one answer.
+        const confirm = await screen.findByRole('button', { name: 'Decline' });
+        fireEvent.click(confirm);
+        fireEvent.click(confirm);
+      }
       expect(
         await screen.findByText(
           status === 'signed' ? 'Demo contract signed.' : 'Demo contract declined.',
@@ -1293,6 +1307,7 @@ it('never offers a previous account’s retry and preserves that account’s mar
   });
   open(url);
   fireEvent.click(await screen.findByRole('button', { name: 'Fail identity check' }));
+  await confirmFail();
   await screen.findByRole('button', { name: 'Try again' });
   const marker = Object.entries(localStorage).find(([key]) => key.includes(':fake-answer:'));
   if (!marker) throw new Error('Expected a pending answer marker');
@@ -1416,6 +1431,9 @@ it.each([
         reads++;
         return { data: { user: account } };
       }
+      if (path !== 'files.confirmUpload') return new Promise<Reply>(() => undefined);
+      // Only the request the user makes fails. An automatic request that keeps
+      // failing would reload the page without limit (a known limit).
       settled = true;
       return { status: 409, reason };
     });
@@ -1615,6 +1633,7 @@ it('blocks a second tab that still shows an answer when the first tab starts sav
   await first.findByRole('button', { name: 'Check status again' });
   // JSDOM shares storage here and does not dispatch a cross-window storage event.
   fireEvent.click(secondAnswer);
+  await confirmFail();
   await second.findByRole('button', { name: 'Check status again' });
   expect(second.getByText('Answer to retry: Approve identity check')).toBeVisible();
   expect(second.queryByRole('button', { name: 'Fail identity check' })).toBeNull();
@@ -1744,7 +1763,9 @@ it.each(['visible', 'hidden', 'success', 'second failure'] as const)(
     const held = deferred();
     let checks = 0;
     const failure = { status: 503, reason: 'database_unavailable' } as const;
-    network(() => {
+    network((path) => {
+      // The page makes its own requests. Only session checks count here.
+      if (path !== 'auth.me') return new Promise<Reply>(() => undefined);
       checks++;
       if (checks === 3) return held.promise;
       if (checks === 2 || (checks === 4 && scenario === 'second failure')) return failure;
@@ -2009,11 +2030,13 @@ it.each(['offline', '503', 'timeout'] as const)(
     const timeout = vi.spyOn(window, 'setTimeout');
     let hung = deferred();
     let failing = false;
-    const fetch = network(() => {
-      if (!failing) return { data: { user: account } };
+    const fetch = network((path) => {
+      // The page sends its own requests, in any order. Only fail the session checks.
+      if (!failing || path !== 'auth.me') return { data: { user: account } };
       if (failure === 'offline') throw new TypeError('offline');
       return failure === '503' ? { status: 503, reason: 'database_unavailable' } : hung.promise;
     });
+    const checks = () => fetch.mock.calls.filter(([url]) => String(url).includes('/auth.me'));
     const session = open(home).options.context.session;
     const navigation = await screen.findByRole('navigation');
     const control = screen.getByRole('button', { name: account.fullName });
@@ -2022,9 +2045,9 @@ it.each(['offline', '503', 'timeout'] as const)(
     for (let attempt = 1; attempt <= 2; attempt++) {
       await act(async () => {
         const check = session.check();
-        await waitFor(() => expect(fetch).toHaveBeenCalledTimes(attempt + 1));
+        await waitFor(() => expect(checks()).toHaveLength(attempt + 1));
         if (failure === 'timeout') {
-          const signal = fetch.mock.calls[attempt]?.[1]?.signal;
+          const signal = checks()[attempt]?.[1]?.signal;
           if (!signal) throw new Error('Missing verification signal');
           signal.addEventListener('abort', () => hung.resolve({ data: { user: account } }), {
             once: true,
@@ -2307,6 +2330,7 @@ it.each(['lock', 'storage', 'post-save read', 'newer marker'] as const)(
     expect(statusMarkers.every((raw) => raw === null)).toBe(true);
     expect(writes).toBe(0);
     fireEvent.click(decline);
+    fireEvent.click(await screen.findByRole('button', { name: 'Decline' }));
     expect(await screen.findByText('Demo contract declined.')).toBeVisible();
     expect(writes).toBe(1);
   },
@@ -2412,7 +2436,9 @@ it.each(['healthy', '503', 'timeout', 'lock error', 'changed marker'] as const)(
           return reply;
         });
       }
-      if (++checks === 2 && result !== 'lock error') return verification.promise;
+      // The page sends its own requests too, in any order. Only count the session checks.
+      if (path === 'auth.me' && ++checks === 2 && result !== 'lock error')
+        return verification.promise;
       return { data: { user: signedOut ? null : account } };
     });
     const session = open(home).options.context.session;
@@ -2553,6 +2579,7 @@ it('blocks a stale second tab after the first tab has saved and removed its mark
   expect(fail).not.toHaveAttribute('aria-disabled', 'true');
   holdStatus = true;
   fireEvent.click(fail);
+  await confirmFail();
   await waitFor(() => expect(statusRead).toHaveBeenCalledTimes(before + 1));
   const slot = `aptura:expert:fake-answer:${Buffer.from(
     await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`identity:${identityRef}`)),
@@ -2621,6 +2648,9 @@ it.each([
     const sign = screen.getByRole('button', { name: 'Sign demo contract' });
     const decline = screen.getByRole('button', { name: 'Decline demo contract' });
     fireEvent.click(screen.getByRole('button', { name: choice }));
+    if (choice === 'Decline demo contract') {
+      fireEvent.click(await screen.findByRole('button', { name: 'Decline' }));
+    }
     const message =
       failure === 'storage full'
         ? new RegExp(`could not save.*${choice}.*in this browser`, 'i')
@@ -2660,6 +2690,7 @@ it.each(['Approve identity check', 'Fail identity check'])(
       setItem.call(this, key, value);
     });
     fireEvent.click(button);
+    if (choice === 'Fail identity check') await confirmFail();
     expect(await screen.findByText(new RegExp(`could not save.*${choice}`, 'i'))).toBeVisible();
     for (const name of ['Approve identity check', 'Fail identity check']) {
       expect(screen.getByRole('button', { name })).not.toHaveAttribute('aria-disabled', 'true');
@@ -3012,6 +3043,7 @@ it('clears a reservation when the answer deadline expires before dispatch', asyn
     await act(async () =>
       fireEvent.click(screen.getByRole('button', { name: 'Decline demo contract' })),
     );
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Decline' })));
     expect(screen.getByText('Demo contract declined.')).toBeVisible();
     expect(writes).toHaveBeenCalledExactlyOnceWith('fakeProviders.esign.decline');
   } finally {

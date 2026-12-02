@@ -3,10 +3,10 @@ import {
   applicationSteps,
   assessmentAttempts,
   assessmentResultBaselines,
-  assessmentTimestampText,
   assessments,
   events as eventRows,
   expertStepResults,
+  jobs,
   readAssessmentResultCandidate,
   readSavedAssessmentAttempts,
   type AssessmentKind,
@@ -17,10 +17,8 @@ import { and, asc, desc, eq, inArray, ne, sql } from 'drizzle-orm';
 import type { AttemptProgress } from '../../contracts/attempts.js';
 import { toAttemptProgress } from '../../contracts/attempts.js';
 import { recordModuleEvent, type EventInput } from '../../core/events/record-event.js';
+import { readDecisionClock } from '../../core/pipeline/consent.js';
 import {
-  chooseTestStepState,
-  hasCurrentTestPrerequisites,
-  isOpenTestPhase,
   isTestStep,
   lockAttemptExpert,
   lockTestStepParents,
@@ -32,6 +30,7 @@ import { retryableTransaction } from '../../core/transaction.js';
 import type { JobContext } from '../../core/jobs/handler.js';
 import { events } from './events.js';
 import { readPreviousSittingId } from './step-state.js';
+import { planTestStep, planTestSteps, type PlannedTest } from './test-plan.js';
 
 const timestamp = (exact: string | null) => (exact === null ? null : sql`${exact}::timestamptz`);
 type Key = Parameters<typeof readAssessmentResultCandidate>[1];
@@ -188,24 +187,14 @@ async function completionEvent(tx: Tx, event: EventInput<'step.completed'>, rest
   await recordModuleEvent(tx, events, event);
 }
 
+/** Saves a planned step and records what changed. */
 async function reconcileStep(
   tx: Tx,
-  target: TestStep,
-  key: Key,
-  candidate: Candidate,
+  { target, key, sitting, state: next }: PlannedTest,
   assessmentKind: AssessmentKind,
-  clock: string,
 ) {
   const { step } = target;
-  if (!isOpenTestPhase(target.applicationStatus, key.kind) || step.status === 'waived') return;
-  const selected = await readNewestStepAttempt(tx, step.id, key.assessmentId);
-  const progress = selected === null ? null : await progressFor(tx, key.expertId, selected.id);
-  const next = chooseTestStepState(
-    selected,
-    candidate,
-    clock,
-    await hasCurrentTestPrerequisites(tx, target, key.expertId, clock),
-  );
+  const progress = sitting === null ? null : await progressFor(tx, key.expertId, sitting.id);
   const previousSittingId =
     step.status === 'in_progress' && next.status !== 'in_progress'
       ? await readPreviousSittingId(tx, step.id)
@@ -293,6 +282,36 @@ async function reconcileStep(
         cause,
       },
     });
+  }
+}
+
+/**
+ * Brings one application's test steps up to date from the saved attempts,
+ * without waiting for their queued jobs. Use it before a decision that relies
+ * on them. Frozen and waived steps stay as they are, and repeating it changes
+ * nothing. It never writes the shared result. Only the job does, so the job
+ * still sees what changed, records its events and updates other applications.
+ *
+ * It makes a new plan each time, because earlier steps may have changed since
+ * the last one, and saves exactly that plan.
+ *
+ * The caller holds the expert's user row `FOR NO KEY UPDATE` or stronger, taken
+ * before it read any results, then `lockApplications`.
+ */
+export async function refreshApplicationTests(
+  tx: Tx,
+  expertId: string,
+  applicationId: string,
+  sharedClock?: string,
+): Promise<void> {
+  const clock = sharedClock ?? (await readDecisionClock(tx));
+  for (const planned of await planTestSteps(tx, { expertId, applicationId, clock })) {
+    const [assessment] = await tx
+      .select({ kind: assessments.kind })
+      .from(assessments)
+      .where(eq(assessments.id, planned.key.assessmentId));
+    if (assessment === undefined) throw new Error('The test does not exist');
+    await reconcileStep(tx, planned, assessment.kind);
   }
 }
 
@@ -412,6 +431,16 @@ function addSource(attemptIds: Set<string>, baselineIds: Set<string>, source: Ca
   if (source?.source.kind === 'baseline') baselineIds.add(source.source.id);
 }
 
+/** A project link changed before it was locked, so the whole transaction must start again. */
+class Restart extends Error {}
+
+/**
+ * Locks every row this job and the advances after it can use, in the
+ * documented order. Projects and jobs are held `FOR SHARE`, so a project's
+ * status and a job's project stay as read. Consents, contracts, identity
+ * checks and provider operations have no row locks here: everything that
+ * writes them holds the expert's user row in a mode that waits for this job.
+ */
 async function lockReconcileRows(
   tx: Tx,
   key: Key,
@@ -419,11 +448,12 @@ async function lockReconcileRows(
   participants: readonly TestStep[],
   projectIds: readonly string[],
   priorAttemptId: string | undefined,
+  openApplicationIds: readonly string[],
 ) {
   const attemptIds = new Set([attemptId]);
   if (priorAttemptId !== undefined) attemptIds.add(priorAttemptId);
   const baselineIds = new Set<string>();
-  const applicationIds = new Set<string>();
+  const applicationIds = new Set<string>(openApplicationIds);
   const resultKeys = new Map<string, Key>([[`${key.kind}:${key.assessmentId}`, key]]);
 
   for (const target of participants) {
@@ -466,16 +496,39 @@ async function lockReconcileRows(
     const [step] = await readTestSteps(tx, key.expertId, { stepId: source.stepId });
     if (step !== undefined) sourceSteps.set(step.step.id, step);
   }
-  await lockTestStepParents(tx, key.expertId, [...sourceSteps.values()], {
+  const lockedSteps = [...sourceSteps.values()];
+  const sourceProjectIds = [
+    ...projectIds,
+    ...sources.flatMap(({ projectId }) => (projectId === null ? [] : [projectId])),
+  ];
+  await lockTestStepParents(tx, key.expertId, lockedSteps, {
     assessmentIds: [...resultKeys.values()].map(({ assessmentId }) => assessmentId),
     versionIds: sources.map(({ versionId }) => versionId),
-    projectIds: [
-      ...projectIds,
-      ...sources.flatMap(({ projectId }) => (projectId === null ? [] : [projectId])),
-    ],
+    projectIds: sourceProjectIds,
     applicationIds: [...applicationIds],
     stabilizeOrder: true,
+    holdProjects: true,
   });
+  // A job could have moved to another project before it was locked. That
+  // project must not be locked late, so start again with the new link.
+  const lockedProjects = new Set([
+    ...sourceProjectIds,
+    ...lockedSteps.flatMap(({ projectId }) => (projectId === null ? [] : [projectId])),
+  ]);
+  if (lockedSteps.length > 0) {
+    const links = await tx
+      .select({ projectId: jobs.projectId })
+      .from(jobs)
+      .where(
+        inArray(
+          jobs.id,
+          lockedSteps.map(({ step }) => step.jobId),
+        ),
+      );
+    if (links.some(({ projectId }) => projectId !== null && !lockedProjects.has(projectId))) {
+      throw new Restart();
+    }
+  }
 
   // Attempt writers serialize on the expert. Use the write lock only for the
   // trigger, since cutoff can settle it, and lock all sources in UUID order.
@@ -499,8 +552,30 @@ async function lockReconcileRows(
   return triggerStatus;
 }
 
-export function reconcileAttempt({ attemptId }: { attemptId: string }, ctx: JobContext) {
+const MAX_RESTARTS = 3;
+
+/**
+ * Updates the shared result and every open step for one changed attempt, then
+ * advances the expert's applications it can move. For a project test that is
+ * every application in onboarding, because a project can require a test that
+ * is not one of their steps.
+ */
+export async function reconcileAttempt(
+  payload: { attemptId: string },
+  ctx: JobContext,
+): Promise<void> {
+  for (let restarts = 0; ; restarts += 1) {
+    try {
+      return await reconcileOnce(payload, ctx);
+    } catch (error) {
+      if (!(error instanceof Restart) || restarts >= MAX_RESTARTS) throw error;
+    }
+  }
+}
+
+function reconcileOnce({ attemptId }: { attemptId: string }, ctx: JobContext): Promise<void> {
   return retryableTransaction(ctx.db, async (tx) => {
+    const { applicationLifecycle } = ctx.seams;
     const [link] = await tx
       .select({
         expertId: assessmentAttempts.expertId,
@@ -543,11 +618,16 @@ export function reconcileAttempt({ attemptId }: { attemptId: string }, ctx: JobC
     const scope = { assessmentId: key.assessmentId, kind };
     const targets = await readTestSteps(tx, key.expertId, scope);
     const applicationIds = [...new Set(targets.map(({ step }) => step.applicationId))];
+    const onboarding =
+      kind === 'project_test' ? await applicationLifecycle.listOnboarding(tx, key.expertId) : [];
+    const openApplicationIds = [
+      ...new Set([...applicationIds, ...onboarding.map(({ id }) => id)]),
+    ].sort();
     const participants =
-      applicationIds.length === 0
+      openApplicationIds.length === 0
         ? []
         : await readTestSteps(tx, key.expertId, {
-            applicationIds,
+            applicationIds: openApplicationIds,
             includePrerequisites: true,
             openPhase: kind,
           });
@@ -576,17 +656,15 @@ export function reconcileAttempt({ attemptId }: { attemptId: string }, ctx: JobC
       participants,
       projectIds,
       prior?.sourceId,
+      openApplicationIds,
     );
     if (triggerStatus === undefined) return;
-    const [time] = await tx.execute<{ clock: string }>(
-      sql`SELECT ${assessmentTimestampText(sql`clock_timestamp()`)} AS clock`,
-    );
-    if (time === undefined) throw new Error('Assessment clock is unavailable');
+    const clock = await readDecisionClock(tx);
     if (triggerStatus === 'in_progress') {
       await ctx.seams.attemptCutoff.closeIfDue(tx, {
         attemptId,
         expertId: key.expertId,
-        asOf: new Date(time.clock),
+        asOf: new Date(clock),
       });
     }
     const [assessment] = await tx
@@ -613,50 +691,68 @@ export function reconcileAttempt({ attemptId }: { attemptId: string }, ctx: JobC
         );
       }
     }
-    if (applicationIds.length === 0) return;
-    const locked = new Set(participants.map(({ step }) => step.id));
-    const current = (
-      await readTestSteps(tx, key.expertId, { applicationIds, openPhase: kind })
-    ).filter(({ step, kind }) => locked.has(step.id) && kind === key.kind);
-    const firstPosition = new Map<string, number>();
-    for (const { step, position, assessmentId } of current) {
-      if (assessmentId !== key.assessmentId) continue;
-      firstPosition.set(
-        step.applicationId,
-        Math.min(position, firstPosition.get(step.applicationId) ?? Infinity),
-      );
+    if (applicationIds.length > 0) {
+      const locked = new Set(participants.map(({ step }) => step.id));
+      await reconcileSteps(tx, key, applicationIds, locked, candidate, clock);
     }
-    const following = current.filter(
-      ({ step, position }) => position >= (firstPosition.get(step.applicationId) ?? Infinity),
-    );
-    const assessmentIds = [
-      ...new Set(
-        following.flatMap(({ assessmentId }) => (assessmentId === null ? [] : [assessmentId])),
-      ),
-    ];
-    if (assessmentIds.length === 0) return;
-    const kinds = new Map(
-      (
-        await tx
-          .select({ id: assessments.id, kind: assessments.kind })
-          .from(assessments)
-          .where(inArray(assessments.id, assessmentIds))
-      ).map(({ id, kind }) => [id, kind]),
-    );
-
-    for (const participant of following.sort((a, b) => a.position - b.position)) {
-      // Earlier writes in this pass can change the prerequisite state.
-      const [target] = await readTestSteps(tx, key.expertId, { stepId: participant.step.id });
-      if (target === undefined || target.assessmentId === null || target.kind !== key.kind)
-        continue;
-      const assessmentKind = kinds.get(target.assessmentId);
-      if (assessmentKind === undefined) continue;
-      const stepKey = { ...key, assessmentId: target.assessmentId };
-      const stepCandidate =
-        target.assessmentId === key.assessmentId
-          ? candidate
-          : await readAssessmentResultCandidate(tx, stepKey);
-      await reconcileStep(tx, target, stepKey, stepCandidate, assessmentKind, time.clock);
+    for (const applicationId of openApplicationIds) {
+      await applicationLifecycle.advance(tx, { expertId: key.expertId, applicationId, clock });
     }
   });
+}
+
+/** Updates the changed test's steps and the tests after them, in position order. */
+async function reconcileSteps(
+  tx: Tx,
+  key: Key,
+  applicationIds: readonly string[],
+  locked: ReadonlySet<string>,
+  candidate: Candidate,
+  clock: string,
+): Promise<void> {
+  const current = (
+    await readTestSteps(tx, key.expertId, { applicationIds, openPhase: key.kind })
+  ).filter(({ step, kind }) => locked.has(step.id) && kind === key.kind);
+  const firstPosition = new Map<string, number>();
+  for (const { step, position, assessmentId } of current) {
+    if (assessmentId !== key.assessmentId) continue;
+    firstPosition.set(
+      step.applicationId,
+      Math.min(position, firstPosition.get(step.applicationId) ?? Infinity),
+    );
+  }
+  const following = current.filter(
+    ({ step, position }) => position >= (firstPosition.get(step.applicationId) ?? Infinity),
+  );
+  const assessmentIds = [
+    ...new Set(
+      following.flatMap(({ assessmentId }) => (assessmentId === null ? [] : [assessmentId])),
+    ),
+  ];
+  if (assessmentIds.length === 0) return;
+  const kinds = new Map(
+    (
+      await tx
+        .select({ id: assessments.id, kind: assessments.kind })
+        .from(assessments)
+        .where(inArray(assessments.id, assessmentIds))
+    ).map(({ id, kind }) => [id, kind]),
+  );
+
+  for (const participant of following.sort((a, b) => a.position - b.position)) {
+    // Earlier writes in this pass can change the prerequisite state.
+    const [target] = await readTestSteps(tx, key.expertId, { stepId: participant.step.id });
+    if (target === undefined || target.assessmentId === null || target.kind !== key.kind) continue;
+    const assessmentKind = kinds.get(target.assessmentId);
+    if (assessmentKind === undefined) continue;
+    // Earlier steps are already saved, so this plans from their saved states.
+    const planned = await planTestStep(
+      tx,
+      target,
+      key.expertId,
+      clock,
+      target.assessmentId === key.assessmentId ? { candidate } : {},
+    );
+    if (planned !== null) await reconcileStep(tx, planned, assessmentKind);
+  }
 }

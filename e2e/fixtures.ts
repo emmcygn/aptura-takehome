@@ -97,7 +97,10 @@ export const test = base.extend<{ health: BrowserHealth }>({
           const key = consoleKey(request.frame().page(), request.url(), error);
           permittedConsole.set(key, (permittedConsole.get(key) ?? 0) + 1);
         } else {
-          errors.push(`Unexpected failed ${request.resourceType()} request`);
+          // Only the path: the query can hold the request's data.
+          errors.push(
+            `Unexpected failed ${request.resourceType()} request: ${request.method()} ${resourceKey(request.url())} ${error ?? 'unknown error'}`,
+          );
         }
       });
       context.on('response', (response) => {

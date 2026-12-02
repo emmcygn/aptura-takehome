@@ -3,7 +3,9 @@ import type { ReactNode } from 'react';
 import { Button } from './button.js';
 import { cn } from './cn.js';
 
-const messageStyles = 'flex flex-col items-center gap-2 px-card py-10 text-center';
+// Left-aligned and quiet, like the rest of the page. The words explain what to do next.
+const messageStyles =
+  'flex flex-col items-start gap-1.5 rounded-xl border border-dashed border-line px-card py-8';
 
 export type EmptyStateProps = {
   title: string;
@@ -28,11 +30,11 @@ export function EmptyState({
   return (
     <div className={cn(messageStyles, className)}>
       {icon && (
-        <div aria-hidden="true" className="text-brand-grey [&_svg]:size-8">
+        <div aria-hidden="true" className="mb-1 text-brand-grey [&_svg]:size-5">
           {icon}
         </div>
       )}
-      <Title className="font-heading text-2xl leading-tight">{title}</Title>
+      <Title className="font-medium text-ink">{title}</Title>
       {description && <p className="max-w-prose text-ink-muted">{description}</p>}
       {action && <div className="mt-2">{action}</div>}
     </div>
@@ -55,9 +57,11 @@ export function ErrorState({
   className,
 }: ErrorStateProps) {
   return (
-    <div role="alert" className={cn(messageStyles, className)}>
-      <TriangleAlert aria-hidden="true" className="size-8 text-danger" />
-      <p className="font-heading text-2xl leading-tight">{title}</p>
+    <div role="alert" className={cn(messageStyles, 'border-solid border-danger-tint', className)}>
+      <p className="flex items-center gap-2 font-medium text-ink">
+        <TriangleAlert aria-hidden="true" className="size-4 shrink-0 text-danger" />
+        {title}
+      </p>
       <p className="max-w-prose text-ink-muted">{message}</p>
       {onRetry && (
         <Button className="mt-2" onClick={() => onRetry()}>
@@ -70,7 +74,7 @@ export function ErrorState({
 
 /** One grey placeholder shape. Set its size with `className`. */
 export function Skeleton({ className }: { className?: string }) {
-  return <div className={cn('h-4 rounded bg-neutral-tint motion-safe:animate-pulse', className)} />;
+  return <div className={cn('h-3.5 rounded-sm bg-hover motion-safe:animate-pulse', className)} />;
 }
 
 export function TextSkeleton({ lines = 3 }: { lines?: number }) {
@@ -85,7 +89,7 @@ export function TextSkeleton({ lines = 3 }: { lines?: number }) {
 
 export function CardSkeleton() {
   return (
-    <div className="flex flex-col gap-4 rounded-lg border border-line p-card">
+    <div className="flex flex-col gap-4 rounded-xl border border-line p-card">
       <Skeleton className="h-5 w-1/3" />
       <TextSkeleton />
     </div>
@@ -107,7 +111,7 @@ export type LoadingProps = {
 export function Loading({ label, children, className }: LoadingProps) {
   return (
     <div role="status">
-      <p className="mb-2 text-sm text-ink-muted">{label}</p>
+      <p className="mb-3 text-[0.8125rem] text-ink-muted">{label}</p>
       <div aria-hidden="true" className={cn('flex flex-col gap-stack', className)}>
         {children}
       </div>

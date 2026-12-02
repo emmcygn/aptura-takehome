@@ -1,4 +1,4 @@
-import { Button, Card, ErrorState, Field, Form, Input, TextLink } from '@aptura/ui';
+import { Button, Card, ConfirmDialog, ErrorState, Field, Form, Input, TextLink } from '@aptura/ui';
 import {
   useCallback,
   useEffect,
@@ -158,6 +158,19 @@ function contractText(html: string) {
     .forEach((element) => element.append('\n'));
   return template.content.textContent?.trim() ?? '';
 }
+
+/**
+ * Whether the server accepts the text, and the page shows a letter or number.
+ * U+13441 and U+13442 are blank hieroglyphs. The server checks again when signing.
+ */
+function hasTextToSign({ html, canSign }: Pick<Contract, 'html' | 'canSign'>) {
+  return (
+    canSign !== false &&
+    /(?![\p{Default_Ignorable_Code_Point}\u{13441}\u{13442}])[\p{L}\p{N}]/u.test(contractText(html))
+  );
+}
+
+const missingText = 'It has no text, or we can’t show all of it safely. Contact the Aptura team.';
 
 type Retry = { marker: Marker; raw: string };
 type State<T> =
@@ -631,17 +644,23 @@ function Status(props: StatusProps) {
       </p>
       {finished && result ? (
         <Card>
-          {different && <p id={differentAnswerId}>A different answer was already saved.</p>}
-          <h2
-            ref={heading}
-            tabIndex={-1}
-            aria-describedby={different ? differentAnswerId : undefined}
-            className="font-heading text-lg"
-          >
-            {result}
-          </h2>
-          {finished.detailsUnavailable && <p>Contract details are unavailable.</p>}
-          <BackLink href={returnLink(finished.answer.returnUrl)} />
+          <div className="flex flex-col items-start gap-3">
+            {different && (
+              <p id={differentAnswerId} className="text-ink-muted">
+                A different answer was already saved.
+              </p>
+            )}
+            <h2
+              ref={heading}
+              tabIndex={-1}
+              aria-describedby={different ? differentAnswerId : undefined}
+              className="font-heading text-[1.75rem] leading-tight tracking-[-0.01em]"
+            >
+              {result}
+            </h2>
+            {finished.detailsUnavailable && <p>Contract details are unavailable.</p>}
+            <BackLink href={returnLink(finished.answer.returnUrl)} />
+          </div>
         </Card>
       ) : (
         <StatusControls {...props} />
@@ -672,40 +691,42 @@ function StatusControls({
     const retryOutcome = state.retry?.marker.outcome;
     return (
       <Card>
-        <p role="status">
-          {refreshing
-            ? 'Checking the saved result…'
-            : state.pending
-              ? 'No answer was saved when we checked.'
-              : uncertainMessage}
-        </p>
-        <p>
-          {(state.pending || retryOutcome) && 'You can’t change your choice. '}
-          The earlier request may still finish. The first saved answer counts.
-        </p>
-        {state.problem && (retryOutcome !== 'signed' || showSigningProblem) && (
-          <ProblemText problem={state.problem} />
-        )}
-        <div className="flex flex-wrap gap-3">
-          {retryOutcome && retryOutcome !== 'signed' && (
-            <>
-              <p id="pending-answer" className="w-full">
-                Answer to retry: {choices[retryOutcome]}
-              </p>
-              <Button
-                aria-describedby="pending-answer"
-                aria-disabled={busy}
-                onClick={() => answer(retryOutcome)}
-              >
-                Try again
-              </Button>
-            </>
+        <div className="flex flex-col items-start gap-3">
+          <p role="status" className="font-medium">
+            {refreshing
+              ? 'Checking the saved result…'
+              : state.pending
+                ? 'No answer was saved when we checked.'
+                : uncertainMessage}
+          </p>
+          <p>
+            {(state.pending || retryOutcome) && 'You can’t change your choice. '}
+            The earlier request may still finish. The first saved answer counts.
+          </p>
+          {state.problem && (retryOutcome !== 'signed' || showSigningProblem) && (
+            <ProblemText problem={state.problem} />
           )}
-          <Button ref={statusButton} aria-disabled={busy} loading={refreshing} onClick={check}>
-            Check status again
-          </Button>
+          <div className="flex flex-wrap gap-3">
+            {retryOutcome && retryOutcome !== 'signed' && (
+              <>
+                <p id="pending-answer" className="w-full text-ink-muted">
+                  Answer to retry: {choices[retryOutcome]}
+                </p>
+                <Button
+                  aria-describedby="pending-answer"
+                  aria-disabled={busy}
+                  onClick={() => answer(retryOutcome)}
+                >
+                  Try again
+                </Button>
+              </>
+            )}
+            <Button ref={statusButton} aria-disabled={busy} loading={refreshing} onClick={check}>
+              Check status again
+            </Button>
+          </div>
+          <BackLink href={fallback} />
         </div>
-        <BackLink href={fallback} />
       </Card>
     );
   }
@@ -738,7 +759,11 @@ function BackLink({ href }: { href: string }) {
     : href.startsWith('/projects')
       ? 'Back to projects'
       : 'Back to my applications';
-  return <TextLink href={href}>{label}</TextLink>;
+  return (
+    <p className="text-[0.8125rem]">
+      <TextLink href={href}>{label}</TextLink>
+    </p>
+  );
 }
 
 function Unavailable() {
@@ -750,13 +775,30 @@ function Unavailable() {
   );
 }
 
+/** Marks the page as a practice step, so nobody mistakes it for a real provider. */
+function DemoNotice({ children }: { children: string }) {
+  return (
+    <div className="flex items-start gap-3 rounded-xl border border-dashed border-control bg-subtle px-4 py-3">
+      <span
+        aria-hidden="true"
+        className="mt-0.5 shrink-0 rounded-md bg-warning-tint px-1.5 py-0.5 font-mono text-[0.6875rem] font-medium tracking-wide text-warning-ink uppercase"
+      >
+        Demo
+      </span>
+      <p className="min-w-0">{children}</p>
+    </div>
+  );
+}
+
 export function FakeIdentity({ params }: PageProps) {
   const { ref } = params;
   return (
-    <>
-      <p>This is a demo simulation. You do not need to provide identity documents.</p>
+    <div className="flex w-full min-w-0 max-w-2xl flex-col gap-5">
+      <DemoNotice>
+        This is a demo simulation. You do not need to provide identity documents.
+      </DemoNotice>
       {validRef(ref) ? <IdentityPage providerRef={ref} /> : <Unavailable />}
-    </>
+    </div>
   );
 }
 
@@ -777,33 +819,51 @@ function IdentityPage({ providerRef: ref }: { providerRef: string }) {
     get,
     read,
   );
+  const busy = saving || refreshing;
+  const [failing, setFailing] = useState(false);
+  // Any other phase means they can't answer, or already have. A later return to
+  // `open` must ask again, so this doesn't only hide the warning.
+  if (failing && state.phase !== 'open') setFailing(false);
   return (
     <>
+      <ConfirmDialog
+        open={failing && state.phase === 'open'}
+        onOpenChange={setFailing}
+        title="Fail this identity check?"
+        description="This is your final answer. You can’t change it, and this check can’t be reopened. Applications that need it can’t go ahead."
+        confirmLabel="Fail check"
+        tone="danger"
+        // Closes before anything is saved, as on the signing page's Decline.
+        onConfirm={() => {
+          if (busy) throw new Error('The page is busy');
+          setFailing(false);
+          void answer('rejected');
+        }}
+        getErrorMessage={() => 'We’re checking for a saved answer. Wait a moment.'}
+      />
       <Status
         state={state}
         check={() => check(true)}
         answer={answer}
-        busy={saving || refreshing}
+        busy={busy}
         refreshing={refreshing}
         statusButton={statusButton}
       />
       {state.phase === 'open' && (
         <Card>
-          <div className="flex flex-wrap gap-3">
-            <Button
-              variant="primary"
-              aria-disabled={saving || refreshing}
-              onClick={() => answer('approved')}
-            >
-              {choices.approved}
-            </Button>
-            <Button aria-disabled={saving || refreshing} onClick={() => answer('rejected')}>
-              {choices.rejected}
-            </Button>
+          <div className="flex flex-col items-start gap-4">
+            <div className="flex flex-wrap gap-3">
+              <Button variant="primary" aria-disabled={busy} onClick={() => answer('approved')}>
+                {choices.approved}
+              </Button>
+              <Button aria-disabled={busy} onClick={() => !busy && setFailing(true)}>
+                {choices.rejected}
+              </Button>
+            </div>
+            {saving && <p role="status">Saving your answer…</p>}
+            {state.problem && <ProblemText problem={state.problem} />}
+            <BackLink href={returnLink(state.view.returnUrl)} />
           </div>
-          {saving && <p role="status">Saving your answer…</p>}
-          {state.problem && <ProblemText problem={state.problem} />}
-          <BackLink href={returnLink(state.view.returnUrl)} />
         </Card>
       )}
     </>
@@ -813,10 +873,12 @@ function IdentityPage({ providerRef: ref }: { providerRef: string }) {
 export function FakeSign({ params }: PageProps) {
   const { ref } = params;
   return (
-    <>
-      <p>This is a demo simulation. Your answer only applies to this demo contract.</p>
+    <div className="flex w-full min-w-0 max-w-2xl flex-col gap-5">
+      <DemoNotice>
+        This is a demo simulation. Your answer only applies to this demo contract.
+      </DemoNotice>
       {validRef(ref) ? <SignPage providerRef={ref} /> : <Unavailable />}
-    </>
+    </div>
   );
 }
 
@@ -860,11 +922,57 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
         : undefined;
   const problem = 'problem' in state ? state.problem : undefined;
   const busy = saving || refreshing;
+  const canSign = view !== undefined && hasTextToSign(view);
+
+  const [declining, setDeclining] = useState(false);
+  // Any other phase means they can't answer, or already have. A later return to
+  // `open` must ask again, so this doesn't only hide the warning.
+  if (declining && state.phase !== 'open') setDeclining(false);
+  const declineButton = (
+    <Button aria-disabled={busy} onClick={() => !busy && setDeclining(true)}>
+      {choices.declined}
+    </Button>
+  );
 
   return (
     <>
-      {view && <ContractDetails html={view.html} />}
-      {view && (
+      <ConfirmDialog
+        open={declining && state.phase === 'open'}
+        onOpenChange={setDeclining}
+        title="Decline this agreement?"
+        description="This is your final answer for all your applications. You can’t change it. They can’t go ahead without a signed agreement."
+        confirmLabel="Decline"
+        tone="danger"
+        // Closes before anything is saved. A Cancel button could look as if it
+        // would undo an answer already sent. The dialog can't always close
+        // itself, because it ignores the result if the app hides the page first.
+        onConfirm={() => {
+          if (busy) throw new Error('The page is busy');
+          setDeclining(false);
+          void answer('declined');
+        }}
+        getErrorMessage={() => 'We’re checking for a saved answer. Wait a moment.'}
+      />
+      {view && !canSign && (
+        <Card title="You can't sign this agreement">
+          <div className="flex flex-col items-start gap-3">
+            <p>
+              {missingText}
+              {state.phase === 'open' && ' You can still decline it.'}
+            </p>
+            {state.phase === 'open' && (
+              <>
+                <div className="flex flex-wrap gap-3">{declineButton}</div>
+                {saving && <p role="status">Saving your answer…</p>}
+                {problem && <ProblemText problem={problem} />}
+                <BackLink href={returnLink(state.view.returnUrl)} />
+              </>
+            )}
+          </div>
+        </Card>
+      )}
+      {view && canSign && <ContractDetails contract={view} />}
+      {view && canSign && (
         <Card>
           <Form
             onSubmit={(data) => {
@@ -903,16 +1011,16 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
               <Button type="submit" variant="primary" aria-disabled={busy}>
                 Sign demo contract
               </Button>
-              {state.phase === 'open' && (
-                <Button aria-disabled={busy} onClick={() => answer('declined')}>
-                  Decline demo contract
-                </Button>
-              )}
+              {state.phase === 'open' && declineButton}
             </div>
             {saving && <p role="status">Saving your answer…</p>}
             {problem && <ProblemText problem={problem} />}
           </Form>
-          {state.phase === 'open' && <BackLink href={returnLink(state.view.returnUrl)} />}
+          {state.phase === 'open' && (
+            <div className="mt-4">
+              <BackLink href={returnLink(state.view.returnUrl)} />
+            </div>
+          )}
         </Card>
       )}
       <Status
@@ -922,9 +1030,9 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
         busy={busy}
         refreshing={refreshing}
         statusButton={statusButton}
-        showSigningProblem={!view}
+        showSigningProblem={!view || !canSign}
       />
-      {state.phase === 'finished' && state.details && <ContractDetails html={state.details.html} />}
+      {state.phase === 'finished' && state.details && <ContractDetails contract={state.details} />}
       {!view &&
         signatureDraft &&
         (state.phase === 'reading-result' || state.phase === 'recovery') && (
@@ -936,10 +1044,19 @@ function SignPage({ providerRef: ref }: { providerRef: string }) {
   );
 }
 
-function ContractDetails({ html }: { html: string }) {
+function ContractDetails({ contract }: { contract: Contract }) {
+  if (!hasTextToSign(contract)) {
+    return (
+      <Card title="Agreement text unavailable">
+        <p>{missingText}</p>
+      </Card>
+    );
+  }
   return (
     <Card title="Contract details">
-      <p className="whitespace-pre-wrap wrap-anywhere">{contractText(html)}</p>
+      <p className="rounded-lg border border-line bg-subtle p-4 text-[0.875rem] leading-relaxed whitespace-pre-wrap wrap-anywhere">
+        {contractText(contract.html)}
+      </p>
     </Card>
   );
 }

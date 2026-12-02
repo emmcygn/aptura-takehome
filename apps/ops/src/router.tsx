@@ -169,7 +169,16 @@ function AuthPage() {
   if (status.state === 'ready') return <Replace to={returnTo ?? HOME} />;
   return (
     <UiProvider density={DENSITY} linkComponent={AppLink}>
-      <main className="mx-auto flex w-full max-w-md flex-col gap-stack px-4 py-10">
+      <main className="mx-auto flex w-full max-w-md flex-col gap-stack px-4 pt-16 pb-10 sm:pt-24">
+        {/* The same name is in the page title, so screen readers skip this copy. */}
+        <p aria-hidden="true" className="flex items-baseline gap-2.5">
+          <span className="font-heading text-[1.75rem] leading-none tracking-[-0.02em] text-logo">
+            Aptura
+          </span>
+          <span className="border-l border-line pl-2.5 text-[0.8125rem] font-medium text-ink-muted">
+            {PRODUCT.replace(/^Aptura /, '')}
+          </span>
+        </p>
         <PageFrame pathname={pathname} title={'Sign in'}>
           <div hidden={status.state !== 'signed-out'} inert={status.state !== 'signed-out'}>
             <AuthForm session={session} />

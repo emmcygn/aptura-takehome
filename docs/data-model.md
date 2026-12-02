@@ -475,6 +475,11 @@ makes one-click re-apply work: a new application copies passed, unexpired result
   decision, project-test priority and descending result ID. `rankedAssessmentResultsSql` selects the newest valid row
   across kinds per expert and assessment, preferring `project_test` on a tie and then
   the greatest result ID.
+- Ranking reads `readNewestAssessmentDecisions` in batches in the same snapshot as the
+  saved results. It uses the same attempt and baseline selection as reconciliation for
+  each kind, then takes the later exact decision across kinds, with `project_test` winning
+  ties. Future and expired decisions still win this selection. A score counts only if the
+  winning source has a valid, current saved result. Ranking never falls back to an older result.
 - `getPassState` looks up the exact source even after the projection moves, so Start and
   open application steps can distinguish an expired pass from a missing result. A void
   or corrected fail is never a current pass. Use `result_attempt_id` or
@@ -1139,6 +1144,48 @@ result is still unknown, the durable fence remains without a due date. The final
 residual risk is described in
 [Object deletion](#object-deletion).
 
+### Talent tables
+
+These belong to talent intelligence. The schema is in
+[talent.ts](../packages/db/src/schema/talent.ts).
+
+| Table                    | What it holds                                                                                                             |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `talent_profiles`        | One row per expert. `revision` goes up when their facts change, so an edit based on an older revision can be refused.     |
+| `cv_parses`              | One row per CV file. It keeps its ID and order when it's retried. Orders of 0 or less are older files, kept as history.   |
+| `cv_work_grants`         | One row each time we agree to read a CV. They count towards an expert's 10 reads in 24 hours.                             |
+| `profile_fields`         | The live profile, one row per field. Each value has its own source and quotes. A parse must not change a protected field. |
+| `profile_suggestions`    | Where a newer CV disagrees with a protected field. Each field can have one open suggestion.                               |
+| `project_match_rules`    | A project's saved matching rules. Without a row, ranking uses the project's own tags.                                     |
+| `credential_reviews`     | What ops decided about exact credential evidence. Rows are only added. The newest for that evidence counts.               |
+| `talent_sweep_positions` | Where each CV recovery sweep got to. It holds only a sweep name and the last ID it handled.                               |
+
+- **JSONB:** `cv_parses.result` and `coverage`, `profile_fields.value` and
+  `project_match_rules.items` have shapes that the API checks. Profile values vary by field.
+  Use `JSON_NULL` to clear one, because Drizzle saves a plain `null` as SQL NULL, which
+  the column refuses.
+- **Checks in the database:** a parse can have at most 11 attempts and 2 manual retries. It
+  has a claim only while it's being processed, CV text and results only when it's ready or
+  superseded, and a next attempt time only when it's queued. CV text can be up to 100,000
+  characters, results and field values 2,000,000 bytes, and coverage 100,000 bytes.
+- **Checks only in code:** the database doesn't limit an expert to 10 reads a day, give each
+  parse only one first grant, or check that status changes follow the right order. Code
+  that does these must hold the expert lock.
+- **Links:** anything that cites a parse also includes the expert's ID in its foreign
+  key, so it can't cite another expert's CV. The same goes for a parse and its file.
+- **Migration:** use the full maintenance window, with writers paused, until
+  `20261201164830_talent_tables` finishes. It first locks `users`, `projects`,
+  `expert_profiles` and `files` in `SHARE ROW EXCLUSIVE` mode. Row locks taken in the
+  right order don't control the order of table writes, so it can still deadlock
+  (`40P01`) or wait over two seconds for a lock (`55P03`). Either error rolls the whole
+  file back. Find and remove the competing transaction, then run it again. Don't add
+  automatic retries. Start Talent writers only after it finishes. A database that ran an
+  earlier version of this migration can't be upgraded, so recreate it.
+- **Not finished:** the code that clears Talent data during erasure and the recovery code
+  that uses `talent_sweep_positions` aren't in yet. The app refuses all erasure, so
+  nothing clears these tables. **Don't store real people's data in them until erasure is
+  finished and tested.** Ops pages already show no Talent facts for an erased expert.
+
 ## Database functions and triggers
 
 | Object                                                        | On                                                                                        | What it does                                                                                                                                                                                                                                                                                                                                                              | Why in the database                                                                         |
@@ -1159,7 +1206,7 @@ residual risk is described in
 | `preserve_file_tombstone()`                                   | `files`                                                                                   | `ENABLE ALWAYS` row and truncate triggers protect retired rows, prevent pre-retired inserts and allow one purge acknowledgement.                                                                                                                                                                                                                                          | A late deletion job can never target a replacement object via a reused database key.        |
 | `freeze_application_step_identity()`                          | `application_steps`                                                                       | `BEFORE UPDATE` when the application, job or job step changes: `23001`, `application_steps_identity_frozen`.                                                                                                                                                                                                                                                              | A result belongs to the requirement it was earned for.                                      |
 | `guard_user_erasure()`                                        | `users`                                                                                   | When `anonymized_at` is first set: READ COMMITTED only (`25000`, `users_erasure_read_committed`) and takes the row `FOR UPDATE`. Afterwards `anonymized_at` cannot change, and `email`, `full_name` and `password_hash` can only become the erased placeholders (`23001`, `expert_personal_data_erased`).                                                                 | Every guard below relies on this row.                                                       |
-| `refuse_personal_data_after_erasure()`                        | 12 tables, listed under [No personal data after erasure](#no-personal-data-after-erasure) | Refuses a write that would give an erased person new personal data: `23001`, `expert_personal_data_erased`.                                                                                                                                                                                                                                                               | A late worker must not undo an erasure.                                                     |
+| `refuse_personal_data_after_erasure()`                        | The tables listed under [No personal data after erasure](#no-personal-data-after-erasure) | Refuses a write that would give an erased person new personal data: `23001`, `expert_personal_data_erased`.                                                                                                                                                                                                                                                               | A late worker must not undo an erasure.                                                     |
 | `freeze_used_job_step()`                                      | `job_steps`                                                                               | `BEFORE UPDATE` when `kind` or `assessment_id` changes: raises `23001` if any `application_steps` row uses the step.                                                                                                                                                                                                                                                      | Passed steps must keep meaning what they meant.                                             |
 | `touch_status_changed_at()`                                   | `applications`, `application_steps`                                                       | `BEFORE UPDATE` when `status` changes and the writer left `status_changed_at` alone: sets it to `clock_timestamp()`. `now()` is the start of the transaction, so an older transaction that commits last would move the clock back.                                                                                                                                        | Every queue sorts by it; one forgetful writer would misorder all of them.                   |
 
@@ -1252,6 +1299,11 @@ A transaction assigning an attempt as a step's source locks the existing step fi
 under this order. When creating a new step and its attempt, insert the step, insert
 the attempt, and then set the step's source.
 
+**Talent rows** come after all the core parents they need, and before events and
+notifications. Lock `project_match_rules` straight after its project. In a profile write,
+lock `talent_profiles`, then `cv_parses`, then fields, suggestions and reviews. Lock
+rows in the same table by ascending ID.
+
 3. Insert new parents before their children, for example a new event before its
    notification. When a new parent needs another existing row, prelock that existing
    row up front. Ordinary read-only transactions need no row locks.
@@ -1325,6 +1377,187 @@ FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 Changing `normalize_email` later means dropping and re-adding the generated column (a
 rewrite of `users`); plan it as an off-peak migration.
+
+#### Pipeline tables
+
+The pipeline tables have these places in the order above. Lock every user first,
+in ID order. Several of these tables have no erasure guard to lock the user, so
+do not rely on a trigger for it. Lock rows in one table by ID.
+
+- `project_staffing_state`, then `project_test_requirements`: after `projects`
+- `job_listing_details`: after `jobs`
+- `step_waivers`: after `application_steps`
+- `project_invitations`, then `offer_supersessions`, `project_consents` and
+  `agreement_addenda`: after `offers` and before `contracts`
+- `result_change_notices`: after `expert_step_results`
+- `provider_operations`: after `contracts`, `files` and `identity_verifications`,
+  and before `integrity_signals`
+- `project_assignment_terms`, then `headcount_challenges`: after
+  `project_assignments`
+- `application_decision_requests`: after all the module rows above and before
+  `pipeline_sweep_cursors` and `events`
+- `pipeline_sweep_cursors`: after the module rows it covers and before outbox rows
+
+Consents come before assignments. The link triggers lock the rows they check in
+these orders, after the writer has locked the users:
+
+| Write                                        | Rows the trigger locks                           |
+| -------------------------------------------- | ------------------------------------------------ |
+| Consent or agreement text from an offer      | application, then offer, then the text's consent |
+| Consent or agreement text from an invitation | invitation, then the text's consent              |
+| Replacement offer (`offer_supersessions`)    | both offers, by ID                               |
+| Provider operation                           | contract, then identity check                    |
+| Assignment terms                             | consent, then assignment                         |
+| Waiver                                       | application                                      |
+| Saved decision request                       | expert (`FOR KEY SHARE`), then application       |
+
+These are `FOR SHARE` unless the table says otherwise, except that agreement text
+with no consent locks its offer `FOR NO KEY UPDATE`. That write, and changing the owner of a linked record, need
+READ COMMITTED. When you change that owner, lock both owners first. A writer
+that will update one of these parent rows must take the stronger lock up front.
+Taking `FOR SHARE` and then upgrading can deadlock.
+
+**Evidence and private text.** `agreement_addenda` and `project_assignment_terms`
+keep their rows: deletes and truncates are refused (`23001`), even when
+triggers run in replica mode. There is no approved way to purge them yet. New
+agreement text cannot be empty (`23514`, `agreement_addenda_text_required`),
+but erasure can clear it later. Text with no project is allowed once, for an
+accepted project offer that has no consent. Its `accepted_at` must be the
+offer's exact `responded_at`, copied in SQL, with no test IDs. Once an offer is
+sent, or an invitation is saved, its message can only be cleared. A waiver keeps
+its step, author and time. Its reason can only be cleared, and only once the
+expert has been erased (`23001`, `step_waivers_reason_erasure_only`). Waivers are
+kept too, so repeating a decision can compare every one: deletes and truncates
+are refused (`23001`, `step_waivers_no_delete` or `step_waivers_no_truncate`).
+These waiver guards also run in replica mode. But clearing a reason relies on
+`users_guard_erasure`, `applications_keep_linked_owner`,
+`application_steps_freeze_identity` and foreign key checks, which do not. A
+session allowed to use replica mode could get around them and clear the reason
+for an expert who has not been erased. The guard that refuses a new reason for
+an erased expert does not run in replica mode either.
+
+**Saved decision requests.** `application_decision_requests` keeps one row per
+ops user and request ID, so repeating a request can return its first result. The
+same ID from another ops user is a different request. Reasons are not stored
+here. `review_version` is a hash of what ops was shown. Someone could guess the
+original values and check them against it, so treat it as private data. Every
+new row needs it. The only change allowed is clearing it for an expert who has
+been erased. Other changes, deletes and truncates are refused (`23001`), even
+when triggers run in replica mode. Inserting a row also refuses an erased
+expert, and returns `40001` if the application moved to another expert during
+the check. An application with a saved request can't move to another expert.
+
+The rule about erased experts also relies on `users_guard_erasure`,
+`applications_keep_linked_owner` and foreign key checks, which do not run in
+replica mode. A session
+allowed to use replica mode could get around them and clear the hash of an
+expert who has not been erased. It could not set a different hash. The planned
+`aptura_app` role can't use replica mode, but the login used today may be able to.
+
+After the trigger, the foreign keys lock the ops user and the application
+`FOR KEY SHARE`, so lock both before the insert. Updating a row a second time in
+one transaction also checks its unchanged foreign keys again. For a request,
+that locks the ops user and the application. For a waiver, it locks its author
+and the step. Erasure must not do that. Its `run` hook does not exist yet, but
+it must clear each hash and each waiver reason at most once, and only where it
+is not null.
+
+**IDs that private-data and owner checks rely on.** The IDs of `users`,
+`applications`, `application_steps`, `contracts`, `identity_verifications` and
+`project_assignments` never change, even if nothing refers to the row (`23001`,
+`record_id_frozen`). This also applies in replica mode. A foreign key only
+checks that a row with that ID exists. Without this rule, one statement could
+change a row's ID and give the old ID to another expert's row. Saved requests,
+waivers, provider operations or assignment terms would then belong to that
+expert. Swapping two users' IDs could make a live expert look erased, so their
+waiver reasons or saved versions could be cleared. The owner guards do not cover
+this, because no owner column changes. The trigger reads nothing and takes no
+more locks.
+
+**Waivers and their steps.** Every writer of `step_waivers` must lock the steps
+at least `FOR KEY SHARE` before it inserts. The insert guards lock the
+application. If there is a reason, they lock the expert first. They do not lock
+the step, and the foreign key only locks it at the end of the statement.
+Without this lock, another transaction could delete a step and reuse its ID
+while the insert waits. The planned ops decision must use `lockApplications`,
+which locks every step it finds `FOR NO KEY UPDATE`. It isn't built yet. Its
+step race needs a real test before any waiver writer is connected. No supported
+code can delete a step that could get a waiver. The database does not enforce
+these rules.
+
+**Who can clear private text.** The database lets any role that can update the
+table clear agreement text and over-target reasons, even for an expert who has
+not been erased. Today that is the app's login. Later, it is the planned app and
+eraser roles. Those roles can also clear sent offer and invitation messages. A
+`reopen_reason` can be cleared while its check stays valid. The database also
+lets a provider `url` be cleared when its state changes to one that has no link.
+That includes moving back to `creating`, not only ending the work. Among the
+pipeline fields listed here, only waiver reasons and saved decision versions
+must wait for erasure. Signed contracts have their own rules. App code must not
+clear agreement text or over-target reasons for an expert who has not been
+erased. **The database must enforce this before real agreements are saved.**
+
+**Releasing these guards.** Pause writers before you apply the migration that
+adds them. Resume them only after it succeeds, the final grants are applied and
+compatible code is deployed. Keep them paused if it fails. It locks `agreement_addenda` before
+`offers`, but accepting or replacing an offer can use the opposite order, so the
+two can deadlock. Normal reads can continue. Postgres cancels either the
+migration or the other transaction. If it is the migration, the whole file rolls
+back and can be run again.
+
+**Opening a phase.** Code that opens an application phase locks the expert
+`FOR NO KEY UPDATE` or stronger **before it reads any result**, and holds it
+until commit. Otherwise the reconcile job could skip the application while the
+writer still uses an old result. Every writer of consents, contracts, identity
+checks and provider operations also locks the expert in a mode that conflicts
+with `FOR NO KEY UPDATE` before its first change. The reconcile job relies on
+this, because it reads those rows without locking them. An event's `occurred_at`
+does not show which transaction got a lock first.
+
+**Saved results.** While the app runs, only `pipeline.reconcile_attempt` writes
+`expert_step_results`. `refreshApplicationTests` uses the same step code, but
+only updates one application's steps. Seed and reset also write results. Before
+a decision, check each required test's newest decision as well as its saved
+result, and use one database time read after the locks. They must agree.
+Otherwise wait for the job.
+
+#### Pipeline data after erasure
+
+These guards refuse new private data for an erased expert (`23001`,
+`expert_personal_data_erased`). Clearing it still works.
+
+| Table                           | Refused                                                 |
+| ------------------------------- | ------------------------------------------------------- |
+| `project_invitations`           | a `message`                                             |
+| `agreement_addenda`             | `terms_text`                                            |
+| `provider_operations`           | any insert; a new owner, `url` or `reopen_reason`       |
+| `step_waivers`                  | a `reason`, checked through the step's application      |
+| `project_assignment_terms`      | an `over_target_reason`, checked through the assignment |
+| `application_decision_requests` | any insert, checked through the application             |
+
+`project_consents`, `result_change_notices` and `headcount_challenges` have no
+guard, so their writers must lock the expert and check for erasure. Consent keeps
+its agreed pay as history, and notices keep scores. Normal reads must leave out
+erased experts.
+
+**Some connected code can already write private data here, but the pipeline's
+erasure hooks do not exist yet.** Starting an identity check saves a provider
+`url`, reopening an operation saves a `reopen_reason`, and `reconfirmConsent` can
+save agreement text. Core erasure does not clear these. **In this version,
+`eraseExpert` refuses every request before it reads or changes anything, and it
+must stay that way until every erasure hook is complete.** This version is only
+for a trial with made-up data. **Do not use it with real data until full erasure
+has been built, tested and reviewed.** The hooks are planned:
+
+- `beforeErase` will end active assignments. It will also cancel unanswered
+  offers and invitations, unused consent and unfinished provider work. One update
+  will cancel each provider operation and clear its `url` and `reopen_reason`.
+  Events will be recorded here, before core erases the expert.
+- `run` will clear any private text that is left: invitation messages, agreement
+  text, waiver reasons, over-target reasons, reopen reasons and the
+  `review_version` of saved decision requests. It will also queue
+  cleanup using only IDs. It can run again for an expert who is already erased,
+  and must follow the rules for `run` in [Lock order](#lock-order).
 
 ## Deletion, erasure and retention
 
@@ -1476,11 +1709,23 @@ still works. Tables covered:
 `assessment_attempt_actions` and `assessment_adjustments`. It refuses a new
 `last_save_hash` on a delivery row, and any update to extra time.
 
+[Pipeline data after erasure](#pipeline-data-after-erasure) lists the guards on the
+pipeline tables. Waivers and assignment terms use `refuse_private_reason_after_erasure()`,
+saved decision requests use `check_new_decision_request()` (`ENABLE ALWAYS`), and
+the others use `refuse_personal_data_after_erasure()`.
+
 Not covered: `events` (see its payload rule); free text about an expert that has no link to
 them, such as a notification to ops that names them; feature-team tables, which need their
 own lock call or trigger; and S3. Erasure keeps existing `contracts.esign_reference` as
 an audit link. The personal-data guards are ordinary triggers. The file tombstone,
 held-PDF and signed-contract evidence protections use `ENABLE ALWAYS`.
+
+Six Talent tables use the same guard: `talent_profiles`, `cv_parses`, `cv_work_grants`,
+`profile_fields`, `profile_suggestions` and `credential_reviews`. After erasure, it
+refuses every insert and update, except saving a parse as `erased`. A check stops an
+erased parse from holding CV text or results. Keep the foreign key names on these
+tables, because each guard uses its table's key name. The guards stop new data but
+don't delete old data, which is the erasure hook's job (see [Talent tables](#talent-tables)).
 
 ### Object deletion
 
@@ -1608,16 +1853,25 @@ receipts can outlive it.
 
 ## PII map
 
-| Sensitivity                                                    | Where                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **High** (identity, legal, credentials)                        | `users.password_hash`, `sessions.token_hash`, the S3 objects behind `files` of kind `identity_document` / `contract` / `cv` / `video`, `contracts.merge_data`, `contracts.signer_name`, `contracts.signer_ip`, `contracts.esign_reference`, `identity_verifications.*` (including `provider_reference`, the key to the vendor's copy of the document)                                                                                                                                                                                                                                                                                                                                    |
-| **Medium** (contact, professional, opinions about a person)    | `users.email`, `users.email_normalized`, `users.full_name`, `expert_profiles.legal_name`, `phone`, `phone_normalized`, `country_code`, `timezone`, `linkedin_url`, `headline`, `summary`, `parsed_cv`, `hourly_rate_minor`, `embedding` (derived from the CV), `files.original_filename`, `files.sha256` (fingerprint of a personal document), `sessions.ip`, `sessions.user_agent`, `notes.body`, `assessment_attempts.responses`, `assessment_attempts.grading`, `applications.decline_reason`, `offers.message`, `project_assignments.removal_note`, `integrity_signals.evidence`, `integrity_signals.resolution_note`, `notifications.title/body/data`, `fake_provider_states.value` |
-| **Pseudonymous** (an id that points at a person until erasure) | every `expert_id`, `*_user_id`, `*_by` column, `files.storage_key` (contains the expert id), `events.subject_id`, ids inside `events.payload` and `outbox_messages.payload`, `rate_limits.key_hash` (keyed hash of an email and network; gone after the window)                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| **Non-personal by payload contract**                           | any other content of `events.payload` and `outbox_messages.payload` (both capped at 8 kB). `recordEvent` and `enqueueInTx` only accept registered payloads made of ids, enums, numbers, booleans and dates.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| Sensitivity                                                    | Where                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **High** (identity, legal, credentials)                        | `users.password_hash`, `sessions.token_hash`, the S3 objects behind `files` of kind `identity_document` / `contract` / `cv` / `video`, `contracts.merge_data`, `contracts.signer_name`, `contracts.signer_ip`, `contracts.esign_reference`, `identity_verifications.*` (including `provider_reference`, the key to the vendor's copy of the document)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| **Medium** (contact, professional, opinions about a person)    | `users.email`, `users.email_normalized`, `users.full_name`, `expert_profiles.legal_name`, `phone`, `phone_normalized`, `country_code`, `timezone`, `linkedin_url`, `headline`, `summary`, `parsed_cv`, `hourly_rate_minor`, `embedding` (derived from the CV), `files.original_filename`, `files.sha256` (fingerprint of a personal document), `sessions.ip`, `sessions.user_agent`, `notes.body`, `assessment_attempts.responses`, `assessment_attempts.grading`, `applications.decline_reason`, `offers.message`, `project_assignments.removal_note`, `integrity_signals.evidence`, `integrity_signals.resolution_note`, `notifications.title/body/data`, `fake_provider_states.value`, `project_invitations.message`, `agreement_addenda.terms_text`, `step_waivers.reason`, `project_assignment_terms.over_target_reason`, `provider_operations.url`, `provider_operations.reopen_reason`, `application_decision_requests.review_version` (a hash that can be guessed and checked) |
+| **Pseudonymous** (an id that points at a person until erasure) | every `expert_id`, `*_user_id`, `*_by` column, `files.storage_key` (contains the expert id), `events.subject_id`, ids inside `events.payload` and `outbox_messages.payload`, `rate_limits.key_hash` (keyed hash of an email and network; gone after the window)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| **Non-personal by payload contract**                           | any other content of `events.payload` and `outbox_messages.payload` (both capped at 8 kB). `recordEvent` and `enqueueInTx` only accept registered payloads made of ids, enums, numbers, booleans and dates.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+
+Talent data is **Medium** too: `cv_parses.text`, `result` and `coverage`,
+`profile_fields.value`, all of `profile_suggestions`, and `credential_reviews.tag`,
+`fact_hash` and `decision`. `cv_parses.text` can hold anything in a CV, including
+contact details, so never put it in logs or events. `cv_work_grants` holds only
+IDs, a kind and times, but erasure must delete it too. Core erasure doesn't clear Talent
+tables. The Talent erasure hook has to, and it isn't in yet.
 
 `eraseExpertPersonalData` clears the columns in the first two rows, except
 `contracts.esign_reference` and `identity_verifications.provider` and `provider_reference`,
-which stay as audit links, and signed contracts under a legal hold. The test described above
+which stay as audit links, and signed contracts under a legal hold. It does not
+clear the pipeline columns. The pipeline's erasure hooks will clear those, but
+[they do not exist yet](#pipeline-data-after-erasure). The test described above
 fails if a seeded name, email or phone is left; it cannot find data the seed does not have.
 
 Controls outside the schema: RDS encryption at rest and TLS in transit, private S3 buckets
@@ -2135,12 +2389,12 @@ The schema does not create roles (they are cluster-wide and belong to the infras
 code), but its guarantees assume this split. Until it exists, the application is the table
 owner and could switch its own guard rails off with DDL.
 
-| Role              | Used by                                                 | Rights                                                                                                                                                                                                      |
-| ----------------- | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `aptura_owner`    | `pnpm db:migrate` in the deploy pipeline only           | owns every object; member of `rds_superuser` only if also responsible for the one-off `CREATE EXTENSION`                                                                                                    |
-| `aptura_app`      | API and workers                                         | `SELECT, INSERT, UPDATE, DELETE` on tables except as limited below, no DDL; on `events` only `SELECT, INSERT`; on `users` no `UPDATE` of `anonymized_at`. Not a member of `aptura_owner` or `aptura_eraser` |
-| `aptura_eraser`   | only the connection that runs `eraseExpertPersonalData` | as `aptura_app`, plus the extra rights below (such as `DELETE` on `assessment_adjustments`), `UPDATE` on all of `users` and `EXECUTE` on `clear_signed_contract_personal_data`                              |
-| `aptura_readonly` | analysts, support tooling                               | `SELECT`; consider column grants that leave out the **High** columns in the PII map                                                                                                                         |
+| Role              | Used by                                                 | Rights                                                                                                                                                                                                               |
+| ----------------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `aptura_owner`    | `pnpm db:migrate` in the deploy pipeline only           | owns every object; member of `rds_superuser` only if also responsible for the one-off `CREATE EXTENSION`                                                                                                             |
+| `aptura_app`      | API and workers                                         | `SELECT, INSERT, UPDATE, DELETE` on tables, except as limited below, no DDL; on `events` only `SELECT, INSERT`; on `users` no `UPDATE` of `anonymized_at`. Not a member of `aptura_owner` or `aptura_eraser`         |
+| `aptura_eraser`   | only the connection that runs `eraseExpertPersonalData` | as `aptura_app`, with its own limits below and the extra rights granted there (such as `DELETE` on `assessment_adjustments`), plus `UPDATE` on all of `users` and `EXECUTE` on `clear_signed_contract_personal_data` |
+| `aptura_readonly` | analysts, support tooling                               | `SELECT` on the listed tables and columns, with no default access.                                                                                                                                                   |
 
 ```sql
 -- Run as aptura_owner after the last migration, before restarting any writer.
@@ -2166,6 +2420,11 @@ REVOKE DELETE, TRUNCATE ON assessment_adjustments FROM aptura_app;
 REVOKE TRUNCATE ON assessment_adjustments FROM aptura_eraser;
 
 REVOKE DELETE, TRUNCATE ON upload_objects FROM aptura_app, aptura_eraser;
+REVOKE DELETE, TRUNCATE ON agreement_addenda, project_assignment_terms, step_waivers
+  FROM aptura_app, aptura_eraser;
+-- Only erasure changes a saved request, and nothing may lock one: that needs UPDATE.
+REVOKE UPDATE, DELETE, TRUNCATE ON application_decision_requests FROM aptura_app, aptura_eraser;
+GRANT UPDATE (review_version) ON application_decision_requests TO aptura_eraser;
 -- The app may change accounts but not mark one as erased. It needs UPDATE on at
 -- least one column of users: the guard triggers lock rows there as the caller.
 REVOKE UPDATE ON users FROM aptura_app;
@@ -2173,12 +2432,87 @@ GRANT UPDATE (email, password_hash, full_name, status, updated_at) ON users TO a
 GRANT EXECUTE ON FUNCTION public.clear_signed_contract_personal_data(uuid, uuid[]) TO aptura_eraser;
 GRANT USAGE ON SCHEMA drizzle TO aptura_app;
 GRANT SELECT ON drizzle.__drizzle_migrations TO aptura_app;
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO aptura_readonly;
 ALTER DEFAULT PRIVILEGES FOR ROLE aptura_owner IN SCHEMA public
   GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aptura_app, aptura_eraser;
-ALTER DEFAULT PRIVILEGES FOR ROLE aptura_owner IN SCHEMA public
-  GRANT SELECT ON TABLES TO aptura_readonly;
 ```
+
+```sql
+-- aptura_readonly reads only the tables listed here. Remove any wider access first.
+BEGIN;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM aptura_readonly;
+ALTER DEFAULT PRIVILEGES FOR ROLE aptura_owner IN SCHEMA public
+  REVOKE ALL ON TABLES FROM aptura_readonly;
+ALTER DEFAULT PRIVILEGES FOR ROLE aptura_owner
+  REVOKE ALL ON TABLES FROM aptura_readonly;
+GRANT SELECT ON
+  application_steps, applications, assessment_attempt_grants, assessment_attempts,
+  assessment_result_baselines, assessment_versions, assessments, contract_template_versions,
+  contract_templates, contracts, events, expert_cv_attachments,
+  expert_step_results, fake_operations, fake_pdf_artifacts, fake_provider_states, files,
+  identity_verifications, integrity_signals, job_dedupe_keys, job_steps, jobs, notes,
+  notifications, offers, outbox_messages, processed_jobs,
+  project_match_rules, projects, rate_limits, recovery_leases, sessions, upload_objects, users
+TO aptura_readonly;
+GRANT SELECT (user_id, role, details_completed_at, created_at)
+ON public.expert_profiles TO aptura_readonly;
+GRANT SELECT (id, project_id, expert_id, application_id, offer_id, status, assigned_by,
+  assigned_at, ended_at, created_at, updated_at)
+ON public.project_assignments TO aptura_readonly;
+COMMIT;
+```
+
+**Never use `ON ALL TABLES` or default access to let `aptura_readonly` read tables.** Both
+would open the private Talent tables. New tables stay closed until someone reviews them
+and adds them to this list, which `talent-readonly.test.ts` reads directly. Never make the
+role a member of `aptura_owner`, `aptura_app` or `aptura_eraser`. These statements don't
+remove access from `PUBLIC` or other roles it belongs to. **Before real data is used, run
+the same checks on the real roles, and decide whether this role needs the sensitive
+tables still listed**, such as `users` (`password_hash`), `sessions` (`token_hash`),
+`notes` and `identity_verifications`.
+
+| Table                 | Column                   | Access and reason                                       |
+| --------------------- | ------------------------ | ------------------------------------------------------- |
+| `expert_profiles`     | `user_id`                | Allow. Joins the profile to its account.                |
+|                       | `role`                   | Allow. Fixed expert role.                               |
+|                       | `details_completed_at`   | Allow. Records completion of the profile step.          |
+|                       | `created_at`             | Allow. Records row creation.                            |
+|                       | `pool_status`            | Exclude. Can show that someone is paused or blocked.    |
+|                       | `updated_at`             | Exclude. Can reveal when a CV was processed.            |
+|                       | `legal_name`             | Exclude. Legal identity.                                |
+|                       | `phone`                  | Exclude. Private contact details.                       |
+|                       | `phone_normalized`       | Exclude. The same private number in normalized form.    |
+|                       | `country_code`           | Exclude. Personal location.                             |
+|                       | `timezone`               | Exclude. Personal location information.                 |
+|                       | `linkedin_url`           | Exclude. Personal profile link.                         |
+|                       | `headline`               | Exclude. Free text about the expert.                    |
+|                       | `summary`                | Exclude. Free text about the expert.                    |
+|                       | `years_experience`       | Exclude. Unconfirmed experience.                        |
+|                       | `skills`                 | Exclude. Can contain unconfirmed terms.                 |
+|                       | `domains`                | Exclude. Can contain unconfirmed terms.                 |
+|                       | `hourly_rate_minor`      | Exclude. Private rate expectation.                      |
+|                       | `rate_currency`          | Exclude. Part of the private rate expectation.          |
+|                       | `weekly_hours_available` | Exclude. Self-reported availability.                    |
+|                       | `cv_file_id`             | Exclude. Links to the expert's CV.                      |
+|                       | `parsed_cv`              | Exclude. Contains CV content.                           |
+|                       | `parsed_cv_at`           | Exclude. Reveals CV processing activity.                |
+|                       | `embedding`              | Exclude. Derived from CV content.                       |
+|                       | `embedding_model`        | Exclude. Reveals CV embedding metadata.                 |
+|                       | `embedded_at`            | Exclude. Reveals CV embedding activity.                 |
+| `project_assignments` | `id`                     | Allow. Identifies the assignment.                       |
+|                       | `project_id`             | Allow. Links to its project.                            |
+|                       | `expert_id`              | Allow. Links to the assigned account.                   |
+|                       | `application_id`         | Allow. Links to the source application.                 |
+|                       | `offer_id`               | Allow. Links to the source offer.                       |
+|                       | `status`                 | Allow. Records the assignment lifecycle.                |
+|                       | `role_title`             | Exclude. Free text about the expert's role.             |
+|                       | `assigned_by`            | Allow. Identifies the actor who created the assignment. |
+|                       | `assigned_at`            | Allow. Records when the assignment started.             |
+|                       | `ended_at`               | Allow. Records when the assignment ended.               |
+|                       | `removal_reason`         | Exclude. Records why the expert left.                   |
+|                       | `removal_note`           | Exclude. Private free text about the removal.           |
+|                       | `removed_by`             | Exclude. Can hint at why the expert left.               |
+|                       | `created_at`             | Allow. Records row creation.                            |
+|                       | `updated_at`             | Allow. Records the last row update.                     |
 
 With the proposed role split the append-only guarantee has two independent layers (no privilege, and
 `ENABLE ALWAYS` triggers), and removing either takes owner DDL, which only the deploy

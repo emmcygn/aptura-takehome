@@ -18,10 +18,12 @@ corepack enable
 pnpm install --frozen-lockfile
 pnpm dev:up
 pnpm db:reset
-pnpm dev
+CV_PARSING=demo pnpm dev
 ```
 
 Leave `pnpm dev` running. It starts the API, worker and both apps.
+`CV_PARSING=demo` turns on the labelled demo suggestions for this run. Without
+it, CV reading is off and the rest of the app still works.
 `pnpm dev:up` waits for the local services and initializes object storage.
 The committed [.env.example](.env.example) supplies the local defaults.
 Shell variables take precedence. If you create `.env`, it replaces the example
@@ -39,43 +41,96 @@ includes the other demo accounts.
 
 ## Ten-minute walkthrough
 
-1. Sign in to both apps in two tabs of the **same** browser profile. Use
-   `localhost` for both. The two local cookies have different names because
-   browsers share cookies across ports on a host.
-2. In the expert portal, open **My applications**, **Profile** and **My assessments**.
-   In operations, open **Applicants**, **Projects** and **Search**. Both sites
-   have authenticated navigation and direct links. These pages show empty
-   states even though the database has demo records.
-3. Sign out of Expert and switch to Ops. Its session stays active. Back on
-   the expert sign-in page, create an account with made-up details to see
-   the portal sign you in. The ops site has no sign-up page.
+Open both apps in two tabs of the **same** browser and use `localhost` for both.
+One person can be the expert while another is ops. Use made-up details only.
+
+1. **Ops:** open **Jobs**, choose **New job**, and use the active project
+   **Financial model evaluation**. Enter `financial modelling, valuation` as the
+   skills and add the **Clinical research fundamentals** quiz. Choose **Create
+   job**, then **Publish job**.
+2. **Expert:** create an account, open the job and choose **Start application**.
+   Upload a made-up text CV that mentions financial modelling and valuation.
+   Then save your personal details.
+3. **Expert:** open **Profile**. Check the labelled demo suggestions and the words
+   they came from. Accept the skills, go back to the application and submit it.
+   The page tells you what to do next.
+4. **Expert:** open and take the two-question quiz. Wait for **All answers
+   saved**, then review your answers and submit them once. Both must be right to
+   pass. A fail starts a 72-hour wait.
+5. **Ops:** open **Applicants** and the application. Check the score, choose
+   **Pass**, then review and send an offer. A start date must be on or after the
+   day the offer expires, and the form shows the earliest date.
+6. **Expert:** open **Onboarding** and accept the offer. Complete the practice
+   identity check, then read and sign the practice agreement. Neither one uses
+   a real provider.
+7. **Ops:** open **Projects**, then **Staffing** beside the project. Choose
+   **Why?** to see why someone ranks where they do. Under **Ready people**,
+   choose **Review**, check the terms and assign them.
+8. **Expert:** open **Projects** to see the same terms. **Ops:** use **Search**
+   to look through the whole pool for another project.
 
 ## What works today
 
-- The file API checks PDF, DOCX and UTF-8 text CVs and PDF supporting
-  documents before publishing a final copy. Experts can select a checked CV
-  with `experts.attachCv`. Demo CVs have real bytes and can be opened through
-  the authorized file API. The apps still need upload and CV viewing pages.
-- The development-only practice quiz saves real attempts and answers. Hand-in
-  records the score and pass or fail, and a worker job updates the application
-  step. It needs an eligible application step and a direct link. The demo
-  navigation does not offer a quiz launch.
-- Read-only staffing checks are available to server modules. The staffing
-  screen, assignment and invitations are unavailable.
-- Development identity checks and contract signing save repeat-safe answers.
-  Signed PDFs render Latin, Greek and Cyrillic and the symbols for GBP (£),
-  EUR (€), USD ($), INR (₹) and JPY (¥). To try these pages, create links on
-  a disposable seed database using the [local provider fixture procedure](apps/expert/README.md#create-provider-fixtures-on-the-local-demo-database).
-- The worker retries outbox sends and uses recovery leases for object cleanup.
-- This version can't erase an expert. There is no erasure screen, and the
-  server's erasure function always refuses without changing anything. It must
-  be finished and tested before this is used with real people's data. See
-  [erasure and retention](docs/data-model.md#deletion-erasure-and-retention).
+- **Main journey:** publish a job, apply with a CV, take a quiz, get an offer,
+  complete identity and signing, and be assigned. Both apps show each change.
+- **Talent:** experts choose which private CV suggestions to accept. Accepted
+  skills are used to rank experts for projects, with a reason for each part of
+  the score. Ops can search the pool by skills, fields, past scores and past
+  projects. Suggestions are never proof of a licence or qualification.
+- **CV suggestions:** these are off by default. `CV_PARSING=demo` only matches
+  words from our list. **It doesn't analyse the CV**, use a key or call Claude. There's
+  also a Claude option that checks each quote against the CV. It's off, hasn't
+  been tested with the real API, and needs a security and data review before
+  use. See [CV parser](docs/cv-parser.md).
+- **Repeat applications:** saved details, and test results that still count, can
+  be used again. One-click apply isn't built.
 
-The full application journey is unfinished. Job publishing, applying, offers,
-onboarding through the pipeline and staffing are still to be wired into the
-apps. Production assessments, CV analysis, candidate ranking and search, and
-notification delivery are also unfinished. Seeded statuses show sample history.
+## What we cut
+
+We put one complete journey first, then ranking, search and CV suggestions.
+These aren't finished:
+
+- video interviews, written tests and project tests
+- jobs with no project, even though the database supports them
+- creating or editing projects, invitations and removing someone from a project
+- ops pages for the assessment library, people stuck in onboarding and contract
+  templates
+- full expert records, notification delivery, duplicate-account checks and
+  one-click apply
+
+Unfinished ops pages aren't in the menu. A live AWS deployment isn't included.
+The [architecture note](docs/architecture.md) covers the AWS plan, data model
+and what we'd do next.
+
+## Known limits
+
+- **Use made-up data only.** This version can't erase an expert. There's no
+  erasure page, and the server always refuses. This must be finished before real
+  data is used. See
+  [erasure and retention](docs/data-model.md#deletion-erasure-and-retention).
+- Each application can have one offer. It can't be changed, withdrawn or
+  replaced. Seeded open offers last 30 days. A demo used for longer needs a
+  newly created database. **Never reset one that's in use.**
+- The signed agreement has the accepted pay, hours and start date. It doesn't
+  include the project or required tests. The full accepted text is saved
+  separately.
+- Declining on the practice signing page asks you to confirm first. It's final,
+  and stops signing for all of your applications.
+- Failing the practice identity check also asks you to confirm first. It's
+  final, and the check can't be reopened.
+- If you're not sure whether something was saved, check its status before you
+  try again. Don't send the same thing from two tabs.
+- There are rare timing bugs in quiz hand-in, signing and losing access while
+  a page is open. They must be fixed before real data is used.
+- If a quiz hand-in is unclear (for example, a slow network) and the expert
+  reloads or opens another tab, the new page doesn't warn that the hand-in may
+  still go through. Revision checks should stop an old hand-in replacing newer
+  answers, but that isn't proved under real races yet.
+- Seeded accounts show sample history, so use a new account for the full
+  journey. For a quick onboarding demo, `hugo.almeida@example.com` and
+  `grace.nakamura@example.com` each have an open offer to accept, then identity,
+  signing and assignment. Ines can't be assigned through her current application, because its
+  job has no project. Not every seeded account's journey has been checked.
 
 ## Local services
 
@@ -100,6 +155,9 @@ migrations and seeds fresh demo data. It deletes local accounts, sessions,
 applications and other database records. Use a disposable local bucket too.
 Reset is disabled in production. It writes synthetic CVs into fixed
 `cv/demo/reset-<slot>.txt` keys and overwrites those slots on the next run.
+It also saves the seeded contracts' signed PDFs and never replaces a different
+file. Nothing else may write to that storage during setup. `pnpm db:seed` alone
+doesn't save CVs or PDFs.
 Other objects, queued jobs and Mailpit messages stay in place.
 
 Run `pnpm dev:down` when done. Postgres and MinIO use named volumes.

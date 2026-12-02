@@ -92,7 +92,8 @@ describe('sign-up', () => {
       'user.registered',
       'user.signed_in',
     ]);
-    expect(JSON.stringify(recorded)).not.toMatch(/Ada|Example/i);
+    // Whole word only: a random ID can contain "ada".
+    expect(JSON.stringify(recorded)).not.toMatch(/\bAda\b|Lovelace|Example/i);
   });
 
   it('reserves the erasure address before an account can claim it', async () => {

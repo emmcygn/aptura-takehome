@@ -121,6 +121,10 @@ type TestStep = Awaited<ReturnType<typeof readTestSteps>>[number];
 /**
  * The user is already locked. Applications are locked before steps because the
  * phase can change independently of attempts. Other rows are FK parents.
+ *
+ * `holdProjects` locks the projects and jobs `FOR SHARE` instead. Use it when a
+ * decision depends on them: it stops a project's status and a job's project
+ * link from changing until commit.
  */
 export async function lockTestStepParents(
   tx: Tx,
@@ -132,8 +136,10 @@ export async function lockTestStepParents(
     projectIds?: readonly string[];
     applicationIds?: readonly string[];
     stabilizeOrder?: boolean;
+    holdProjects?: boolean;
   },
 ) {
+  const parentLock = options.holdProjects ? 'share' : 'key share';
   const projectIds = [
     ...new Set([
       ...(options.projectIds ?? []),
@@ -146,7 +152,7 @@ export async function lockTestStepParents(
       .from(projects)
       .where(inArray(projects.id, projectIds))
       .orderBy(asc(projects.id))
-      .for('key share');
+      .for(parentLock);
   if (subjectSteps.length)
     await tx
       .select({ id: jobs.id })
@@ -158,7 +164,7 @@ export async function lockTestStepParents(
         ),
       )
       .orderBy(asc(jobs.id))
-      .for('key share');
+      .for(parentLock);
   if (options.assessmentIds.length)
     await tx
       .select({ id: assessments.id })
@@ -325,6 +331,20 @@ export function chooseTestStepState(
     };
   }
   if (attempt.state === 'decided' && currentDecision(attempt.decidedAt, attempt.expiresAt, asOf)) {
+    // A newer pass from another source replaced this one and has expired.
+    // Don't go back to the older pass: no job runs when a pass expires, and
+    // ops never counts a pass that isn't the newest decision. A tie counts as
+    // newer, because the candidate is already the newest decision.
+    if (
+      attempt.passed &&
+      candidate?.status === 'passed' &&
+      !(candidate.source.kind === 'attempt' && candidate.source.id === attempt.id) &&
+      candidate.decidedAt >= attempt.decidedAt &&
+      candidate.expiresAt !== null &&
+      candidate.expiresAt <= asOf
+    ) {
+      return empty;
+    }
     return {
       ...empty,
       status: attempt.passed ? 'passed' : 'failed',
@@ -395,24 +415,34 @@ export async function readNewestStepAttempt(tx: Tx, stepId: string, assessmentId
   };
 }
 
-/** A saved prerequisite must still match the pass this step would select today. */
+/**
+ * A saved prerequisite must still match the pass this step would select today.
+ *
+ * `planned` holds states for earlier steps that are worked out but not saved
+ * yet, by step ID. They replace the saved states of open test steps. Waived
+ * steps, other kinds of step and closed phases always use what is saved.
+ */
 export async function hasCurrentTestPrerequisites(
   tx: Tx,
   target: TestStep,
   expertId: string,
   clock: string,
+  planned?: ReadonlyMap<string, TestStepState>,
 ): Promise<boolean> {
   for (const { step, kind, assessmentId } of await readTestPrerequisites(tx, target)) {
     if (step.status === 'waived') continue;
-    if (step.status !== 'passed') return false;
+    const replaceable =
+      isTestStep(kind) && assessmentId !== null && isOpenTestPhase(target.applicationStatus, kind);
+    const earlier = (replaceable ? planned?.get(step.id) : undefined) ?? step;
+    if (earlier.status !== 'passed') return false;
     if (!isTestStep(kind) || assessmentId === null) continue;
     const sitting = await readNewestStepAttempt(tx, step.id, assessmentId);
     const candidate = await readAssessmentResultCandidate(tx, { expertId, assessmentId, kind });
     const selected = chooseTestStepState(sitting, candidate, clock, true);
     if (
       selected.status !== 'passed' ||
-      selected.resultAttemptId !== step.resultAttemptId ||
-      selected.resultBaselineId !== step.resultBaselineId
+      selected.resultAttemptId !== earlier.resultAttemptId ||
+      selected.resultBaselineId !== earlier.resultBaselineId
     )
       return false;
   }

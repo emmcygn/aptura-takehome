@@ -52,6 +52,11 @@ const envSchema = z
 
     LLM_PROVIDER: z.string().min(1),
     ANTHROPIC_API_KEY: optionalString,
+    /**
+     * Reading CVs. Off unless set. `demo` makes labelled demo suggestions and
+     * calls nothing. `anthropic` sends CV text to Claude.
+     */
+    CV_PARSING: z.preprocess(emptyToUndefined, z.enum(['off', 'demo', 'anthropic']).optional()),
     EMBEDDING_PROVIDER: z.string().min(1),
     IDENTITY_PROVIDER: z.string().min(1),
     ESIGN_PROVIDER: z.string().min(1),
@@ -63,6 +68,20 @@ const envSchema = z
         code: 'custom',
         path: ['ANTHROPIC_API_KEY'],
         message: 'is required when LLM_PROVIDER=anthropic',
+      });
+    }
+    if (env.CV_PARSING === 'anthropic' && env.LLM_PROVIDER !== 'anthropic') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['CV_PARSING'],
+        message: 'can only be anthropic when LLM_PROVIDER=anthropic',
+      });
+    }
+    if (env.CV_PARSING === 'demo' && env.NODE_ENV === 'production') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['CV_PARSING'],
+        message: 'cannot be demo in production',
       });
     }
   });
@@ -88,4 +107,12 @@ export function loadEnv(source: EnvSource = resolveEnvSource(process.env)): Env 
     throw new Error(`Invalid environment configuration:\n  ${details}`);
   }
   return result.data;
+}
+
+/**
+ * The key for one paid run of the CV eval (docs/cv-parser.md). The app never
+ * uses it. This reads only this variable, never an env file.
+ */
+export function readCvEvalKey(source: EnvSource = process.env): string | undefined {
+  return source['CV_EVAL_API_KEY'];
 }

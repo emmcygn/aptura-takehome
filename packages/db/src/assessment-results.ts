@@ -244,3 +244,68 @@ export async function readAssessmentResultCandidate(db: Db | Tx, key: ResultKey)
   const source: ResultSource = { kind: sourceKind, id: sourceId };
   return { ...decision, source };
 }
+
+/** Newest original decision and its exact saved match, without a clock filter. */
+export async function readNewestAssessmentDecisions(
+  db: Db | Tx,
+  scope: { expertIds: readonly string[]; assessmentIds: readonly string[] },
+) {
+  const expertIds = distinctIds(scope.expertIds);
+  const assessmentIds = distinctIds(scope.assessmentIds);
+  if (expertIds.length > 500) throw new RangeError('At most 500 experts may be requested');
+  if (expertIds.length === 0 || assessmentIds.length === 0) return [];
+
+  const rows = await db
+    .select({
+      expertId: sql<string>`c.expert_id`,
+      assessmentId: sql<string>`c.assessment_id`,
+      kind: sql<TestStepKind>`c.kind`,
+      sourceKind: sql<ResultSource['kind']>`c.source_kind`,
+      sourceId: sql<string>`c.source_id`,
+      status: sql<StepResultStatus>`c.status`,
+      score: sql`c.score`.mapWith(expertStepResults.score),
+      decidedAt: assessmentTimestampText<string>(sql`c.decided_at`),
+      expiresAt: assessmentTimestampText<string | null>(sql`c.expires_at`),
+      savedResultId: sql<string | null>`r.id`,
+    })
+    .from(
+      sql`(
+    WITH attempts AS (
+      SELECT a.expert_id, a.assessment_id, ${attemptKind} AS kind, 'attempt' AS source_kind,
+             a.id AS source_id, CASE WHEN a.passed THEN 'passed' ELSE 'failed' END AS status,
+             a.final_score AS score, a.graded_at AS decided_at, ${attemptExpiry} AS expires_at,
+             a.attempt_number
+      ${attemptRelations}
+      WHERE ${attemptDecided}
+        ${filter(sql`a.expert_id`, expertIds)} ${filter(sql`a.assessment_id`, assessmentIds)}
+    ), sources AS (
+      (SELECT DISTINCT ON (expert_id, assessment_id, kind)
+              expert_id, assessment_id, kind, source_kind, source_id, status, score, decided_at, expires_at
+       FROM attempts WHERE kind IN ('assessment', 'project_test')
+       ORDER BY expert_id, assessment_id, kind, attempt_number DESC)
+      UNION ALL
+      SELECT b.expert_id, b.assessment_id, b.kind, 'baseline', b.id, b.status, b.score, b.decided_at, b.expires_at
+      FROM ${assessmentResultBaselines} b WHERE true
+        ${filter(sql`b.expert_id`, expertIds)} ${filter(sql`b.assessment_id`, assessmentIds)}
+    )
+    SELECT DISTINCT ON (s.expert_id, s.assessment_id) s.*
+    FROM sources s JOIN public.users u ON u.id = s.expert_id AND u.anonymized_at IS NULL
+    ORDER BY s.expert_id, s.assessment_id, s.decided_at DESC,
+             (s.kind = 'project_test') DESC, (s.source_kind = 'attempt') DESC
+  ) c
+  LEFT JOIN public.expert_step_results r
+    ON (r.expert_id, r.assessment_id, r.kind, r.status, r.decided_at) =
+       (c.expert_id, c.assessment_id, c.kind, c.status, c.decided_at)
+   AND r.score IS NOT DISTINCT FROM c.score AND r.expires_at IS NOT DISTINCT FROM c.expires_at
+   AND CASE c.source_kind
+         WHEN 'attempt' THEN r.source_attempt_id = c.source_id
+         WHEN 'baseline' THEN r.source_baseline_id = c.source_id
+       END`,
+    )
+    .orderBy(sql`c.expert_id, c.assessment_id`);
+
+  return rows.map(({ sourceKind, sourceId, ...decision }) => ({
+    ...decision,
+    source: { kind: sourceKind, id: sourceId },
+  }));
+}

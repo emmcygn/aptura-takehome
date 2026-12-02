@@ -32,7 +32,9 @@ const SUPPORTED_SCRIPT =
 const UNSAFE_GLYPH = /[\p{Other}\p{Default_Ignorable_Code_Point}\p{Emoji_Presentation}]/u;
 const MARK = /\p{Mark}/u;
 
-const sizeError = () => new RangeError('Signed PDF exceeds the size limit');
+class SignedPdfSizeError extends RangeError {}
+
+const sizeError = () => new SignedPdfSizeError('Signed PDF exceeds the size limit');
 
 async function readFont() {
   const bundledFont = new URL('./signed-pdf-font/DejaVuSans.ttf', import.meta.url);
@@ -181,6 +183,24 @@ export async function validateSignedPdf(input: ContractText): Promise<void> {
   // The signature time uses tabular digits, so this has the same width as the
   // timestamp rendered for a signature.
   layout(input, '2000-01-01T00:00:00.000Z', await getFont());
+}
+
+/**
+ * Whether the PDF has room for this agreement, and shows its text and signer
+ * without replacing any characters. The PDF still wraps long lines. Throws any
+ * other error, such as a missing font.
+ */
+export async function canShowInSignedPdf(input: ContractText): Promise<boolean> {
+  try {
+    await validateSignedPdf(input);
+  } catch (error) {
+    if (error instanceof SignedPdfSizeError) return false;
+    throw error;
+  }
+  const assets = await getFont();
+  return [input.contractText, input.signer.name, input.signer.email].every(
+    (text) => displayText(text, assets) === text,
+  );
 }
 
 function drawLine(page: PDFPage, font: PDFFont, { text, size, y }: Line, { metrics }: FontAssets) {

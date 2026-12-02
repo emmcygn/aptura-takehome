@@ -4,7 +4,7 @@ import { cn } from './cn.js';
 import { useFieldControl } from './field.js';
 
 const controlStyles = [
-  'w-full min-w-0 rounded-md border border-control bg-canvas px-3 text-ui text-ink placeholder:text-ink-muted',
+  'w-full min-w-0 rounded-md border border-control bg-canvas px-3 text-ui text-ink transition-colors duration-150 placeholder:text-ink-muted hover:border-ink',
   'aria-invalid:border-danger aria-invalid:ring-1 aria-invalid:ring-danger',
   'disabled:cursor-not-allowed disabled:border-line disabled:bg-hover disabled:text-ink-muted',
 ];

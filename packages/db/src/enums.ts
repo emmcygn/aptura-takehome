@@ -131,6 +131,10 @@ export type IntegritySeverity = (typeof INTEGRITY_SEVERITIES)[number];
 export const INTEGRITY_SIGNAL_STATUSES = ['open', 'confirmed', 'dismissed'] as const;
 export type IntegritySignalStatus = (typeof INTEGRITY_SIGNAL_STATUSES)[number];
 
+/** A decision ops makes on an application under review. */
+export const APPLICATION_DECISIONS = ['pass', 'decline'] as const;
+export type ApplicationDecision = (typeof APPLICATION_DECISIONS)[number];
+
 export const PROJECT_INVITATION_STATUSES = [
   'pending',
   'accepted',

@@ -114,9 +114,6 @@ describe('session and navigation', () => {
     expect(screen.getByRole('link', { name: 'Skip to main content' })).toBeInTheDocument();
     for (const [path, title] of [
       ['/applicants', 'Applicants'],
-      ['/assessments', 'Assessments'],
-      ['/onboarding', 'Onboarding'],
-      ['/experts', 'Experts'],
       ['/search', 'Search'],
       ['/jobs', 'Jobs'],
       ['/projects', 'Projects'],
@@ -126,6 +123,10 @@ describe('session and navigation', () => {
       expect(document.title).toContain(title);
       expect(screen.getByRole('link', { name: title })).toHaveAttribute('aria-current', 'page');
       expect(heading).toHaveFocus();
+    }
+    // These aren't finished, so they aren't in the menu.
+    for (const name of ['Assessments', 'Onboarding', 'Experts']) {
+      expect(screen.queryByRole('link', { name })).toBeNull();
     }
     screen.getByRole('link', { name: 'Skip to main content' }).focus();
     await act(() => router.navigate({ to: '/projects?view=current#details' }));
@@ -182,7 +183,8 @@ describe('session and navigation', () => {
         path === 'auth.me'
           ? { data: { user } }
           : new Promise<Reply>((resolve) => {
-              answer = resolve;
+              // The page's own reads stay waiting. Only this request is answered.
+              if (path === 'files.confirmUpload') answer = resolve;
             }),
       );
       const router = open(home);
@@ -508,7 +510,7 @@ it.each(['/projects/project-1/staffing'])(
     const router = open(target);
     await screen.findByLabelText(/^Email\*$/);
     submitSignIn();
-    await screen.findByText(/staffing is unavailable/i);
+    await screen.findByText(/this project does not exist/i);
     expect(router.state.location.href).toBe(target);
     expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
   },
@@ -591,7 +593,11 @@ it('starts and cancels requests without AbortSignal.any', async () => {
     await expect(
       createApi().auth.me.query(undefined, { signal: controller.signal }),
     ).rejects.toThrow();
-    expect(fetch).toHaveBeenCalledTimes(1);
+    // The page makes its own requests. The cancelled one is auth.me, so it must not be sent.
+    const paths = fetch.mock.calls.map(
+      ([resource]) => new URL(String(resource), location.origin).pathname,
+    );
+    expect(paths.filter((path) => path === '/api/trpc/auth.me')).toHaveLength(1);
   } finally {
     if (original) Object.defineProperty(AbortSignal, 'any', original);
     else Reflect.deleteProperty(AbortSignal, 'any');
@@ -817,6 +823,8 @@ it.each([
         reads++;
         return { data: { user: account } };
       }
+      // The page's own reads stay waiting, so only this request is refused.
+      if (path !== 'files.confirmUpload') return new Promise<Reply>(() => undefined);
       settled = true;
       return { status: 409, reason };
     });

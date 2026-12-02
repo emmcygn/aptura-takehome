@@ -72,12 +72,8 @@ export function AppShell({
           navItems={navItems}
           focusMain={() => mainRef.current?.focus()}
         />
-        <BaseLink
-          href={homeHref}
-          className="flex min-w-0 items-center gap-2 rounded-sm font-heading text-xl"
-        >
-          <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-brand-emerald" />
-          <span className="truncate">{productName}</span>
+        <BaseLink href={homeHref} className="flex min-w-0 items-baseline gap-2.5 rounded-sm">
+          <Wordmark productName={productName} />
         </BaseLink>
         <div className="ml-auto flex shrink-0 items-center gap-1">
           {notifications}
@@ -102,7 +98,7 @@ export function AppShell({
       <div className="lg:grid lg:grid-cols-[14rem_minmax(0,1fr)]">
         <nav
           aria-label="Main"
-          className="sticky top-14 hidden h-[calc(100dvh-3.5rem)] overflow-y-auto border-r border-line p-3 lg:block"
+          className="sticky top-14 hidden h-[calc(100dvh-3.5rem)] overflow-y-auto border-r border-line px-3 py-5 lg:block"
         >
           <NavList items={navItems} />
         </nav>
@@ -110,7 +106,7 @@ export function AppShell({
           ref={mainRef}
           id="main-content"
           tabIndex={-1}
-          className="mx-auto flex w-full max-w-7xl min-w-0 flex-col gap-stack px-4 py-6 lg:px-8"
+          className="mx-auto flex w-full max-w-6xl min-w-0 flex-col gap-stack px-4 pt-8 pb-16 lg:px-10 lg:pt-10"
         >
           {children}
         </main>
@@ -119,10 +115,34 @@ export function AppShell({
   );
 }
 
+/**
+ * "Aptura" in the headline serif, then the product in small sans, like the site's logo and nav.
+ * Read out as one name, the same as `productName`.
+ */
+function Wordmark({ productName }: { productName: string }) {
+  const brand = productName.startsWith('Aptura ') ? 'Aptura' : productName;
+  const product = productName.slice(brand.length).trim();
+  return (
+    <>
+      <span className="font-heading text-[1.4rem] leading-none tracking-[-0.02em] text-logo">
+        {brand}
+      </span>
+      {product && (
+        <>
+          {' '}
+          <span className="truncate border-l border-line pl-2.5 text-[0.8125rem] font-medium text-ink-muted">
+            {product}
+          </span>
+        </>
+      )}
+    </>
+  );
+}
+
 function NavList({ items, onChoose }: { items: readonly NavItem[]; onChoose?: () => void }) {
   return (
     // Safari ignores lists without bullets unless the role is written out.
-    <ul role="list" className="flex flex-col gap-1">
+    <ul role="list" className="flex flex-col gap-0.5">
       {items.map((item) => (
         <li key={item.href}>
           <BaseLink
@@ -130,8 +150,8 @@ function NavList({ items, onChoose }: { items: readonly NavItem[]; onChoose?: ()
             aria-current={item.active ? 'page' : undefined}
             onClick={onChoose}
             className={cn(
-              'flex min-h-control items-center gap-2.5 rounded-md border-l-2 border-transparent px-3 text-ink-muted hover:bg-hover hover:text-ink [&_svg]:size-4 [&_svg]:shrink-0',
-              item.active && 'border-accent bg-hover font-medium text-ink',
+              'flex min-h-9 items-center gap-2.5 rounded-md px-3 text-button text-ink-muted transition-colors duration-150 hover:bg-hover hover:text-ink pointer-coarse:min-h-11 [&_svg]:size-4 [&_svg]:shrink-0',
+              item.active && 'bg-hover font-medium text-ink',
             )}
           >
             {item.icon}
@@ -139,9 +159,7 @@ function NavList({ items, onChoose }: { items: readonly NavItem[]; onChoose?: ()
             {item.count !== undefined && (
               <>
                 {' '}
-                <span className="ml-auto rounded-full bg-neutral-tint px-1.5 text-xs leading-5 text-neutral-ink tabular-nums">
-                  {item.count}
-                </span>
+                <span className="ml-auto text-xs text-ink-muted tabular-nums">{item.count}</span>
               </>
             )}
           </BaseLink>
@@ -197,8 +215,8 @@ function MobileNav({
           }}
         >
           <div className="flex items-center justify-between gap-2 pl-3">
-            <RadixDialog.Title className="truncate font-heading text-xl">
-              {productName}
+            <RadixDialog.Title className="flex min-w-0 items-baseline gap-2.5">
+              <Wordmark productName={productName} />
             </RadixDialog.Title>
             <RadixDialog.Close asChild>
               <IconButton label="Close menu">

@@ -91,6 +91,8 @@ export function serviceEnv(settings: RunSettings, databaseUrl: string, queueUrl:
     SESSION_SECRET: settings.sessionSecret,
     SEED_PASSWORD: seedPassword,
     LLM_PROVIDER: 'fake',
+    // Labelled demo suggestions. They need no key and call nothing.
+    CV_PARSING: 'demo',
     EMBEDDING_PROVIDER: 'fake',
     IDENTITY_PROVIDER: 'fake',
     ESIGN_PROVIDER: 'fake',

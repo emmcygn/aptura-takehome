@@ -46,19 +46,19 @@ export function Timeline({ label, entries, now, timeZone }: TimelineProps) {
           />
           <span
             aria-hidden="true"
-            className="relative mt-2 size-2 shrink-0 rounded-full bg-brand-emerald"
+            className="relative mt-2 size-2 shrink-0 rounded-full border border-control bg-canvas"
           />
           <div className="flex min-w-0 flex-col gap-0.5">
             <p>
               <span className="font-medium">{entry.actor ?? 'System'}</span> {entry.action}
             </p>
-            <p className="text-sm text-ink-muted">
+            <p className="text-[0.8125rem] text-ink-muted">
               <time dateTime={toInstant(entry.at).toISOString()}>
                 {timeText(entry.at, now, timeZone)}
               </time>
             </p>
             {entry.details && (
-              <div className="mt-1 rounded-md border border-line bg-subtle px-3 py-2 wrap-anywhere">
+              <div className="mt-1 rounded-lg border border-line bg-subtle px-3 py-2 wrap-anywhere">
                 {entry.details}
               </div>
             )}

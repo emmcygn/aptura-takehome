@@ -149,9 +149,27 @@ beforeAll(async () => {
     `);
     const reader = sql.identifier(readonlyLogin.role);
     await owner.execute(sql`GRANT USAGE ON SCHEMA public TO ${reader}`);
-    await owner.execute(sql`GRANT SELECT ON ALL TABLES IN SCHEMA public TO ${reader}`);
-    await owner.execute(sql`ALTER DEFAULT PRIVILEGES FOR ROLE ${sql.identifier(ownerRole)}
-      IN SCHEMA public GRANT SELECT ON TABLES TO ${reader}`);
+    // Listed tables only, with no default access. talent-readonly.test.ts checks the list.
+    await owner.transaction(async (tx) => {
+      const owns = sql.identifier(ownerRole);
+      await tx.execute(sql`REVOKE ALL ON ALL TABLES IN SCHEMA public FROM ${reader}`);
+      await tx.execute(sql`ALTER DEFAULT PRIVILEGES FOR ROLE ${owns} IN SCHEMA public
+        REVOKE ALL ON TABLES FROM ${reader}`);
+      await tx.execute(sql`ALTER DEFAULT PRIVILEGES FOR ROLE ${owns}
+        REVOKE ALL ON TABLES FROM ${reader}`);
+      await tx.execute(sql`
+        GRANT SELECT ON
+          application_steps, applications, assessment_attempt_grants, assessment_attempts,
+          assessment_result_baselines, assessment_versions, assessments,
+          contract_template_versions, contract_templates, contracts, events,
+          expert_cv_attachments, expert_profiles, expert_step_results, fake_operations,
+          fake_pdf_artifacts, fake_provider_states, files, identity_verifications,
+          integrity_signals, job_dedupe_keys, job_steps, jobs, notes, notifications, offers,
+          outbox_messages, processed_jobs, project_assignments, project_match_rules, projects,
+          rate_limits, recovery_leases, sessions, upload_objects, users
+        TO ${reader}
+      `);
+    });
     await seed(owner, { password: 'plain-owner-test-password' });
     app = connect(database.url, appLogin);
     eraser = connect(database.url, eraserLogin);

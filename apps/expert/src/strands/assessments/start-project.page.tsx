@@ -1,7 +1,19 @@
 import { useLocation } from '@tanstack/react-router';
+import type { ReactNode } from 'react';
 import type { PageProps } from '../../pages';
 import { assessmentConsent } from '../../return-path';
-import { PracticeStart, validPracticeId } from './start-step.practice';
+import { ButtonLink } from '@aptura/ui';
+import { isUuid } from './format';
+import { LostAnswersNotice } from './parts';
+
+function WithNotice({ children }: { children: ReactNode }) {
+  return (
+    <>
+      <LostAnswersNotice />
+      {children}
+    </>
+  );
+}
 
 export default function StartProject({ params }: PageProps) {
   const search = useLocation({ select: (location) => location.searchStr });
@@ -10,21 +22,24 @@ export default function StartProject({ params }: PageProps) {
   const consent = assessmentConsent(new URLSearchParams(search));
   if (!consent || (consent.consentKind !== 'offer' && consent.consentKind !== 'invitation')) {
     return (
-      <p>This assessment link is incomplete. Open the assessment from your project or offer.</p>
+      <WithNotice>
+        <p>This assessment link is incomplete. Open the assessment from your project or offer.</p>
+      </WithNotice>
     );
   }
-  if (!validPracticeId(projectId) || !validPracticeId(assessmentId)) {
-    return <p>This project assessment is unavailable. Open it from your project or offer.</p>;
+  if (!isUuid(projectId) || !isUuid(assessmentId)) {
+    return (
+      <WithNotice>
+        <p>This project assessment is unavailable. Open it from your project or offer.</p>
+      </WithNotice>
+    );
   }
+  // Project tests are not open yet. This page sends no assessment request at all: nothing here
+  // starts an attempt, reads the test or asks for extra time.
   return (
-    <PracticeStart
-      key={`${projectId}:${assessmentId}:${consent.consentKind}:${consent.consentId}`}
-      target={{
-        kind: 'project_requirement',
-        projectId,
-        assessmentId,
-        consent: { kind: consent.consentKind, id: consent.consentId },
-      }}
-    />
+    <WithNotice>
+      <p>Project tests aren&apos;t available yet.</p>
+      <ButtonLink href="/assessments">Back to My assessments</ButtonLink>
+    </WithNotice>
   );
 }

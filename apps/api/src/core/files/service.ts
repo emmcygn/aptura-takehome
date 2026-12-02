@@ -101,6 +101,7 @@ export async function requestUpload(
 
   await retryableTransaction(ctx.db, async (tx) => {
     await lockFileUsers(tx, user, user);
+    await checkExpertCaller(tx, user);
     await tx.insert(files).values({
       id: fileId,
       ownerUserId: user.id,
@@ -171,6 +172,7 @@ export async function confirmUpload(
 
   const reserved = await retryableTransaction(ctx.db, async (tx) => {
     await lockFileUsers(tx, user, user);
+    await checkExpertCaller(tx, user);
     const file = await lockOwnedUpload(tx, user, fileId, 'share');
     if (file.checkedAt !== null) return null;
     if (file.uploadedAt !== null) throw uploadMismatch();
@@ -350,6 +352,7 @@ function liveCandidate(key: string, fileId: string) {
 
 async function lockUploadSnapshot(tx: Tx, user: User, snapshot: File, lock: 'share' | 'update') {
   await lockFileUsers(tx, user, user);
+  await checkExpertCaller(tx, user);
   const current = await lockOwnedUpload(tx, user, snapshot.id, lock);
   if (
     current.checkedAt === null &&
@@ -427,6 +430,47 @@ export async function viewContractPdf(ctx: Context, user: User, contractId: stri
     { kind: 'contract', contractId },
     user.role === 'expert' ? 'self_service' : 'contract_review',
   );
+}
+
+/** Where signed contract PDFs are saved. Each signature gets a new key. */
+export const SIGNED_CONTRACT_KEY = /^document\/contracts\/[A-Za-z0-9-]{1,100}\.pdf$/;
+
+/**
+ * Saves the file row for a signed contract PDF and returns its ID. The e-sign
+ * provider has already stored the bytes, and the caller has checked them. Runs
+ * in the caller's transaction, which holds the expert and saves the signature
+ * in the same commit, so the row never exists without its contract.
+ */
+export async function saveSignedContractFile(
+  tx: Tx,
+  input: {
+    ownerUserId: string;
+    storageKey: string;
+    sizeBytes: number;
+    sha256: string;
+    uploadedAt: Date;
+  },
+): Promise<string> {
+  if (
+    !SIGNED_CONTRACT_KEY.test(input.storageKey) ||
+    !Number.isSafeInteger(input.sizeBytes) ||
+    input.sizeBytes < 1 ||
+    !/^[0-9a-f]{64}$/.test(input.sha256)
+  ) {
+    throw new Error('The signed contract PDF does not match what was checked');
+  }
+  const id = newId();
+  await tx.insert(files).values({
+    id,
+    ownerUserId: input.ownerUserId,
+    kind: 'contract',
+    storageKey: input.storageKey,
+    contentType: 'application/pdf',
+    sizeBytes: input.sizeBytes,
+    sha256: input.sha256,
+    uploadedAt: input.uploadedAt,
+  });
+  return id;
 }
 
 async function authorizeView(db: Context['db'] | Tx, user: User, file: File, scope: ViewScope) {
@@ -531,11 +575,16 @@ async function issueView(
         actor.anonymizedAt !== null
       )
         throw fileNotFound();
-      await tx
-        .select({ id: expertProfiles.userId })
+      // Experts also need the same account rule as onboarding's `checkAccount`.
+      // `FOR SHARE` stops a block being saved before the link is given out. Ops
+      // can still review held contracts, so they keep the weaker reference lock.
+      const isExpert = actor.role === 'expert';
+      const [profile] = await tx
+        .select({ pool: expertProfiles.poolStatus })
         .from(expertProfiles)
         .where(eq(expertProfiles.userId, owner.id))
-        .for('key share');
+        .for(isExpert ? 'share' : 'key share');
+      if (isExpert && (profile === undefined || profile.pool === 'blocked')) throw fileNotFound();
       const [link] = await tx
         .select({ fileId: contracts.signedFileId, releasedAt: contracts.holdReleasedAt })
         .from(contracts)
@@ -544,6 +593,7 @@ async function issueView(
       if (link?.fileId !== fileId || link.releasedAt !== null) throw fileNotFound();
     } else {
       await lockFileUsers(tx, user, { id: file.ownerUserId, role });
+      await checkExpertCaller(tx, user);
     }
     const [current] = await tx.select().from(files).where(eq(files.id, fileId)).for('share');
     if (
@@ -567,6 +617,24 @@ async function issueView(
     return signed.url;
   }).catch(rethrowDatabaseError);
   return { url, expiresInSeconds: VIEW_TTL_SECONDS };
+}
+
+/**
+ * Refuses an expert who can't use their account. It's the same rule as
+ * onboarding's `checkAccount`, so paused experts are allowed. It never checks
+ * ops, or a file's owner unless they're the caller. Call it after
+ * `lockFileUsers`, in the same transaction. That locks the user `FOR UPDATE`,
+ * so anything that changes an account must lock the user first. A change to
+ * only the profile isn't stopped.
+ */
+async function checkExpertCaller(tx: Tx, caller: User): Promise<void> {
+  if (caller.role !== 'expert') return;
+  const [account] = await tx
+    .select({ status: users.status, pool: expertProfiles.poolStatus })
+    .from(users)
+    .innerJoin(expertProfiles, eq(expertProfiles.userId, users.id))
+    .where(eq(users.id, caller.id));
+  if (account?.status !== 'active' || account.pool === 'blocked') throw fileNotFound();
 }
 
 export async function lockFileUsers(tx: Tx, actor: User, owner: User): Promise<void> {

@@ -17,19 +17,26 @@
   --color-brand-grey: #878787;
   --color-brand-emerald: #10b981;
   --color-brand-blue: #3b82f6;
+  /* The logo's dark navy, from aptura.ai/apturalogo.svg. Used for the wordmark only. */
+  --color-logo: #222338;
 
-  /* Surfaces and lines */
+  /* Surfaces and lines, from aptura.ai: white page, #fafafa panels, #f5f5f5 hover, hairlines */
   --color-canvas: #ffffff;
   --color-subtle: #fafafa;
-  --color-hover: #f4f4f4;
+  --color-hover: #f5f5f5;
   --color-line: #e6e6e6;
+  --color-line-soft: #efefef;
   /* Outlines of inputs, which need 3:1 (the hairline `line` does not reach that) */
   --color-control: #878787;
   --color-focus: #2563eb;
 
-  /* Text, links and filled buttons */
+  /*
+   * Text, links and filled buttons. The site is black, white and grey; colour is kept for meaning
+   * (emerald passed, amber needs attention, red stopped) and for the focus ring.
+   */
   --color-ink: #111111;
-  --color-ink-muted: #5c5c5c;
+  /* The site's #878787 is too light for text, so muted text is the darkest grey that still reads as grey. */
+  --color-ink-muted: #666666;
   --color-on-fill: #ffffff;
   --color-accent: #047857;
   --color-accent-hover: #065f46;
@@ -51,6 +58,27 @@
 
   --font-sans: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
   --font-heading: 'Instrument Serif', ui-serif, Georgia, serif;
+  /* System monospace only, for the site's "[01]" step markers and IDs. */
+  --font-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Borders do the work. The one shadow is the site's faint lift, for menus and dialogs. */
+  --shadow-lift: 0 4px 4px rgb(24 39 75 / 0.04), 0 12px 32px rgb(24 39 75 / 0.08);
+
+  --animate-enter: enter 0.4s cubic-bezier(0.2, 0, 0, 1) both;
+  --animate-fade: fade 0.15s ease-out both;
+
+  @keyframes fade {
+    from {
+      opacity: 0;
+    }
+  }
+
+  @keyframes enter {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+  }
 }
 
 /* Sizes that change with density. `inline` makes them follow the nearest data-density. */
@@ -64,35 +92,48 @@
   --text-ui: var(--ui-text);
   --text-ui--line-height: 1.5;
   --text-title: var(--ui-title);
-  --text-title--line-height: 1.15;
+  --text-title--line-height: 1.05;
+  --text-title--letter-spacing: -0.02em;
+  /* Named "button", not "control": `text-control` would also be the #878787 outline colour. */
+  --text-button: var(--ui-control-text);
+  --text-button--line-height: 1.25;
+  --text-label: 0.75rem;
+  --text-label--line-height: 1rem;
+  --text-label--letter-spacing: 0.02em;
 }
 
 @layer base {
+  /* Expert screens are spacious; ops screens are dense. 13-14px controls, as on the site. */
   :root,
   [data-density='comfortable'] {
-    --ui-control-height: 2.75rem;
+    --ui-control-height: 2.5rem;
     --ui-control-x: 1rem;
+    --ui-control-text: 0.875rem;
     --ui-cell-x: 1rem;
     --ui-cell-y: 0.875rem;
     --ui-card: 1.5rem;
-    --ui-stack: 1.5rem;
-    --ui-text: 1rem;
-    --ui-title: 2.5rem;
+    --ui-stack: 1.75rem;
+    --ui-text: 0.9375rem;
+    --ui-title: 2.75rem;
   }
 
   [data-density='compact'] {
-    --ui-control-height: 2.125rem;
+    --ui-control-height: 2rem;
     --ui-control-x: 0.75rem;
+    --ui-control-text: 0.8125rem;
     --ui-cell-x: 0.75rem;
-    --ui-cell-y: 0.4375rem;
+    --ui-cell-y: 0.5rem;
     --ui-card: 1rem;
-    --ui-stack: 1rem;
+    --ui-stack: 1.25rem;
+    /* 14px, so Tailwind's text-sm meta text is never larger than the body around it. */
     --ui-text: 0.875rem;
-    --ui-title: 1.75rem;
+    --ui-title: 2rem;
   }
 
   /* Touch screens: bigger targets, and 16px inputs so iOS does not zoom in on focus. */
   @media (pointer: coarse) {
+    :root,
+    [data-density='comfortable'],
     [data-density='compact'] {
       --ui-control-height: 2.75rem;
     }
@@ -113,7 +154,16 @@
     background-color: var(--color-canvas);
     color: var(--color-ink);
     font-family: var(--font-sans);
+    font-size: var(--ui-text);
+    line-height: 1.55;
+    font-feature-settings: 'cv11', 'ss01';
     -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background-color: var(--color-info-tint);
+    color: var(--color-ink);
   }
 
   :focus-visible {
