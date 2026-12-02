@@ -179,6 +179,7 @@ export function resultView(over: Record<string, unknown> = {}, attempt = {}) {
     next: 'ops',
     startPath: null,
     retryAt: null,
+    heldForReview: false,
     ...over,
   };
 }

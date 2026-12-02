@@ -40,7 +40,6 @@ export const agentBatchAdapter: IntakeAdapter = {
   unknownFields: 'refuse',
   defaultLawfulBasis: 'legitimate_interest',
   rateLimit: { limit: 30, windowSeconds: 60 },
-  signedHttp: true,
   format: 'json',
   map(payload) {
     const read = readPayload(schema, payload, 'refuse', { positions: Object.keys(position.shape) });

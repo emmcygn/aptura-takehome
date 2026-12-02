@@ -15,6 +15,9 @@ export interface RenderedEmail {
 /** Made-up, like all demo data. A real sender needs its real postal address (CAN-SPAM). */
 export const POSTAL_ADDRESS = 'Aptura, 1 Example Street, London EC1A 1AA, United Kingdom';
 
+/** Who an expert writes to. Made-up (`.example` never delivers); set the real inbox before launch. */
+export const CONTACT_EMAIL = 'experts@aptura.example';
+
 const INK = '#111111';
 const MUTED = '#666666';
 const LINE = '#e6e6e6';
@@ -25,21 +28,50 @@ export function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
 }
 
-/** A paragraph of text, or a fact line `label: value`. Both escape their content. */
+/**
+ * A paragraph, a quote, or a list of facts `label: value`. Every one escapes its content. A fact
+ * whose value is missing or blank is left out, and a facts block with nothing left is dropped,
+ * so templates can pass optional details straight through.
+ */
 export type Block =
   | { kind: 'text'; text: string }
-  | { kind: 'facts'; rows: readonly (readonly [string, string])[] }
+  | {
+      kind: 'facts';
+      /** A short heading over the facts, such as "About the role". */
+      title?: string;
+      rows: readonly (readonly [string, string | null | undefined])[];
+    }
   | { kind: 'quote'; text: string };
 
+/**
+ * Every email says what happened, what to do next, gives one button with a link to copy if the
+ * button doesn't work, and who to contact. The plain-text version says the same, in order.
+ */
 export interface Layout {
   subject: string;
   /** Short hidden preview line shown by mail apps. */
   preheader: string;
   greeting: string;
+  /** What happened, in one sentence. Shown large, first. */
+  headline: string;
   blocks: readonly Block[];
+  /** What to do next, in one or two sentences, just above the button. */
+  next: string;
   action: { label: string; url: string };
   /** Outreach only: adds the unsubscribe line and headers. */
   unsubscribeUrl?: string;
+}
+
+type FactRow = readonly [string, string];
+
+function presentRows(block: Extract<Block, { kind: 'facts' }>): FactRow[] {
+  return block.rows.filter(
+    (row): row is FactRow => typeof row[1] === 'string' && row[1].trim() !== '',
+  );
+}
+
+function presentBlocks(blocks: readonly Block[]): Block[] {
+  return blocks.filter((block) => block.kind !== 'facts' || presentRows(block).length > 0);
 }
 
 const paragraph = (inner: string) =>
@@ -50,24 +82,56 @@ function blockHtml(block: Block): string {
   if (block.kind === 'quote') {
     return `<blockquote style="margin:0 0 16px;padding:8px 14px;border-left:3px solid ${LINE};font:15px/1.55 ${FONT};color:${INK}">${escapeHtml(block.text)}</blockquote>`;
   }
-  const rows = block.rows
+  const rows = presentRows(block)
     .map(
       ([label, value]) =>
-        `<tr><td style="padding:6px 16px 6px 0;font:14px/1.4 ${FONT};color:${MUTED};white-space:nowrap">${escapeHtml(label)}</td><td style="padding:6px 0;font:14px/1.4 ${FONT};color:${INK}">${escapeHtml(value)}</td></tr>`,
+        `<tr><td style="padding:6px 16px 6px 0;font:14px/1.4 ${FONT};color:${MUTED};white-space:nowrap;vertical-align:top">${escapeHtml(label)}</td><td style="padding:6px 0;font:14px/1.4 ${FONT};color:${INK}">${escapeHtml(value)}</td></tr>`,
     )
     .join('');
-  return `<table role="presentation" cellpadding="0" cellspacing="0" style="margin:0 0 16px;border-top:1px solid ${LINE};border-bottom:1px solid ${LINE};width:100%">${rows}</table>`;
+  const title =
+    block.title === undefined
+      ? ''
+      : `<p style="margin:0 0 6px;font:600 12px/1.4 ${FONT};letter-spacing:0.04em;text-transform:uppercase;color:${MUTED}">${escapeHtml(block.title)}</p>`;
+  return `${title}<table role="presentation" cellpadding="0" cellspacing="0" style="margin:0 0 16px;border-top:1px solid ${LINE};border-bottom:1px solid ${LINE};width:100%">${rows}</table>`;
 }
 
 function blockText(block: Block): string {
   if (block.kind === 'text') return block.text;
   if (block.kind === 'quote') return block.text.replace(/^/gm, '> ');
-  return block.rows.map(([label, value]) => `${label}: ${value}`).join('\n');
+  const rows = presentRows(block).map(([label, value]) => `${label}: ${value}`);
+  return [...(block.title === undefined ? [] : [block.title.toUpperCase()]), ...rows].join('\n');
+}
+
+const contactText = `Questions? Email ${CONTACT_EMAIL} and a person on the Aptura team will reply.`;
+
+/**
+ * The site that serves `/brand/aptura-mark.png` (the expert site). Set only while one email
+ * renders, so templates need no extra argument. When unset, the origin of the email's own
+ * action link is used (both sites serve `/brand/`).
+ */
+let brandOrigin: string | undefined;
+
+export function withBrandOrigin<T>(origin: string | undefined, run: () => T): T {
+  const previous = brandOrigin;
+  brandOrigin = origin === undefined ? undefined : new URL(origin).origin;
+  try {
+    return run();
+  } finally {
+    brandOrigin = previous;
+  }
+}
+
+/** The logo (when we know where it is hosted) beside the name. Alt text and the name are the fallback. */
+function headerHtml(actionUrl: string): string {
+  const origin = brandOrigin ?? new URL(actionUrl).origin;
+  const logo = `<img src="${escapeHtml(`${origin}/brand/aptura-mark.png`)}" width="28" height="28" alt="Aptura" style="display:inline-block;vertical-align:middle;border:0;border-radius:6px;margin:0 8px 0 0">`;
+  return `${logo}<span style="vertical-align:middle">aptura</span>`;
 }
 
 export function render(layout: Layout): RenderedEmail {
+  const blocks = presentBlocks(layout.blocks);
   const footerText = [
-    'Aptura connects experts with paid project work.',
+    'Aptura: reliable AI for finance, healthcare and law, shaped by experts.',
     ...(layout.unsubscribeUrl === undefined
       ? []
       : [
@@ -78,17 +142,26 @@ export function render(layout: Layout): RenderedEmail {
   ];
   const text = [
     layout.greeting,
-    ...layout.blocks.map(blockText),
+    layout.headline,
+    ...blocks.map(blockText),
+    `What to do next: ${layout.next}`,
     `${layout.action.label}: ${layout.action.url}`,
+    contactText,
     '--',
     ...footerText,
   ].join('\n\n');
 
+  const url = escapeHtml(layout.action.url);
+  const button = `<table role="presentation" cellpadding="0" cellspacing="0" style="margin:4px 0 12px"><tr><td style="background:${INK};border-radius:6px"><a href="${url}" style="display:inline-block;padding:12px 20px;font:600 15px/1 ${FONT};color:#ffffff;text-decoration:none">${escapeHtml(layout.action.label)}</a></td></tr></table>`;
+  const fallback = `<p style="margin:0 0 20px;font:12px/1.5 ${FONT};color:${MUTED}">Button not working? Copy this link into your browser:<br><a href="${url}" style="color:${MUTED};word-break:break-all">${url}</a></p>`;
+  const nextHtml = `<p style="margin:8px 0 12px;padding-top:16px;border-top:1px solid ${LINE};font:15px/1.55 ${FONT};color:${INK}"><strong>What to do next:</strong> ${escapeHtml(layout.next)}</p>`;
+  const contact = `<p style="margin:0;font:13px/1.5 ${FONT};color:${MUTED}">Questions? Email <a href="mailto:${CONTACT_EMAIL}" style="color:${INK}">${CONTACT_EMAIL}</a> and a person on the Aptura team will reply.</p>`;
+  const headline = `<h1 style="margin:0 0 16px;font:600 22px/1.3 ${FONT};letter-spacing:-0.01em;color:${INK}">${escapeHtml(layout.headline)}</h1>`;
   const unsubscribe =
     layout.unsubscribeUrl === undefined
       ? ''
       : `<p style="margin:0 0 8px;font:12px/1.5 ${FONT};color:${MUTED}">You're getting this because a public source lists your expertise. <a href="${escapeHtml(layout.unsubscribeUrl)}" style="color:${MUTED};text-decoration:underline">Unsubscribe</a> and we won't email you again.</p>`;
-  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(layout.subject)}</title></head><body style="margin:0;padding:0;background:#fafafa"><span style="display:none;max-height:0;overflow:hidden">${escapeHtml(layout.preheader)}</span><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#fafafa"><tr><td align="center" style="padding:24px 12px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px"><tr><td style="padding:0 4px 16px;font:600 20px/1 ${FONT};letter-spacing:-0.02em;color:${LOGO}">aptura</td></tr><tr><td style="background:#ffffff;border:1px solid ${LINE};border-radius:8px;padding:28px">${paragraph(escapeHtml(layout.greeting))}${layout.blocks.map(blockHtml).join('')}<table role="presentation" cellpadding="0" cellspacing="0" style="margin:8px 0 0"><tr><td style="background:${INK};border-radius:6px"><a href="${escapeHtml(layout.action.url)}" style="display:inline-block;padding:11px 18px;font:600 14px/1 ${FONT};color:#ffffff;text-decoration:none">${escapeHtml(layout.action.label)}</a></td></tr></table></td></tr><tr><td style="padding:16px 4px 0">${`<p style="margin:0 0 8px;font:12px/1.5 ${FONT};color:${MUTED}">Aptura connects experts with paid project work.</p>`}${unsubscribe}<p style="margin:0;font:12px/1.5 ${FONT};color:${MUTED}">${escapeHtml(POSTAL_ADDRESS)}</p></td></tr></table></td></tr></table></body></html>`;
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(layout.subject)}</title></head><body style="margin:0;padding:0;background:#fafafa"><span style="display:none;max-height:0;overflow:hidden">${escapeHtml(layout.preheader)}</span><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#fafafa"><tr><td align="center" style="padding:24px 12px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px"><tr><td style="padding:0 4px 16px;font:600 20px/1 ${FONT};letter-spacing:-0.02em;color:${LOGO}">${headerHtml(layout.action.url)}</td></tr><tr><td style="background:#ffffff;border:1px solid ${LINE};border-top:4px solid ${LOGO};border-radius:8px;padding:28px">${paragraph(escapeHtml(layout.greeting))}${headline}${blocks.map(blockHtml).join('')}${nextHtml}${button}${fallback}${contact}</td></tr><tr><td style="padding:16px 4px 0">${`<p style="margin:0 0 8px;font:12px/1.5 ${FONT};color:${MUTED}">Aptura: reliable AI for finance, healthcare and law, shaped by experts.</p>`}${unsubscribe}<p style="margin:0;font:12px/1.5 ${FONT};color:${MUTED}">${escapeHtml(POSTAL_ADDRESS)}</p></td></tr></table></td></tr></table></body></html>`;
 
   return {
     subject: layout.subject,

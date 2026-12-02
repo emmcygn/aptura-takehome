@@ -1,3 +1,3 @@
 import { definePage } from '../../pages';
 
-export default definePage({ path: '/applicants', title: 'Applicants', navOrder: 1 });
+export default definePage({ path: '/applicants', title: 'Experts in review', navOrder: 1 });

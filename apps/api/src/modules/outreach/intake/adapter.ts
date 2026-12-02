@@ -36,10 +36,8 @@ export interface IntakeAdapter {
   unknownFields: 'refuse' | 'strip';
   /** Used when a record does not state its own lawful basis. Null means it must. */
   defaultLawfulBasis: LawfulBasis | null;
-  /** Requests per window, for this source as a whole. */
+  /** Requests per window, for this source as a whole (every key and ops together). */
   rateLimit: { limit: number; windowSeconds: number };
-  /** Whether servers may post to `/api/intake/v1/<source>` with an HMAC signature. */
-  signedHttp: boolean;
   /** How ops sends records: JSON records, or CSV text split into rows. */
   format: 'json' | 'csv';
   /** Raw payload → draft. Must not throw. */

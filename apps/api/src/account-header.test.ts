@@ -10,7 +10,8 @@ const database = useTestDatabase();
 let target: TestApp;
 
 beforeAll(() => {
-  target = createTestApp(database.db);
+  // Flagged procedures on too, so every route in the typed router is checked.
+  target = createTestApp(database.db, { env: { OUTREACH_SEQUENCES: 'on' } });
 });
 afterAll(() => target.app.close());
 

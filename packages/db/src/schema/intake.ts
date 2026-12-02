@@ -121,3 +121,52 @@ export const intakeRecords = pgTable(
 );
 
 export type IntakeRecord = typeof intakeRecords.$inferSelect;
+
+/**
+ * Partner keys for the signed HTTP route: one or more per source, so a key can
+ * be rotated with overlap. Ops creates and revokes them on the Sources page;
+ * the audit trail is the `intake_key.*` events.
+ *
+ * The secret is encrypted (AES-256-GCM with the key ID and source as
+ * associated data), not hashed: HMAC verification needs the raw key. The
+ * encryption key comes from `INTAKE_KEY_ENCRYPTION_KEY` (`@aptura/config`).
+ */
+export const intakePartnerKeys = pgTable(
+  'intake_partner_keys',
+  {
+    id: id(),
+    /** Public: sent in `x-aptura-key-id`. `ik_` and 24 hex characters. */
+    keyId: text('key_id').notNull(),
+    source: text('source', { enum: INTAKE_SOURCES }).notNull(),
+    /** Ops' label, e.g. the partner's name. */
+    name: text('name').notNull(),
+    /** base64 of `iv (12) | tag (16) | ciphertext`. */
+    secretCiphertext: text('secret_ciphertext').notNull(),
+    /** Which encryption key sealed it (a fingerprint, not the key). */
+    encryptionKeyFingerprint: text('encryption_key_fingerprint').notNull(),
+    /** The secret's last four characters, so ops can tell keys apart. */
+    secretHint: text('secret_hint').notNull(),
+    expiresAt: timestamptz('expires_at'),
+    revokedAt: timestamptz('revoked_at'),
+    lastUsedAt: timestamptz('last_used_at'),
+    requestCount: integer('request_count').notNull().default(0),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    unique('intake_partner_keys_key_id_unique').on(t.keyId),
+    check('intake_partner_keys_source_check', inList('source', INTAKE_SOURCES)),
+    check('intake_partner_keys_key_id_check', sql`key_id ~ '^ik_[0-9a-f]{24}$'`),
+    check('intake_partner_keys_name_check', sql`char_length(name) BETWEEN 1 AND 80`),
+    check('intake_partner_keys_hint_check', sql`secret_hint ~ '^[A-Za-z0-9_-]{4}$'`),
+    check(
+      'intake_partner_keys_fingerprint_check',
+      sql`encryption_key_fingerprint ~ '^[0-9a-f]{16}$'`,
+    ),
+    check('intake_partner_keys_ciphertext_check', sql`octet_length(secret_ciphertext) <= 512`),
+    check('intake_partner_keys_request_count_check', sql`request_count >= 0`),
+    check('intake_partner_keys_expiry_check', sql`expires_at IS NULL OR expires_at > created_at`),
+    index('intake_partner_keys_source_idx').on(t.source, t.createdAt.desc().nullsFirst()),
+  ],
+);
+
+export type IntakePartnerKey = typeof intakePartnerKeys.$inferSelect;

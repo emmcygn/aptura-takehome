@@ -12,6 +12,8 @@ export const jobQuizDraftInput = z.strictObject({
   title: z.string().trim().min(1).max(160),
   passMark: z.number().min(0).max(100),
   questions: z.array(draftQuestion).max(10),
+  /** Hide live scoring: results wait for an ops review. Left out keeps what is saved. */
+  holdForReview: z.boolean().optional(),
 });
 export type JobQuizDraftInput = z.infer<typeof jobQuizDraftInput>;
 

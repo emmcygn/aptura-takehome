@@ -130,6 +130,39 @@ describe('job quiz builder', () => {
     ).rejects.toMatchObject({ reason: 'job_quiz_invalid' });
   });
 
+  // Review comment: ops can turn off live scoring at quiz creation (hide_live_scoring).
+  it('saves "hold results for review" on the draft, keeps it on edit, and copies it to a new version', async () => {
+    const world = await setup();
+    const created = await createJobQuizDraft(world.deps, world.ops.id, world.jobId, {
+      ...draft,
+      holdForReview: true,
+    });
+    expect((await getJobQuiz(database.db, world.jobId)).quiz?.draft).toMatchObject({
+      holdForReview: true,
+    });
+    // An edit that leaves the setting out keeps it.
+    await updateJobQuizDraft(world.deps, world.ops.id, world.jobId, created.versionId, draft);
+    expect((await getJobQuiz(database.db, world.jobId)).quiz?.draft?.holdForReview).toBe(true);
+    await publishJobQuiz(world.deps, world.ops.id, world.jobId, created.versionId);
+    const next = await createJobQuizVersion(
+      world.deps,
+      world.ops.id,
+      world.jobId,
+      created.versionId,
+    );
+    const [copied] = await database.db
+      .select({ hold: assessmentVersions.holdResultsForReview })
+      .from(assessmentVersions)
+      .where(eq(assessmentVersions.id, next.versionId));
+    expect(copied?.hold).toBe(true);
+  });
+
+  it('defaults to live scoring', async () => {
+    const world = await setup();
+    await createJobQuizDraft(world.deps, world.ops.id, world.jobId, draft);
+    expect((await getJobQuiz(database.db, world.jobId)).quiz?.draft?.holdForReview).toBe(false);
+  });
+
   it('validates the pass mark range at the API boundary', () => {
     expect(jobQuizDraftInput.safeParse({ ...draft, passMark: -1 }).success).toBe(false);
     expect(jobQuizDraftInput.safeParse({ ...draft, passMark: 101 }).success).toBe(false);

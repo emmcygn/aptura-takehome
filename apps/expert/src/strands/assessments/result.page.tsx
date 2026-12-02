@@ -1,4 +1,4 @@
-import { Button, ButtonLink, Card, CardSkeleton, Loading } from '@aptura/ui';
+import { Badge, Button, ButtonLink, Card, CardSkeleton, Loading, type BadgeTone } from '@aptura/ui';
 import { useEffect, useRef, useState } from 'react';
 import type { PageProps } from '../../pages';
 import {
@@ -49,12 +49,32 @@ const reasons = {
   consent_withdrawn: 'Consent for this project test was withdrawn, so the attempt ended.',
 } as const;
 
-const nextActor: Record<ResultView['next'], string> = {
-  expert: 'Next step: you.',
-  ops: 'Next step: the Aptura team. You do not need to do anything.',
-  system: 'Next step: it happens automatically. You do not need to do anything.',
-  nobody: 'There is nothing more to do here.',
+/** A short tag beside the heading, so the outcome reads at a glance. */
+const tags: Record<ResultView['attempt']['state'], [BadgeTone, string]> = {
+  open: ['info', 'In progress'],
+  access_ended: ['neutral', 'Closed'],
+  waiting: ['info', 'Pending'],
+  passed: ['success', 'Pass'],
+  not_passed: ['danger', 'Fail'],
+  no_result: ['neutral', 'Not marked'],
+  cancelled: ['neutral', 'Does not count'],
 };
+
+const nextActor: Record<ResultView['next'], string> = {
+  expert: 'It’s over to you. Your options are below.',
+  ops: 'The Aptura team will look at this next. You don’t need to do anything.',
+  system: 'This updates on its own. You don’t need to do anything.',
+  nobody: 'There’s nothing more to do here.',
+};
+
+/** What the expert should read under "What happens next". The retry line says it better. */
+function nextText(view: ResultView, canRetry: boolean) {
+  if (view.next === 'expert' && view.attempt.state === 'open') return 'Carry on answering.';
+  if (view.next === 'expert' && canRetry) {
+    return view.retryAt ? null : 'You can take this assessment again.';
+  }
+  return nextActor[view.next];
+}
 
 function stateText(view: ResultView) {
   switch (view.attempt.state) {
@@ -275,21 +295,39 @@ function ResultBody({ attemptId, first }: { attemptId: string; first: ResultView
       ? 'No saved answers to show.'
       : `${label}: revision ${progress.revision}, saved at ${formatTime(progress.savedAt)}.`;
 
+  const showRetry = retry !== null && progress.state !== 'open';
+  const next = nextText(view, showRetry);
+
   return (
     <div className="flex w-full min-w-0 max-w-3xl flex-col gap-5">
       <Card title={view.title}>
         <div className="flex flex-col gap-2">
-          <h3
-            ref={heading}
-            tabIndex={-1}
-            className="font-heading text-[1.625rem] leading-tight tracking-[-0.01em]"
-          >
-            {headings[progress.state]}
-          </h3>
+          <div className="flex flex-wrap items-center gap-3">
+            <h3
+              ref={heading}
+              tabIndex={-1}
+              className="font-heading text-[1.625rem] leading-tight tracking-[-0.01em]"
+            >
+              {headings[progress.state]}
+            </h3>
+            <Badge tone={tags[progress.state][0]}>{tags[progress.state][1]}</Badge>
+          </div>
           <p>{stateText(view)}</p>
-          {reason && <p>{reason}</p>}
+          {view.heldForReview && progress.state === 'waiting' && (
+            <p data-testid="held-for-review">
+              The Aptura team reviews every result for this quiz before it’s shared, so there’s no
+              score yet. You’ll see your result here once the review is done.
+            </p>
+          )}
+          {reason && <p className="text-ink-muted">{reason}</p>}
           {view.feedback && <p className="whitespace-pre-wrap wrap-anywhere">{view.feedback}</p>}
-          <p>{nextActor[view.next]}</p>
+        </div>
+        <div
+          className="mt-4 flex flex-col gap-2 border-t border-line pt-4"
+          data-testid="result-next"
+        >
+          <h4 className="text-sm font-medium text-ink-muted">What happens next</h4>
+          {next && <p>{next}</p>}
           {marking && (
             <p role="status">
               {stalled
@@ -316,6 +354,13 @@ function ResultBody({ attemptId, first }: { attemptId: string; first: ResultView
             </p>
           )}
           {view.retryAt && <p>You can try again after {formatWhen(view.retryAt)}.</p>}
+          {showRetry && (
+            <div className="flex flex-wrap gap-2">
+              <ButtonLink variant="primary" href={retry}>
+                Try again
+              </ButtonLink>
+            </div>
+          )}
         </div>
       </Card>
 
@@ -352,17 +397,9 @@ function ResultBody({ attemptId, first }: { attemptId: string; first: ResultView
         </Card>
       )}
 
-      {retry && progress.state !== 'open' && (
-        <p>
-          <ButtonLink variant="primary" href={retry}>
-            Try again
-          </ButtonLink>
-        </p>
-      )}
-
       <Card title="Your answers">
         <div className="flex flex-col gap-3">
-          <p>{counted}</p>
+          <p className="text-sm text-ink-muted">{counted}</p>
           {progress.savedAt !== null && (
             <AnswerList content={view.content} answers={progress.answers} />
           )}

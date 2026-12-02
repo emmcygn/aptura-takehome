@@ -15,6 +15,7 @@ import { insertAccount, TestBrowser } from '../../testing/app.js';
 import { useTestDatabase } from '../../testing/database.js';
 import { insertProject, signInOps } from '../../testing/jobs.js';
 import { addDemoProject } from './demo.js';
+import { listProjects, readProject } from './service.js';
 
 const database = useTestDatabase();
 
@@ -251,6 +252,46 @@ describe('inviting experts', () => {
     expect(queued).toHaveLength(1);
     const vars = (queued[0]?.data as { vars: { inviteUrl: string } }).vars;
     expect(vars.inviteUrl).toContain(`/projects?invitation=${rows[0]!.id}`);
+  });
+
+  it("describes the role in the invite from the project's fields, and thanks a returning expert", async () => {
+    const ops = await setup();
+    const past = await insertProject(ops.db, ops.ops.id, 'completed');
+    await ops.db
+      .update(projects)
+      .set({ name: 'Clinical evidence review' })
+      .where(eq(projects.id, past));
+    await ops.db.insert(projectAssignments).values({
+      projectId: past,
+      expertId: ops.expert.id,
+      status: 'completed',
+      assignedBy: ops.ops.id,
+      assignedAt: new Date(Date.now() - 90 * 86_400_000),
+      // Ended just now, so the Bring back tests later in this file don't list them as away.
+      endedAt: new Date(),
+    });
+    const projectId = await activeProject(ops);
+    await ops.db
+      .update(projects)
+      .set({
+        description: 'Review phase II protocols.',
+        requiredDomains: ['oncology'],
+        startsOn: '2027-01-10',
+        endsOn: null,
+      })
+      .where(eq(projects.id, projectId));
+    expect((await invite(ops, projectId, [ops.expert.id])).error).toBeUndefined();
+    const [email] = await emailsTo(ops.expert.id, 'project.invited');
+    const vars = (email?.data as { vars: Record<string, unknown> }).vars;
+    expect(vars).toMatchObject({
+      roleSummary: 'Review phase II protocols.',
+      domains: ['oncology'],
+      startsOn: '2027-01-10',
+      pastProjectName: 'Clinical evidence review',
+    });
+    // Missing values are left out, so the email drops their lines.
+    expect(vars).not.toHaveProperty('endsOn');
+    expect(vars).not.toHaveProperty('hoursPerWeek');
   });
 
   it('never sends the same invite twice, even when the click is repeated', async () => {
@@ -596,4 +637,20 @@ describe('the made-up project', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ status: 'draft', clientName: 'Brightwater Medical' });
   });
+});
+
+// Swarm M7: the list showed 0 jobs and 0 / 5 staffed while the project page showed 2 and 1.
+it('counts jobs and staffed people on the list exactly as the project page does', async () => {
+  const { seed } = await import('@aptura/db/seed');
+  await seed(database.db, { password: 'projects list test' });
+  const { projects } = await listProjects(database.db);
+  expect(projects.some(({ jobCount }) => jobCount > 0)).toBe(true);
+  for (const row of projects) {
+    const page = await readProject(database.db, row.id);
+    expect({ id: row.id, jobs: row.jobCount, active: row.activeCount }).toEqual({
+      id: row.id,
+      jobs: page.jobs.length,
+      active: page.activeCount,
+    });
+  }
 });

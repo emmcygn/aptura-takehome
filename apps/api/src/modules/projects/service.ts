@@ -3,7 +3,6 @@ import {
   lockUserRows,
   newId,
   projectAssignments,
-  projectInvitations,
   projects,
   projectStaffingState,
   users,
@@ -199,9 +198,14 @@ export async function listProjects(db: Db) {
       startsOn: projects.startsOn,
       endsOn: projects.endsOn,
       createdAt: projects.createdAt,
-      jobCount: sql<number>`(SELECT count(*)::int FROM ${jobs} WHERE ${jobs.projectId} = ${projects.id})`,
-      activeCount: sql<number>`(SELECT count(*)::int FROM ${projectAssignments} WHERE ${projectAssignments.projectId} = ${projects.id} AND ${projectAssignments.status} = 'active')`,
-      pendingInvites: sql<number>`(SELECT count(*)::int FROM ${projectInvitations} WHERE ${projectInvitations.projectId} = ${projects.id} AND ${projectInvitations.status} = 'pending' AND ${projectInvitations.expiresAt} > now())`,
+      // Drizzle writes columns without their table in a one-table select, so
+      // `project_id = id` here compared with the subquery's own id and every
+      // count was 0 (swarm M7). Name both tables in the SQL.
+      jobCount: sql<number>`(SELECT count(*)::int FROM jobs j WHERE j.project_id = projects.id)`,
+      activeCount: sql<number>`(SELECT count(*)::int FROM project_assignments pa
+        WHERE pa.project_id = projects.id AND pa.status = 'active')`,
+      pendingInvites: sql<number>`(SELECT count(*)::int FROM project_invitations pi
+        WHERE pi.project_id = projects.id AND pi.status = 'pending' AND pi.expires_at > now())`,
     })
     .from(projects)
     .orderBy(desc(projects.createdAt), desc(projects.id))

@@ -223,6 +223,8 @@ export const resultView = z.strictObject({
   /** The start page, when another try might be possible. */
   startPath: z.string().nullable(),
   retryAt: instant.nullable(),
+  /** The Aptura team reviews every result for this quiz before it is shared. */
+  heldForReview: z.boolean(),
 });
 export type ResultView = z.infer<typeof resultView>;
 

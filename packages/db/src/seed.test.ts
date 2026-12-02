@@ -733,6 +733,50 @@ describe('seed', () => {
     expect([...started]).toEqual([]);
   });
 
+  // Swarm M3: seeded Ready experts showed "must agree to the project terms first".
+  it('gives every Ready expert on a project a usable agreement to their offer, and keeps staffed terms', async () => {
+    const ready = await db.execute<{ email: string; usable: boolean; text: string | null }>(sql`
+      SELECT u.email,
+        EXISTS (
+          SELECT 1 FROM project_consents c
+          WHERE c.expert_id = a.expert_id AND c.project_id = o.project_id AND c.offer_id = o.id
+            AND c.status = 'active' AND c.expires_at > now() + interval '7 days'
+            AND c.starts_on >= current_date
+            AND c.consent_generation = 1 AND c.requirements_revision = 1
+            AND (c.rate_minor, c.currency, c.rate_unit, c.hours_per_week, c.starts_on)
+              = (o.rate_minor, o.currency, o.rate_unit, o.hours_per_week, o.starts_on)
+        ) AS usable,
+        (SELECT d.terms_text FROM agreement_addenda d
+          JOIN project_consents c ON c.id = d.consent_id
+          WHERE c.offer_id = o.id) AS text
+      FROM applications a
+      JOIN users u ON u.id = a.expert_id
+      JOIN offers o ON o.application_id = a.id AND o.status = 'accepted'
+      WHERE a.status = 'ready' AND o.project_id IS NOT NULL
+      ORDER BY u.email
+    `);
+    expect(ready.map(({ email }) => email)).toEqual(
+      expect.arrayContaining(['tamsin.vale@example.com', 'priya.noll@example.com']),
+    );
+    for (const row of ready) {
+      expect(row, row.email).toMatchObject({ usable: true });
+      expect(row.text).toMatch(/^Project: .+\nPay: .+\nEstimated hours per week: 20\n/);
+    }
+
+    const staffed = await db.execute<{ email: string; status: string; terms: boolean }>(sql`
+      SELECT u.email, c.status, t.assignment_id IS NOT NULL AS terms
+      FROM project_assignments pa
+      JOIN users u ON u.id = pa.expert_id
+      LEFT JOIN project_assignment_terms t ON t.assignment_id = pa.id
+      LEFT JOIN project_consents c ON c.id = t.consent_id
+      WHERE pa.status = 'active'
+      ORDER BY u.email
+    `);
+    expect(staffed.length).toBeGreaterThan(0);
+    for (const row of staffed)
+      expect(row, row.email).toMatchObject({ status: 'used', terms: true });
+  });
+
   it('gives every application one step per job step, in a consistent order', async () => {
     const mismatched = await db.execute<{ id: string }>(sql`
       SELECT a.id

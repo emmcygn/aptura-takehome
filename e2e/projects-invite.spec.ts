@@ -66,6 +66,8 @@ test('ops invites an expert to a new project and the expert accepts and applies'
     await ops.getByLabel(/^Skill/).selectOption({ label: 'derivatives' });
     await ops.getByRole('button', { name: 'Search', exact: true }).click();
     await ops.getByRole('checkbox', { name: 'Keiko Tanaka' }).check();
+    // The job lists no pay, so the invite's rate starts empty.
+    await ops.getByLabel('Rate', { exact: true }).fill('90');
     await ops.getByRole('button', { name: 'Send 1 invite' }).click();
     await expect(ops.getByText('Keiko Tanaka: Invited')).toBeVisible();
     await expect(ops.getByRole('table', { name: 'Invitations' })).toContainText('Keiko Tanaka');

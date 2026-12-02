@@ -185,6 +185,10 @@ describe('ops review → tier → re-staff list → invite', () => {
       template: 'expert.reactivation',
       vars: { firstName: 'Mirela', pastProjectName: DEMO_QUALITY_PROJECT },
     });
+    // Says why in plain words, never the tier name an expert must not see.
+    const reasons = (sent[0]?.data as { vars: { fitReasons?: string[] } }).vars.fitReasons ?? [];
+    expect(reasons.join(' ')).toContain(`your work on ${DEMO_QUALITY_PROJECT}`);
+    expect(reasons.join(' ')).not.toMatch(/Re-staff|Eligible|Provisional|tier/i);
     expect(
       (await listRestaff({ db }, trialsId)).rows.find((r) => r.expertId === mirela)?.invited,
     ).toBe(true);

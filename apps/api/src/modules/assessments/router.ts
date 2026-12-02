@@ -11,6 +11,7 @@ import {
 } from './job-quizzes.js';
 import type { getPracticePage, updatePractice } from './practice.js';
 import { practiceAnswers } from './practice-quiz.js';
+import { listHeldResults, releaseHeldResult } from './held-results.js';
 import { archiveAssessment, listLibrary, reuseAssessment } from './library.js';
 import { deliveryRouter } from './router-delivery.js';
 
@@ -61,6 +62,20 @@ export const assessmentsRouter = router({
     archive: opsProcedure
       .input(z.strictObject({ assessmentId: id }))
       .mutation(({ ctx, input }) => archiveAssessment(ctx, ctx.user.id, input.assessmentId)),
+  }),
+  /** Ops: results held for review (hold_results_for_review) and their release. */
+  heldResults: router({
+    list: opsProcedure.query(({ ctx }) => listHeldResults(ctx.db)),
+    release: opsProcedure
+      .input(
+        z.strictObject({
+          attemptId: id,
+          requestId: id,
+          passed: z.boolean(),
+          note: z.string().trim().max(1000).optional(),
+        }),
+      )
+      .mutation(({ ctx, input }) => releaseHeldResult(ctx, ctx.user.id, input)),
   }),
   jobQuiz: router({
     get: opsProcedure

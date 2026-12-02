@@ -8,6 +8,10 @@ import { account, network, requestId, wireReply, type Reply } from '../../test/n
 const jobId = '0198b3c4-0000-7000-8000-000000000001';
 const projectId = '0198b3c4-0000-7000-8000-000000000002';
 
+/** The pay line under the form, not the copy in "About the role". */
+const payPreview = (text: string) =>
+  screen.getAllByText(text).find((node) => node.closest('[aria-label="About the role"]') === null);
+
 function open(path: string) {
   const router = createAppRouter(createMemoryHistory({ initialEntries: [path] }));
   render(<App router={router} />, { onCaughtError: () => undefined });
@@ -164,7 +168,7 @@ describe('the job editor', () => {
     open(`/jobs/${jobId}`);
     await screen.findByDisplayValue('Senior analyst');
     expect(screen.getByLabelText(/^Lowest rate/)).toHaveValue('5000');
-    expect(screen.getByText('£50–£80 per hour')).toBeVisible();
+    expect(payPreview('£50–£80 per hour')).toBeVisible();
 
     fireEvent.change(screen.getByLabelText(/^Pay is for/), { target: { value: 'task' } });
     expect(screen.getByLabelText(/^Lowest rate/)).toHaveValue('');
@@ -177,6 +181,18 @@ describe('the job editor', () => {
     fireEvent.change(screen.getByLabelText(/^Currency/), { target: { value: 'USD' } });
     expect(screen.getByLabelText(/^Lowest rate/)).toHaveValue('');
     expect(screen.getByLabelText(/^Highest rate/)).toHaveValue('');
+  });
+
+  it('describes the role as the emails will, leaving out what is missing', async () => {
+    network(() => ({ data: { user: account } }));
+    serve({ 'jobs.opsGet': () => ({ data: jobData() }) });
+    open(`/jobs/${jobId}`);
+    const role = within(await screen.findByRole('region', { name: 'About the role' }));
+    expect(role.getByText('Senior analyst')).toBeVisible();
+    expect(role.getByText('Review evidence.')).toBeVisible();
+    expect(role.getByText('£50–£80 per hour')).toBeVisible();
+    // No fields on this job, so no Field line.
+    expect(role.queryByText('Field')).not.toBeInTheDocument();
   });
 
   it('shows what is missing, keeps Publish off, and warns that per-task rates are not a promise', async () => {
@@ -197,7 +213,7 @@ describe('the job editor', () => {
     await screen.findByDisplayValue('Senior analyst');
     expect(screen.getByText('Add at least one requirement or skill.')).toBeVisible();
     expect(screen.getByRole('button', { name: 'Publish job' })).toBeDisabled();
-    expect(screen.getByText('Up to US$9 per task')).toBeVisible();
+    expect(payPreview('Up to US$9 per task')).toBeVisible();
     expect(
       screen.getByText('A rate per task or case is not a promise of how much work there will be.'),
     ).toBeVisible();
@@ -361,6 +377,8 @@ describe('a new job', () => {
     expect(created).toHaveLength(0);
 
     fireEvent.change(screen.getByLabelText(/^Project/), { target: { value: 'talent-pool' } });
+    // Swarm minor 7: the error clears as soon as the field changes.
+    expect(screen.queryByText(/Choose a project, or Always open/)).toBeNull();
     expect(screen.getByText(/You cannot staff them from here/)).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Create job' }));
     await waitFor(() => expect(created).toHaveLength(1));

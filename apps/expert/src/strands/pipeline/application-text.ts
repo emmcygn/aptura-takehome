@@ -84,7 +84,8 @@ export function nextText(next: NextAction, quizAvailable: boolean): string {
     case 'send_offer':
       return 'You passed. Our team will send you an offer next.';
     case 'assign':
-      return 'You are ready. Our team will add you to a project next.';
+      // Also shown after ops removes someone from a project, so it promises nothing (swarm minor 2).
+      return 'You are ready for project work. Our team will contact you when a project fits.';
     case 'staffed':
       return 'You are on a project. There is nothing else to do here.';
     case 'declined':

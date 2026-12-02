@@ -135,6 +135,7 @@ export function getResult(
       feedback: null,
       application: { id: target.step.applicationId, state: updating ? 'updating' : 'current' },
       ...(await readNext(tx, deps, row, target, asOf, { accessEnded, updating })),
+      heldForReview: row.holdResultsForReview,
     });
   });
 }

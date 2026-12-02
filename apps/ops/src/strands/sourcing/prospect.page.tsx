@@ -141,8 +141,8 @@ function Prospect({ prospectId }: { prospectId: string }) {
               {data.reviewPairs.map((pair) => (
                 <li key={pair.id}>
                   <TextLink href={`/prospects/${pair.otherId}`}>{pair.otherName}</TextLink> (
-                  {pair.otherDisplayId}), score {pair.score.toFixed(2)}. Decide on the Sourcing
-                  page.
+                  {pair.otherDisplayId}), score {pair.score.toFixed(2)}.{' '}
+                  <TextLink href="/sourcing?tab=duplicates">Compare and decide</TextLink>.
                 </li>
               ))}
             </ul>

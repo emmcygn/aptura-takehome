@@ -11,11 +11,15 @@ declare const DOCUMENT_CHECK_BUILT: true;
 
 const MAX_RUNNING = 4;
 const MAX_WAITING = 4;
-const QUEUE_TIMEOUT_MS = 500;
+// A queued check waits for a worker to start and finish. On the 0.5 vCPU
+// Fargate task that takes over 500 ms, so the fifth of 5 CV uploads at once
+// timed out in the queue and got a 503 (swarm M4). The request deadline still
+// bounds the wait.
+const QUEUE_TIMEOUT_MS = 5_000;
 const BUNDLE_TIMEOUT_MS = 4_000;
 const STARTUP_TIMEOUT_MS = 8_000;
 const CHECK_TIMEOUT_MS = 3_000;
-// Cold source check: 500 + 4,000 + 8,000 + 3,000 = 15,500 ms.
+// Cold source check: 5,000 + 4,000 + 8,000 + 3,000 = 20,000 ms.
 // The request signal also covers work before and after inspection.
 let running = 0;
 const waiting = new Set<() => void>();

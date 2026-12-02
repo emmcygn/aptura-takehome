@@ -321,6 +321,16 @@ describe('demo stack', () => {
     expect(server).toContain('parameter/aptura-demo/anthropic-api-key');
   });
 
+  // Swarm B1: signing a contract writes its PDF under document/contracts/.
+  it('lets the API write the signed contract PDF, as signing does', () => {
+    const roles = template.findResources('AWS::IAM::Role');
+    const api = Object.entries(roles).find(([id]) => id.startsWith('ApiRole'))?.[1] as Json;
+    const puts = ((api['Properties'] as Json)['Policies'] as Json[])
+      .flatMap((policy) => (policy['PolicyDocument'] as Json)['Statement'] as Json[])
+      .filter((statement) => list(statement['Action']).includes('s3:PutObject'));
+    expect(JSON.stringify(puts)).toContain('/document/contracts/*');
+  });
+
   it('encrypts queues, refuses plain HTTP and sends failed jobs to the dead-letter queue', () => {
     const queues = props('AWS::SQS::Queue');
     expect(queues).toHaveLength(2);

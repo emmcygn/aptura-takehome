@@ -94,7 +94,7 @@ test('ops publishes a job quiz and an expert passes it', async ({ context, page:
   });
 
   await test.step('ops sees the named result', async () => {
-    await ops.getByRole('link', { name: 'Applicants', exact: true }).click();
+    await ops.getByRole('link', { name: 'Experts in review', exact: true }).click();
     await ops
       .getByRole('row')
       .filter({ hasText: EXPERT.name })

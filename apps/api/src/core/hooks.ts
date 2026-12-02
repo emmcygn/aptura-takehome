@@ -87,11 +87,18 @@ export type ModuleHooks = {
     bind(input: Pick<AppDeps, 'env' | 'ports' | 'seams'>): RecoveryHook['run'];
     intervalMs: number;
     batchSize: number;
+    /** Leave the hook unscheduled when this says no, e.g. behind a feature flag. */
+    enabled?(env: AppDeps['env']): boolean;
   }[];
   erasure?: readonly NamedErasureHook[];
   demo?: readonly {
     name: string;
-    bind(input: { db: Db; readCoreDemoCvs(): Promise<readonly DemoCv[]> }): DemoHook;
+    bind(input: {
+      db: Db;
+      readCoreDemoCvs(): Promise<readonly DemoCv[]>;
+      /** Absent in callers that seed without settings; treat that as every flag off. */
+      env?: AppDeps['env'];
+    }): DemoHook;
   }[];
 };
 

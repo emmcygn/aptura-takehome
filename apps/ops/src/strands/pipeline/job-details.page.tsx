@@ -15,6 +15,7 @@ import { useCallback, useState } from 'react';
 import type { PageProps } from '../../pages';
 import { describeProblem } from '../../problems';
 import { usePrivateApi } from '../../router';
+import { RoleSummary } from './role-summary';
 import { JobForm, stepLabel, type JobFormValues } from './job-form';
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -246,6 +247,16 @@ function ExistingJob({ jobId }: { jobId: string }) {
           {actionError}
         </p>
       )}
+
+      <RoleSummary
+        note="How invite and Bring back emails describe this work. Lines with nothing to show are left out."
+        role={{
+          roleTitle: saved.title,
+          description: saved.description,
+          domains: saved.domains,
+          pay: saved.pay,
+        }}
+      />
 
       <Card>
         <h2 className="font-heading text-[1.5rem] leading-tight tracking-[-0.01em]">

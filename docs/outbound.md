@@ -120,8 +120,82 @@ two known people merge on email, and the rest are new.
   token it links by exact normalized email. The response is only
   `{ linked: boolean }`.
 
-Sequences are a single first touch. `followed_up` and `replied` exist in the state
-list for the next step (a follow-up button, reply detection).
+First touch is a single email. Multi-step sequences are below, behind a flag.
+
+## Sequences (behind `OUTREACH_SEQUENCES`)
+
+Multi-step outreach and the email template builder ([email.md](email.md#template-builder)).
+**Off by default.** With `OUTREACH_SEQUENCES=off` the app behaves exactly as without them:
+
+- the `sequences.*` procedures and the `GET /api/outreach/open/:token` route are not mounted
+  (calls get NOT_FOUND / 404);
+- the worker schedules no `outreach.sequence_schedule` hook, and the three sequence jobs do
+  nothing if a stale message arrives;
+- the ops app shows no links (it asks `outreach.features`, which reads only the setting);
+- the demo seed doesn't add the sequence;
+- the seven new tables exist, but nothing reads or writes them. `flag-off.db.test.ts` runs the
+  whole first-touch flow (send, deliver, sign-up, unsubscribe) with the flag off and checks
+  Postgres's own counters show no scan, insert, update or delete on any of them.
+
+**Turn it on.** Set `OUTREACH_SEQUENCES=on` for both the API and the worker. Locally:
+`OUTREACH_SEQUENCES=on pnpm dev`, and `OUTREACH_SEQUENCES=on pnpm db:reset` to seed the made-up
+sequence. On AWS: deploy with CDK context `-c outreachSequences=on`; both Fargate tasks get the
+variable (`infra/lib/services-stack.ts`). The browser tests run with it on. Turning it off again
+stops new steps at once; enrollments keep their state and resume when it is turned back on. A
+step whose send job was already queued when the flag went off is dropped, and that enrollment
+stays "Sending" (known gap).
+
+**Model.** `outreach_sequences` (name, optional project, max steps, quiet hours) has ordered
+`outreach_sequence_steps`, each a pinned builder template version and a delay in days.
+`outreach_sequence_enrollments` is one person per sequence (`active` → `sending` → `active`
+… → `completed`, or `stopped` with a reason). `outreach_sequence_sends` is one row per step,
+inserted once (`unique(enrollment_id, position)`). `outreach_saved_filters` names a prospect
+search to enroll from. Migration `20261202152344_outreach_sequences`.
+
+**Enrolling.** From the prospects list (search and status, tick people) or a saved filter (up to
+200 people). The same checks as a send run first, across every merged ID: erased, converted,
+suppressed (any reason), `do_not_contact`, replied, no email. One enrollment per person per
+sequence. The person's time zone is read from an intake source's location when the country
+(or US state) pins one down; otherwise it is unknown.
+
+**Sending.** Every minute the worker queues `outreach.sequence_tick` (dedupe key per minute).
+The tick takes up to 100 due enrollments, each in its own transaction, and for each one either
+stops it, finishes it, defers it, or inserts the step's send row and queues
+`outreach.send_sequence_step` with dedupe key `outreach.sequence_step:<enrollment>:<position>`.
+Deferrals:
+
+- **Quiet hours** in the person's zone, only when the zone is known.
+- **One email per person per day**, across every sequence and first-touch outreach.
+- **Project-outreach rule**: a sequence tied to a project waits out 7 days after another
+  sequence for the same project emailed the person (the same window as the experts' rule in
+  `core/email/project-outreach.ts` on `polish`). Once a person signs up they leave sequences,
+  so the experts' rule takes over from there.
+
+The send job works like first touch: it locks the send, checks the stop rules again, mints the
+invite token (only its sha256 is saved), saves `send_attempted_at`, then sends through
+`ports.email` with `outreach-sequence:<sendId>` as the idempotency key and RFC 8058 headers.
+A redelivery that finds the marker does nothing. A retryable refusal clears it and throws. **An
+unknown outcome is never resent**: the enrollment stops with `unknown_outcome` for a person to
+check. After an accepted send the next step falls due `delay_days` later; after the last step,
+or `max_steps`, the enrollment completes.
+
+**Stopping.** Checked before every step and again in the send job: `replied` (ops presses
+"Mark replied"; reply detection isn't built), `signed_up` (the person is linked to an expert,
+by the sequence link or by email), `unsubscribed`, `bounced` (a `bounced` or `complained`
+suppression), `suppressed`, `do_not_contact`, `erased`, `no_email`. The unsubscribe link and
+`outreach.claimInvite` also stop them straight away when the flag is on.
+
+**Links.** The invite link is `EXPERT_APP_URL/api/outreach/open/<token>`: the API counts the
+first open of that email (`link_opened_at`) and redirects to `/sign-up?invite=<token>`, where
+the normal claim flow links the person. Mail scanners that prefetch links count as opens.
+
+**Ops view.** `/outreach/sequences` lists each sequence's funnel: enrolled, sent per step,
+opened link, signed up, and stopped by reason. A sequence page enrolls people, pauses or
+resumes, runs due steps now, and (not in production) "Advance 1 day", which moves that
+sequence's own timestamps back a day so the next step falls due.
+
+**Seed.** One made-up sequence, "Oncology reviewers (demo, 3 steps)": day 0, day 3, day 7,
+quiet 21:00–08:00, from three builder templates.
 
 ## Privacy and compliance
 
@@ -175,7 +249,7 @@ list for the next step (a follow-up button, reply detection).
 - Enrichment APIs and real scraping, behind the same import path, as new source
   kinds.
 - Reply detection, bounces and complaints from provider webhooks into
-  `contact_suppressions`. A follow-up step and stop rules.
+  `contact_suppressions` (sequences already stop on them).
 - A raw RFC 8058 POST endpoint for one-click unsubscribe. The retention job.
 - Split: undo a wrong merge by clearing `merged_into` and recomputing golden
   fields, logged as a new merge-log entry.
@@ -194,3 +268,5 @@ list for the next step (a follow-up button, reply detection).
 | Expert sign-up link                                    | `apps/expert/src/invite.ts`, `apps/expert/src/strands/sourcing/welcome.page.tsx` |
 | Browser test                                           | `e2e/outbound.spec.ts`                                                           |
 | Intake gateway (any source → prospects)                | [intake.md](intake.md)                                                           |
+| Sequences and builder (flagged)                        | `apps/api/src/modules/outreach/sequences/`, `apps/ops/src/strands/sourcing/`     |
+| Sequences browser test                                 | `e2e/sequences.spec.ts`                                                          |

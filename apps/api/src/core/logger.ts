@@ -1,7 +1,7 @@
 import type { Logger as PortsLogger } from '@aptura/ports';
 import { pino, type DestinationStream, type Logger } from 'pino';
 import { jobRegistry } from '../registry.js';
-import { describeError } from './errors/describe-error.js';
+import { describeErrorForLog } from './errors/describe-error.js';
 import { currentRequestId } from './request-context.js';
 
 export type AppLogger = Logger;
@@ -26,8 +26,9 @@ const SECRET_FIELDS = [
 
 /**
  * Structured JSON logs. Log ids, names, codes and counts. Errors go in as
- * `{ err }`, which keeps their class and code while omitting messages and stack strings
- * (see `describeError`).
+ * `{ err }`, which keeps their class, code, redacted first message line and
+ * runtime stack frames (see `describeErrorForLog`). Every line carries the
+ * request ID while a request is running.
  */
 export function createLogger(
   service: 'api' | 'worker',
@@ -42,7 +43,7 @@ export function createLogger(
       const requestId = currentRequestId();
       return requestId === undefined ? {} : { requestId };
     },
-    serializers: { err: describeError, error: describeError },
+    serializers: { err: describeErrorForLog, error: describeErrorForLog },
     redact: {
       paths: SECRET_FIELDS.flatMap((name) => [name, `*.${name}`]),
       censor: '[redacted]',

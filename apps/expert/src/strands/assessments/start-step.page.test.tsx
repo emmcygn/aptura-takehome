@@ -81,6 +81,23 @@ it('shows every rule and starts nothing on opening', async () => {
   expect(delivery.start.mutate).not.toHaveBeenCalled();
 });
 
+// Review comment (General, both apps): buttons should line up at consistent sizes.
+it('puts Start first and View your application beside it, in one row', async () => {
+  delivery.getStart.mutate.mockResolvedValue({
+    ...startView(),
+    applicationId: '01936f3e-7b1a-7c3d-8e4f-0123456789ab',
+  });
+  open();
+  const start = await screen.findByRole('button', { name: 'Start quiz' });
+  const row = screen.getByTestId('start-actions');
+  expect(row.className).toContain('flex');
+  expect([...row.children].map((child) => child.textContent)).toEqual([
+    'Start quiz',
+    'View your application',
+  ]);
+  expect(row.firstElementChild).toBe(start);
+});
+
 it('shows extra time in the limit', async () => {
   delivery.getStart.mutate.mockResolvedValue(
     startView({ status: 'ready' }, { timeLimitWithExtraSeconds: 1350 }),

@@ -13,6 +13,7 @@ import type {
 } from './enums.js';
 import { newId } from './ids.js';
 import {
+  agreementAddenda,
   applicationSteps,
   applications,
   assessmentAttempts,
@@ -32,7 +33,9 @@ import {
   notes,
   notifications,
   offers,
+  projectAssignmentTerms,
   projectAssignments,
+  projectConsents,
   projects,
   users,
 } from './schema/index.js';
@@ -1072,6 +1075,10 @@ const OPEN_OFFER_DAYS = 30;
  * Both projects with open offers end later than this.
  */
 const OPEN_OFFER_STARTS_IN_DAYS = 45;
+/** A Ready expert's start date is at least this far ahead, so ops can still assign them. */
+const READY_STARTS_IN_DAYS = 14;
+/** As in the staffing module: an agreement to a project's terms lasts 30 days. */
+const CONSENT_DAYS = 30;
 
 const isAssessmentKind = (kind: StepKind): boolean =>
   kind === 'assessment' || kind === 'project_test';
@@ -1540,6 +1547,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       let submittedRecorded = false;
       let passedRecorded = false;
       let seededOffer: SeedOffer | null = null;
+      let acceptedOffer: AcceptedSeedOffer | null = null;
       const assessmentScore = expert.score ?? 74 + ((index * 7) % 22);
 
       const listingProject = jobSeeds[expert.job].project;
@@ -1631,17 +1639,33 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
             };
             const { id: offerId } = seededOffer;
             const offerProjectId = projectKey === null ? null : projectIds[projectKey];
+            // A Ready expert is waiting to be placed, so their start date is still ahead.
+            const startsOn = isoDate(
+              accepted
+                ? new Date(
+                    Math.max(
+                      sentAt.getTime() + 14 * DAY_MS,
+                      expert.status === 'ready' ? daysAgo(-READY_STARTS_IN_DAYS).getTime() : 0,
+                    ),
+                  )
+                : daysAgo(-OPEN_OFFER_STARTS_IN_DAYS),
+            );
+            if (accepted && respondedAt !== null && offerProjectId !== null) {
+              acceptedOffer = {
+                ...seededOffer,
+                projectId: offerProjectId,
+                hoursPerWeek: 20,
+                startsOn,
+                respondedAt,
+              };
+            }
             await tx.insert(offers).values({
               ...seededOffer,
               applicationId,
               projectId: offerProjectId,
               status: accepted ? 'accepted' : 'sent',
               hoursPerWeek: 20,
-              startsOn: isoDate(
-                accepted
-                  ? new Date(sentAt.getTime() + 14 * DAY_MS)
-                  : daysAgo(-OPEN_OFFER_STARTS_IN_DAYS),
-              ),
+              startsOn,
               message: 'We would like to bring you onto the project at the rate below.',
               sentAt,
               expiresAt: new Date(sentAt.getTime() + offerDays * DAY_MS),
@@ -1975,6 +1999,19 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
           payload: { from: 'onboarding', to: 'ready' },
         });
       }
+      // Accepting an offer for a project is agreeing to its terms (offers.respond
+      // calls agreements.give). Seed that agreement too, or ops can't assign them.
+      const consent =
+        acceptedOffer === null
+          ? null
+          : await addSeedConsent(tx, {
+              expertId,
+              applicationId,
+              offer: acceptedOffer,
+              now,
+              // A staffed expert's agreement was used when they were assigned.
+              refresh: expert.status === 'ready',
+            });
       if (expert.status === 'staffed') {
         const projectKey = must(jobSeeds[expert.job].project ?? undefined, 'project for staffing');
         const at = clock.tick();
@@ -1990,6 +2027,23 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
           assignedBy: byOps.actorUserId,
           assignedAt: at,
           createdAt: at,
+        });
+        const used = must(consent ?? undefined, 'agreement for staffing');
+        // Assigning uses the agreement up and keeps its terms with the assignment.
+        await tx
+          .update(projectConsents)
+          .set({ status: 'used', endedAt: at })
+          .where(eq(projectConsents.id, used.id));
+        await tx
+          .insert(projectAssignmentTerms)
+          .values({ assignmentId, consentId: used.id, ...used.terms, createdAt: at });
+        await recordEvent(tx, {
+          ...byOps,
+          occurredAt: at,
+          type: 'project_consent.used',
+          subjectType: 'project_consent',
+          subjectId: used.id,
+          payload: { projectId: projectIds[projectKey] },
         });
         update.statusChangedAt = at;
         await recordEvent(tx, {
@@ -2174,6 +2228,144 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       applications: applicationCount,
     };
   });
+}
+
+interface AcceptedSeedOffer extends SeedOffer {
+  projectId: string;
+  hoursPerWeek: number;
+  startsOn: string;
+  respondedAt: Date;
+}
+
+const seedUnitLabels = {
+  hour: 'per hour',
+  day: 'per day',
+  task: 'per task',
+  case: 'per case',
+  fixed: 'fixed fee',
+} as const;
+
+const seedCalendarDate = new Intl.DateTimeFormat('en-GB', {
+  day: 'numeric',
+  month: 'long',
+  year: 'numeric',
+  timeZone: 'UTC',
+});
+
+/**
+ * The expert's agreement to the project terms of the offer they accepted, as
+ * `agreements.give` saves it: one active `project_consents` row and the exact
+ * text in `agreement_addenda`, in the same shape the staffing module writes.
+ * An agreement lasts 30 days, so a Ready expert's acceptance over two weeks
+ * old is saved as reconfirmed a day ago (experts can reconfirm in the app).
+ * Staffed experts' agreements are then marked used by their assignment.
+ */
+async function addSeedConsent(
+  tx: Tx,
+  input: {
+    expertId: string;
+    applicationId: string;
+    offer: AcceptedSeedOffer;
+    now: Date;
+    refresh: boolean;
+  },
+): Promise<{
+  id: string;
+  terms: Pick<
+    AcceptedSeedOffer,
+    'rateMinor' | 'currency' | 'rateUnit' | 'hoursPerWeek' | 'startsOn'
+  >;
+}> {
+  const { expertId, applicationId, offer, now } = input;
+  // Leave at least two weeks of the 30 days, so the demo can still assign them.
+  const freshest = new Date(now.getTime() - (CONSENT_DAYS - 16) * DAY_MS);
+  const acceptedAt =
+    input.refresh && offer.respondedAt < freshest
+      ? new Date(now.getTime() - DAY_MS)
+      : offer.respondedAt;
+  const terms = {
+    rateMinor: offer.rateMinor,
+    currency: offer.currency,
+    rateUnit: offer.rateUnit,
+    hoursPerWeek: offer.hoursPerWeek,
+    startsOn: offer.startsOn,
+  };
+  const [project] = await tx
+    .select({ name: projects.name })
+    .from(projects)
+    .where(eq(projects.id, offer.projectId));
+  // The same tests readRequiredProjectTests finds: the job's project tests.
+  const tests = await tx
+    .select({ id: assessments.id, title: assessments.title })
+    .from(applications)
+    .innerJoin(jobs, eq(jobs.id, applications.jobId))
+    .innerJoin(jobSteps, eq(jobSteps.jobId, jobs.id))
+    .innerJoin(assessments, eq(assessments.id, jobSteps.assessmentId))
+    .where(
+      and(
+        eq(applications.id, applicationId),
+        eq(jobs.projectId, offer.projectId),
+        eq(jobSteps.kind, 'project_test'),
+      ),
+    );
+  tests.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const amount = new Intl.NumberFormat('en-GB', {
+    style: 'currency',
+    currency: offer.currency,
+    minimumFractionDigits: offer.rateMinor % 100 === 0 ? 0 : 2,
+  }).format(offer.rateMinor / 100);
+  const text = [
+    `Project: ${must(project, 'project').name}`,
+    `Pay: ${amount} ${seedUnitLabels[offer.rateUnit]} (${offer.currency})`,
+    `Estimated hours per week: ${offer.hoursPerWeek}`,
+    `Start date: ${seedCalendarDate.format(new Date(`${offer.startsOn}T00:00:00Z`))}`,
+    ...(offer.rateUnit === 'task' || offer.rateUnit === 'case'
+      ? ['A rate per task or case is not a promise of how much work there will be.']
+      : []),
+    tests.length === 0
+      ? 'Required tests: None'
+      : ['Required tests:', ...tests.map(({ title }) => `- ${title}`)].join('\n'),
+  ].join('\n');
+  const id = newId();
+  await tx.insert(projectConsents).values({
+    ...terms,
+    id,
+    expertId,
+    projectId: offer.projectId,
+    offerId: offer.id,
+    consentGeneration: 1,
+    requirementsRevision: 1,
+    acceptedAt,
+    expiresAt: new Date(acceptedAt.getTime() + CONSENT_DAYS * DAY_MS),
+    createdAt: acceptedAt,
+  });
+  await tx.insert(agreementAddenda).values({
+    expertId,
+    offerId: offer.id,
+    consentId: id,
+    projectId: offer.projectId,
+    consentGeneration: 1,
+    requirementsRevision: 1,
+    testAssessmentIds: tests.map((test) => test.id),
+    termsText: text,
+    acceptedAt,
+    createdAt: acceptedAt,
+  });
+  await recordEvent(tx, {
+    actorUserId: expertId,
+    expertId,
+    occurredAt: acceptedAt,
+    type: 'project_consent.given',
+    subjectType: 'project_consent',
+    subjectId: id,
+    payload: {
+      projectId: offer.projectId,
+      source: 'offer',
+      sourceId: offer.id,
+      renewed: acceptedAt !== offer.respondedAt,
+    },
+  });
+  return { id, terms };
 }
 
 function isoDate(value: Date): string {

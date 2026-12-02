@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "records": [
+    {
+      "sourceRecordId": "example-agent-run-7:1",
+      "payload": {
+        "fullName": "Prof. Ingrid Example",
+        "emails": ["ingrid.example@example.com"],
+        "positions": [
+          {
+            "org": "Wexmoor Institute of Neurology",
+            "title": "Professor of Neurology",
+            "from": "2015"
+          }
+        ],
+        "specialties": ["neurology"],
+        "country": "Sweden",
+        "evidenceUrl": "https://example.com/speakers/2026",
+        "confidence": 0.86
+      }
+    },
+    {
+      "sourceRecordId": "example-agent-run-7:2",
+      "payload": {
+        "fullName": "Dr. Kwame Sample",
+        "emails": ["kwame.sample@example.com"],
+        "positions": [
+          { "org": "Elmstead Pharma", "title": "Head of Biostatistics", "from": "2020" }
+        ],
+        "specialties": ["biostatistics"],
+        "country": "United Kingdom",
+        "evidenceUrl": "https://example.com/authors",
+        "confidence": 0.71
+      }
+    }
+  ]
+}

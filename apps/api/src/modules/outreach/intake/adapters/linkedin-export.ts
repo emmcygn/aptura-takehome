@@ -30,7 +30,6 @@ export const linkedinExportAdapter: IntakeAdapter = {
   unknownFields: 'strip',
   defaultLawfulBasis: 'legitimate_interest',
   rateLimit: { limit: 10, windowSeconds: 60 },
-  signedHttp: false,
   format: 'csv',
   map(payload) {
     const read = readPayload(schema, payload, 'strip', {}, COLUMNS);

@@ -24,10 +24,11 @@ export default function Welcome() {
   }, [rpc]);
   return (
     <Card className="flex flex-col gap-3">
-      <h2 className="font-heading text-xl">Thanks for joining</h2>
+      <h2 className="font-heading text-xl">You’re in. Welcome to Aptura.</h2>
       <p>
-        Your expert account is ready. Next, add your CV and details so we can match you with paid
-        review projects.
+        Your judgment helps make AI reliable in finance, healthcare and legal. Next, add your CV and
+        details so we can match you with projects in your field. You’ll see the pay before you
+        start.
       </p>
       {state === 'working' ? (
         <p role="status">Setting up your account…</p>

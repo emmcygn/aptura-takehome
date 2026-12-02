@@ -15,13 +15,13 @@ The code is in `apps/api/src/modules/outreach/intake/`. The ops page is
 ```mermaid
 flowchart LR
   subgraph Transports
-    H["POST /api/intake/v1/:source<br/>HMAC-signed, 5-min window"]
+    H["POST /api/intake/v1/:source<br/>partner key + HMAC, 5-min window"]
     O["Ops test send<br/>outreach.intake.testSend"]
     R["Ops replay<br/>outreach.intake.replay"]
   end
   H --> L
   O --> L
-  L["Request rules<br/>size cap, batch cap,<br/>per-source rate limit"] --> E["Envelopes<br/>{source, sourceRecordId,<br/>receivedAt, schemaVersion, payload}"]
+  L["Request rules<br/>size cap, batch cap,<br/>per-key and per-source rate limits"] --> E["Envelopes<br/>{source, sourceRecordId,<br/>receivedAt, schemaVersion, payload}"]
   R --> G
   E --> G
   subgraph Gate["Gate (one transaction per request)"]
@@ -83,17 +83,17 @@ true` and a time; `consentGiven: false` is quarantined.
 
 ## The gate's rules
 
-| Rule                | What happens                                                                                                                                                                                                                                            |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Strict validation   | Every reason is collected in one pass and saved as `{code, path}`. Codes are the fixed list `REASON_CODES`; paths name fields, never values.                                                                                                            |
-| Quarantine          | Invalid records keep their raw payload, reasons and email hashes in `intake_records` until fixed. Ops replays them from the Sources page.                                                                                                               |
-| Idempotency         | One row per `(source, sha256(sourceRecordId))`. A queued, imported or rejected record sent again is a `duplicate` no-op. A quarantined one is re-checked (fix at source and resend). The worker skips a record that is no longer queued.                |
-| Rate limit          | Per source, shared by every API process (`rate_limits`): CSV 20/min, agent 30/min, webhook 120/min, referral 30/min, LinkedIn 10/min.                                                                                                                   |
-| Size                | 256 kB per request body, 100 records per request, 16 kB per record. A bigger record is rejected and nothing is kept.                                                                                                                                    |
-| Unknown fields      | Refused (quarantined as `unknown_field`) at any depth by default. The LinkedIn export strips them and saves only their names, because the export gains columns. A CSV with an unknown column is refused whole.                                          |
-| Untrusted free text | NFC, control, zero-width and bidi characters removed, whitespace collapsed, lengths capped. It is shown as text and never fed to a template or a model as instructions.                                                                                 |
-| Signed HTTP         | `x-aptura-timestamp` (Unix seconds) and `x-aptura-signature: v1=<hex HMAC-SHA256 of "<timestamp>.<raw body>">`. More than 5 minutes off is refused; several `v1=` values are allowed while a key rotates. Only `webhook` and `agent_batch` accept HTTP. |
-| Erasure             | A suppressed or erased email hash is refused at the gate and again by the worker. `outreach.eraseProspect` drops any queued or quarantined copy (`purgeHeldIntake`).                                                                                    |
+| Rule                | What happens                                                                                                                                                                                                                                              |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Strict validation   | Every reason is collected in one pass and saved as `{code, path}`. Codes are the fixed list `REASON_CODES`; paths name fields, never values.                                                                                                              |
+| Quarantine          | Invalid records keep their raw payload, reasons and email hashes in `intake_records` until fixed. Ops replays them from the Sources page.                                                                                                                 |
+| Idempotency         | One row per `(source, sha256(sourceRecordId))`. A queued, imported or rejected record sent again is a `duplicate` no-op. A quarantined one is re-checked (fix at source and resend). The worker skips a record that is no longer queued.                  |
+| Rate limit          | Per partner key (60 requests/min, plus 120 status reads/min) and per source, shared by every API process (`rate_limits`): CSV 20/min, agent 30/min, webhook 120/min, referral 30/min, LinkedIn 10/min. Ops test sends count against the source.           |
+| Size                | 256 kB per request body, 100 records per request, 16 kB per record. A bigger record is rejected and nothing is kept.                                                                                                                                      |
+| Unknown fields      | Refused (quarantined as `unknown_field`) at any depth by default. The LinkedIn export strips them and saves only their names, because the export gains columns. A CSV with an unknown column is refused whole.                                            |
+| Untrusted free text | NFC, control, zero-width and bidi characters removed, whitespace collapsed, lengths capped. It is shown as text and never fed to a template or a model as instructions.                                                                                   |
+| Signed HTTP         | `x-aptura-key-id`, `x-aptura-timestamp` (Unix seconds) and `x-aptura-signature: v1=<hex HMAC-SHA256 of "<timestamp>.<raw body>">` with the partner key's secret. More than 5 minutes off is refused. Every source takes HTTP once ops makes a key for it. |
+| Erasure             | A suppressed or erased email hash is refused at the gate and again by the worker. `outreach.eraseProspect` drops any queued or quarantined copy (`purgeHeldIntake`).                                                                                      |
 
 ## Privacy
 
@@ -131,11 +131,99 @@ For a CSV source with its own columns, add its column list and ID rule to
 `csvRecords` in `transport.ts`. Nothing else changes: the gate, worker, ops
 page and dedup are source-agnostic.
 
+## Partner keys and CLI
+
+Each partner or sourcing agent gets its own key for one source. Ops makes and
+revokes keys on **Sources** → **Partner keys**.
+
+- **Create:** a name, the source and an optional expiry. The key ID (`ik_…`,
+  public) and the secret (`iks_…`, 256 bits) are shown **once**, in a dialog.
+  The table afterwards shows the key ID, the secret's last 4 characters, state,
+  expiry, last use and request count.
+- **Storage: encrypted, not hashed.** HMAC verification needs the raw secret,
+  so a one-way hash cannot work, and a hash used as the HMAC key would itself
+  be the credential. The secret is sealed with AES-256-GCM under
+  `INTAKE_KEY_ENCRYPTION_KEY` (32 bytes, base64, read through `@aptura/config`;
+  in AWS it belongs in Secrets Manager next to `SESSION_SECRET`). The key ID and
+  source are associated data, so a ciphertext copied to another row does not
+  open. A copy of the database alone cannot sign. Each row saves the
+  encryption key's fingerprint; changing that key turns old partner keys off,
+  so make new ones. Outside production an unset value falls back to a key
+  derived from `SESSION_SECRET`; in production partner keys stay off (503
+  `partner_keys_unconfigured`) until it is set.
+- **Rotate with overlap:** a source can have up to 5 active keys. Make a new
+  key, let the partner switch, then revoke the old one.
+- **Revoke:** takes effect on the next request; the route reads the key row
+  every time, with no cache.
+- **Audit trail:** `intake_key.created` and `intake_key.revoked` (ops actor,
+  `{source}`), and `intake_key.used` (system, `{source, outcome}` where outcome is
+  `batch_accepted`, `batch_refused`, `rate_limited` or `status_read`) for every
+  authenticated request. Never the secret or the body.
+
+### The route
+
+`POST /api/intake/v1/<source>` checks, in order: known source (404), size
+(413), the key in `x-aptura-key-id` (401), the HMAC over `"<timestamp>.<raw
+body>"` within 5 minutes (401), the key's then the source's rate limit (429),
+then the batch and the gate (400 or 202). The key is checked before the rate
+limits so someone who knows a key ID cannot spend the partner's quota. An
+unknown, revoked or expired key, or a key for another source, always gets the
+same answer:
+
+```json
+{ "error": { "reason": "key_invalid", "message": "The key is unknown, revoked or expired." } }
+```
+
+`POST /api/intake/v1/<source>/status` with `{"sourceRecordIds": [...]}`, signed
+the same way, returns each record's status (`queued`, `imported`,
+`quarantined`, `rejected` or `unknown`), reason codes and a `merged` flag.
+
+### The CLI
+
+```sh
+export APTURA_INTAKE_KEY_ID=ik_your_key_id
+read -rs APTURA_INTAKE_KEY_SECRET && export APTURA_INTAKE_KEY_SECRET
+pnpm intake:push --source <source> --file <path.json|csv> [--url <api base>] [--dry-run] [--wait <seconds>]
+```
+
+- The secret comes only from the environment. It is never an argument and is
+  never printed, even when malformed.
+- A JSON file is the batch body (`{"schemaVersion": 1, "records": [...]}`) of
+  any length, or just the records array. A `.csv` file works for `csv` and
+  `linkedin_export`, split with the same column rules as the ops test send.
+- It checks the file locally with the gate's own code (`intake/evaluate.ts`):
+  file shape, repeated record IDs and oversize records stop it before anything
+  is sent; records the gate would quarantine are listed and still sent, so ops
+  can fix them in the quarantine.
+- It sends chunks of at most 100 records and 256 kB, each signed on its own,
+  then polls the status route (up to `--wait`, default 30 s) for merges.
+- It prints accepted, quarantined (with reason codes), duplicate, rejected and
+  merged counts. Exit codes: `0` everything accepted or already there; `1` any
+  record quarantined or rejected, or a request refused (it stops at a 401, 429
+  or server error; rerunning the file is safe because duplicates are no-ops);
+  `2` a usage or file problem, with nothing sent.
+- `--url` defaults to `APTURA_API_URL` or `http://localhost:4000`; plain HTTP
+  is refused for anything but localhost.
+- Made-up example files for every source are in `examples/intake/`.
+
+With curl, the signature is:
+
+```sh
+TS=$(date +%s)
+SIG=$(printf '%s.%s' "$TS" "$BODY" | openssl dgst -sha256 -hmac "$APTURA_INTAKE_KEY_SECRET" -hex | sed 's/^.* //')
+curl -sS -X POST "$API/api/intake/v1/webhook" -H 'content-type: application/json' \
+  -H "x-aptura-key-id: $APTURA_INTAKE_KEY_ID" -H "x-aptura-timestamp: $TS" \
+  -H "x-aptura-signature: v1=$SIG" --data-binary "$BODY"
+```
+
+The ops **Test send** uses the ops session instead of a key: same source rate
+limit and gate, no signature.
+
 ## Next steps
 
-- Give each partner its own signing key through `@aptura/config`. This version
-  derives one key per source from `SESSION_SECRET`, so only Aptura's own test
-  send can sign today.
+- Move the sealing to KMS envelope encryption. (The AWS stacks already set
+  `INTAKE_KEY_ENCRYPTION_KEY` on the api task from the generated secret
+  `aptura/<stage>/intake-key-encryption-key`.)
 - A public referral form page posting to `referral_form`.
 - Only the first email and phone are W1 match keys; the rest are kept in
   `raw.intake`. Matching on all of them needs a W1 change.
@@ -144,14 +232,16 @@ page and dedup are source-agnostic.
 
 ## Where things are
 
-| What                                   | Where                                                                |
-| -------------------------------------- | -------------------------------------------------------------------- |
-| Schema (migration `*_sourcing_intake`) | `packages/db/src/schema/intake.ts`                                   |
-| Canonical candidate, reason codes      | `intake/candidate.ts`                                                |
-| Normalisers                            | `intake/normalize.ts`                                                |
-| Adapters and registry                  | `intake/adapters/*.ts`, `intake/sources.ts`                          |
-| Gate, replay, erasure purge            | `intake/gate.ts`                                                     |
-| Worker import                          | `intake/importer.ts`                                                 |
-| HTTP route, signatures, transports     | `intake/http.ts`, `intake/signature.ts`, `intake/transport.ts`       |
-| Ops procedures and page                | `intake/router.ts`, `apps/ops/src/strands/sourcing/sources.page.tsx` |
-| Tests                                  | `intake/*.test.ts`, `intake/fixtures/`, `e2e/intake.spec.ts`         |
+| What                                                             | Where                                                                                                              |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Schema (migrations `*_sourcing_intake`, `*_intake_partner_keys`) | `packages/db/src/schema/intake.ts`                                                                                 |
+| Canonical candidate, reason codes                                | `intake/candidate.ts`                                                                                              |
+| Normalisers                                                      | `intake/normalize.ts`                                                                                              |
+| Adapters and registry                                            | `intake/adapters/*.ts`, `intake/sources.ts`                                                                        |
+| Gate, replay, erasure purge                                      | `intake/gate.ts`, pure checks in `intake/evaluate.ts`                                                              |
+| Partner keys                                                     | `intake/partner-keys.ts`, `packages/config/src/intake-keys.ts`                                                     |
+| CLI and examples                                                 | `intake/cli/push.ts`, `intake/cli/main.ts`, `examples/intake/`                                                     |
+| Worker import                                                    | `intake/importer.ts`                                                                                               |
+| HTTP route, signatures, transports                               | `intake/http.ts`, `intake/signature.ts`, `intake/transport.ts`                                                     |
+| Ops procedures and page                                          | `intake/router.ts`, `apps/ops/src/strands/sourcing/sources.page.tsx`                                               |
+| Tests                                                            | `intake/*.test.ts`, `intake/cli/push.test.ts`, `intake/fixtures/`, `e2e/intake.spec.ts`, `e2e/intake-keys.spec.ts` |

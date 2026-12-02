@@ -46,24 +46,31 @@ const unavailable = () =>
 /* Expert: "while you wait" setup                                       */
 /* ------------------------------------------------------------------ */
 
-export type WaitingOn = 'assessment' | 'offer' | 'onboarding' | 'project' | 'approval' | null;
+export type WaitingOn =
+  'assessment' | 'offer' | 'answer' | 'onboarding' | 'project' | 'approval' | null;
 
-/** What the expert is waiting on, if anything: picks the card's wording. */
+/**
+ * What the expert is waiting on, if anything: picks the card's wording. Being
+ * on a project wins, and an offer already sent is the expert's to answer
+ * (swarm minor 3: staffed Keiko read "Reviews usually take a day", and Tara
+ * read "Your offer is on its way" with the offer on screen).
+ */
 async function waitingOn(db: Db, expertId: string): Promise<WaitingOn> {
-  const rows = await db
-    .select({ status: applications.status })
-    .from(applications)
-    .where(eq(applications.expertId, expertId));
-  const statuses = new Set(rows.map(({ status }) => status));
-  if (statuses.has('onboarding')) return 'onboarding';
-  if (statuses.has('offered') || statuses.has('passed')) return 'offer';
-  if (statuses.has('submitted') || statuses.has('in_assessment')) return 'assessment';
   const [active] = await db
     .select({ id: projectAssignments.id })
     .from(projectAssignments)
     .where(and(eq(projectAssignments.expertId, expertId), eq(projectAssignments.status, 'active')))
     .limit(1);
   if (active !== undefined) return 'approval';
+  const rows = await db
+    .select({ status: applications.status })
+    .from(applications)
+    .where(eq(applications.expertId, expertId));
+  const statuses = new Set(rows.map(({ status }) => status));
+  if (statuses.has('onboarding')) return 'onboarding';
+  if (statuses.has('offered')) return 'answer';
+  if (statuses.has('passed')) return 'offer';
+  if (statuses.has('submitted') || statuses.has('in_assessment')) return 'assessment';
   if (statuses.has('ready')) return 'project';
   return null;
 }

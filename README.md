@@ -85,6 +85,12 @@ One person can be the expert while another is ops. Use made-up details only.
     Then open **Assessments**: every quiz with its questions, pass mark, versions, jobs,
     attempts and pass rate. Use **Reuse on job** to give another job the same quiz, or
     **Archive** to stop new jobs taking it. Answers never show on the page.
+11. **Ops:** open **Sources**, choose **Create key for Webhook (signed JSON)** and copy
+    the key ID and secret (shown once). In a terminal, `export APTURA_INTAKE_KEY_ID=…`,
+    `read -rs APTURA_INTAKE_KEY_SECRET && export APTURA_INTAKE_KEY_SECRET`, then
+    `pnpm intake:push --source webhook --file examples/intake/webhook.json`: the first run prints
+    3 accepted and 2 merged (a rerun: 3 duplicate). **Revoke** the key and run it again: 401 `key_invalid`
+    ([partner keys and CLI](docs/intake.md#partner-keys-and-cli)).
 
 ### Create a project, invite experts, bring people back
 

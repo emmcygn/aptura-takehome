@@ -118,8 +118,10 @@ export const events = withEventChecks(definitions, {
     return attempt?.submittedAt != null && attempt.endReason === payload.endReason;
   },
   'assessment_attempt.graded': async (tx, event, payload) => {
-    if (event.actor !== null) return false;
+    // The answer key grades with no actor; ops grades only by releasing a held result.
+    if (event.actor !== null && event.actor.role !== 'ops') return false;
     const attempt = await lookup(tx, event, payload);
+    if (event.actor !== null && attempt?.reviewedBy !== event.actor.id) return false;
     return (
       attempt?.status === 'graded' &&
       attempt.passed === payload.passed &&

@@ -155,7 +155,8 @@ interface Facts {
         statusChangedAt: Date;
       }
     | undefined;
-  attempt: { status: string; startedAt: Date } | undefined;
+  /** `awaiting: 'ops'` on a submitted attempt means its result is held for review. */
+  attempt: { status: string; startedAt: Date; awaiting?: string | null } | undefined;
   offer:
     | {
         status: string;
@@ -262,6 +263,13 @@ function assessment(f: Facts): Verdict {
       stage: 'assessment',
       code: 'assessment_failed',
       reason: `Failed the assessment ${ago(step.statusChangedAt, now)}, waiting for ops to decide`,
+    };
+  }
+  if (f.attempt?.status === 'submitted' && f.attempt.awaiting === 'ops') {
+    return {
+      stage: 'assessment',
+      code: 'assessment_review',
+      reason: `Awaiting result review: handed in ${ago(step.submittedAt ?? step.statusChangedAt, now)}. Release it on Held results`,
     };
   }
   if (step.status === 'in_progress' && step.submittedAt !== null) {
@@ -505,6 +513,7 @@ export async function readStuckBoard(
           applicationId: assessmentAttempts.applicationId,
           status: assessmentAttempts.status,
           startedAt: assessmentAttempts.startedAt,
+          awaiting: assessmentAttempts.awaiting,
         })
         .from(assessmentAttempts)
         .where(inArray(assessmentAttempts.applicationId, appIds))

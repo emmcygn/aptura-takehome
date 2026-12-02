@@ -39,7 +39,6 @@ export const csvAdapter: IntakeAdapter = {
   unknownFields: 'refuse',
   defaultLawfulBasis: 'legitimate_interest',
   rateLimit: { limit: 20, windowSeconds: 60 },
-  signedHttp: false,
   format: 'csv',
   map(payload) {
     const read = readPayload(schema, payload, 'refuse');

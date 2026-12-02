@@ -469,7 +469,9 @@ it.each([
       procedure: 'applications.pass',
       code: 'INTERNAL_SERVER_ERROR',
     });
-    expect(failures[0]?.['err']).toEqual(logged);
+    // Swarm M6 adds runtime stack frames; the private message must still be absent.
+    expect(failures[0]?.['err']).toMatchObject(logged);
+    expect(JSON.stringify(failures[0])).not.toContain(privateText);
   } finally {
     failure.mockRestore();
   }

@@ -8,16 +8,25 @@ import {
   Loading,
 } from '@aptura/ui';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { usePrivateApi } from '../../router';
 import { AccessGate, privateQuery } from './access';
 import { formatMinutes, problemText } from './application-text';
+import { PageSlot } from '../../slots';
 import { Requirements } from './listing-terms';
 
 type Cursor = { publishedAt: string; id: string };
 
 /** One page of jobs, followed by the next page once it is asked for. */
-function JobsPage({ cursor, focusFirst = false }: { cursor: Cursor | null; focusFirst?: boolean }) {
+function JobsPage({
+  cursor,
+  focusFirst = false,
+  onSettled,
+}: {
+  cursor: Cursor | null;
+  focusFirst?: boolean;
+  onSettled?: () => void;
+}) {
   const scope = usePrivateApi();
   const cache = useQueryClient();
   const [showNext, setShowNext] = useState(false);
@@ -37,6 +46,10 @@ function JobsPage({ cursor, focusFirst = false }: { cursor: Cursor | null; focus
     const active = document.activeElement;
     if (active === null || active === document.body) list.current?.querySelector('a')?.focus();
   }, [focusFirst, loaded]);
+  const settled = loaded || page.isError;
+  useEffect(() => {
+    if (settled) onSettled?.();
+  }, [settled, onSettled]);
   if (page.data === undefined) {
     return page.isError ? (
       <ErrorState
@@ -54,8 +67,8 @@ function JobsPage({ cursor, focusFirst = false }: { cursor: Cursor | null; focus
   if (jobs.length === 0 && cursor === null) {
     return (
       <EmptyState
-        title="There are no opportunities to show right now."
-        description="New jobs appear here as soon as they open."
+        title="No open projects right now."
+        description="New projects in your field show up here as soon as they open."
         titleAs="p"
       />
     );
@@ -105,13 +118,24 @@ function JobsPage({ cursor, focusFirst = false }: { cursor: Cursor | null; focus
 }
 
 export default function Page() {
+  const [jobsAnswered, setJobsAnswered] = useState(false);
+  const markAnswered = useCallback(() => setJobsAnswered(true), []);
   return (
     <div className="flex w-full min-w-0 max-w-2xl flex-col gap-5">
+      {/* Voice taken from aptura.ai/experts: short, plain, direct. */}
+      <div className="flex flex-col gap-1" data-testid="opportunities-intro">
+        <p className="font-heading text-xl">Your judgment is what makes AI better.</p>
+        <p className="text-ink-muted">
+          Projects that train and evaluate AI in finance, healthcare and legal. Pick one that fits
+          your week. Pay depends on the project, and you’ll see it before you start.
+        </p>
+      </div>
+      <PageSlot name="opportunities" params={jobsAnswered ? { after: 'jobs' } : {}} />
       <AccessGate
         title="Could not load opportunities"
         message="You can no longer see these jobs. Try again to load them."
       >
-        <JobsPage cursor={null} />
+        <JobsPage cursor={null} onSettled={markAnswered} />
       </AccessGate>
     </div>
   );

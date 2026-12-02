@@ -16,10 +16,12 @@ import { projectsRouter } from './modules/projects/index.js';
 import { qualityRouter } from './modules/quality/index.js';
 import { searchRouter } from './modules/search/index.js';
 import { staffingRouter } from './modules/staffing/index.js';
+import type { Env } from '@aptura/config';
+import { sequencesRouter } from './modules/outreach/sequences/router.js';
 import { router } from './trpc.js';
 
 /** Every module is already here: add procedures in the module's own `router.ts`. */
-export const appRouter = router({
+const routes = {
   auth: authRouter,
   files: filesRouter,
   fakeProviders: fakeProvidersRouter,
@@ -48,6 +50,22 @@ export const appRouter = router({
 
   // Payouts
   payouts: payoutsRouter,
+};
+
+/** Every procedure, including the flagged ones. Clients are typed against this. */
+export const appRouter = router({
+  ...routes,
+  // Outreach sequences and the template builder: mounted only with OUTREACH_SEQUENCES=on.
+  sequences: sequencesRouter,
 });
 
+/** The router without flagged procedures: OUTREACH_SEQUENCES=off registers none of them. */
+const baseRouter = router(routes);
+
 export type AppRouter = typeof appRouter;
+
+/** The router the server mounts for these settings. */
+export function appRouterFor(env: Pick<Env, 'OUTREACH_SEQUENCES'>): AppRouter {
+  // Same procedures minus `sequences.*`; a call to one gets tRPC's NOT_FOUND.
+  return env.OUTREACH_SEQUENCES === 'on' ? appRouter : (baseRouter as unknown as AppRouter);
+}

@@ -410,6 +410,8 @@ describe('infrastructure (dev defaults)', () => {
                   'staging/document/*',
                   'cv/final/*',
                   'document/final/*',
+                  // Swarm B1: signing a contract wrote here and got AccessDenied.
+                  'document/contracts/*',
                 ]),
               ]
             : [grants(['s3:GetObject', 's3:DeleteObject'], read)],
@@ -897,6 +899,20 @@ describe('infrastructure (dev defaults)', () => {
       });
     });
 
+    it('generates INTAKE_KEY_ENCRYPTION_KEY and gives it to the api task only', () => {
+      dev.data.hasResourceProperties('AWS::SecretsManager::Secret', {
+        Name: 'aptura/dev/intake-key-encryption-key',
+        GenerateSecretString: Match.objectLike({ PasswordLength: 43, ExcludePunctuation: true }),
+      });
+      const secretNames = (name: string) =>
+        Object.values(dev.services.findResources('AWS::ECS::TaskDefinition'))
+          .flatMap((t) => asJson(t['Properties'])['ContainerDefinitions'] as Json[])
+          .filter((c) => c['Name'] === name)
+          .flatMap((c) => ((c['Secrets'] as Json[] | undefined) ?? []).map((s) => s['Name']));
+      expect(secretNames('api')).toContain('INTAKE_KEY_ENCRYPTION_KEY');
+      expect(secretNames('worker')).not.toContain('INTAKE_KEY_ENCRYPTION_KEY');
+    });
+
     it('verifies a domain identity with DKIM and a TLS-required configuration set', () => {
       dev.data.hasResourceProperties('AWS::SES::EmailIdentity', {
         EmailIdentity: 'example.com',
@@ -1067,7 +1083,12 @@ describe('infrastructure (dev defaults)', () => {
       it(`wires every env.ts variable into the ${family} container`, () => {
         const names = containerNames(dev.services, family);
         const missing = envKeys.filter(
-          (key) => !names.has(key) && !intentionallyUnset.has(key) && key !== 'ANTHROPIC_API_KEY',
+          (key) =>
+            !names.has(key) &&
+            !intentionallyUnset.has(key) &&
+            key !== 'ANTHROPIC_API_KEY' &&
+            // Only the api seals and opens intake partner keys (test above).
+            !(family === 'worker' && key === 'INTAKE_KEY_ENCRYPTION_KEY'),
         );
         expect(missing).toEqual([]);
         for (const key of intentionallyUnset) expect(names.has(key)).toBe(false);
@@ -1279,6 +1300,26 @@ describe('the Claude quality assessor switch', () => {
     expect(() => configFor({ ...prodContext, qualityAssessor: 'claude' })).toThrow(
       /qualityAssessor/,
     );
+  });
+});
+
+describe('the outreach sequences switch', () => {
+  it('sets OUTREACH_SEQUENCES=off on both tasks unless asked for on', () => {
+    const values = (context: Record<string, unknown>) =>
+      Object.values(synth(context).services.findResources('AWS::ECS::TaskDefinition')).flatMap(
+        (t) =>
+          (asJson(t['Properties'])['ContainerDefinitions'] as Json[])
+            .filter((c) => c['Name'] === 'api' || c['Name'] === 'worker')
+            .map(
+              (c) =>
+                (c['Environment'] as Json[]).find((e) => e['Name'] === 'OUTREACH_SEQUENCES')?.[
+                  'Value'
+                ],
+            ),
+      );
+    expect(values({})).toEqual(['off', 'off']);
+    expect(values({ outreachSequences: 'on' })).toEqual(['on', 'on']);
+    expect(() => configFor({ outreachSequences: 'yes' })).toThrow(/outreachSequences/);
   });
 });
 

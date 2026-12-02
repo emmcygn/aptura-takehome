@@ -595,9 +595,8 @@ function RunnerBody({
                 <Button disabled={index === 0} onClick={() => move(index - 1)}>
                   Back
                 </Button>
-                <Button disabled={index >= items.length - 1} onClick={() => move(index + 1)}>
-                  Next
-                </Button>
+                {/* On the last question the way forward is "Review answers", so no dead Next. */}
+                {index < items.length - 1 && <Button onClick={() => move(index + 1)}>Next</Button>}
               </div>
               {/* Off after the cutoff, but not `disabled`, so keyboard focus is not lost. A click
                   that gets through a late update is stopped by the queue, which checks the live

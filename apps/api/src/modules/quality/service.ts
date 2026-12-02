@@ -26,6 +26,11 @@ import {
 import { and, asc, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import type { Context } from '../../context.js';
 import { readProjectOutreach } from '../../core/email/project-outreach.js';
+import {
+  fitReasons,
+  readReturningExperts,
+  readRoleDetails,
+} from '../../core/email/project-role.js';
 import { emailIdFor, sendTemplatedEmail } from '../../core/email/send-templated-email.js';
 import { AppError } from '../../core/errors/app-error.js';
 import { recordModuleEvent } from '../../core/events/record-event.js';
@@ -554,6 +559,13 @@ export function inviteToProject(
       .select({ fullName: users.fullName })
       .from(users)
       .where(eq(users.id, expertId));
+    const role = await readRoleDetails(tx, projectId);
+    const shared = (await readReturningExperts(tx, projectId, [expertId])).get(expertId)?.shared;
+    // Experts never see a tier name; say what it means instead.
+    const praise =
+      entry.tier === 'restaff_priority'
+        ? `reviewers rated your work on ${entry.projectName} among the strongest`
+        : `your work on ${entry.projectName} met our quality bar`;
     const { queued, alreadyContactedAt } = await sendTemplatedEmail(tx, {
       to: { userId: expertId },
       template: 'expert.reactivation',
@@ -562,6 +574,8 @@ export function inviteToProject(
         projectName: project.name,
         pastProjectName: entry.projectName,
         inviteUrl: new URL('/projects', env.EXPERT_APP_URL).href,
+        fitReasons: fitReasons(shared ?? [], [praise]),
+        ...role,
       },
       dedupeKey,
       // Bring back may have emailed them about this project in the last 7 days.

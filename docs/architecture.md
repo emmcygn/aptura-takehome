@@ -219,6 +219,13 @@ Production allows it only on the short AWS demo (`DEMO_DEPLOYMENT_ID`).
   a larger Multi-AZ database for resilience. S3 task traffic uses a gateway
   endpoint to avoid NAT processing. Request volume, stored objects and
   versions, transfer and log retention drive variable costs.
+- CV text extraction reads one file per process at a time
+  (`CV_EXTRACT_QUEUE` in `profiles/cv/limits.ts`: 1 running, 8 waiting, a
+  6 s wait cap). A file that finds the queue full, or waits too long, is
+  "busy": `finishParse` puts the parse back to `queued`, gives the attempt
+  back and re-queues the job 5 to 20 s later. Only real failures use one of
+  the three attempts. A sustained overload keeps CVs queued rather than
+  failed.
 
 ## Observability and releases
 

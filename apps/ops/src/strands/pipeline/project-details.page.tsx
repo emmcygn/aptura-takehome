@@ -138,6 +138,8 @@ function NewProject() {
   );
 }
 
+const INVITES_REFRESH_MS = 15_000;
+
 function ExistingProject({
   projectId,
   params,
@@ -155,11 +157,13 @@ function ExistingProject({
       api.projects.opsGet.query({ projectId }, { signal }),
     ),
   );
-  const invitations = useQuery(
-    query(['projects', 'invitations', projectId], (api, signal) =>
+  // Experts answer in their own app, so check again now and then (swarm minor 1).
+  const invitations = useQuery({
+    ...query(['projects', 'invitations', projectId], (api, signal) =>
       api.projects.invitations.query({ projectId }, { signal }),
     ),
-  );
+    refetchInterval: INVITES_REFRESH_MS,
+  });
   const refresh = () => cache.invalidateQueries({ queryKey: ['projects'] });
 
   if (project.isPending) return <p role="status">Loading this project…</p>;
@@ -296,7 +300,19 @@ function ExistingProject({
       </Card>
 
       {saved.status === 'active' ? (
-        <InvitePanel projectId={projectId} skills={terms.data?.skills ?? saved.requiredSkills} />
+        <InvitePanel
+          projectId={projectId}
+          skills={terms.data?.skills ?? saved.requiredSkills}
+          role={{
+            projectName: saved.name,
+            roleTitle: (jobs.find((job) => job.status === 'published') ?? jobs[0])?.title,
+            description: saved.description,
+            domains: saved.requiredDomains,
+            startsOn: saved.startsOn,
+            endsOn: saved.endsOn,
+          }}
+          jobs={jobs}
+        />
       ) : (
         <p className="text-ink-muted">Make the project active to invite experts.</p>
       )}

@@ -4,11 +4,11 @@ import { z } from 'zod';
 import { checkRequestDeadline } from '../../../core/http/deadline.js';
 import { opsProcedure, router } from '../../../trpc.js';
 import { MAX_BATCH_RECORDS, MAX_BODY_BYTES } from './envelope.js';
-import { replay, type GateOutcome } from './gate.js';
+import { replay } from './gate.js';
+import { createPartnerKey, listPartnerKeys, revokePartnerKey } from './partner-keys.js';
 import { listIntakeSources, listQuarantine, listRecentIntake } from './queries.js';
 import { adapterFor } from './sources.js';
-import { sign, signingKey } from './signature.js';
-import { consumeSourceLimit, csvRecords, handleSignedBatch, submitBatch } from './transport.js';
+import { consumeSourceLimit, csvRecords, submitBatch } from './transport.js';
 
 const source = z.enum(INTAKE_SOURCES);
 const bodyText = z.string().min(1).max(MAX_BODY_BYTES);
@@ -42,8 +42,8 @@ export const intakeRouter = router({
 
   /**
    * Test-send: ops pastes a payload (JSON for JSON sources, CSV text for CSV
-   * ones). A webhook or agent test is signed here and sent through the same
-   * signature check, rate limit and gate as a real server request.
+   * ones). Ops' session is the credential, so there is no signature; it goes
+   * through the source's rate limit and the same gate as a partner's request.
    */
   testSend: opsProcedure
     .input(
@@ -85,31 +85,43 @@ export const intakeRouter = router({
             : `ops-test:${randomUUID()}`,
         payload,
       }));
-      if (adapter.signedHttp) {
-        const body = Buffer.from(JSON.stringify({ schemaVersion: 1, records }));
-        const timestamp = Math.floor(Date.now() / 1000);
-        const reply = await handleSignedBatch(ctx, {
-          source: input.source,
-          body,
-          timestamp: String(timestamp),
-          signature: `v1=${sign(signingKey(ctx.env.SESSION_SECRET, input.source), timestamp, body)}`,
-        });
-        if (reply.status === 202) {
-          const ok = reply.body as { results: GateOutcome[]; summary: Record<string, number> };
-          return { ok: true as const, results: ok.results, summary: ok.summary, signed: true };
-        }
-        const refused = reply.body as {
-          reasons?: { code: string; path: string }[];
-          error: { reason: string };
-        };
-        return {
-          ok: false as const,
-          reasons: refused.reasons ?? [{ code: refused.error.reason, path: '(request)' }],
-        };
-      }
       await consumeSourceLimit(ctx, input.source);
       return submitBatch(ctx, { source: input.source, schemaVersion: 1, records, actor: ctx.user });
     }),
+
+  /** Every partner key, newest first per source. Never a secret. */
+  keys: opsProcedure.query(({ ctx }) => listPartnerKeys(ctx.db)),
+
+  /** Makes a key. The secret is in this response only: it is not stored in the clear. */
+  createKey: opsProcedure
+    .input(
+      z.strictObject({
+        source,
+        name: z
+          .string()
+          .trim()
+          .min(1)
+          .max(80)
+          .regex(/^[^\p{Cc}]+$/u),
+        expiresAt: z.iso.datetime({ offset: true }).nullable().default(null),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      checkRequestDeadline(ctx.deadline);
+      return createPartnerKey(ctx, {
+        source: input.source,
+        name: input.name,
+        expiresAt: input.expiresAt === null ? null : new Date(input.expiresAt),
+        actorUserId: ctx.user.id,
+      });
+    }),
+
+  /** Revokes a key. Its next request gets a 401. */
+  revokeKey: opsProcedure
+    .input(z.strictObject({ id: z.uuid() }))
+    .mutation(({ ctx, input }) =>
+      revokePartnerKey(ctx.db, { id: input.id, actorUserId: ctx.user.id }),
+    ),
 
   /** Re-checks a quarantined record, with a fixed payload (JSON text) or as held. */
   replay: opsProcedure

@@ -60,6 +60,21 @@ const envSchema = z
     OPS_APP_URL: appUrl,
 
     SESSION_SECRET: z.string().min(32, 'must be at least 32 characters'),
+    /**
+     * Encrypts intake partner keys at rest (AES-256-GCM): 32 random bytes,
+     * base64. Partners sign with HMAC, so the server needs each raw key back,
+     * and a hash would not do. Outside production an unset value falls back to
+     * a key derived from SESSION_SECRET; in production partner keys stay off
+     * until it is set (docs/intake.md#partner-keys-and-cli). The trailing `=`
+     * is optional: AWS stacks generate 43 base64 characters without it.
+     */
+    INTAKE_KEY_ENCRYPTION_KEY: z.preprocess(
+      emptyToUndefined,
+      z
+        .string()
+        .regex(/^[A-Za-z0-9+/]{43}=?$/, 'must be 32 bytes, base64 encoded')
+        .optional(),
+    ),
     SEED_PASSWORD: z.string().min(1),
 
     LLM_PROVIDER: z.string().min(1),
@@ -83,6 +98,12 @@ const envSchema = z
      * falls back to the fake without a key or on any failure.
      */
     QUALITY_ASSESSOR: z.preprocess(emptyToUndefined, z.enum(['fake', 'claude']).default('fake')),
+    /**
+     * Multi-step outreach sequences and the HTML email template builder (docs/outbound.md).
+     * `off` (the default): no routes, no worker schedule, no ops links, and nothing reads or
+     * writes the sequence and builder tables. `on` turns all of it on.
+     */
+    OUTREACH_SEQUENCES: z.preprocess(emptyToUndefined, z.enum(['on', 'off']).default('off')),
     EMBEDDING_PROVIDER: z.string().min(1),
     IDENTITY_PROVIDER: z.string().min(1),
     ESIGN_PROVIDER: z.string().min(1),

@@ -100,10 +100,11 @@ export async function sendClaimed(
   email: EmailPort,
   notificationId: string,
   claimed: { to: string; template: string; vars: unknown },
+  brandOrigin?: string,
 ): Promise<EmailSendResult> {
   let rendered;
   try {
-    rendered = renderTemplate(claimed.template, claimed.vars);
+    rendered = renderTemplate(claimed.template, claimed.vars, brandOrigin);
   } catch {
     return { status: 'not_accepted', retryable: false, reason: 'invalid_message' };
   }
@@ -120,7 +121,12 @@ export async function sendClaimed(
 
 export async function deliverEmail(
   { notificationId }: { notificationId: string },
-  { db, ports, log }: Pick<JobContext, 'db' | 'ports' | 'log'>,
+  {
+    db,
+    ports,
+    log,
+    env,
+  }: Pick<JobContext, 'db' | 'ports' | 'log'> & Partial<Pick<JobContext, 'env'>>,
 ): Promise<void> {
   const claimed = await claim(db, notificationId);
   if ('done' in claimed) {
@@ -132,7 +138,7 @@ export async function deliverEmail(
     }
     return;
   }
-  const result = await sendClaimed(ports.email, notificationId, claimed);
+  const result = await sendClaimed(ports.email, notificationId, claimed, env?.EXPERT_APP_URL);
   await record(db, notificationId, result);
   if (result.status === 'unknown') {
     log.warn(

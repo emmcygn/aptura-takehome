@@ -368,7 +368,7 @@ function Offer({ applicationId }: { applicationId: string }) {
     return (
       <ErrorState
         title="This application is unavailable"
-        message="Check the link, or open it from Applicants."
+        message="Check the link, or open it from Experts in review."
       />
     );
   }
@@ -413,7 +413,7 @@ export default function Page({ params }: PageProps) {
         href={valid ? `/applicants/${applicationId}` : '/applicants'}
         className="self-start"
       >
-        {valid ? 'Back to the application' : 'Back to applicants'}
+        {valid ? 'Back to the application' : 'Back to experts in review'}
       </ButtonLink>
       {valid ? (
         <Offer key={applicationId} applicationId={applicationId} />

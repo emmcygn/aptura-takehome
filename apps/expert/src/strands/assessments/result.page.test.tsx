@@ -32,7 +32,7 @@ const cases: Array<[string, Record<string, unknown>, Record<string, unknown>, Re
     'passed',
     { passed: true, next: 'system' },
     { state: 'passed', ...counted },
-    [/^Passed$/, /You passed this assessment/, /happens automatically/],
+    [/^Passed$/, /^Pass$/, /You passed this assessment/, /updates on its own/],
   ],
   [
     'not passed',
@@ -42,13 +42,13 @@ const cases: Array<[string, Record<string, unknown>, Record<string, unknown>, Re
       startPath: '/assessments/start/step/01936f3e-7b1a-7c3d-8e4f-0123456789ae',
     },
     { state: 'not_passed', ...counted },
-    [/^Not passed$/, /did not pass this time/, /Next step: you\./],
+    [/^Not passed$/, /^Fail$/, /did not pass this time/, /^What happens next$/],
   ],
   [
     'waiting',
     { next: 'ops' },
     { state: 'waiting', ...counted },
-    [/Waiting for your result/, /Next step: the Aptura team/],
+    [/Waiting for your result/, /The Aptura team will look at this next/],
   ],
   [
     'no result',
@@ -151,6 +151,24 @@ it('does not keep checking while a person decides', async () => {
   expect(getResult).toHaveBeenCalledTimes(1);
 });
 
+// Review comment: results pending manual review when ops turns off live scoring.
+it('says the result waits for a review when the quiz holds results', async () => {
+  getResult.mockResolvedValue(
+    resultView({ next: 'ops', heldForReview: true }, { state: 'waiting', ...counted }),
+  );
+  await open();
+  expect(screen.getByTestId('held-for-review')).toHaveTextContent(
+    /reviews every result for this quiz before it’s shared/,
+  );
+  expect(screen.getByText(/The Aptura team will look at this next/)).toBeInTheDocument();
+});
+
+it('says nothing about a review for a normal quiz', async () => {
+  getResult.mockResolvedValue(resultView({ next: 'system' }, { state: 'waiting', ...counted }));
+  await open();
+  expect(screen.queryByTestId('held-for-review')).not.toBeInTheDocument();
+});
+
 it('links to try again, and says when', async () => {
   getResult.mockResolvedValue(
     resultView(
@@ -169,6 +187,26 @@ it('links to try again, and says when', async () => {
     '/assessments/start/step/01936f3e-7b1a-7c3d-8e4f-0123456789ae',
   );
   expect(screen.getByText(/You can try again after/)).toBeInTheDocument();
+});
+
+// Review comment: results page copy + visual separation; "what is 'Next step: you.'" (/assessments/:id/result).
+it('puts the retry under its own "What happens next" section, in plain words', async () => {
+  getResult.mockResolvedValue(
+    resultView(
+      {
+        passed: false,
+        next: 'expert',
+        startPath: '/assessments/start/step/01936f3e-7b1a-7c3d-8e4f-0123456789ae',
+      },
+      { state: 'not_passed', ...counted },
+    ),
+  );
+  await open();
+  const next = screen.getByTestId('result-next');
+  expect(next).toHaveTextContent('What happens next');
+  expect(next).toHaveTextContent('You can take this assessment again.');
+  expect(next).toContainElement(screen.getByRole('link', { name: 'Try again' }));
+  expect(document.body.textContent).not.toMatch(/Next step:/);
 });
 
 it('does not follow a start path that leaves the app', async () => {

@@ -84,12 +84,19 @@ it('links a quality badge to the review that set it, and leaves unlinked ones as
 });
 
 const projectJobs = {
-  project: { id: projectId, name: 'Oncology trial protocol review' },
+  project: {
+    id: projectId,
+    name: 'Oncology trial protocol review',
+    description: 'Review phase II protocols.',
+    requiredDomains: ['oncology'],
+    startsOn: '2027-01-10',
+    endsOn: null,
+  },
   jobs: [
     {
       id: '0198b3c4-0000-7000-8000-000000000030',
       title: 'Unpaid listing',
-      status: 'open',
+      status: 'draft',
       rateMinMinor: null,
       rateMaxMinor: null,
       rateCurrency: null,
@@ -98,7 +105,7 @@ const projectJobs = {
     {
       id: '0198b3c4-0000-7000-8000-000000000031',
       title: 'Protocol reviewer',
-      status: 'open',
+      status: 'published',
       rateMinMinor: 12000,
       rateMaxMinor: 15000,
       rateCurrency: 'USD',
@@ -118,7 +125,7 @@ it("fills the email's pay from the chosen project, marks what was changed, and s
     return undefined;
   });
   await screen.findByRole('checkbox', { name: 'Choose Liora Venn' });
-  expect(screen.getByLabelText('Rate')).toHaveValue('90');
+  expect(screen.getByLabelText('Rate')).toHaveValue('');
   fireEvent.change(screen.getByLabelText('Bring them back to'), { target: { value: projectId } });
 
   await waitFor(() => expect(screen.getByLabelText('Rate')).toHaveValue('120'));
@@ -137,6 +144,14 @@ it("fills the email's pay from the chosen project, marks what was changed, and s
 
   fireEvent.click(screen.getByRole('button', { name: "Use the project's pay" }));
   expect(screen.getByLabelText('Rate')).toHaveValue('120');
+
+  // The role as the email describes it, with the missing end date left out.
+  const role = within(screen.getByRole('region', { name: 'About the role' }));
+  expect(role.getByText('Protocol reviewer')).toBeVisible();
+  expect(role.getByText('Review phase II protocols.')).toBeVisible();
+  expect(role.getByText('oncology')).toBeVisible();
+  expect(role.getByText('US$120 per task')).toBeVisible();
+  expect(role.queryByText('Ends')).not.toBeInTheDocument();
 
   fireEvent.click(await screen.findByRole('checkbox', { name: 'Choose Liora Venn' }));
   fireEvent.click(screen.getByRole('button', { name: 'Send bring-back email' }));

@@ -76,7 +76,7 @@ test('an expert goes from a new job to an assigned project', async ({ context, p
   });
 
   await test.step('ops passes the application', async () => {
-    await ops.getByRole('link', { name: 'Applicants', exact: true }).click();
+    await ops.getByRole('link', { name: 'Experts in review', exact: true }).click();
     await ops
       .getByRole('row')
       .filter({ hasText: EXPERT.name })

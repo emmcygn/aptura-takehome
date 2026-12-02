@@ -113,6 +113,33 @@ Every footer carries the (made-up) postal address. Outreach also says why the pe
 **Add a template:** add an entry to `TEMPLATES`, sample vars to `samples.ts`, and run the
 template tests: they render every key, snapshot its text and check escaping and the footer.
 
+## Template builder
+
+Behind `OUTREACH_SEQUENCES` (off by default; see [outbound](outbound.md#sequences-behind-outreach_sequences)
+to turn it on). Ops builds sequence emails at `/outreach/templates` from fixed blocks: heading,
+text, button, divider, image by https URL, footer. There is no free-form HTML.
+
+- **Variables** come from one fixed list: `{{firstName}}`, `{{fullName}}`, `{{headline}}`,
+  `{{projectName}}`, `{{inviteLink}}`, `{{unsubscribeLink}}`, `{{sourceLabel}}`. Anything else is
+  refused with the block it is in. `{{projectName}}` needs a sequence with a project.
+- **Safety.** The server validates and renders (`modules/outreach/sequences/blocks.ts`). It
+  refuses any tag, comment, event-handler attribute or `javascript:` / `vbscript:` /
+  `data:text/html` text, links that aren't http(s) (images https only) or carry credentials,
+  and a button URL that is a variable other than the two link variables. Authored text is
+  HTML-escaped; variable values are escaped when they are filled in, in one pass, so a value
+  can't add markup or more variables.
+- **Footer.** Exactly one, last: the postal address, where we found the person's details, and
+  the unsubscribe link. Every send also carries the RFC 8058 headers.
+- **Preview.** Rendered by the server with sample values, shown at 600px and 375px in
+  sandboxed frames with no scripts, with the generated plain-text version.
+- **Versions.** Every save inserts a new version with its rendered HTML and text; versions are
+  never updated, so the copy a sent step used never changes. Sequence steps pin a version.
+- **Test send** queues `outreach.send_template_test`, which sends the version with sample values
+  to `EMAIL_REDIRECT_TO` only, and refuses without it.
+- **The seven templates above** are listed read-only on the same page, rendered by their code
+  with sample values. Their code rendering stays the default; builder templates are used only
+  by sequence steps.
+
 ## Test send (deliverability check)
 
 `pnpm --filter @aptura/api email:test [template]` renders one sample template, addresses it to a
@@ -146,7 +173,7 @@ more and isn't built.
 
 - Resend webhooks (delivered, bounced, complained) and suppression from them.
 - A verified sending domain (SPF, DKIM, DMARC). Needed before sending to anyone but yourself.
-- The ops "Email templates" page with live preview and "Send test to me". Use `email:test`.
+- A builder for the seven system emails: the builder (above) is for sequence emails only.
 - Open and click tracking.
 - Real cold outreach: Resend's acceptable-use policy bans it, as do Postmark, Mailgun and SES.
   Real recruiting outbound needs a dedicated tool on its own warmed domain.

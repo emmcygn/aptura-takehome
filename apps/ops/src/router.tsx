@@ -67,11 +67,20 @@ function stringifySearch(search: Record<string, unknown>) {
   return query ? `?${query}` : '';
 }
 
+// Exact matching only: the menu decides which item is current, so the router
+// must not also mark /assessments as current on /assessments/held.
 const AppLink: LinkComponent = ({ href, ...props }) => {
-  if (!href.startsWith('/') || href.startsWith('//')) return <Link {...props} to={href} />;
+  if (!href.startsWith('/') || href.startsWith('//'))
+    return <Link {...props} to={href} activeOptions={{ exact: true }} />;
   const url = new URL(href, location.origin);
   return (
-    <Link {...props} to={url.pathname} search={parseSearch(url.search)} hash={url.hash.slice(1)} />
+    <Link
+      {...props}
+      to={url.pathname}
+      search={parseSearch(url.search)}
+      hash={url.hash.slice(1)}
+      activeOptions={{ exact: true }}
+    />
   );
 };
 const PrivateApi = createContext<ApiScope | undefined>(undefined);
@@ -172,6 +181,13 @@ function AuthPage() {
       <main className="mx-auto flex w-full max-w-md flex-col gap-stack px-4 pt-16 pb-10 sm:pt-24">
         {/* The same name is in the page title, so screen readers skip this copy. */}
         <p aria-hidden="true" className="flex items-baseline gap-2.5">
+          <img
+            src="/brand/aptura-mark.svg"
+            alt=""
+            width={28}
+            height={28}
+            className="size-7 self-center rounded-md"
+          />
           <span className="font-heading text-[1.75rem] leading-none tracking-[-0.02em] text-logo">
             Aptura
           </span>
@@ -348,9 +364,16 @@ function PrivateShell({
     setCounts((current) => (current[path] === value ? current : { ...current, [path]: value }));
   }, []);
   const navigation = pages.filter(({ navOrder }) => navOrder !== undefined);
+  // The deepest menu path that holds this page is the one marked current, so
+  // /assessments/held marks Held results and not Assessments too.
+  const current = navigation
+    .map(({ path }) => path)
+    .filter((path) => pathname === path || pathname.startsWith(`${path}/`))
+    .sort((a, b) => b.length - a.length)[0];
   return (
     <AppShell
       productName={PRODUCT}
+      logoSrc="/brand/aptura-mark.svg"
       homeHref={HOME}
       navItems={navigation
         .sort((a, b) => (a.navOrder ?? 0) - (b.navOrder ?? 0))
@@ -358,7 +381,7 @@ function PrivateShell({
           label: title,
           href: path,
           count: counts[path],
-          active: pathname === path || pathname.startsWith(`${path}/`),
+          active: path === current,
         }))}
       userMenu={{ name, detail: email, items: [{ label: 'Sign out', onSelect: onSignOut }] }}
       notifications={<NotificationsSlot />}

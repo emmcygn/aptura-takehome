@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomInt } from 'node:crypto';
 import type { Env } from '@aptura/config';
 import {
   cvParses,
@@ -52,6 +52,8 @@ const LEASE_SECONDS = 90;
 const CHECK_SECONDS = 120;
 /** Wait longer after each failed attempt. */
 const RETRY_SECONDS = [60, 300] as const;
+/** When this process is busy reading other files. Spread out, so a burst doesn't return at once. */
+const BUSY_SECONDS = { min: 5, max: 20 } as const;
 /** For reading the file and its text. With the model's 40 seconds, it's under the job's 60. */
 const PREPARE_MS = 12_000;
 
@@ -68,7 +70,9 @@ type Outcome =
   | { kind: 'ready'; text: string; coverage: Coverage; profile: ParsedProfile; version: string }
   | { kind: 'failed'; code: CvParseFailure }
   /** Try again. If there are no attempts left, it fails with this code. */
-  | { kind: 'retry'; code: CvParseFailure };
+  | { kind: 'retry'; code: CvParseFailure }
+  /** This process had no room to read the file. Try again soon; it doesn't use an attempt. */
+  | { kind: 'busy' };
 
 /**
  * Locks in the documented order: the expert, their profile, the file, its
@@ -264,7 +268,11 @@ export function claimParse(db: Db, input: CvFile): Promise<Claim | null> {
       tx,
       'profile.parse',
       { expertId, fileId },
-      { delaySeconds: CHECK_SECONDS, dedupeKey: `profile.parse:${parse.id}:check:${attempt}` },
+      // The token, because a busy attempt is given back and its number used again.
+      {
+        delaySeconds: CHECK_SECONDS,
+        dedupeKey: `profile.parse:${parse.id}:check:${attempt}:${token}`,
+      },
     );
     return { expertId, fileId, parseId: parse.id, token, ...file };
   });
@@ -312,10 +320,8 @@ async function read(
         : { profile: await readCv(llm, mode, text), version: PARSER_VERSIONS[mode] };
     return { kind: 'ready', text, coverage, profile, version };
   } catch (error) {
-    const isTemporary =
-      error instanceof ExtractBusyError ||
-      signal.aborted ||
-      (error instanceof LlmError && error.retryable);
+    if (error instanceof ExtractBusyError) return { kind: 'busy' };
+    const isTemporary = signal.aborted || (error instanceof LlmError && error.retryable);
     return { kind: isTemporary ? 'retry' : 'failed', code: 'unavailable' };
   }
 }
@@ -352,6 +358,26 @@ export function finishParse(db: Db, claim: Claim, outcome: Outcome): Promise<boo
     }
     if (outcome.kind === 'failed') {
       await fail(tx, parseId, outcome.code);
+      return true;
+    }
+    if (outcome.kind === 'busy') {
+      // Give the attempt back: nothing was learned about the file.
+      const seconds = randomInt(BUSY_SECONDS.min, BUSY_SECONDS.max + 1);
+      await tx
+        .update(cvParses)
+        .set({
+          ...released,
+          status: 'queued',
+          attemptsUsed: Math.max(0, parse.attemptsUsed - 1),
+          nextAttemptAt: sql`now() + make_interval(secs => ${seconds})`,
+        })
+        .where(eq(cvParses.id, parseId));
+      await enqueueInTx(
+        tx,
+        'profile.parse',
+        { expertId, fileId },
+        { delaySeconds: seconds, dedupeKey: `profile.parse:${parseId}:busy:${token}` },
+      );
       return true;
     }
     if (outcome.kind === 'retry') {
@@ -431,7 +457,7 @@ export async function parseCv(
     {
       parseId: claim.parseId,
       outcome: outcome.kind,
-      code: outcome.kind === 'ready' ? undefined : outcome.code,
+      code: outcome.kind === 'failed' || outcome.kind === 'retry' ? outcome.code : undefined,
       saved,
     },
     'cv parse attempt finished',

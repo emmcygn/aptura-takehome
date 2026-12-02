@@ -10,7 +10,7 @@ import { z } from 'zod';
 import type { Context } from '../../context.js';
 import { expertProcedure, router } from '../../trpc.js';
 import { AppError } from '../errors/app-error.js';
-import { demoAllowed, runAsDemo } from '../demo.js';
+import { demoAllowed, demoFake } from '../demo.js';
 import { readAllowedFakeState } from './store.js';
 
 /*
@@ -62,16 +62,17 @@ async function readAllowed(
 
 async function readSession(ctx: Context, expertId: string, ref: string): Promise<IdentitySession> {
   const options = await readAllowed(ctx, expertId, ref, 'identity');
-  const session = await runAsDemo(ctx.env, () => new FakeIdentity(options).getSession(ref));
+  const session = await demoFake(ctx.env, () => new FakeIdentity(options)).getSession(ref);
   if (session === undefined) throw notFound();
   return session;
 }
 
 async function readEnvelope(ctx: Context, expertId: string, ref: string): Promise<Envelope> {
   const options = await readAllowed(ctx, expertId, ref, 'esign');
-  const envelope = await runAsDemo(ctx.env, () =>
-    new FakeESign({ ...options, blob: ctx.ports.blob }).getEnvelope(ref),
-  );
+  const envelope = await demoFake(
+    ctx.env,
+    () => new FakeESign({ ...options, blob: ctx.ports.blob }),
+  ).getEnvelope(ref);
   if (envelope === undefined) throw notFound();
   return envelope;
 }

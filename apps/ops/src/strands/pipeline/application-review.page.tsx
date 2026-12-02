@@ -31,7 +31,7 @@ export default function Page({ params }: PageProps) {
         search={applicantFilters(search)}
         className="self-start text-ink-muted rounded-sm underline decoration-brand-grey underline-offset-4 hover:decoration-ink"
       >
-        Back to applicants
+        Back to experts in review
       </Link>
       {uuid.test(applicationId) ? (
         <ApplicationReview key={applicationId} applicationId={applicationId} />
