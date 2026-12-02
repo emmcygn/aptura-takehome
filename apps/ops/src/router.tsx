@@ -172,6 +172,13 @@ function AuthPage() {
       <main className="mx-auto flex w-full max-w-md flex-col gap-stack px-4 pt-16 pb-10 sm:pt-24">
         {/* The same name is in the page title, so screen readers skip this copy. */}
         <p aria-hidden="true" className="flex items-baseline gap-2.5">
+          <img
+            src="/brand/aptura-mark.svg"
+            alt=""
+            width={28}
+            height={28}
+            className="size-7 self-center rounded-md"
+          />
           <span className="font-heading text-[1.75rem] leading-none tracking-[-0.02em] text-logo">
             Aptura
           </span>
@@ -351,6 +358,7 @@ function PrivateShell({
   return (
     <AppShell
       productName={PRODUCT}
+      logoSrc="/brand/aptura-mark.svg"
       homeHref={HOME}
       navItems={navigation
         .sort((a, b) => (a.navOrder ?? 0) - (b.navOrder ?? 0))

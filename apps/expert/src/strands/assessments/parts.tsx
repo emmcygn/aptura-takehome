@@ -480,11 +480,11 @@ export function Unavailable() {
 /** Each question with the answer that is saved for it. Unanswered ones say so in words. */
 export function AnswerList({ content, answers }: { content: Content; answers: AnswerMap }) {
   return (
-    <ol className="flex list-decimal flex-col gap-3 pl-6">
+    <ol className="flex list-decimal flex-col divide-y divide-line pl-6">
       {content.items.map((item) => {
         const chosen = chosenText(item, answers[item.id]);
         return (
-          <li key={item.id} className="min-w-0 wrap-anywhere">
+          <li key={item.id} className="min-w-0 py-3 wrap-anywhere first:pt-0 last:pb-0">
             <p className="font-medium whitespace-pre-wrap">{item.prompt}</p>
             {!isChoiceItem(item) ? (
               <p>Not available yet</p>

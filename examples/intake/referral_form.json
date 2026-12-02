@@ -1,0 +1,22 @@
+[
+  {
+    "sourceRecordId": "example-referral-0001",
+    "payload": {
+      "referrer": { "name": "Pat Referrer", "email": "pat.referrer@example.com" },
+      "candidate": {
+        "firstName": "Aoife",
+        "lastName": "Example",
+        "email": "aoife.example@example.com",
+        "country": "IE",
+        "specialty": "Dermatology",
+        "currentEmployer": "Brookfall Childrens Hospital",
+        "currentTitle": "Consultant dermatologist"
+      },
+      "consent": {
+        "candidateAgreed": true,
+        "agreedAt": "2026-11-30T10:15:00Z",
+        "noticeVersion": "privacy-2026-10"
+      }
+    }
+  }
+]

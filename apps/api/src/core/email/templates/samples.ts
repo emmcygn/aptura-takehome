@@ -38,6 +38,13 @@ export const SAMPLE_VARS: { [K in TemplateKey]: TemplateVars<K> } = {
     message: 'Your review notes on the last trial were the clearest we had.',
     expiresOn: '2026-12-16',
     inviteUrl: 'http://localhost:5173/projects',
+    roleTitle: 'Protocol deviation reviewer',
+    roleSummary:
+      'Review phase II oncology protocols and flag deviations that affect patient safety.',
+    domains: ['Oncology', 'Clinical trials'],
+    hoursPerWeek: 10,
+    startsOn: '2027-01-10',
+    endsOn: '2027-03-10',
   },
   'expert.reactivation': {
     firstName: 'Lena',
@@ -45,6 +52,13 @@ export const SAMPLE_VARS: { [K in TemplateKey]: TemplateVars<K> } = {
     pastProjectName: 'Clinical evidence review',
     pay: { rateMinor: 9_500, currency: 'GBP', rateUnit: 'hour' },
     inviteUrl: 'http://localhost:5173/projects',
+    fitReasons: [
+      'you know Clinical trials and Oncology',
+      'reviewers rated your work on Clinical evidence review among the strongest',
+    ],
+    roleTitle: 'Protocol deviation reviewer',
+    domains: ['Oncology'],
+    startsOn: '2027-01-10',
   },
   'payout.sent': {
     firstName: 'Lena',

@@ -391,18 +391,19 @@ function StartBody({
       <Card title="What to do next">
         <div ref={next} tabIndex={-1} aria-live="polite" className="flex flex-col gap-3">
           <Status view={view} />
-          {view.applicationId && (
-            <p>
-              <ButtonLink href={applicationPath(view.applicationId)}>
-                View your application
-              </ButtonLink>
-            </p>
-          )}
-          {view.state.status === 'ready' && (
-            <div>
-              <Button variant="primary" onClick={start}>
-                Start {kindName[assessment.kind].toLowerCase()}
-              </Button>
+          {(view.state.status === 'ready' || view.applicationId) && (
+            // One row, main action first, so the buttons line up instead of stacking at odd widths.
+            <div className="flex flex-wrap items-center gap-2" data-testid="start-actions">
+              {view.state.status === 'ready' && (
+                <Button variant="primary" onClick={start}>
+                  Start {kindName[assessment.kind].toLowerCase()}
+                </Button>
+              )}
+              {view.applicationId && (
+                <ButtonLink href={applicationPath(view.applicationId)}>
+                  View your application
+                </ButtonLink>
+              )}
             </div>
           )}
           {startError && <p role="alert">{startError}</p>}

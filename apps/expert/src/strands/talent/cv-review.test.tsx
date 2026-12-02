@@ -212,6 +212,20 @@ it('accepts once, then shows what’s saved', async () => {
   expect(screen.queryByRole('button', { name: /^Accept/ })).toBeNull();
 });
 
+// Review comment: more difference between the actions on /profile, with subtle greys and lines.
+it('sets the three actions apart and rules off each suggestion', async () => {
+  requests.read.mockResolvedValue(review());
+  open();
+  await screen.findByText(SECRET);
+  expect(button(/^Accept/).className).toContain('bg-ink');
+  expect(button(/^Edit/).className).toContain('border-control');
+  expect(button(/^Reject/).className).not.toContain('border-control');
+  expect(button(/^Reject/).className).not.toContain('bg-ink');
+  for (const section of screen.getAllByTestId('cv-suggestion')) {
+    expect(section.className).toContain('border-t');
+  }
+});
+
 it('sends an edit as the expert’s own words, and says the quote isn’t proof of it', async () => {
   const user = userEvent.setup();
   requests.read.mockResolvedValue(review());

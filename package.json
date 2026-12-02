@@ -17,6 +17,7 @@
     "db:url": "node --import tsx scripts/db-url.mjs",
     "db:reset": "pnpm --filter @aptura/db run db:reset",
     "demo:reset": "pnpm --filter @aptura/api exec tsx src/demo-reset.ts",
+    "intake:push": "tsx apps/api/src/modules/outreach/intake/cli/main.ts",
     "lint": "eslint .",
     "typecheck": "pnpm -r --if-present run typecheck && tsc -p e2e/tsconfig.json",
     "test": "pnpm -r --if-present run test && pnpm test:e2e:unit",

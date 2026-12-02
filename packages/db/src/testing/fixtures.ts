@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import type { Db } from '../client.js';
 import { newId } from '../ids.js';
 import {
@@ -137,20 +138,44 @@ export async function makeAssessment(
   const assessment = only(
     await db.insert(assessments).values({ kind: 'quiz', title: 'SQL quiz', createdBy }).returning(),
   );
-  const version = only(
-    await db
-      .insert(assessmentVersions)
-      .values({
-        assessmentId: assessment.id,
-        version: 1,
-        content: { questions: [] },
-        passScore: 70,
-        maxAttempts: options.maxAttempts === undefined ? 2 : options.maxAttempts,
-        publishedAt: options.publish === false ? null : new Date(),
-        createdBy,
-      })
-      .returning(),
-  );
+  const values = {
+    id: newId(),
+    assessmentId: assessment.id,
+    version: 1,
+    content: { questions: [] },
+    passScore: 70,
+    maxAttempts: options.maxAttempts === undefined ? 2 : options.maxAttempts,
+    publishedAt: options.publish === false ? null : new Date(),
+    createdBy,
+  };
+  const hasNewestColumns = await db.execute<{ present: boolean }>(sql`
+    SELECT EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = current_schema() AND table_name = 'assessment_versions'
+        AND column_name = 'hold_results_for_review'
+    ) AS present
+  `);
+  if (hasNewestColumns[0]?.present !== true) {
+    // Upgrade tests run this on an older schema. Drizzle would name every column
+    // the current schema has, so write only the ones every version has had.
+    await db.execute(sql`
+      INSERT INTO assessment_versions
+        (id, assessment_id, version, content, pass_score, max_attempts, published_at, created_by)
+      VALUES (${values.id}, ${values.assessmentId}, ${values.version},
+        ${JSON.stringify(values.content)}::jsonb, ${values.passScore}, ${values.maxAttempts},
+        ${values.publishedAt}, ${values.createdBy})
+    `);
+    const version = {
+      ...values,
+      retakeCooldownHours: null,
+      timeLimitSeconds: null,
+      resultValidDays: null,
+      holdResultsForReview: false,
+      createdAt: new Date(),
+    } satisfies typeof assessmentVersions.$inferSelect;
+    return { assessment, version };
+  }
+  const version = only(await db.insert(assessmentVersions).values(values).returning());
   return { assessment, version };
 }
 

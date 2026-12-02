@@ -14,6 +14,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { describeProblem } from '../../problems';
 import { usePrivateApi } from '../../router';
+import { PartnerKeys } from './partner-keys';
 import { at } from './sourcing-ui';
 
 /*
@@ -123,7 +124,7 @@ export default function SourcesPage() {
       const summary = Object.entries(result.summary)
         .map(([status, count]) => `${count} ${label(status)}`)
         .join(', ');
-      return `Sent${'signed' in result && result.signed ? ' (signed)' : ''}: ${summary}.`;
+      return `Sent: ${summary}.`;
     });
   }
 
@@ -193,7 +194,7 @@ export default function SourcesPage() {
             id: 'rules',
             header: 'Rules',
             cell: (row) =>
-              `${row.unknownFields} unknown fields · ${row.rateLimit.limit}/${row.rateLimit.windowSeconds}s${row.signedHttp ? ' · HMAC-signed HTTP' : ''}`,
+              `${row.unknownFields} unknown fields · ${row.rateLimit.limit}/${row.rateLimit.windowSeconds}s · partner keys`,
           },
           {
             id: 'last',
@@ -203,11 +204,13 @@ export default function SourcesPage() {
         ]}
       />
 
+      <PartnerKeys sources={sources.data ?? []} />
+
       <Card className="flex flex-col gap-3">
         <h2 className="font-heading text-xl">Test send</h2>
         <p>
-          Send a made-up payload through the real path: signature (for signed sources), rate limit,
-          adapter and gate. {selected?.description}
+          Send a made-up payload through the real path: rate limit, adapter and gate. Your ops
+          session stands in for a partner key. {selected?.description}
         </p>
         <Field label="Source">
           <Select

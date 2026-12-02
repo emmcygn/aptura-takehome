@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  boolean,
   check,
   index,
   integer,
@@ -62,6 +63,11 @@ export const assessmentVersions = pgTable(
     timeLimitSeconds: integer('time_limit_seconds'),
     /** How long a pass carries over to later applications. Null means forever. */
     resultValidDays: integer('result_valid_days'),
+    /**
+     * When true, a handed-in attempt waits for an ops review: no pass or fail
+     * is saved or shown until ops releases it.
+     */
+    holdResultsForReview: boolean('hold_results_for_review').notNull().default(false),
     /** Null while the version is a draft. */
     publishedAt: timestamptz('published_at'),
     createdBy: uuid('created_by')

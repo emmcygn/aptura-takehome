@@ -1017,12 +1017,15 @@ it('starts and cancels requests without AbortSignal.any', async () => {
     const fetch = network(() => ({ data: { user: account } }));
     open('/projects');
     expect(await screen.findByRole('button', { name: account.fullName })).toBeVisible();
+    // The page may load more than the account (the to-do list), so count only auth.me.
+    const meCalls = () => fetch.mock.calls.filter(([url]) => String(url).includes('auth.me'));
+    expect(meCalls()).toHaveLength(1);
     const controller = new AbortController();
     controller.abort();
     await expect(
       createApi().auth.me.query(undefined, { signal: controller.signal }),
     ).rejects.toThrow();
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(meCalls()).toHaveLength(1);
   } finally {
     if (original) Object.defineProperty(AbortSignal, 'any', original);
     else Reflect.deleteProperty(AbortSignal, 'any');
@@ -1194,7 +1197,7 @@ it('keeps the typed signature while status is unresolved and refreshes without r
   expect(reads).toBe(3);
   status = 'signed';
   fireEvent.click(check);
-  await screen.findByText('Checking the saved result…');
+  await screen.findByText('Checking whether your answer was saved…');
   expect(screen.getByRole('button', { name: 'Sign demo contract' })).toBe(sign);
   expect(sign).toHaveAttribute('aria-disabled', 'true');
   fireEvent.submit(form);
@@ -1297,7 +1300,10 @@ it.each([
   expect(field).toHaveValue('');
   expect(field).toHaveAccessibleDescription(`Type your name as shown: ${details.signerName}`);
   expect(reloaded.queryByRole('button', { name: 'Decline demo contract' })).toBeNull();
-  expect(reloaded.getByText(/you can’t change your choice/i)).toBeVisible();
+  expect(reloaded.getByText(/you can’t switch to a different answer now/i)).toBeVisible();
+  // Review comment: 'what is this "No answer was saved when we checked"?' (/fake/sign/:ref).
+  expect(reloaded.getByText('We haven’t received your answer yet.')).toBeVisible();
+  expect(reloaded.queryByText(/No answer was saved when we checked/)).toBeNull();
   expect(Object.values(localStorage).join()).not.toContain(signature);
   expect(Object.values(sessionStorage).join()).not.toContain(signature);
 
@@ -3021,7 +3027,7 @@ it.each(['never replies', 'replies late', 'returns pending'] as const)(
       expect(screen.getByRole('button', { name: 'Check status again' })).toBe(check);
       expect(check).toHaveFocus();
       expect(check).toHaveAttribute('aria-disabled', 'true');
-      expect(screen.getByText('Checking the saved result…')).toBeVisible();
+      expect(screen.getByText('Checking whether your answer was saved…')).toBeVisible();
       await pressCheck();
       expect(statusReads).toBe(1);
       if (scenario === 'returns pending') await act(async () => held.resolve({ data: pending }));

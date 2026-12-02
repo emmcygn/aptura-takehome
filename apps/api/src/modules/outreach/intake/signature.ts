@@ -1,32 +1,41 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import type { IntakeSource } from '@aptura/db';
 
 /*
- * Signed HTTP intake. The sender computes
- *   v1 = hex(HMAC-SHA256(key, "<timestamp>.<raw body>"))
- * and sends `x-aptura-timestamp: <unix seconds>` and
- * `x-aptura-signature: v1=<hex>` (several `v1=` values, comma-separated, are
- * allowed while a key rotates). The gate refuses a timestamp more than five
- * minutes from its clock, so a captured request cannot be replayed later, and
- * `(source, sourceRecordId)` idempotency makes a replay inside the window a
- * no-op.
+ * Signed HTTP intake. A partner holds a key ID (public) and a secret (shown
+ * once, when ops creates the key). For each request it computes
+ *   v1 = hex(HMAC-SHA256(secret, "<timestamp>.<raw body>"))
+ * with the secret's UTF-8 bytes as the HMAC key, and sends
+ *   x-aptura-key-id: <key ID>
+ *   x-aptura-timestamp: <unix seconds>
+ *   x-aptura-signature: v1=<hex>
+ * The gate refuses a timestamp more than five minutes from its clock, so a
+ * captured request cannot be replayed later, and `(source, sourceRecordId)`
+ * idempotency makes a replay inside the window a no-op.
+ *
+ * This file is pure: the CLI signs with it and the route verifies with it.
  */
 
+export const KEY_ID_HEADER = 'x-aptura-key-id';
 export const SIGNATURE_HEADER = 'x-aptura-signature';
 export const TIMESTAMP_HEADER = 'x-aptura-timestamp';
 export const REPLAY_WINDOW_SECONDS = 5 * 60;
 
-/**
- * One key per source, derived from SESSION_SECRET so this version needs no new
- * secret. Before a real partner is connected, give each partner its own key
- * through `@aptura/config` (docs/intake.md).
- */
-export function signingKey(secret: string, source: IntakeSource): Buffer {
-  return createHmac('sha256', secret).update(`aptura.intake.v1:${source}`).digest();
+export function sign(secret: string | Buffer, timestamp: number, body: Buffer | string): string {
+  return createHmac('sha256', secret).update(`${timestamp}.`).update(body).digest('hex');
 }
 
-export function sign(key: Buffer, timestamp: number, body: Buffer | string): string {
-  return createHmac('sha256', key).update(`${timestamp}.`).update(body).digest('hex');
+/** The three headers a partner sends with `body`. */
+export function signedHeaders(
+  key: { keyId: string; secret: string },
+  body: Buffer | string,
+  now = new Date(),
+): Record<string, string> {
+  const timestamp = Math.floor(now.getTime() / 1000);
+  return {
+    [KEY_ID_HEADER]: key.keyId,
+    [TIMESTAMP_HEADER]: String(timestamp),
+    [SIGNATURE_HEADER]: `v1=${sign(key.secret, timestamp, body)}`,
+  };
 }
 
 export type SignatureCheck =
@@ -41,7 +50,7 @@ export type SignatureCheck =
     };
 
 export function verifySignature(input: {
-  key: Buffer;
+  secret: string | Buffer;
   body: Buffer;
   timestamp: string | undefined;
   signature: string | undefined;
@@ -56,7 +65,7 @@ export function verifySignature(input: {
   if (Math.abs(now - timestamp) > REPLAY_WINDOW_SECONDS) {
     return { ok: false, reason: 'timestamp_outside_window' };
   }
-  const expected = Buffer.from(sign(input.key, timestamp, input.body), 'hex');
+  const expected = Buffer.from(sign(input.secret, timestamp, input.body), 'hex');
   const candidates = input.signature
     .split(',')
     .map((part) => part.trim())

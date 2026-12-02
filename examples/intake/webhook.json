@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "records": [
+    {
+      "sourceRecordId": "example-webhook-001",
+      "payload": {
+        "name": { "prefix": "Dr.", "given": "Marisol", "family": "Example", "suffix": "MD" },
+        "emails": ["marisol.example@example.com"],
+        "phones": ["+1 (202) 555-0161"],
+        "jobs": [
+          {
+            "organization": "Riverside Oncology Institute",
+            "title": "Medical oncologist",
+            "start": "2018-04",
+            "current": true
+          }
+        ],
+        "specialties": ["oncology"],
+        "consent": { "lawfulBasis": "legitimate_interest" }
+      }
+    },
+    {
+      "sourceRecordId": "example-webhook-002",
+      "payload": {
+        "name": { "full": "Marisol Example, MD" },
+        "emails": ["MARISOL.EXAMPLE@example.com"],
+        "location": { "city": "Springfield", "country": "US" },
+        "consent": { "lawfulBasis": "legitimate_interest" }
+      }
+    },
+    {
+      "sourceRecordId": "example-webhook-003",
+      "payload": {
+        "name": { "given": "Teodor", "family": "Sample" },
+        "emails": ["teodor.sample@example.com"],
+        "specialties": ["cardiology"],
+        "consent": { "lawfulBasis": "legitimate_interest" }
+      }
+    }
+  ]
+}

@@ -23,6 +23,28 @@ describe('loadEnv', () => {
     expect(env.EMAIL_REDIRECT_TO).toBeUndefined();
   });
 
+  it('keeps outreach sequences off unless set to on', () => {
+    expect(loadEnv(example).OUTREACH_SEQUENCES).toBe('off');
+    expect(loadEnv({ ...example, OUTREACH_SEQUENCES: '' }).OUTREACH_SEQUENCES).toBe('off');
+    expect(loadEnv({ ...example, OUTREACH_SEQUENCES: 'on' }).OUTREACH_SEQUENCES).toBe('on');
+    expect(() => loadEnv({ ...example, OUTREACH_SEQUENCES: 'yes' })).toThrow(/OUTREACH_SEQUENCES/);
+  });
+
+  it('takes a 32-byte INTAKE_KEY_ENCRYPTION_KEY with or without base64 padding', () => {
+    const padded = Buffer.alloc(32, 9).toString('base64');
+    const unpadded = 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v';
+    expect(
+      loadEnv({ ...example, INTAKE_KEY_ENCRYPTION_KEY: padded }).INTAKE_KEY_ENCRYPTION_KEY,
+    ).toBe(padded);
+    expect(
+      loadEnv({ ...example, INTAKE_KEY_ENCRYPTION_KEY: unpadded }).INTAKE_KEY_ENCRYPTION_KEY,
+    ).toBe(unpadded);
+    expect(Buffer.from(unpadded, 'base64')).toHaveLength(32);
+    expect(() => loadEnv({ ...example, INTAKE_KEY_ENCRYPTION_KEY: 'short' })).toThrow(
+      /INTAKE_KEY_ENCRYPTION_KEY/,
+    );
+  });
+
   it('refuses Resend without the redirect inbox, in every mode', () => {
     for (const NODE_ENV of ['development', 'test', 'production']) {
       const resend = { ...example, NODE_ENV, EMAIL_TRANSPORT: 'resend', RESEND_API_KEY: 're_k' };

@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { describeProblem } from '../../problems';
 import { usePrivateApi } from '../../router';
+import { SequencesLink } from './sequences-ui';
 import { at, SourceChips } from './sourcing-ui';
 
 const OUTCOMES: Record<string, string> = {
@@ -15,6 +16,28 @@ const OUTCOMES: Record<string, string> = {
   erased: 'Erased',
   not_found: 'Not found',
 };
+
+type Part = { text: string; kind: 'text' | 'link' | 'break' };
+
+/** The plain-text body as paragraphs, with URLs marked so the preview can show them as links. */
+export function emailParagraphs(text: string): Part[][] {
+  return text
+    .split(/\n\s*\n/)
+    .map((block) => block.trim())
+    .filter((block) => block !== '')
+    .map((block) =>
+      block.split('\n').flatMap((line, index): Part[] => [
+        ...(index === 0 ? [] : [{ text: '', kind: 'break' as const }]),
+        ...line
+          .split(/(https?:\/\/\S+)/)
+          .filter((piece) => piece !== '')
+          .map((piece): Part => ({
+            text: piece,
+            kind: /^https?:\/\//.test(piece) ? 'link' : 'text',
+          })),
+      ]),
+    );
+}
 
 export default function OutreachPage() {
   const scope = usePrivateApi();
@@ -75,6 +98,7 @@ export default function OutreachPage() {
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
+      <SequencesLink />
       <p>
         Outreach goes to people, not list rows: one email per person per campaign. Locally it lands
         in Mailpit, never in a real inbox.
@@ -95,12 +119,52 @@ export default function OutreachPage() {
             <Button type="submit">Search</Button>
           </form>
           {candidates.isError && <p role="alert">{describeProblem(candidates.error).message}</p>}
-          <ul className="flex max-h-96 flex-col gap-2 overflow-y-auto">
+          {candidates.data && candidates.data.items.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+              <span role="status" className="text-ink-muted">
+                {selected.length} of {candidates.data.items.length} chosen
+              </span>
+              <span className="flex gap-2">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    setSelected((candidates.data?.items ?? []).slice(0, 50).map(({ id }) => id))
+                  }
+                >
+                  Choose all
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={selected.length === 0}
+                  onClick={() => setSelected([])}
+                >
+                  Clear
+                </Button>
+              </span>
+            </div>
+          )}
+          {candidates.data?.items.length === 0 && (
+            <p className="text-ink-muted">No new prospects match. Try another search.</p>
+          )}
+          <ul
+            aria-label="New prospects"
+            className="flex max-h-[28rem] flex-col divide-y divide-line-soft overflow-y-auto rounded-lg border border-line empty:hidden"
+          >
             {(candidates.data?.items ?? []).map((row) => (
-              <li key={row.id}>
+              <li key={row.id} className="px-3 py-2.5">
                 <Checkbox
-                  label={`${row.name} (${row.displayId})`}
-                  hint={<SourceChips sources={row.sources} />}
+                  aria-label={`Choose ${row.name}`}
+                  label={
+                    <span className="flex min-w-0 flex-col gap-1">
+                      <span className="wrap-anywhere">
+                        <span className="font-medium">{row.name}</span>{' '}
+                        <span className="font-mono text-xs text-ink-muted">{row.displayId}</span>
+                      </span>
+                      <SourceChips sources={row.sources} />
+                    </span>
+                  }
                   checked={selected.includes(row.id)}
                   onCheckedChange={(checked) =>
                     setSelected((current) =>
@@ -124,23 +188,49 @@ export default function OutreachPage() {
             />
           </Field>
           {preview.data && (
-            <div className="flex flex-col gap-1">
-              <p>
-                <strong>Template:</strong> {preview.data.key} v{preview.data.version}
-              </p>
-              <p>
-                <strong>To:</strong> {preview.data.to}
-              </p>
-              <p>
-                <strong>Subject:</strong> {preview.data.subject}
-              </p>
-              <pre className="whitespace-pre-wrap rounded-sm border border-line p-2 text-sm">
-                {preview.data.text}
-              </pre>
-              <p className="text-sm text-ink-muted">
-                Variables: {preview.data.variables.map((name) => `{{${name}}}`).join(', ')}. The
-                real email carries a one-time invite link and a List-Unsubscribe header.
-              </p>
+            <div className="flex flex-col gap-2">
+              <article
+                aria-label="Email preview"
+                className="overflow-hidden rounded-lg border border-line bg-canvas"
+              >
+                <dl className="grid grid-cols-[4.5rem_minmax(0,1fr)] gap-x-3 gap-y-1 border-b border-line bg-subtle px-4 py-3 text-sm">
+                  <dt className="text-ink-muted">To</dt>
+                  <dd className="wrap-anywhere">{preview.data.to}</dd>
+                  <dt className="text-ink-muted">Subject</dt>
+                  <dd className="font-medium wrap-anywhere">{preview.data.subject}</dd>
+                </dl>
+                <div className="flex flex-col gap-3 px-4 py-4 text-sm leading-6">
+                  {emailParagraphs(preview.data.text).map((paragraph, index) => (
+                    <p key={index} className="wrap-anywhere">
+                      {paragraph.map((part, at) =>
+                        part.kind === 'break' ? (
+                          <br key={at} />
+                        ) : part.kind === 'link' ? (
+                          <span key={at} className="text-info underline underline-offset-2">
+                            {part.text}
+                          </span>
+                        ) : (
+                          <span key={at}>{part.text}</span>
+                        ),
+                      )}
+                    </p>
+                  ))}
+                </div>
+              </article>
+              {selected.length === 0 && (
+                <p className="text-sm text-ink-muted">
+                  Showing a sample person. Choose people to preview the first one.
+                </p>
+              )}
+              <details className="text-sm text-ink-muted">
+                <summary className="cursor-pointer">
+                  Template {preview.data.key} v{preview.data.version}
+                </summary>
+                <p className="mt-1">
+                  Variables: {preview.data.variables.map((name) => `{{${name}}}`).join(', ')}. The
+                  real email carries a one-time invite link and a List-Unsubscribe header.
+                </p>
+              </details>
             </div>
           )}
           {problem && <p role="alert">{problem}</p>}

@@ -97,6 +97,8 @@ export function serviceEnv(settings: RunSettings, databaseUrl: string, queueUrl:
     IDENTITY_PROVIDER: 'fake',
     ESIGN_PROVIDER: 'fake',
     TRANSCRIPTION_PROVIDER: 'fake',
+    // On in browser tests only: e2e/sequences.spec.ts. Off everywhere else by default.
+    OUTREACH_SEQUENCES: 'on',
   } as const;
 }
 

@@ -47,6 +47,8 @@ export async function readQuizAttempt(tx: Tx, attemptId: string, expertId?: stri
       assessmentTitle: assessments.title,
       kind: assessments.kind,
       rawContent: assessmentVersions.content,
+      /** Results wait for an ops review before anything is saved or shown. */
+      holdResultsForReview: assessmentVersions.holdResultsForReview,
       rules: {
         passScore: assessmentVersions.passScore,
         maxAttempts: assessmentVersions.maxAttempts,

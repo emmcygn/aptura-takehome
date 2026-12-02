@@ -33,7 +33,6 @@ export const referralFormAdapter: IntakeAdapter = {
   unknownFields: 'refuse',
   defaultLawfulBasis: 'consent',
   rateLimit: { limit: 30, windowSeconds: 60 },
-  signedHttp: false,
   format: 'json',
   map(payload) {
     const read = readPayload(schema, payload, 'refuse', {

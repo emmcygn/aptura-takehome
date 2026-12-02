@@ -59,6 +59,7 @@ describe('child environments', () => {
       IDENTITY_PROVIDER: 'fake',
       ESIGN_PROVIDER: 'fake',
       TRANSCRIPTION_PROVIDER: 'fake',
+      OUTREACH_SEQUENCES: 'on',
     });
     expect(Object.keys(env).filter((key) => /^(AWS_|ANTHROPIC_|CI$|PATH$)/.test(key))).toEqual([]);
     expect(env.EMAIL_FROM).toContain(runId);

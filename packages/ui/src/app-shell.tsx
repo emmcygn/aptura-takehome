@@ -27,6 +27,8 @@ export type UserMenu = {
 
 export type AppShellProps = {
   productName: string;
+  /** A small logo shown before the name in the header. Decorative: the name is the label. */
+  logoSrc?: string;
   homeHref: string;
   navItems: readonly NavItem[];
   userMenu: UserMenu;
@@ -44,6 +46,7 @@ const WIDE_SCREEN = '(min-width: 64rem)';
  */
 export function AppShell({
   productName,
+  logoSrc,
   homeHref,
   navItems,
   userMenu,
@@ -73,6 +76,15 @@ export function AppShell({
           focusMain={() => mainRef.current?.focus()}
         />
         <BaseLink href={homeHref} className="flex min-w-0 items-baseline gap-2.5 rounded-sm">
+          {logoSrc && (
+            <img
+              src={logoSrc}
+              alt=""
+              width={24}
+              height={24}
+              className="size-6 self-center rounded-md"
+            />
+          )}
           <Wordmark productName={productName} />
         </BaseLink>
         <div className="ml-auto flex shrink-0 items-center gap-1">

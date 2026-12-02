@@ -3666,3 +3666,101 @@ describe('My assessments', () => {
     }
   });
 });
+
+// Review comment (/assessments/:id/result): a toggle at quiz creation so live scoring does not
+// appear and results wait for a manual review. The server must hold the result, not just the page.
+describe('a quiz that holds results for review', () => {
+  it('saves no pass or fail at hand-in, says so, and lets ops release it', async () => {
+    const step = await makeStep({ rules: { holdResultsForReview: true } });
+    const { api, attemptId } = await begin(step);
+    await api.save(attemptId, 0, RIGHT);
+    const submitted = await api.submit(attemptId, 1);
+    expect(submitted.data?.attempt.state).toBe('waiting');
+    expect(submitted.raw).not.toMatch(/"passed":true|"state":"passed"/);
+
+    expect(await readAttempt(attemptId)).toMatchObject({
+      status: 'submitted',
+      awaiting: 'ops',
+      autoScore: 100,
+      finalScore: null,
+      passed: null,
+    });
+    expect(await readDecisions(attemptId)).toEqual([]);
+
+    const result = (await api.result(attemptId)).data;
+    expect(result).toMatchObject({
+      attempt: { state: 'waiting' },
+      passed: null,
+      next: 'ops',
+      retryAt: null,
+      heldForReview: true,
+    });
+
+    const ops = await insertAccount(database.db, 'ops');
+    const opsBrowser = await signIn(ops, 'ops');
+    const held = await opsBrowser.query<{ attemptId: string; suggestedPass: boolean }[]>(
+      'ops',
+      'assessments.heldResults.list',
+    );
+    expect(held.data).toEqual(
+      expect.arrayContaining([expect.objectContaining({ attemptId, suggestedPass: true })]),
+    );
+    // How much they answered, for the ops queue.
+    const mine = (held.data as unknown as Record<string, unknown>[]).find(
+      (row) => row['attemptId'] === attemptId,
+    );
+    expect(mine?.['questions']).toEqual(expect.any(Number));
+    expect(mine?.['answered']).toEqual(mine?.['questions']);
+    // Experts cannot release their own result.
+    const release = {
+      attemptId,
+      requestId: newId(),
+      passed: true,
+      note: 'Checked answer 2 by hand.',
+    };
+    const refused = await (
+      await signIn(step.expert)
+    ).mutate('expert', 'assessments.heldResults.release', release);
+    expect(refused.error).toBeDefined();
+
+    const released = await opsBrowser.mutate('ops', 'assessments.heldResults.release', release);
+    expect(released.error).toBeUndefined();
+    expect(released.data).toEqual({ attemptId, passed: true });
+    // The same request again is safe; a different one is refused.
+    expect(
+      (await opsBrowser.mutate('ops', 'assessments.heldResults.release', release)).data,
+    ).toEqual({ attemptId, passed: true });
+    const again = await opsBrowser.mutate('ops', 'assessments.heldResults.release', {
+      ...release,
+      requestId: newId(),
+    });
+    expect(again.error?.data.reason).toBe('already_released');
+
+    expect(await readAttempt(attemptId)).toMatchObject({
+      status: 'graded',
+      finalScore: 100,
+      passed: true,
+      reviewedBy: ops.id,
+    });
+    expect(await readDecisions(attemptId)).toMatchObject([
+      {
+        source: 'review',
+        passed: true,
+        decidedBy: ops.id,
+        internalNote: 'Checked answer 2 by hand.',
+      },
+    ]);
+    expect((await api.result(attemptId)).data).toMatchObject({
+      attempt: { state: 'passed' },
+      passed: true,
+    });
+  });
+
+  it('keeps live scoring for a quiz without the setting', async () => {
+    const step = await makeStep();
+    const { api, attemptId } = await begin(step);
+    await api.save(attemptId, 0, WRONG);
+    expect((await api.submit(attemptId, 1)).data?.attempt.state).toBe('not_passed');
+    expect((await api.result(attemptId)).data?.heldForReview).toBe(false);
+  });
+});

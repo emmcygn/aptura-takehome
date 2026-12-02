@@ -1,16 +1,24 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { AppDeps } from '../../../deps.js';
 import { MAX_BODY_BYTES } from './envelope.js';
-import { SIGNATURE_HEADER, TIMESTAMP_HEADER } from './signature.js';
-import { handleSignedBatch } from './transport.js';
+import { KEY_ID_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER } from './signature.js';
+import { handleSignedBatch, handleSignedStatus, type HttpReply } from './transport.js';
 
 const header = (value: string | string[] | undefined) =>
   typeof value === 'string' ? value : undefined;
 
+const signedRequest = (req: FastifyRequest) => ({
+  source: (req.params as { source: string }).source,
+  body: Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0),
+  keyId: header(req.headers[KEY_ID_HEADER]),
+  timestamp: header(req.headers[TIMESTAMP_HEADER]),
+  signature: header(req.headers[SIGNATURE_HEADER]),
+});
+
 /**
- * The signed HTTP entry point for servers (partner webhooks, sourcing agents).
- * It keeps the raw body, because the signature covers the exact bytes, and
- * never reads the session cookie.
+ * The signed HTTP entry points for partners and sourcing agents, each with a
+ * partner key. They keep the raw body, because the signature covers the
+ * exact bytes, and never read the session cookie.
  */
 export function registerIntakeRoutes(
   app: FastifyInstance,
@@ -24,25 +32,24 @@ export function registerIntakeRoutes(
         done(null, body);
       },
     );
-    scope.post(
-      '/api/intake/v1/:source',
-      { config: { calledByServers: true }, bodyLimit: MAX_BODY_BYTES },
-      async (req, reply) => {
-        const { source } = req.params as { source: string };
-        const reply_ = await handleSignedBatch(deps, {
-          source,
-          body: Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0),
-          timestamp: header(req.headers[TIMESTAMP_HEADER]),
-          signature: header(req.headers[SIGNATURE_HEADER]),
-        });
-        const summary =
-          reply_.status === 202
-            ? (reply_.body as { summary: Record<string, number> }).summary
-            : undefined;
-        // Counts and the status only: never the body.
-        deps.log.info({ requestId: req.id, status: reply_.status, summary }, 'intake batch');
-        return reply.code(reply_.status).send(reply_.body);
-      },
-    );
+    const options = { config: { calledByServers: true }, bodyLimit: MAX_BODY_BYTES };
+    // Counts and the status only: never the body, the key ID or the signature.
+    const log = (req: FastifyRequest, route: string, reply: HttpReply) => {
+      const summary =
+        route === 'batch' && reply.status === 202
+          ? (reply.body as { summary: Record<string, number> }).summary
+          : undefined;
+      deps.log.info({ requestId: req.id, status: reply.status, summary }, `intake ${route}`);
+    };
+    scope.post('/api/intake/v1/:source', options, async (req, reply) => {
+      const result = await handleSignedBatch(deps, signedRequest(req));
+      log(req, 'batch', result);
+      return reply.code(result.status).send(result.body);
+    });
+    scope.post('/api/intake/v1/:source/status', options, async (req, reply) => {
+      const result = await handleSignedStatus(deps, signedRequest(req));
+      log(req, 'status', result);
+      return reply.code(result.status).send(result.body);
+    });
   });
 }

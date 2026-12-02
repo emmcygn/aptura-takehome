@@ -26,6 +26,7 @@ import {
 } from './queries.js';
 import { intakeRouter } from './intake/router.js';
 import { agentBatch } from './seed-data.js';
+import { sequencesOn } from './sequences/engine.js';
 import { BASELINE_TEMPLATES, TEMPLATE_KEYS } from './templates.js';
 import type { ImportRow } from './identity.js';
 
@@ -170,16 +171,26 @@ export const outreachRouter = router({
     .input(z.strictObject({ prospectId: id }))
     .mutation(({ ctx, input }) => eraseProspect(ctx.db, { ...input, actorUserId: ctx.user.id })),
 
+  /**
+   * Which optional outreach features are on, so the ops app can hide their links.
+   * Reads one setting; touches no table.
+   */
+  features: opsProcedure.query(({ ctx }) => ({ sequences: sequencesOn(ctx.env) })),
+
   /** The expert app calls this right after sign-up. Returns only whether a link was made. */
   claimInvite: expertProcedure
     .input(z.strictObject({ token: token.nullable() }))
     .mutation(({ ctx, input }) =>
-      claimInvite(ctx.db, { expertId: ctx.user.id, token: input.token }),
+      claimInvite(
+        ctx.db,
+        { expertId: ctx.user.id, token: input.token },
+        { sequences: sequencesOn(ctx.env) },
+      ),
     ),
 
   /** The unsubscribe link in every outreach email. Same answer for any token. */
   unsubscribe: publicProcedure.input(z.strictObject({ token })).mutation(async ({ ctx, input }) => {
     await consumeRateLimit(ctx, UNSUBSCRIBE_LIMIT, [rateLimitNetwork(ctx.http.ip)]);
-    return unsubscribe(ctx.db, input.token);
+    return unsubscribe(ctx.db, input.token, { sequences: sequencesOn(ctx.env) });
   }),
 });

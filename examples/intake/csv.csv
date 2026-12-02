@@ -1,0 +1,3 @@
+id,full_name,emails,phones,npi,employer,title,start_date,specialties,country
+example-csv-001,"Example, Rosalind, MD",rosalind.example@example.com,020 7946 0031,,Harborview Clinical Research,Cardiologist,2021-06,cardiology;heart failure,GB
+example-csv-002,Dr. Felix Sample,felix.sample@example.com,,,Lakeshore University Hospital,Radiologist,2019-01,radiology,GB

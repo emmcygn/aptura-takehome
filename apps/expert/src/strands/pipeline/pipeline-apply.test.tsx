@@ -185,7 +185,17 @@ describe('opportunities', () => {
     });
     expect(await screen.findByText('Could not load opportunities')).toBeVisible();
     await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
-    expect(await screen.findByText('There are no opportunities to show right now.')).toBeVisible();
+    expect(await screen.findByText('No open projects right now.')).toBeVisible();
+  });
+
+  // Review comment (General): copy aligned with aptura.ai (project-context/notes/aptura-voice.md).
+  it('opens with a line in the Aptura voice', async () => {
+    open('/opportunities', { 'jobs.list': () => ({ jobs: [], nextCursor: null }) });
+    const intro = await screen.findByTestId('opportunities-intro');
+    expect(intro).toHaveTextContent('Your judgment is what makes AI better.');
+    expect(intro).toHaveTextContent(/see it before you start/);
+    // Voice guide: no hiring or gig words, no promises of income.
+    expect(intro.textContent).not.toMatch(/hire|candidate|applicant|gig|freelanc|guarantee/i);
   });
 });
 

@@ -13,7 +13,12 @@ import * as sns from 'aws-cdk-lib/aws-sns';
 import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
 import type { Construct } from 'constructs';
 import { isProd, type InfraConfig } from './config.js';
-import { FINAL_UPLOAD_PREFIXES, STAGING_UPLOAD_PREFIXES, type DataStack } from './data-stack.js';
+import {
+  API_PUT_PREFIXES,
+  FINAL_UPLOAD_PREFIXES,
+  STAGING_UPLOAD_PREFIXES,
+  type DataStack,
+} from './data-stack.js';
 import { API_PORT, type NetworkStack } from './network-stack.js';
 
 export interface ServicesStackProps extends StackProps {
@@ -66,6 +71,8 @@ export class ServicesStack extends Stack {
       IDENTITY_PROVIDER: config.identityProvider,
       ESIGN_PROVIDER: config.esignProvider,
       TRANSCRIPTION_PROVIDER: config.transcriptionProvider,
+      // Off unless the stack is deployed with context outreachSequences=on (docs/outbound.md).
+      OUTREACH_SEQUENCES: config.outreachSequences,
       ...(config.demoDeploymentId === undefined
         ? {}
         : { DEMO_DEPLOYMENT_ID: config.demoDeploymentId }),
@@ -141,7 +148,16 @@ export class ServicesStack extends Stack {
       const container = definition.addContainer(lower, {
         image: ecs.ContainerImage.fromEcrRepository(repository, config.imageTag),
         environment,
-        secrets,
+        // Only the api encrypts and reads intake partner keys.
+        secrets:
+          name === 'Api'
+            ? {
+                ...secrets,
+                INTAKE_KEY_ENCRYPTION_KEY: ecs.Secret.fromSecretsManager(
+                  data.intakeKeyEncryptionSecret,
+                ),
+              }
+            : secrets,
         stopTimeout: Duration.seconds(120),
         logging: ecs.LogDrivers.awsLogs({
           streamPrefix: lower,
@@ -223,7 +239,7 @@ export class ServicesStack extends Stack {
     apiTask.addToTaskRolePolicy(
       new iam.PolicyStatement({
         actions: ['s3:PutObject'],
-        resources: objectArns([...STAGING_UPLOAD_PREFIXES, 'cv/final/', 'document/final/']),
+        resources: objectArns(API_PUT_PREFIXES),
       }),
     );
     workerTask.addToTaskRolePolicy(

@@ -296,7 +296,18 @@ function ExistingProject({
       </Card>
 
       {saved.status === 'active' ? (
-        <InvitePanel projectId={projectId} skills={terms.data?.skills ?? saved.requiredSkills} />
+        <InvitePanel
+          projectId={projectId}
+          skills={terms.data?.skills ?? saved.requiredSkills}
+          role={{
+            projectName: saved.name,
+            roleTitle: (jobs.find((job) => job.status === 'published') ?? jobs[0])?.title,
+            description: saved.description,
+            domains: saved.requiredDomains,
+            startsOn: saved.startsOn,
+            endsOn: saved.endsOn,
+          }}
+        />
       ) : (
         <p className="text-ink-muted">Make the project active to invite experts.</p>
       )}

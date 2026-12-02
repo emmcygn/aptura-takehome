@@ -4,6 +4,7 @@ import { useRef, useState } from 'react';
 import { watchAccess } from '../../access';
 import { describeProblem } from '../../problems';
 import { usePrivateApi } from '../../router';
+import { RoleSummary, type RoleFields } from './role-summary';
 
 type Person = { expertId: string; name: string; note: string };
 
@@ -137,9 +138,12 @@ export function PayFields({
 export function InvitePanel({
   projectId,
   skills,
+  role,
 }: {
   projectId: string;
   skills: readonly string[];
+  /** What the invite email says about the work. Pay comes from the fields below. */
+  role?: Omit<RoleFields, 'pay'>;
 }) {
   const { rpc, query } = usePrivateApi();
   const cache = useQueryClient();
@@ -282,6 +286,12 @@ export function InvitePanel({
           </ul>
         )}
         <PayFields pay={pay} onChange={setPay} />
+        {role !== undefined && (
+          <RoleSummary
+            role={{ ...role, pay: payOf(pay) }}
+            note="What the invite email tells them about the work. Lines with nothing to show are left out; edit the project to fill them in."
+          />
+        )}
         <Field label="Message" hint="Shown in the email. Optional." optional>
           <Textarea
             rows={2}

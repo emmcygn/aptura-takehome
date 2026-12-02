@@ -22,7 +22,7 @@ import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as scheduler from 'aws-cdk-lib/aws-scheduler';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
-import { FINAL_UPLOAD_PREFIXES, STAGING_UPLOAD_PREFIXES } from '../data-stack.js';
+import { API_PUT_PREFIXES, FINAL_UPLOAD_PREFIXES, STAGING_UPLOAD_PREFIXES } from '../data-stack.js';
 import { edgeFunctionCode } from './edge.js';
 
 export const DEMO_STACK_NAME = 'aptura-demo-app';
@@ -423,7 +423,7 @@ export function createDemoStack(app: App, options: { siteLogin?: boolean } = {})
     });
   const apiRole = role('ApiRole', serverRole, [
     allow(['s3:GetObject'], objects([...cleanup, 'contracts/'])),
-    allow(['s3:PutObject'], objects([...STAGING_UPLOAD_PREFIXES, 'cv/final/', 'document/final/'])),
+    allow(['s3:PutObject'], objects(API_PUT_PREFIXES)),
     probe(STAGING_UPLOAD_PREFIXES),
     allow(['sqs:GetQueueAttributes'], [jobs.queueArn]),
   ]);

@@ -13,6 +13,11 @@ import {
 import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import type { Context } from '../../context.js';
 import { claimProjectOutreach } from '../../core/email/project-outreach.js';
+import {
+  fitReasons,
+  readReturningExperts,
+  readRoleDetails,
+} from '../../core/email/project-role.js';
 import { sendTemplatedEmail } from '../../core/email/send-templated-email.js';
 import { AppError } from '../../core/errors/app-error.js';
 import { rethrowDatabaseError } from '../../core/errors/database-connection.js';
@@ -114,6 +119,14 @@ export async function sendInvitations(
     );
     const outcomes: InviteOutcome[] = [];
     const expiresAt = new Date(Date.now() + EXPIRES_DAYS * 86_400_000);
+    // What the work is, and who has worked with us before, for the email copy.
+    const role = await readRoleDetails(tx, input.projectId);
+    const returning = await readReturningExperts(tx, input.projectId, expertIds);
+    const when = {
+      ...role,
+      ...(input.pay.hoursPerWeek === null ? {} : { hoursPerWeek: input.pay.hoursPerWeek }),
+      ...(input.pay.startsOn === null ? {} : { startsOn: input.pay.startsOn }),
+    };
     for (const expertId of expertIds) {
       const person = people.get(expertId);
       if (
@@ -214,7 +227,9 @@ export async function sendInvitations(
         currency: input.pay.currency,
         rateUnit: input.pay.rateUnit,
       };
-      const past = input.pastProjects?.get(expertId);
+      const history = returning.get(expertId);
+      const past = input.pastProjects?.get(expertId) ?? history?.pastProjectName;
+      const reasons = fitReasons(history?.shared ?? []);
       await sendTemplatedEmail(tx, {
         to: { userId: expertId },
         template: input.kind === 'invite' ? 'project.invited' : 'expert.reactivation',
@@ -227,6 +242,9 @@ export async function sendInvitations(
                 ...(input.message === null ? {} : { message: input.message }),
                 expiresOn: expiresAt.toISOString().slice(0, 10),
                 inviteUrl: expertLink(ctx.env, invitationId),
+                // Someone who has finished a project with us is thanked for it.
+                ...(past === undefined ? {} : { pastProjectName: past }),
+                ...when,
               }
             : {
                 firstName: name,
@@ -234,6 +252,8 @@ export async function sendInvitations(
                 ...(past === undefined ? {} : { pastProjectName: past }),
                 pay,
                 inviteUrl: expertLink(ctx.env, invitationId),
+                ...(reasons.length === 0 ? {} : { fitReasons: reasons }),
+                ...when,
               },
         dedupeKey: `project_invitation.sent:${invitationId}`,
         ...(input.kind === 'reactivation' ? { outreach: { projectId: input.projectId } } : {}),

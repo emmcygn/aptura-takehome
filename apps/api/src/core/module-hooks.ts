@@ -63,10 +63,22 @@ export function validateModuleHooks() {
 
 export function bindRecoveryHooks(deps: Pick<AppDeps, 'env' | 'ports' | 'seams'>) {
   validateModuleHooks();
-  return recoveryHooks.map(({ bind, ...schedule }) => ({ ...schedule, run: bind(deps) }));
+  return recoveryHooks
+    .filter((hook) => !('enabled' in hook) || hook.enabled === undefined || hook.enabled(deps.env))
+    .map(({ bind, ...schedule }) => {
+      const { name, intervalMs, batchSize } = schedule;
+      return { name, intervalMs, batchSize, run: bind(deps) };
+    });
 }
 
-export function bindDemoHooks(db: Db, readCoreDemoCvs: () => Promise<readonly DemoCv[]>) {
+export function bindDemoHooks(
+  db: Db,
+  readCoreDemoCvs: () => Promise<readonly DemoCv[]>,
+  env?: AppDeps['env'],
+) {
   validateModuleHooks();
-  return demoHooks.map(({ name, bind }) => ({ name, ...bind({ db, readCoreDemoCvs }) }));
+  return demoHooks.map(({ name, bind }) => ({
+    name,
+    ...bind({ db, readCoreDemoCvs, ...(env === undefined ? {} : { env }) }),
+  }));
 }

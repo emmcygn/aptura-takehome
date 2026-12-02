@@ -150,7 +150,7 @@ export default function Page({ params }: PageProps) {
   if (lost !== null || refused !== null) {
     return (
       <ErrorState
-        title="Could not load applicants"
+        title="Could not load experts in review"
         message={lost ?? refused ?? ''}
         onRetry={() => setLost(null)}
       />
@@ -217,7 +217,7 @@ export default function Page({ params }: PageProps) {
           />
         </Field>
       </div>
-      {query.isPending && <p role="status">Loading applicants…</p>}
+      {query.isPending && <p role="status">Loading experts in review…</p>}
       {report && (
         <ErrorState
           message={report.message}
@@ -245,7 +245,7 @@ export default function Page({ params }: PageProps) {
       {rows.length > 0 && (
         <div className="relative min-w-0 overflow-x-auto rounded-xl border border-line">
           <table className="w-full min-w-[44rem] border-collapse text-left">
-            <caption className="sr-only">Applicants</caption>
+            <caption className="sr-only">Experts in review</caption>
             <thead className="bg-subtle">
               <tr className="border-b border-line">
                 {COLUMNS.map(({ key, label }) => {
@@ -341,7 +341,7 @@ export default function Page({ params }: PageProps) {
           disabled={query.isFetchingNextPage}
           onClick={() => query.fetchNextPage()}
         >
-          Load more applicants
+          Load more experts
         </Button>
       )}
       <PageSlot name="applicants" params={params} />

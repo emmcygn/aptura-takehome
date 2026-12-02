@@ -464,6 +464,23 @@ describe('days in stage, counts and filters', () => {
       })?.code,
     ).toBe('contract_signed');
     expect(classify({ ...base, status: 'in_assessment' })?.code).toBe('assessment_waiting_ops');
+    // A quiz held for review says so, and where to release it.
+    expect(
+      classify({
+        ...base,
+        status: 'in_assessment',
+        assessmentStep: {
+          status: 'in_progress',
+          startedAt: daysAgo(3),
+          submittedAt: daysAgo(2),
+          statusChangedAt: daysAgo(2),
+        },
+        attempt: { status: 'submitted', startedAt: daysAgo(3), awaiting: 'ops' },
+      }),
+    ).toMatchObject({
+      code: 'assessment_review',
+      reason: 'Awaiting result review: handed in 2 days ago. Release it on Held results',
+    });
     expect(classify({ ...base, status: 'withdrawn' })).toBeNull();
   });
 });

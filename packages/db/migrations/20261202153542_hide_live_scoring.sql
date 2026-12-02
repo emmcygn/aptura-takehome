@@ -1,0 +1,1 @@
+ALTER TABLE "assessment_versions" ADD COLUMN "hold_results_for_review" boolean DEFAULT false NOT NULL;

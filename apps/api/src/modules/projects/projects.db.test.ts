@@ -253,6 +253,46 @@ describe('inviting experts', () => {
     expect(vars.inviteUrl).toContain(`/projects?invitation=${rows[0]!.id}`);
   });
 
+  it("describes the role in the invite from the project's fields, and thanks a returning expert", async () => {
+    const ops = await setup();
+    const past = await insertProject(ops.db, ops.ops.id, 'completed');
+    await ops.db
+      .update(projects)
+      .set({ name: 'Clinical evidence review' })
+      .where(eq(projects.id, past));
+    await ops.db.insert(projectAssignments).values({
+      projectId: past,
+      expertId: ops.expert.id,
+      status: 'completed',
+      assignedBy: ops.ops.id,
+      assignedAt: new Date(Date.now() - 90 * 86_400_000),
+      // Ended just now, so the Bring back tests later in this file don't list them as away.
+      endedAt: new Date(),
+    });
+    const projectId = await activeProject(ops);
+    await ops.db
+      .update(projects)
+      .set({
+        description: 'Review phase II protocols.',
+        requiredDomains: ['oncology'],
+        startsOn: '2027-01-10',
+        endsOn: null,
+      })
+      .where(eq(projects.id, projectId));
+    expect((await invite(ops, projectId, [ops.expert.id])).error).toBeUndefined();
+    const [email] = await emailsTo(ops.expert.id, 'project.invited');
+    const vars = (email?.data as { vars: Record<string, unknown> }).vars;
+    expect(vars).toMatchObject({
+      roleSummary: 'Review phase II protocols.',
+      domains: ['oncology'],
+      startsOn: '2027-01-10',
+      pastProjectName: 'Clinical evidence review',
+    });
+    // Missing values are left out, so the email drops their lines.
+    expect(vars).not.toHaveProperty('endsOn');
+    expect(vars).not.toHaveProperty('hoursPerWeek');
+  });
+
   it('never sends the same invite twice, even when the click is repeated', async () => {
     const ops = await setup();
     const projectId = await activeProject(ops);

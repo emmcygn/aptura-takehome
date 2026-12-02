@@ -10,7 +10,14 @@ const serverCode =
 const secret =
   /(?:DATABASE_URL|AWS_SECRET_ACCESS_KEY|-----BEGIN [A-Z ]*PRIVATE KEY-----|aptura_session_|AKIA[A-Z0-9]{16}|(?:postgres(?:ql)?|mysql):\/\/[^\s/]+:[^\s/]+@)/;
 
-const optionalRootFiles = new Set(['favicon.ico', 'robots.txt']);
+const optionalRootFiles = new Set([
+  'favicon.ico',
+  'robots.txt',
+  // The logo, copied from public/brand. Emails link to the expert site's copy.
+  'brand/aptura-logo.svg',
+  'brand/aptura-mark.svg',
+  'brand/aptura-mark.png',
+]);
 
 export function releaseCheck(): Plugin {
   let root: string;

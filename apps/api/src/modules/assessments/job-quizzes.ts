@@ -81,6 +81,7 @@ function viewOf(
     version: version.version,
     title: draft.title ?? assessment.title,
     passMark: Number(version.passScore),
+    holdForReview: version.holdResultsForReview,
     questions: draft.questions,
     publishedAt: version.publishedAt,
     assessmentStatus: assessment.status,
@@ -156,6 +157,7 @@ export function createJobQuizDraft(
       retakeCooldownHours: 72,
       timeLimitSeconds: 900,
       resultValidDays: 365,
+      holdResultsForReview: input.holdForReview ?? false,
       createdBy: actorId,
     });
     await tx.insert(jobQuizzes).values({ jobId, assessmentId });
@@ -218,7 +220,11 @@ export function updateJobQuizDraft(
     }
     await tx
       .update(assessmentVersions)
-      .set({ content: toDraftEnvelope(input), passScore: input.passMark })
+      .set({
+        content: toDraftEnvelope(input),
+        passScore: input.passMark,
+        holdResultsForReview: input.holdForReview ?? version.holdResultsForReview,
+      })
       .where(eq(assessmentVersions.id, version.id));
     await recordModuleEvent(tx, events, {
       actor: { id: actorId, role: 'ops' },
@@ -282,6 +288,7 @@ export function createJobQuizVersion(
       retakeCooldownHours: source.retakeCooldownHours,
       timeLimitSeconds: source.timeLimitSeconds,
       resultValidDays: source.resultValidDays,
+      holdResultsForReview: source.holdResultsForReview,
       createdBy: actorId,
     });
     await recordModuleEvent(tx, events, {

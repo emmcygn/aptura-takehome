@@ -68,6 +68,11 @@ export interface InfraConfig {
    * `aptura/<stage>/anthropic-api-key`, made by hand. Refused in prod.
    */
   qualityAssessor: 'fake' | 'claude';
+  /**
+   * `OUTREACH_SEQUENCES` for the api and worker: outreach sequences and the email template
+   * builder (docs/outbound.md). Context `outreachSequences=on` turns it on; `off` otherwise.
+   */
+  outreachSequences: 'on' | 'off';
 }
 
 /** Resend's shared test sender: it only delivers to the account owner's address. */
@@ -133,6 +138,10 @@ export function loadConfig(read: ContextReader): InfraConfig {
   if (qualityAssessor !== 'fake' && qualityAssessor !== 'claude') {
     throw new Error('context "qualityAssessor" must be fake or claude');
   }
+  const outreachSequences = str(read, 'outreachSequences', 'off');
+  if (outreachSequences !== 'on' && outreachSequences !== 'off') {
+    throw new Error('context "outreachSequences" must be on or off');
+  }
 
   const config: InfraConfig = {
     stage,
@@ -161,6 +170,7 @@ export function loadConfig(read: ContextReader): InfraConfig {
     emailRedirectTo: emailRedirectTo === '' ? undefined : emailRedirectTo,
     resendFrom: str(read, 'resendFrom', RESEND_TEST_FROM),
     qualityAssessor,
+    outreachSequences,
   };
   if (
     (config.cvParsing !== undefined || config.emailRedirectTo !== undefined) &&

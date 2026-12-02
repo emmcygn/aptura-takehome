@@ -18,6 +18,7 @@ import { AccessBoundary, watchAccess } from '../../access';
 import { describeProblem } from '../../problems';
 import { usePrivateApi } from '../../router';
 import { defaultPay, PayFields, payFromJobs, payOf, type PayDraft } from './invite-panel';
+import { RoleSummary } from './role-summary';
 
 const TIERS: Record<string, { label: string; tone: BadgeTone }> = {
   restaff_priority: { label: 'Re-staff priority', tone: 'success' },
@@ -411,6 +412,22 @@ function BringBack() {
             </p>
           )}
           <PayFields pay={pay} onChange={setDraft} from={projectPay} />
+          {chosen.data !== undefined && projectId !== '' && (
+            <RoleSummary
+              note="What the email tells them about the work, under a thank-you for their last project."
+              role={{
+                projectName: chosen.data.project.name,
+                roleTitle: (
+                  chosen.data.jobs.find((job) => job.status === 'published') ?? chosen.data.jobs[0]
+                )?.title,
+                description: chosen.data.project.description,
+                domains: chosen.data.project.requiredDomains,
+                startsOn: chosen.data.project.startsOn,
+                endsOn: chosen.data.project.endsOn,
+                pay: payOf(pay),
+              }}
+            />
+          )}
           {draft !== null && projectPay !== null && (
             <div>
               <Button variant="ghost" onClick={() => setDraft(null)}>

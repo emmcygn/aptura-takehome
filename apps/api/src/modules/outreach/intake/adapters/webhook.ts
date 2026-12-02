@@ -63,12 +63,11 @@ export const webhookAdapter: IntakeAdapter = {
   version: 'webhook@1',
   label: 'Webhook (signed JSON)',
   description:
-    'Partner systems POST JSON to /api/intake/v1/webhook, signed with HMAC-SHA256 over "<timestamp>.<body>". Requests older than five minutes are refused.',
+    'Partner systems POST JSON to /api/intake/v1/webhook with a partner key: HMAC-SHA256 over "<timestamp>.<body>". Requests older than five minutes are refused.',
   prospectSourceKind: 'agent_run',
   unknownFields: 'refuse',
   defaultLawfulBasis: null,
   rateLimit: { limit: 120, windowSeconds: 60 },
-  signedHttp: true,
   format: 'json',
   map(payload) {
     const read = readPayload(schema, payload, 'refuse', {

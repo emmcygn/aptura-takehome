@@ -694,15 +694,22 @@ function StatusControls({
         <div className="flex flex-col items-start gap-3">
           <p role="status" className="font-medium">
             {refreshing
-              ? 'Checking the saved result…'
+              ? 'Checking whether your answer was saved…'
               : state.pending
-                ? 'No answer was saved when we checked.'
+                ? 'We haven’t received your answer yet.'
                 : uncertainMessage}
           </p>
           <p>
-            {(state.pending || retryOutcome) && 'You can’t change your choice. '}
-            The earlier request may still finish. The first saved answer counts.
+            Your earlier click may still arrive.{' '}
+            {retryOutcome === 'signed'
+              ? 'To be safe, sign again above. If both arrive, we keep the first one.'
+              : retryOutcome
+                ? 'To be safe, send the same answer again. If both arrive, we keep the first one.'
+                : 'Check again in a few seconds.'}
           </p>
+          {(state.pending || retryOutcome) && (
+            <p className="text-ink-muted">You can’t switch to a different answer now.</p>
+          )}
           {state.problem && (retryOutcome !== 'signed' || showSigningProblem) && (
             <ProblemText problem={state.problem} />
           )}

@@ -122,6 +122,31 @@ function gradeAnswers({ content, saved, rules }: QuizRow) {
   }
 }
 
+/**
+ * A handed-in attempt on a version that holds results for review. Only the
+ * machine score is kept, for ops; nothing says passed or failed until ops
+ * releases it, so no expert reply can carry the outcome.
+ */
+async function holdForReview(
+  tx: Tx,
+  attemptId: string,
+  grade: Grade,
+  handedIn?: { endReason: HandIn['endReason']; submittedAt: HandIn['submittedAt'] },
+) {
+  await tx
+    .update(assessmentAttempts)
+    .set({
+      status: 'submitted',
+      awaiting: 'ops',
+      autoScore: grade.score,
+      // Drizzle leaves undefined fields out, so a re-mark keeps the hand-in times.
+      submittedAt: handedIn?.submittedAt,
+      endedAt: handedIn?.submittedAt,
+      endReason: handedIn?.endReason,
+    })
+    .where(eq(assessmentAttempts.id, attemptId));
+}
+
 const subject = ({ attempt }: QuizRow) => ({
   subjectType: 'assessment_attempt' as const,
   subjectId: attempt.id,
@@ -164,7 +189,10 @@ export async function handIn(
   const grade = gradeAnswers(row);
   const ended = eq(assessmentAttempts.id, attemptId);
   // Write each status out in full, so the boundary test can see neither is a void.
-  if (grade === null) {
+  const held = grade !== null && row.holdResultsForReview;
+  if (held) {
+    await holdForReview(tx, attemptId, grade, { endReason, submittedAt });
+  } else if (grade === null) {
     await tx
       .update(assessmentAttempts)
       .set({
@@ -212,7 +240,7 @@ export async function handIn(
       generation: row.delivery?.markGeneration ?? 0,
       tryNumber: (row.delivery?.markTries ?? 0) + 1,
     });
-  } else {
+  } else if (!held) {
     await recordGrade(tx, row, grade, endReason);
   }
   await queueAttemptChange(tx, attemptId);
@@ -286,6 +314,11 @@ export async function tryMarking(
   if (decided !== undefined) return;
 
   const grade = gradeAnswers(row);
+  if (grade !== null && row.holdResultsForReview) {
+    await holdForReview(tx, attemptId, grade);
+    await queueAttemptChange(tx, attemptId);
+    return;
+  }
   if (grade !== null) {
     await tx
       .update(assessmentAttempts)

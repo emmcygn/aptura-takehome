@@ -27,7 +27,7 @@ const apps = {
     product: 'Aptura Operations',
     pages: [
       ['/jobs', 'Jobs'],
-      ['/applicants', 'Applicants'],
+      ['/applicants', 'Experts in review'],
       ['/onboarding', 'Who is stuck'],
       ['/assessments', 'Assessments'],
       ['/projects', 'Projects'],

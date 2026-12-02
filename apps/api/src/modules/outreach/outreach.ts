@@ -25,6 +25,7 @@ import { retryableTransaction } from '../../core/transaction.js';
 import { events } from './events.js';
 import { clusterIds, clusterRecords, resolveRoot } from './identity.js';
 import { purgeHeldIntake } from './intake/gate.js';
+import { sequenceProspectByToken, stopSequencesFor } from './sequences/engine.js';
 import {
   firstName,
   latestTemplate,
@@ -63,7 +64,7 @@ export type SendOutcome =
   | 'not_found';
 
 /** Every email address seen for a person, from all their records. */
-async function clusterEmails(tx: Tx | Db, ids: readonly string[]): Promise<string[]> {
+export async function clusterEmails(tx: Tx | Db, ids: readonly string[]): Promise<string[]> {
   const rows = await tx
     .selectDistinct({ email: prospectSourceRecords.emailNorm })
     .from(prospectSourceRecords)
@@ -381,14 +382,22 @@ async function suppress(
  * The unsubscribe link. Always answers the same way, so a token can't be
  * probed. Stops every live enrollment for the person.
  */
-export async function unsubscribe(db: Db, token: string): Promise<{ ok: true }> {
+export async function unsubscribe(
+  db: Db,
+  token: string,
+  options: { sequences?: boolean } = {},
+): Promise<{ ok: true }> {
   await retryableTransaction(db, async (tx) => {
     const [enrollment] = await tx
       .select({ prospectId: outreachEnrollments.prospectId })
       .from(outreachEnrollments)
       .where(eq(outreachEnrollments.inviteTokenHash, hashToken(token)));
-    if (enrollment === undefined) return;
-    const rootId = await resolveRoot(tx, enrollment.prospectId);
+    // Sequence emails carry their own tokens; read only with OUTREACH_SEQUENCES=on.
+    const prospectId =
+      enrollment?.prospectId ??
+      (options.sequences === true ? await sequenceProspectByToken(tx, token) : undefined);
+    if (prospectId === undefined) return;
+    const rootId = await resolveRoot(tx, prospectId);
     if (rootId === undefined) return;
     const [root] = await tx.select().from(prospects).where(eq(prospects.id, rootId)).for('update');
     if (root === undefined) return;
@@ -407,6 +416,7 @@ export async function unsubscribe(db: Db, token: string): Promise<{ ok: true }> 
           inArray(outreachEnrollments.state, ['queued', 'sent', 'followed_up']),
         ),
       );
+    if (options.sequences === true) await stopSequencesFor(tx, ids, 'unsubscribed');
     if (root.status !== 'converted') {
       await tx.update(prospects).set({ status: 'do_not_contact' }).where(eq(prospects.id, rootId));
     }
@@ -474,6 +484,7 @@ async function linkProspect(
 export async function claimInvite(
   db: Db,
   input: { expertId: string; token: string | null },
+  options: { sequences?: boolean } = {},
 ): Promise<{ linked: boolean }> {
   return retryableTransaction(db, async (tx) => {
     await lockExpertForPersonalData(tx, input.expertId);
@@ -499,12 +510,34 @@ export async function claimInvite(
           return { linked };
         }
       }
+      // A sequence email's token (OUTREACH_SEQUENCES=on only).
+      const sequenceProspect =
+        enrollment === undefined && options.sequences === true
+          ? await sequenceProspectByToken(tx, input.token)
+          : undefined;
+      const sequenceRoot =
+        sequenceProspect === undefined ? undefined : await resolveRoot(tx, sequenceProspect);
+      if (sequenceRoot !== undefined) {
+        const linked = await linkProspect(tx, {
+          rootId: sequenceRoot,
+          expertId: input.expertId,
+          enrollmentId: null,
+        });
+        if (linked) await stopSequencesFor(tx, await clusterIds(tx, sequenceRoot), 'signed_up');
+        return { linked };
+      }
     }
     const rootId = await rootByExpertEmail(tx, input.expertId);
     if (rootId === undefined) return { linked: false };
-    return {
-      linked: await linkProspect(tx, { rootId, expertId: input.expertId, enrollmentId: null }),
-    };
+    const linked = await linkProspect(tx, {
+      rootId,
+      expertId: input.expertId,
+      enrollmentId: null,
+    });
+    if (linked && options.sequences === true) {
+      await stopSequencesFor(tx, await clusterIds(tx, rootId), 'signed_up');
+    }
+    return { linked };
   });
 }
 

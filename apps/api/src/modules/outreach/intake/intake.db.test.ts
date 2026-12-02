@@ -18,7 +18,8 @@ import { ADAPTERS } from './sources.js';
 import { receive, replay } from './gate.js';
 import { importIntakeRecord } from './importer.js';
 import { listIntakeSources, listQuarantine, listRecentIntake } from './queries.js';
-import { sign, signingKey, SIGNATURE_HEADER, TIMESTAMP_HEADER } from './signature.js';
+import { createPartnerKey } from './partner-keys.js';
+import { sign, signedHeaders, SIGNATURE_HEADER, TIMESTAMP_HEADER } from './signature.js';
 import { consumeSourceLimit, submitBatch } from './transport.js';
 
 /*
@@ -402,26 +403,34 @@ describe('transports', () => {
   });
 
   describe('the signed HTTP route', () => {
+    const keys: Partial<Record<string, { keyId: string; secret: string }>> = {};
+    const keyFor = async (source: 'webhook' | 'csv') => {
+      const existing = keys[source];
+      if (existing) return existing;
+      const { deps } = createTestApp(db);
+      const made = await createPartnerKey(deps, {
+        source,
+        name: `Test partner (${source})`,
+        expiresAt: null,
+        actorUserId: ops.id,
+      });
+      keys[source] = { keyId: made.key.keyId, secret: made.secret };
+      return keys[source];
+    };
     const post = async (
       source: string,
       body: string,
       headers: Record<string, string> = {},
       sign_ = true,
     ) => {
-      const { app, deps } = createTestApp(db);
-      const timestamp = Math.floor(Date.now() / 1000);
-      const key = signingKey(deps.env.SESSION_SECRET, source as 'webhook');
+      const { app } = createTestApp(db);
+      const key = await keyFor(source === 'csv' ? 'csv' : 'webhook');
       return app.inject({
         method: 'POST',
         url: `/api/intake/v1/${source}`,
         headers: {
           'content-type': 'application/json',
-          ...(sign_
-            ? {
-                [TIMESTAMP_HEADER]: String(timestamp),
-                [SIGNATURE_HEADER]: `v1=${sign(key, timestamp, body)}`,
-              }
-            : {}),
+          ...(sign_ ? signedHeaders(key, body) : {}),
           ...headers,
         },
         payload: body,
@@ -447,15 +456,20 @@ describe('transports', () => {
         (await post('webhook', body, { [SIGNATURE_HEADER]: `v1=${'0'.repeat(64)}` })).statusCode,
       ).toBe(401);
       const stale = Math.floor(Date.now() / 1000) - 600;
-      const { deps } = createTestApp(db);
-      const staleSignature = sign(signingKey(deps.env.SESSION_SECRET, 'webhook'), stale, body);
+      const staleSignature = sign((await keyFor('webhook')).secret, stale, body);
       const replayed = await post('webhook', body, {
         [TIMESTAMP_HEADER]: String(stale),
         [SIGNATURE_HEADER]: `v1=${staleSignature}`,
       });
       expect(replayed.statusCode).toBe(401);
       expect(replayed.json()).toMatchObject({ error: { reason: 'timestamp_outside_window' } });
-      expect((await post('csv', body)).statusCode).toBe(404);
+      // The webhook key does not open another source, and an unknown source is not there.
+      const webhookKey = await keyFor('webhook');
+      const crossed = await post('csv', body, signedHeaders(webhookKey, body));
+      expect(crossed.statusCode).toBe(401);
+      expect(crossed.json()).toEqual({
+        error: { reason: 'key_invalid', message: 'The key is unknown, revoked or expired.' },
+      });
       expect((await post('nope', body)).statusCode).toBe(404);
       const malformed = await post(
         'webhook',
@@ -472,7 +486,21 @@ describe('transports', () => {
       expect(response.statusCode).toBe(413);
     });
 
-    it('lets ops test-send through the same signed path, and only ops', async () => {
+    it('takes a CSV source over HTTP with its own key', async () => {
+      const response = await post(
+        'csv',
+        batch([
+          {
+            sourceRecordId: 'csv-http-1',
+            payload: { full_name: 'Ada Example', emails: 'csv.http@example.com' },
+          },
+        ]),
+      );
+      expect(response.statusCode).toBe(202);
+      expect(response.json()).toMatchObject({ summary: { queued: 1 } });
+    });
+
+    it('lets ops test-send through the same gate, and only ops', async () => {
       const app = createTestApp(db);
       const anonymous = new TestBrowser(app);
       expect((await anonymous.query('ops', 'outreach.intake.sources')).status).not.toBe(200);
@@ -482,7 +510,7 @@ describe('transports', () => {
         source: 'webhook',
         text: JSON.stringify(person({ emails: ['test.send@example.com'] })),
       });
-      expect(sent.data).toMatchObject({ ok: true, signed: true, summary: { queued: 1 } });
+      expect(sent.data).toMatchObject({ ok: true, summary: { queued: 1 } });
       const csv = await browser.mutate('ops', 'outreach.intake.testSend', {
         source: 'csv',
         text: ADAPTERS.csv.samples.invalid,

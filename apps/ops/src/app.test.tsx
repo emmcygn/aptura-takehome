@@ -113,7 +113,7 @@ describe('session and navigation', () => {
     expect(initial).not.toHaveFocus();
     expect(screen.getByRole('link', { name: 'Skip to main content' })).toBeInTheDocument();
     for (const [path, title] of [
-      ['/applicants', 'Applicants'],
+      ['/applicants', 'Experts in review'],
       ['/search', 'Search'],
       ['/jobs', 'Jobs'],
       ['/projects', 'Projects'],

@@ -1,7 +1,7 @@
 import { formatAmount, formatPay } from '@aptura/domain';
 import { RATE_UNITS } from '@aptura/db';
 import { z } from 'zod';
-import { render, type RenderedEmail } from './layout.js';
+import { render, withBrandOrigin, type RenderedEmail } from './layout.js';
 
 /*
  * Every email Aptura sends. Each template has a vars schema (checked when the email is
@@ -27,6 +27,44 @@ const longDate = (value: string) =>
     new Date(`${value}T00:00:00Z`),
   );
 
+/**
+ * What the work is, for any email that asks an expert onto a project. Every field is optional;
+ * the email leaves out a line whose value is missing.
+ */
+const role = {
+  roleTitle: title.optional(),
+  roleSummary: z.string().trim().min(1).max(400).optional(),
+  domains: z.array(z.string().trim().min(1).max(60)).max(6).optional(),
+  hoursPerWeek: z.number().int().min(1).max(168).optional(),
+  startsOn: date.optional(),
+  endsOn: date.optional(),
+};
+type Role = {
+  roleTitle?: string | undefined;
+  roleSummary?: string | undefined;
+  domains?: readonly string[] | undefined;
+  hoursPerWeek?: number | undefined;
+  startsOn?: string | undefined;
+  endsOn?: string | undefined;
+};
+
+function roleFacts(v: Role & { projectName: string; pay?: z.output<typeof pay> | undefined }) {
+  return {
+    kind: 'facts' as const,
+    title: 'About the role',
+    rows: [
+      ['Role', v.roleTitle],
+      ['Project', v.projectName],
+      ['The work', v.roleSummary],
+      ['Field', v.domains?.join(', ')],
+      ['Time', v.hoursPerWeek === undefined ? undefined : `About ${v.hoursPerWeek} hours a week`],
+      ['Starts', v.startsOn === undefined ? undefined : longDate(v.startsOn)],
+      ['Ends', v.endsOn === undefined ? undefined : longDate(v.endsOn)],
+      ['Pay', v.pay === undefined ? undefined : formatPay(v.pay)],
+    ] as const,
+  };
+}
+
 function define<S extends z.ZodType, Vars extends z.output<S>>(
   vars: S,
   build: (vars: Vars) => RenderedEmail,
@@ -48,16 +86,23 @@ export const TEMPLATES = {
         subject: `${v.firstName}, paid expert work that fits your background`,
         preheader: 'Short, paid review projects for people with your expertise.',
         greeting: `Hi ${v.firstName},`,
+        headline: `Your expertise${v.headline === undefined ? '' : ` as ${v.headline}`} is exactly what our clients are asking for.`,
         blocks: [
           {
             kind: 'text',
-            text: `We found your work${v.headline === undefined ? '' : ` as ${v.headline}`} and think you'd be a strong fit for Aptura's paid expert projects.`,
+            text: 'Aptura builds reliable AI for finance, healthcare and law, and senior experts shape and evaluate it. Your judgment is what makes the model better. Pick projects that fit your week, work remotely, and skip the long interview loop.',
           },
           {
-            kind: 'text',
-            text: 'Projects are short and remote, and pay is agreed before you start. Joining takes about ten minutes.',
+            kind: 'facts',
+            title: 'How it works',
+            rows: [
+              ['1. Join', 'Create your expert profile in about ten minutes.'],
+              ['2. Match', 'We match you to projects in your field.'],
+              ['3. Get paid', "Paid per hour or per task. You'll see the rate before you start."],
+            ],
           },
         ],
+        next: 'Create your profile with the button below. It is free, and you can say no to any project.',
         action: { label: 'See projects and join', url: v.inviteUrl },
         unsubscribeUrl: v.unsubscribeUrl,
       }),
@@ -69,12 +114,23 @@ export const TEMPLATES = {
       subject: 'Welcome to Aptura',
       preheader: 'Finish your profile so we can match you to projects.',
       greeting: `Welcome, ${v.firstName}.`,
+      headline: 'Your Aptura account is ready.',
       blocks: [
         {
           kind: 'text',
-          text: 'Your account is ready. Add your CV and skills, and we will match you to paid projects that need them.',
+          text: 'We match experts to projects that shape and evaluate AI in their field, by skills, fields and past work. The more your profile says, the better the match.',
+        },
+        {
+          kind: 'facts',
+          title: 'Your profile needs',
+          rows: [
+            ['CV', 'Upload it and we fill in most of the rest.'],
+            ['Skills', 'The methods and tools you know well.'],
+            ['Fields', 'The areas you have worked in.'],
+          ],
         },
       ],
+      next: 'Finish your profile. It takes about ten minutes, and you will start seeing matched projects straight after.',
       action: { label: 'Finish your profile', url: v.profileUrl },
     }),
   ),
@@ -95,17 +151,24 @@ export const TEMPLATES = {
           : `Your assessment result for ${v.jobTitle}`,
         preheader: v.passed ? 'Your application moves to the next step.' : 'Your result is ready.',
         greeting: `Hi ${v.firstName},`,
+        headline: v.passed
+          ? `Well done: you passed the assessment for ${v.jobTitle}.`
+          : `Your assessment for ${v.jobTitle} has been marked.`,
         blocks: [
           {
             kind: 'text',
             text: v.passed
-              ? 'Good news: you passed. Your application moves on to review, and we will be in touch about next steps.'
-              : 'Thank you for taking the assessment. This time the result was below what the project needs, so we will not take this application further.',
+              ? 'Your application now moves on to review by the Aptura team. We usually reply within a few working days.'
+              : 'Thank you for taking it. This time the result was below what the project needs, so we will not take this application further. It does not affect other jobs you apply for.',
           },
-          ...(v.scorePercent === undefined
-            ? []
-            : [{ kind: 'facts' as const, rows: [['Score', `${v.scorePercent} / 100`]] as const }]),
+          {
+            kind: 'facts',
+            rows: [['Score', v.scorePercent === undefined ? undefined : `${v.scorePercent} / 100`]],
+          },
         ],
+        next: v.passed
+          ? 'Nothing for now. Your application page shows where it is and anything we need from you.'
+          : 'See the details on your application page, and keep an eye out for other jobs that fit.',
         action: { label: 'View your application', url: v.applicationUrl },
       }),
   ),
@@ -125,10 +188,11 @@ export const TEMPLATES = {
         subject: `Your offer for ${v.jobTitle}`,
         preheader: 'Review the terms and sign the contract to start.',
         greeting: `Hi ${v.firstName},`,
+        headline: `You have an offer to join ${v.projectName}.`,
         blocks: [
           {
             kind: 'text',
-            text: "We'd like you to join this project. Review the offer, then sign the contract to confirm.",
+            text: "We'd like you on this project. The offer sets out the role and the pay, and comes with a contract to sign.",
           },
           {
             kind: 'facts',
@@ -136,15 +200,16 @@ export const TEMPLATES = {
               ['Role', v.jobTitle],
               ['Project', v.projectName],
               ['Pay', formatPay(v.pay)],
-              ...(v.respondBy === undefined ? [] : [['Reply by', longDate(v.respondBy)] as const]),
+              ['Reply by', v.respondBy === undefined ? undefined : longDate(v.respondBy)],
             ],
           },
         ],
+        next: `Review the offer and sign the contract${v.respondBy === undefined ? '' : ` by ${longDate(v.respondBy)}`}. If something in it doesn't work for you, tell us before you sign.`,
         action: { label: 'Review offer and contract', url: v.offerUrl },
       }),
   ),
 
-  /** A reminder from ops to an expert whose application has not moved. */
+  /** A reminder from ops to an expert whose application has not moved (the stuck board). */
   'expert.nudge': define(
     z.object({
       firstName: name,
@@ -158,15 +223,23 @@ export const TEMPLATES = {
         subject: `A reminder about ${v.jobTitle}`,
         preheader: v.message,
         greeting: `Hi ${v.firstName},`,
+        headline: `Your application for ${v.jobTitle} is waiting on one step.`,
         blocks: [
           { kind: 'text', text: v.message },
-          { kind: 'text', text: 'It only takes a few minutes, and we are here if you need help.' },
+          {
+            kind: 'text',
+            text: 'We are holding your place, but we can only move you on once this is done.',
+          },
         ],
+        next: 'It usually takes a few minutes. Use the button below to pick up where you left off.',
         action: { label: v.actionLabel, url: v.actionUrl },
       }),
   ),
 
-  /** An invitation to a specific project, with its pay. */
+  /**
+   * An invitation to a specific project, with its pay and what the work is. With
+   * `pastProjectName` it is written for someone who has worked with us before.
+   */
   'project.invited': define(
     z.object({
       firstName: name,
@@ -175,28 +248,31 @@ export const TEMPLATES = {
       message: z.string().trim().min(1).max(500).optional(),
       expiresOn: date,
       inviteUrl: link,
+      pastProjectName: title.optional(),
+      ...role,
     }),
     (v) =>
       render({
         subject: `You're invited to ${v.projectName}`,
         preheader: `${formatPay(v.pay)}. Reply by ${longDate(v.expiresOn)}.`,
         greeting: `Hi ${v.firstName},`,
+        headline:
+          v.pastProjectName === undefined
+            ? `We'd like you on ${v.projectName}.`
+            : `Thanks again for your work on ${v.pastProjectName}. We'd like you on ${v.projectName}.`,
         blocks: [
-          { kind: 'text', text: `We'd like you on ${v.projectName}.` },
           ...(v.message === undefined ? [] : [{ kind: 'quote' as const, text: v.message }]),
-          {
-            kind: 'facts',
-            rows: [
-              ['Pay', formatPay(v.pay)],
-              ['Reply by', longDate(v.expiresOn)],
-            ],
-          },
+          roleFacts(v),
         ],
+        next: `Accept or decline by ${longDate(v.expiresOn)}. Accepting shows you the full terms before anything is final.`,
         action: { label: 'Accept or decline', url: v.inviteUrl },
       }),
   ),
 
-  /** Bringing back an expert who worked with us before. */
+  /**
+   * Bringing back an expert who worked with us before: Bring back and the quality re-staff
+   * list. Names the past project, says thanks and why they fit, and stays short.
+   */
   'expert.reactivation': define(
     z.object({
       firstName: name,
@@ -204,24 +280,33 @@ export const TEMPLATES = {
       pastProjectName: title.optional(),
       pay: pay.optional(),
       inviteUrl: link,
+      /** Why they fit, in a few words each, such as "Clinical trials" or a quality rating. */
+      fitReasons: z.array(z.string().trim().min(1).max(160)).max(3).optional(),
+      ...role,
     }),
     (v) =>
       render({
-        subject: 'A new project matches your past work',
+        subject:
+          v.pastProjectName === undefined
+            ? 'A new project matches your past work'
+            : `After ${v.pastProjectName}: a new project for you`,
         preheader: `${v.projectName} is looking for people like you.`,
         greeting: `Hi ${v.firstName},`,
+        headline:
+          v.pastProjectName === undefined
+            ? `Thanks for your work with us. ${v.projectName} needs what you do.`
+            : `Thank you for your work on ${v.pastProjectName}. We'd love you back for ${v.projectName}.`,
         blocks: [
           {
             kind: 'text',
             text:
-              v.pastProjectName === undefined
-                ? `A new project, ${v.projectName}, matches the work you've done with us.`
-                : `Your work on ${v.pastProjectName} stood out, and a new project, ${v.projectName}, needs the same skills.`,
+              v.fitReasons === undefined || v.fitReasons.length === 0
+                ? "It needs the same skills you brought last time, and we'd rather work with someone we know does it well."
+                : `Why you: ${v.fitReasons.join('; ')}.`,
           },
-          ...(v.pay === undefined
-            ? []
-            : [{ kind: 'facts' as const, rows: [['Pay', formatPay(v.pay)]] as const }]),
+          roleFacts(v),
         ],
+        next: 'Have a look and tell us if you are in. You have already been through onboarding with us, so it is quicker this time.',
         action: { label: 'See the project', url: v.inviteUrl },
       }),
   ),
@@ -240,10 +325,11 @@ export const TEMPLATES = {
         subject: `You've been paid ${formatAmount(v.amountMinor, v.currency)}`,
         preheader: `Invoice ${v.invoiceNumber} is paid.`,
         greeting: `Hi ${v.firstName},`,
+        headline: `We've paid you ${formatAmount(v.amountMinor, v.currency)} for your approved work.`,
         blocks: [
           {
             kind: 'text',
-            text: 'Your approved work has been paid. It can take a few working days to reach your account.',
+            text: 'Thank you for your work. The money is on its way to the bank details you gave us; it can take a few working days to arrive.',
           },
           {
             kind: 'facts',
@@ -253,6 +339,7 @@ export const TEMPLATES = {
             ],
           },
         ],
+        next: 'Nothing to do. Keep the invoice for your records; if the money hasn’t arrived in five working days, tell us.',
         action: { label: 'View invoice', url: v.invoiceUrl },
       }),
   ),
@@ -288,10 +375,15 @@ export function parseTemplateVars(template: string, vars: unknown): Record<strin
   return parsed.data as Record<string, unknown>;
 }
 
-export function renderTemplate(template: string, vars: unknown): RenderedEmail {
+/** `brandOrigin` is the expert site's origin, where the logo image is hosted. */
+export function renderTemplate(
+  template: string,
+  vars: unknown,
+  brandOrigin?: string,
+): RenderedEmail {
   const parsed = parseTemplateVars(template, vars);
   const entry = TEMPLATES[template as TemplateKey] as unknown as {
     build: (vars: Record<string, unknown>) => RenderedEmail;
   };
-  return entry.build(parsed);
+  return withBrandOrigin(brandOrigin, () => entry.build(parsed));
 }

@@ -94,6 +94,15 @@ it('uses checkboxes for a multiple-choice question and shows every choice', asyn
   ]);
 });
 
+// Review comment: "Next button isn't clickable" on the last question (/assessments/:id).
+it('drops Next on the last question, leaving Review answers as the way forward', async () => {
+  const user = await open();
+  await user.click(screen.getByRole('button', { name: 'Next' }));
+  await screen.findByRole('heading', { name: 'Question 2 of 2' });
+  expect(screen.queryByRole('button', { name: 'Next' })).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Review answers' })).toBeEnabled();
+});
+
 it('marks an answer Saved only after the server replies with it', async () => {
   const user = await open();
   const reply = deferred<unknown>();

@@ -8,7 +8,7 @@ import { safeKey, type Reason } from './candidate.js';
 export const SUPPORTED_SCHEMA_VERSIONS = [1] as const;
 
 /** Printable ASCII, no spaces: an ID, not a sentence. */
-const sourceRecordId = z.string().regex(/^[\x21-\x7e]{1,200}$/);
+export const sourceRecordId = z.string().regex(/^[\x21-\x7e]{1,200}$/);
 
 /** One record from one source. Every transport builds these; the gate takes nothing else. */
 export const envelopeSchema = z.strictObject({
@@ -55,6 +55,8 @@ export function csvToRecords(
   input: {
     columns: readonly string[] | null;
     idColumn: string | ((row: Record<string, string>) => string | null) | null;
+    /** Most rows in one go: one request's worth unless the caller chunks (the CLI). */
+    maxRows?: number;
   },
 ): CsvRows {
   const lines = parseCsvLines(text);
@@ -72,7 +74,8 @@ export function csvToRecords(
         reasons.push({ code: 'unknown_field', path: `csv.header.${safeKey(column)}` });
     }
   }
-  if (body.length > MAX_BATCH_RECORDS) reasons.push({ code: 'too_many', path: 'csv.rows' });
+  if (body.length > (input.maxRows ?? MAX_BATCH_RECORDS))
+    reasons.push({ code: 'too_many', path: 'csv.rows' });
   if (reasons.length > 0) return { ok: false, reasons };
   const rows: { sourceRecordId: string; payload: Record<string, string> }[] = [];
   body.forEach((cells, index) => {

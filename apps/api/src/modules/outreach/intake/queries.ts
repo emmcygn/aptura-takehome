@@ -1,7 +1,15 @@
-import { INTAKE_SOURCES, intakeRecords, prospects, type Db, type IntakeSource } from '@aptura/db';
+import {
+  INTAKE_SOURCES,
+  intakeRecords,
+  prospects,
+  type Db,
+  type IntakeSource,
+  type IntakeStatus,
+} from '@aptura/db';
 import { prospectDisplayId } from '@aptura/domain';
-import { and, desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import type { Reason } from './candidate.js';
+import { sourceRecordKey } from './envelope.js';
 import { ADAPTERS } from './sources.js';
 import { REPLAY_WINDOW_SECONDS } from './signature.js';
 
@@ -73,8 +81,7 @@ export async function listIntakeSources(db: Db) {
       unknownFields: adapter.unknownFields,
       defaultLawfulBasis: adapter.defaultLawfulBasis,
       rateLimit: adapter.rateLimit,
-      signedHttp: adapter.signedHttp,
-      replayWindowSeconds: adapter.signedHttp ? REPLAY_WINDOW_SECONDS : null,
+      replayWindowSeconds: REPLAY_WINDOW_SECONDS,
       samples: {
         valid: sampleText(adapter.samples.valid),
         invalid: sampleText(adapter.samples.invalid),
@@ -156,6 +163,53 @@ export async function listRecentIntake(db: Db, limit: number) {
       lastReceivedAt: row.lastReceivedAt,
       person: personId === null ? null : { id: personId, displayId: prospectDisplayId(personId) },
       merged: row.mergedInto !== null || row.mergedIntoBy > 0,
+    };
+  });
+}
+
+export type PartnerRecordStatus = IntakeStatus | 'unknown';
+
+/**
+ * What became of records a partner sent, by its own record IDs, for the
+ * signed status route. Statuses and a merged flag only: no reasons beyond
+ * codes, no prospect, no personal data.
+ */
+export async function partnerRecordStatus(
+  db: Db,
+  source: IntakeSource,
+  sourceRecordIds: readonly string[],
+) {
+  const keys = new Map(sourceRecordIds.map((id) => [sourceRecordKey(id), id]));
+  const rows =
+    keys.size === 0
+      ? []
+      : await db
+          .select({
+            key: intakeRecords.sourceRecordKey,
+            status: intakeRecords.status,
+            reasons: intakeRecords.reasons,
+            mergedInto: prospects.mergedInto,
+            mergedIntoBy: sql<number>`(SELECT count(*)::int FROM ${prospects} other WHERE other.merged_into = ${prospects.id})`,
+          })
+          .from(intakeRecords)
+          .leftJoin(prospects, eq(prospects.id, intakeRecords.prospectId))
+          .where(
+            and(
+              eq(intakeRecords.source, source),
+              inArray(intakeRecords.sourceRecordKey, [...keys.keys()]),
+            ),
+          );
+  const byKey = new Map(rows.map((row) => [row.key, row]));
+  return [...keys].map(([key, sourceRecordId]) => {
+    const row = byKey.get(key);
+    return {
+      sourceRecordId,
+      status: (row?.status ?? 'unknown') as PartnerRecordStatus,
+      reasons: (row?.reasons ?? []) as Reason[],
+      merged:
+        row !== undefined &&
+        row.status === 'imported' &&
+        (row.mergedInto !== null || row.mergedIntoBy > 0),
     };
   });
 }

@@ -4,7 +4,7 @@ import { origin } from './runtime.js';
 import { expect, signIn, test } from './fixtures.js';
 
 /*
- * The intake gateway from the ops Sources page: a signed webhook test-send is
+ * The intake gateway from the ops Sources page: a webhook test-send is
  * accepted and merged by the dedup job; a bad one is quarantined with reasons;
  * ops fixes it and replays it. Every name and address here is made up.
  */
@@ -75,7 +75,7 @@ async function expectRecent(ops: Page, id: string, text: string) {
 
 test.describe.configure({ retries: 0 });
 
-test('a signed webhook is accepted and merged; a bad one is quarantined, fixed and replayed', async ({
+test('a webhook test send is accepted and merged; a bad one is quarantined, fixed and replayed', async ({
   page: ops,
 }) => {
   test.setTimeout(150_000);
@@ -84,9 +84,9 @@ test('a signed webhook is accepted and merged; a bad one is quarantined, fixed a
   await expect(ops.getByRole('table', { name: 'Intake sources' })).toBeVisible();
   await expect(ops.getByLabel('Source', { exact: true })).toHaveValue('webhook');
 
-  await test.step('test-send two records for one person through the signed webhook', async () => {
+  await test.step('test-send two records for one person through the webhook source', async () => {
     await send(ops, good);
-    await expect(ops.getByText('Sent (signed): 2 queued.')).toBeVisible();
+    await expect(ops.getByText('Sent: 2 queued.')).toBeVisible();
     const [first, second] = await sentIds(ops, 2);
     // The worker imports both into Prospects, and the dedup job merges them on email.
     await expectRecent(ops, first!, 'Merged');
@@ -95,7 +95,7 @@ test('a signed webhook is accepted and merged; a bad one is quarantined, fixed a
 
   await test.step('a bad record is quarantined with machine-readable reasons', async () => {
     await send(ops, bad);
-    await expect(ops.getByText('Sent (signed): 1 quarantined.')).toBeVisible();
+    await expect(ops.getByText('Sent: 1 quarantined.')).toBeVisible();
     const results = ops.getByRole('list', { name: 'Test send results' });
     await expect(results.getByText('unknown_field at favouriteColour')).toBeVisible();
     await expect(results.getByText('email_invalid at emails.0')).toBeVisible();

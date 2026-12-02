@@ -5,15 +5,21 @@ exports[`email templates > assessment.result > renders a plain-text version that
 
 Hi Lena,
 
-Good news: you passed. Your application moves on to review, and we will be in touch about next steps.
+Well done: you passed the assessment for Protocol deviation reviewer.
+
+Your application now moves on to review by the Aptura team. We usually reply within a few working days.
 
 Score: 92 / 100
 
+What to do next: Nothing for now. Your application page shows where it is and anything we need from you.
+
 View your application: http://localhost:5173/applications/00000000-0000-4000-8000-000000000001
+
+Questions? Email experts@aptura.example and a person on the Aptura team will reply.
 
 --
 
-Aptura connects experts with paid project work.
+Aptura: reliable AI for finance, healthcare and law, shaped by experts.
 
 Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
 `;
@@ -23,33 +29,50 @@ exports[`email templates > expert.nudge > renders a plain-text version that matc
 
 Hi Lena,
 
+Your application for Protocol deviation reviewer is waiting on one step.
+
 Your identity check has not been finished yet.
 
-It only takes a few minutes, and we are here if you need help.
+We are holding your place, but we can only move you on once this is done.
+
+What to do next: It usually takes a few minutes. Use the button below to pick up where you left off.
 
 Finish onboarding: http://localhost:5173/onboarding
 
+Questions? Email experts@aptura.example and a person on the Aptura team will reply.
+
 --
 
-Aptura connects experts with paid project work.
+Aptura: reliable AI for finance, healthcare and law, shaped by experts.
 
 Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
 `;
 
 exports[`email templates > expert.reactivation > renders a plain-text version that matches its snapshot 1`] = `
-"Subject: A new project matches your past work
+"Subject: After Clinical evidence review: a new project for you
 
 Hi Lena,
 
-Your work on Clinical evidence review stood out, and a new project, Oncology trial protocol review, needs the same skills.
+Thank you for your work on Clinical evidence review. We'd love you back for Oncology trial protocol review.
 
+Why you: you know Clinical trials and Oncology; reviewers rated your work on Clinical evidence review among the strongest.
+
+ABOUT THE ROLE
+Role: Protocol deviation reviewer
+Project: Oncology trial protocol review
+Field: Oncology
+Starts: 10 January 2027
 Pay: £95 per hour
+
+What to do next: Have a look and tell us if you are in. You have already been through onboarding with us, so it is quicker this time.
 
 See the project: http://localhost:5173/projects
 
+Questions? Email experts@aptura.example and a person on the Aptura team will reply.
+
 --
 
-Aptura connects experts with paid project work.
+Aptura: reliable AI for finance, healthcare and law, shaped by experts.
 
 Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
 `;
@@ -59,13 +82,24 @@ exports[`email templates > expert.welcome > renders a plain-text version that ma
 
 Welcome, Lena.
 
-Your account is ready. Add your CV and skills, and we will match you to paid projects that need them.
+Your Aptura account is ready.
+
+We match experts to projects that shape and evaluate AI in their field, by skills, fields and past work. The more your profile says, the better the match.
+
+YOUR PROFILE NEEDS
+CV: Upload it and we fill in most of the rest.
+Skills: The methods and tools you know well.
+Fields: The areas you have worked in.
+
+What to do next: Finish your profile. It takes about ten minutes, and you will start seeing matched projects straight after.
 
 Finish your profile: http://localhost:5173/profile
 
+Questions? Email experts@aptura.example and a person on the Aptura team will reply.
+
 --
 
-Aptura connects experts with paid project work.
+Aptura: reliable AI for finance, healthcare and law, shaped by experts.
 
 Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
 `;
@@ -75,18 +109,24 @@ exports[`email templates > offer.sent > renders a plain-text version that matche
 
 Hi Lena,
 
-We'd like you to join this project. Review the offer, then sign the contract to confirm.
+You have an offer to join Oncology trial protocol review.
+
+We'd like you on this project. The offer sets out the role and the pay, and comes with a contract to sign.
 
 Role: Protocol deviation reviewer
 Project: Oncology trial protocol review
 Pay: £95 per hour
 Reply by: 9 December 2026
 
+What to do next: Review the offer and sign the contract by 9 December 2026. If something in it doesn't work for you, tell us before you sign.
+
 Review offer and contract: http://localhost:5173/offers/00000000-0000-4000-8000-000000000002
+
+Questions? Email experts@aptura.example and a person on the Aptura team will reply.
 
 --
 
-Aptura connects experts with paid project work.
+Aptura: reliable AI for finance, healthcare and law, shaped by experts.
 
 Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
 `;
@@ -96,15 +136,24 @@ exports[`email templates > outreach.first_touch > renders a plain-text version t
 
 Hi Lena,
 
-We found your work as a medical oncologist and think you'd be a strong fit for Aptura's paid expert projects.
+Your expertise as a medical oncologist is exactly what our clients are asking for.
 
-Projects are short and remote, and pay is agreed before you start. Joining takes about ten minutes.
+Aptura builds reliable AI for finance, healthcare and law, and senior experts shape and evaluate it. Your judgment is what makes the model better. Pick projects that fit your week, work remotely, and skip the long interview loop.
+
+HOW IT WORKS
+1. Join: Create your expert profile in about ten minutes.
+2. Match: We match you to projects in your field.
+3. Get paid: Paid per hour or per task. You'll see the rate before you start.
+
+What to do next: Create your profile with the button below. It is free, and you can say no to any project.
 
 See projects and join: http://localhost:5173/sign-up?invite=SAMPLE-TOKEN
 
+Questions? Email experts@aptura.example and a person on the Aptura team will reply.
+
 --
 
-Aptura connects experts with paid project work.
+Aptura: reliable AI for finance, healthcare and law, shaped by experts.
 
 You're getting this because a public source lists your expertise. We won't email you again if you unsubscribe:
 
@@ -118,16 +167,22 @@ exports[`email templates > payout.sent > renders a plain-text version that match
 
 Hi Lena,
 
-Your approved work has been paid. It can take a few working days to reach your account.
+We've paid you £1,250.50 for your approved work.
+
+Thank you for your work. The money is on its way to the bank details you gave us; it can take a few working days to arrive.
 
 Amount: £1,250.50
 Self-billing invoice: APT-SB-2026-0001
 
+What to do next: Nothing to do. Keep the invoice for your records; if the money hasn’t arrived in five working days, tell us.
+
 View invoice: http://localhost:5173/payments/invoices/APT-SB-2026-0001
+
+Questions? Email experts@aptura.example and a person on the Aptura team will reply.
 
 --
 
-Aptura connects experts with paid project work.
+Aptura: reliable AI for finance, healthcare and law, shaped by experts.
 
 Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
 `;
@@ -141,14 +196,25 @@ We'd like you on Oncology trial protocol review.
 
 > Your review notes on the last trial were the clearest we had.
 
+ABOUT THE ROLE
+Role: Protocol deviation reviewer
+Project: Oncology trial protocol review
+The work: Review phase II oncology protocols and flag deviations that affect patient safety.
+Field: Oncology, Clinical trials
+Time: About 10 hours a week
+Starts: 10 January 2027
+Ends: 10 March 2027
 Pay: £95 per hour
-Reply by: 16 December 2026
+
+What to do next: Accept or decline by 16 December 2026. Accepting shows you the full terms before anything is final.
 
 Accept or decline: http://localhost:5173/projects
 
+Questions? Email experts@aptura.example and a person on the Aptura team will reply.
+
 --
 
-Aptura connects experts with paid project work.
+Aptura: reliable AI for finance, healthcare and law, shaped by experts.
 
 Aptura, 1 Example Street, London EC1A 1AA, United Kingdom"
 `;

@@ -13,7 +13,8 @@ import { checkReadiness } from './core/http/readiness.js';
 import { isAllowedOrigin, siteOf } from './core/http/site.js';
 import { runWithRequestId } from './core/request-context.js';
 import { registerIntakeRoutes } from './modules/outreach/intake/http.js';
-import { appRouter, type AppRouter } from './router.js';
+import { registerSequenceRoutes } from './modules/outreach/sequences/http.js';
+import { appRouterFor, type AppRouter } from './router.js';
 
 declare module 'fastify' {
   interface FastifyContextConfig {
@@ -40,6 +41,7 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
  * liveness use `/healthz`. `/readyz` checks only database compatibility.
  */
 export function buildServer(deps: AppDeps): FastifyInstance {
+  const appRouter = appRouterFor(deps.env);
   const production = deps.env.NODE_ENV === 'production';
   const securityHeaders = (requestId: string) => ({
     'x-request-id': requestId,
@@ -187,7 +189,7 @@ export function buildServer(deps: AppDeps): FastifyInstance {
   // After the body is read, which is when Node starts a new async context.
   app.addHook('preHandler', (req, _reply, done) => {
     clearTimeout(bodyTimers.get(req));
-    runWithRequestId(req.id, done, (path) => registeredProcedure(path) !== undefined);
+    runWithRequestId(req.id, done, (path) => registeredProcedure(appRouter, path) !== undefined);
   });
 
   app.addHook('onResponse', async (req, reply) => {
@@ -237,6 +239,7 @@ export function buildServer(deps: AppDeps): FastifyInstance {
   });
 
   registerIntakeRoutes(app, deps);
+  registerSequenceRoutes(app, deps);
 
   void app.register(fastifyTRPCPlugin, {
     prefix: '/api/trpc',
@@ -253,7 +256,7 @@ export function buildServer(deps: AppDeps): FastifyInstance {
       onError: ({ error, path, req }) => {
         const fields = {
           requestId: req.id,
-          procedure: registeredProcedure(path),
+          procedure: registeredProcedure(appRouter, path),
           code: error.code,
         };
         if (error.code === 'INTERNAL_SERVER_ERROR') {
@@ -282,6 +285,6 @@ function statusOf(error: unknown): number {
 }
 
 /** Only names declared by the application may reach responses or logs. */
-function registeredProcedure(path: string | undefined): string | undefined {
+function registeredProcedure(appRouter: AppRouter, path: string | undefined): string | undefined {
   return path !== undefined && Object.hasOwn(appRouter._def.procedures, path) ? path : undefined;
 }

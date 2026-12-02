@@ -3,6 +3,7 @@ import {
   Button,
   ButtonLink,
   Card,
+  Checkbox,
   EmptyState,
   ErrorState,
   Field,
@@ -18,7 +19,7 @@ import { usePrivateApi } from '../../router';
 
 type Option = { text: string; correct: boolean };
 type Question = { prompt: string; options: Option[] };
-type Draft = { title: string; passMark: number; questions: Question[] };
+type Draft = { title: string; passMark: number; holdForReview: boolean; questions: Question[] };
 
 const blankQuestion = (): Question => ({
   prompt: '',
@@ -30,6 +31,7 @@ const blankQuestion = (): Question => ({
 const blankDraft = (): Draft => ({
   title: '',
   passMark: 70,
+  holdForReview: false,
   questions: [blankQuestion(), blankQuestion(), blankQuestion()],
 });
 
@@ -49,7 +51,12 @@ export default function Page({ params }: PageProps) {
   const draft = saved.data?.quiz?.draft ?? null;
   useEffect(() => {
     if (draft !== null && draft.versionId !== loadedVersion) {
-      setForm({ title: draft.title, passMark: draft.passMark, questions: draft.questions });
+      setForm({
+        title: draft.title,
+        passMark: draft.passMark,
+        holdForReview: draft.holdForReview,
+        questions: draft.questions,
+      });
       setLoadedVersion(draft.versionId);
     }
   }, [draft, loadedVersion]);
@@ -157,6 +164,12 @@ export default function Page({ params }: PageProps) {
                   onChange={(event) => setForm({ ...form, passMark: Number(event.target.value) })}
                 />
               </Field>
+              <Checkbox
+                label="Hold results for review"
+                hint="Experts see no score after they hand in. Their result shows once the team has reviewed and released it."
+                checked={form.holdForReview}
+                onCheckedChange={(checked) => setForm({ ...form, holdForReview: checked })}
+              />
             </div>
           </Card>
 

@@ -136,7 +136,7 @@ it('after an uncertain reply and a reload, tries the same answer again without a
   };
   const { confirm } = await askToDecline();
   fireEvent.click(confirm);
-  expect(await screen.findByText(/You can’t change your choice/)).toBeVisible();
+  expect(await screen.findByText(/You can’t switch to a different answer now/)).toBeVisible();
   const marker = savedMarker();
   expect(marker).toBeDefined();
   expect(screen.queryByRole('button', { name: 'Decline demo contract' })).toBeNull();

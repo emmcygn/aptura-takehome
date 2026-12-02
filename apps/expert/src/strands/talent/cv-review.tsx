@@ -1,4 +1,4 @@
-import { Button, Card, Checkbox, Field, Form, Input, Textarea } from '@aptura/ui';
+import { Badge, Button, Card, Checkbox, Field, Form, Input, Textarea } from '@aptura/ui';
 import { useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { describeProblem } from '../../problems';
@@ -390,7 +390,11 @@ function SuggestionSection({
   const isOpen = status === 'open';
 
   return (
-    <section aria-labelledby={id} className="flex min-w-0 flex-col gap-3">
+    <section
+      aria-labelledby={id}
+      data-testid="cv-suggestion"
+      className="flex min-w-0 flex-col gap-3 border-t border-line pt-5"
+    >
       <div>
         <h3 id={id} className="font-semibold">
           {title}
@@ -400,9 +404,9 @@ function SuggestionSection({
           <p className="text-sm">Licences, certifications and degrees never count as proof here.</p>
         )}
       </div>
-      <ul className="flex list-none flex-col gap-2 p-0">
+      <ul className="flex list-none flex-col gap-2 rounded-md bg-hover p-3">
         {items.map((item, index) => (
-          <li key={index} className="min-w-0">
+          <li key={index} className="min-w-0 border-l-2 border-line pl-3">
             <p className="font-medium wrap-anywhere">
               {/* Only how it looks. Accept and Edit always use the stored value. */}
               {item.label ?? describeItem(field, item.value)}
@@ -413,9 +417,11 @@ function SuggestionSection({
           </li>
         ))}
       </ul>
-      {status !== 'open' && <p>{DECIDED[status]}</p>}
+      {status !== 'open' && (
+        <Badge tone={status === 'kept' ? 'neutral' : 'success'}>{DECIDED[status]}</Badge>
+      )}
       {isOpen && (
-        <p className="text-sm">
+        <p className="text-sm text-ink-muted">
           {isRanked(field)
             ? 'If you accept, these become your own. The Aptura team can see them, and they’re used to rank experts for projects. You can remove them below.'
             : 'If you accept, this is saved to your private profile. It isn’t used for ranking.'}
@@ -424,6 +430,7 @@ function SuggestionSection({
       {isOpen && rows === null && (
         <div className="flex flex-wrap gap-2">
           <Button
+            variant="primary"
             aria-label={`Accept ${title}`}
             aria-disabled={disabled}
             onClick={() => (isBlocked ? undefined : decide('accept'))}
@@ -440,6 +447,7 @@ function SuggestionSection({
             Edit
           </Button>
           <Button
+            variant="ghost"
             aria-label={`Reject ${title}`}
             aria-disabled={disabled}
             onClick={() => (isBlocked ? undefined : decide('reject'))}
