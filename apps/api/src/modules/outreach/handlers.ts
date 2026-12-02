@@ -11,8 +11,8 @@ import {
 
 /** One handler for every job in `jobs.ts`. Runs in the worker: no HTTP or tRPC imports. */
 export const handlers = defineHandlers({
-  'outreach.resolve_identities': async ({ requestedAt }, ctx) => {
-    await runDedupJob(ctx, { requestedAt: new Date(requestedAt) });
+  'outreach.resolve_identities': async (_payload, ctx) => {
+    await runDedupJob(ctx);
   },
   'outreach.deliver_email': (payload, ctx) => deliverEmail(payload, ctx),
   'outreach.import_intake_record': async ({ intakeRecordId }, ctx) => {
