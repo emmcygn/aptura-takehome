@@ -168,14 +168,11 @@ export async function signIn(
       const matches = await verifyPassword(account?.passwordHash, input.password, () => {
         ctx.log.warn('invalid stored password hash');
       });
-      if (
-        account === undefined ||
-        !matches ||
-        account.status !== 'active' ||
-        account.role !== site
-      ) {
+      if (account === undefined || !matches || account.status !== 'active') {
         throw invalidCredentials();
       }
+      // Only after the password checks out, so this never shows which emails exist.
+      if (account.role !== site) throw otherAppAccount(account.role, ctx.env);
       return account;
     },
     ctx.deadline,
@@ -220,6 +217,22 @@ export async function signIn(
     ctx.log.warn({ err: error }, 'sign-in rate limit reset failed');
   }
   return user;
+}
+
+/**
+ * The right password for an account that belongs to the other app. No session
+ * starts; the person is told where to sign in instead.
+ */
+function otherAppAccount(
+  role: UserRole,
+  env: Pick<Context['env'], 'EXPERT_APP_URL' | 'OPS_APP_URL'>,
+): AppError {
+  return new AppError({
+    code: 'FORBIDDEN',
+    reason: 'other_app_account',
+    message: `This is an ${role} account. Sign in at the ${role} app.`,
+    link: new URL(role === 'ops' ? env.OPS_APP_URL : env.EXPERT_APP_URL).origin,
+  });
 }
 
 function invalidCredentials(): AppError {

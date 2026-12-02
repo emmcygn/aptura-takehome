@@ -6,6 +6,7 @@ import {
   projectAssignmentTerms,
   projectConsents,
 } from '@aptura/db';
+import { REMOVAL_REASONS } from '@aptura/db/enums';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { defineEvents, withEventChecks } from '../../core/registry/define-events.js';
 import { f } from '../../core/registry/fields.js';
@@ -19,6 +20,15 @@ const definitions = defineEvents({
       applicationId: f.optional(f.id()),
       consentId: f.optional(f.id()),
       overTarget: f.optional(f.boolean()),
+    },
+  },
+  'project_assignment.removed': {
+    subjectType: 'project_assignment',
+    payload: {
+      projectId: f.id(),
+      // Seeded removals were saved before this field existed. New ones always send it.
+      applicationId: f.optional(f.nullable(f.id())),
+      reason: f.enum(REMOVAL_REASONS),
     },
   },
 });
@@ -85,6 +95,26 @@ export const assignmentEvents = withEventChecks(definitions, {
           isNull(projectAssignmentTerms.overTargetReason),
           sql`${termsOf(projectAssignmentTerms)} IS NOT DISTINCT FROM ${termsOf(projectConsents)}`,
           sql`${termsOf(offers)} IS NOT DISTINCT FROM ${termsOf(projectConsents)}`,
+        ),
+      );
+    return saved !== undefined;
+  },
+  'project_assignment.removed': async (tx, event, payload) => {
+    if (event.actor?.role !== 'ops' || event.expertId === undefined) return false;
+    const [saved] = await tx
+      .select({ id: projectAssignments.id })
+      .from(projectAssignments)
+      .where(
+        and(
+          eq(projectAssignments.id, event.subjectId),
+          eq(projectAssignments.expertId, event.expertId),
+          eq(projectAssignments.projectId, payload.projectId),
+          payload.applicationId == null
+            ? isNull(projectAssignments.applicationId)
+            : eq(projectAssignments.applicationId, payload.applicationId),
+          eq(projectAssignments.status, 'removed'),
+          eq(projectAssignments.removalReason, payload.reason),
+          eq(projectAssignments.removedBy, event.actor.id),
         ),
       );
     return saved !== undefined;

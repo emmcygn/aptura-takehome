@@ -22,7 +22,7 @@ import * as scheduler from 'aws-cdk-lib/aws-scheduler';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
 import { FINAL_UPLOAD_PREFIXES, STAGING_UPLOAD_PREFIXES } from '../data-stack.js';
-import { EDGE_FUNCTION } from './edge.js';
+import { edgeFunctionCode } from './edge.js';
 
 export const DEMO_STACK_NAME = 'aptura-demo-app';
 export const RELEASE_DOCUMENT = 'aptura-demo-release';
@@ -51,7 +51,8 @@ const allow = (actions: string[], resources: string[], conditions?: Record<strin
  * CloudFront reaches the server through a VPC origin, so the server has no public
  * address and no route to the internet. AWS services are reached through endpoints.
  */
-export function createDemoStack(app: App): Stack {
+export function createDemoStack(app: App, options: { siteLogin?: boolean } = {}): Stack {
+  const siteLogin = options.siteLogin ?? false;
   const stack = new Stack(app, DEMO_STACK_NAME, {
     synthesizer: new BootstraplessSynthesizer(),
     description: 'Short-lived Aptura demo with made-up data. One server, no redundancy.',
@@ -184,11 +185,11 @@ export function createDemoStack(app: App): Stack {
 
   // ---- Sites. The server learns the site from X-Aptura-Edge, which CloudFront
   // sets on the origin request and which replaces anything a viewer sends.
-  const reviewers = new cloudfront.KeyValueStore(stack, 'Reviewers');
+  const reviewers = siteLogin ? new cloudfront.KeyValueStore(stack, 'Reviewers') : undefined;
   const access = new cloudfront.Function(stack, 'AccessCheck', {
-    code: cloudfront.FunctionCode.fromInline(EDGE_FUNCTION),
+    code: cloudfront.FunctionCode.fromInline(edgeFunctionCode(siteLogin)),
     runtime: cloudfront.FunctionRuntime.JS_2_0,
-    keyValueStore: reviewers,
+    ...(reviewers ? { keyValueStore: reviewers } : {}),
   });
 
   // ---- Roles. The server can use the app roles, but a container only ever gets its own.
@@ -441,7 +442,7 @@ export function createDemoStack(app: App): Stack {
   });
 
   new CfnOutput(stack, 'ServerId', { value: server.ref });
-  new CfnOutput(stack, 'ReviewersArn', { value: reviewers.keyValueStoreArn });
+  if (reviewers) new CfnOutput(stack, 'ReviewersArn', { value: reviewers.keyValueStoreArn });
   for (const [name, item] of Object.entries(repositories)) {
     new CfnOutput(stack, `${name}RepositoryUri`, { value: item.repositoryUri });
   }

@@ -1,4 +1,10 @@
-import { assessmentAttempts, assessments, type Tx } from '@aptura/db';
+import {
+  assessmentAttempts,
+  assessments,
+  assessmentVersions,
+  jobQuizzes,
+  type Tx,
+} from '@aptura/db';
 import { ASSESSMENT_KINDS } from '@aptura/db/enums';
 import { and, eq } from 'drizzle-orm';
 import {
@@ -21,7 +27,52 @@ const definitions = defineEvents({
     payload: { ...identity, ...ends, passed: f.boolean() },
   },
   'assessment_attempt.granted': { subjectType: 'assessment', payload: { assessmentId: f.id() } },
+  'job_quiz.created': {
+    subjectType: 'assessment',
+    payload: { assessmentId: f.id(), jobId: f.id(), versionId: f.id() },
+  },
+  'job_quiz.updated': {
+    subjectType: 'assessment',
+    payload: { assessmentId: f.id(), jobId: f.id(), versionId: f.id() },
+  },
+  'job_quiz.versioned': {
+    subjectType: 'assessment',
+    payload: { assessmentId: f.id(), jobId: f.id(), versionId: f.id() },
+  },
+  'job_quiz.published': {
+    subjectType: 'assessment',
+    payload: { assessmentId: f.id(), jobId: f.id(), versionId: f.id() },
+  },
 });
+
+async function jobQuizEvent(
+  tx: Tx,
+  event: VerifiedEventSubject,
+  payload: { assessmentId: string; jobId: string; versionId: string },
+  published: boolean,
+) {
+  if (
+    event.actor?.role !== 'ops' ||
+    event.subjectId !== payload.assessmentId ||
+    event.expertId !== undefined
+  )
+    return false;
+  const [row] = await tx
+    .select({ publishedAt: assessmentVersions.publishedAt })
+    .from(jobQuizzes)
+    .innerJoin(assessments, eq(assessments.id, jobQuizzes.assessmentId))
+    .innerJoin(
+      assessmentVersions,
+      and(
+        eq(assessmentVersions.id, payload.versionId),
+        eq(assessmentVersions.assessmentId, assessments.id),
+      ),
+    )
+    .where(
+      and(eq(jobQuizzes.jobId, payload.jobId), eq(jobQuizzes.assessmentId, payload.assessmentId)),
+    );
+  return row !== undefined && (row.publishedAt !== null) === published;
+}
 
 async function lookup(
   tx: Tx,
@@ -82,4 +133,8 @@ export const events = withEventChecks(definitions, {
       .where(eq(assessments.id, payload.assessmentId));
     return row !== undefined;
   },
+  'job_quiz.created': (tx, event, payload) => jobQuizEvent(tx, event, payload, false),
+  'job_quiz.updated': (tx, event, payload) => jobQuizEvent(tx, event, payload, false),
+  'job_quiz.versioned': (tx, event, payload) => jobQuizEvent(tx, event, payload, false),
+  'job_quiz.published': (tx, event, payload) => jobQuizEvent(tx, event, payload, true),
 });

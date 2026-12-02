@@ -39,6 +39,13 @@ ran `pnpm db:reset`. On a fresh clone, look up that value in
 [.env.example](.env.example). The [seed account list](packages/db/README.md#seed-logins)
 includes the other demo accounts.
 
+### Sign in
+
+Ops sign in on the ops app ([localhost:5174](http://localhost:5174)) with the
+seeded ops user, `olivia.park@aptura.test`. Experts sign up on the expert app
+([localhost:5173](http://localhost:5173)), or use a seeded expert such as
+`amara.okafor@example.com`. An ops account can't sign in on the expert app.
+
 ## Ten-minute walkthrough
 
 Open both apps in two tabs of the **same** browser and use `localhost` for both.
@@ -83,7 +90,13 @@ One person can be the expert while another is ops. Use made-up details only.
   been tested with the real API, and needs a security and data review before
   use. See [CV parser](docs/cv-parser.md).
 - **Repeat applications:** saved details, and test results that still count, can
-  be used again. One-click apply isn't built.
+  be used again. An expert with a CV, complete details and a current identity
+  check can choose **Apply with saved profile** on a job. The job's tests still
+  apply.
+- **Expert record:** ops can open **Open expert record** from an application to
+  see the profile, skills, CV, applications with their stages, quiz results and
+  projects. Ops can add private notes, and remove an expert from a project or
+  the pool with a recorded reason. Experts never see notes or reasons.
 
 ## What we cut
 
@@ -92,11 +105,11 @@ These aren't finished:
 
 - video interviews, written tests and project tests
 - jobs with no project, even though the database supports them
-- creating or editing projects, invitations and removing someone from a project
+- creating or editing projects, and invitations
 - ops pages for the assessment library, people stuck in onboarding and contract
   templates
-- full expert records, notification delivery, duplicate-account checks and
-  one-click apply
+- an expert list page and full event history, notification delivery and
+  duplicate-account checks
 
 Unfinished ops pages aren't in the menu. A live AWS deployment isn't included.
 The [architecture note](docs/architecture.md) covers the AWS plan, data model
@@ -146,10 +159,36 @@ Mailpit catches mail sent by the local SMTP adapter, including mail from the
 email contract tests. Expert sign-up does not send a verification email, and
 the notification handler does not send mail yet.
 
+### Run on other ports
+
+Every host port has an override with today's value as the default. Export them
+in the shell before `pnpm dev:up` and `pnpm dev`. Example for a second checkout:
+
+```sh
+export POSTGRES_HOST_PORT=5543 MINIO_API_HOST_PORT=9100 MINIO_CONSOLE_HOST_PORT=9101
+export ELASTICMQ_HOST_PORT=9424 MAILPIT_SMTP_HOST_PORT=1125 MAILPIT_UI_HOST_PORT=8125
+export EXPERT_APP_PORT=5273 OPS_APP_PORT=5274
+export DATABASE_URL=postgres://aptura:aptura@localhost:5543/aptura
+export S3_ENDPOINT=http://localhost:9100
+export SQS_ENDPOINT=http://localhost:9424
+export SQS_QUEUE_URL=http://localhost:9424/000000000000/aptura-jobs
+export SMTP_URL=smtp://localhost:1125
+export API_URL=http://localhost:4100
+export EXPERT_APP_URL=http://localhost:5273 OPS_APP_URL=http://localhost:5274
+```
+
+The API port comes from `API_URL`, and the Vite apps proxy `/api` to it. Use a
+different Compose project name (`COMPOSE_PROJECT_NAME=aptura2`) so the second
+checkout gets its own containers and volumes. Run `pnpm db:url` to confirm the
+database before `pnpm db:reset`. The defaults are listed in
+[.env.example](.env.example).
+
 ## Reset or stop
 
-Stop `pnpm dev` with Ctrl-C before resetting. Confirm `DATABASE_URL` points to
-your disposable local database, then run `pnpm db:reset` and restart
+Stop `pnpm dev` with Ctrl-C before resetting. Run `pnpm db:url` to print the
+database URL `pnpm db:reset` would use (password hidden). A clone with no `.env`
+uses `.env.example`, which points at `localhost:5433`. Confirm the URL is your
+disposable local database, then run `pnpm db:reset` and restart
 `pnpm dev`. Reset drops the app tables, data and migration history, runs the
 migrations and seeds fresh demo data. It deletes local accounts, sessions,
 applications and other database records. Use a disposable local bucket too.
@@ -201,11 +240,12 @@ setting has no default. See [Testing against AWS](docs/testing-against-aws.md).
 - **Docker is unavailable.** Start Docker and check it responds with
   `docker info`. Rerun `pnpm dev:up`. If a container fails to become healthy,
   use `docker compose ps` and `docker compose logs` to find the failing service.
-- **Port already in use.** Check for another checkout or test run and stop it.
+- **Port already in use.** Another checkout or test run is probably using it.
   Use `docker compose ps` for Compose and, on macOS or Linux, try
-  `lsof -nP -iTCP:5173 -sTCP:LISTEN` with the affected port. The Vite apps
-  require their exact ports. Keep the browser host and ports above to match
-  the configured origins.
+  `lsof -nP -iTCP:5173 -sTCP:LISTEN` with the affected port. To run a second
+  checkout side by side, see
+  [Run on other ports](#run-on-other-ports). The Vite apps require their exact
+  ports, and the browser host and ports must match the configured origins.
 - **Old local migration history.** If the migration runner reports an
   incompatible local history, stop the apps and follow the reset steps above.
   For a shared database, follow the [migration guide](docs/data-model.md#migrations).

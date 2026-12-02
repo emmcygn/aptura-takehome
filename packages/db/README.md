@@ -60,6 +60,11 @@ Every account uses the password in `SEED_PASSWORD` (see `.env.example`).
 | expert | `keiko.tanaka@example.com`       | `staffed`                                           |
 | expert | `farid.haddad+apply@example.com` | `withdrawn`: duplicate of Farid, flagged for review |
 
+There are 43 more made-up `@example.com` experts across clinical, finance and legal. The six
+additional ready experts are `liora.venn@example.com`, `niko.arlen@example.com`,
+`tamsin.vale@example.com`, `soren.quill@example.com`, `priya.noll@example.com` and
+`mirela.stone@example.com`.
+
 ## Using it
 
 ```ts

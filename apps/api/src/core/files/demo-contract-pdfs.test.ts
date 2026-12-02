@@ -21,6 +21,12 @@ const SIGNERS = [
   'ines.castillo@example.com',
   'jonas.weber@example.com',
   'keiko.tanaka@example.com',
+  'liora.venn@example.com',
+  'mirela.stone@example.com',
+  'niko.arlen@example.com',
+  'priya.noll@example.com',
+  'soren.quill@example.com',
+  'tamsin.vale@example.com',
 ];
 const env = loadTestEnv();
 let database: TestDatabase;

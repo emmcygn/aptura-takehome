@@ -1,6 +1,14 @@
 import { z } from 'zod';
 import { AppError } from '../../core/errors/app-error.js';
-import { expertProcedure, router } from '../../trpc.js';
+import { expertProcedure, opsProcedure, router } from '../../trpc.js';
+import { jobQuizDraftInput } from './job-quiz-content.js';
+import {
+  createJobQuizDraft,
+  createJobQuizVersion,
+  getJobQuiz,
+  publishJobQuiz,
+  updateJobQuizDraft,
+} from './job-quizzes.js';
 import type { getPracticePage, updatePractice } from './practice.js';
 import { practiceAnswers } from './practice-quiz.js';
 import { deliveryRouter } from './router-delivery.js';
@@ -41,6 +49,27 @@ type PracticeUpdate = Awaited<ReturnType<typeof updatePractice>>;
 
 export const assessmentsRouter = router({
   delivery: deliveryRouter,
+  jobQuiz: router({
+    get: opsProcedure
+      .input(z.strictObject({ jobId: id }))
+      .query(({ ctx, input }) => getJobQuiz(ctx.db, input.jobId)),
+    createDraft: opsProcedure
+      .input(z.strictObject({ jobId: id, quiz: jobQuizDraftInput }))
+      .mutation(({ ctx, input }) => createJobQuizDraft(ctx, ctx.user.id, input.jobId, input.quiz)),
+    updateDraft: opsProcedure
+      .input(z.strictObject({ jobId: id, versionId: id, quiz: jobQuizDraftInput }))
+      .mutation(({ ctx, input }) =>
+        updateJobQuizDraft(ctx, ctx.user.id, input.jobId, input.versionId, input.quiz),
+      ),
+    createVersion: opsProcedure
+      .input(z.strictObject({ jobId: id, fromVersionId: id }))
+      .mutation(({ ctx, input }) =>
+        createJobQuizVersion(ctx, ctx.user.id, input.jobId, input.fromVersionId),
+      ),
+    publish: opsProcedure
+      .input(z.strictObject({ jobId: id, versionId: id }))
+      .mutation(({ ctx, input }) => publishJobQuiz(ctx, ctx.user.id, input.jobId, input.versionId)),
+  }),
   startPage: practice.input(target).query(() => unreachable<PracticePage>()),
   start: practice.input(target).mutation(() => unreachable<PracticePage>()),
   saveAnswers: practice

@@ -249,6 +249,55 @@ describe('sign-in', () => {
     expect(screen.queryByText(/Private diagnostics|Raw server input/)).toBeNull();
   });
 
+  it('sends an ops account with the right password to the ops app', async () => {
+    network((path) =>
+      path === 'auth.me'
+        ? { data: { user: null } }
+        : { reason: 'other_app_account', status: 403, link: 'https://ops.aptura.test/' },
+    );
+    open('/sign-in');
+    await screen.findByLabelText(/^Email\*$/);
+    submitSignIn();
+    expect(
+      await screen.findByText('This is an ops account. Sign in at the ops app.'),
+    ).toBeVisible();
+    expect(screen.getByRole('link', { name: 'Go to the ops app' })).toHaveAttribute(
+      'href',
+      'https://ops.aptura.test',
+    );
+  });
+
+  it.each(['javascript:alert(1)', 'http://evil.example', 'https://user:pw@ops.aptura.test'])(
+    'shows no link for an unsafe address %s',
+    async (link) => {
+      network((path) =>
+        path === 'auth.me'
+          ? { data: { user: null } }
+          : { reason: 'other_app_account', status: 403, link },
+      );
+      open('/sign-in');
+      await screen.findByLabelText(/^Email\*$/);
+      submitSignIn();
+      expect(
+        await screen.findByText('This is an ops account. Sign in at the ops app.'),
+      ).toBeVisible();
+      expect(screen.queryByRole('link', { name: 'Go to the ops app' })).toBeNull();
+    },
+  );
+
+  it('shows no app link for a wrong password', async () => {
+    network((path) =>
+      path === 'auth.me'
+        ? { data: { user: null } }
+        : { reason: 'invalid_credentials', status: 401, link: 'https://ops.aptura.test' },
+    );
+    open('/sign-in');
+    await screen.findByLabelText(/^Email\*$/);
+    submitSignIn();
+    expect(await screen.findByText('The email or password is incorrect.')).toBeVisible();
+    expect(screen.queryByRole('link', { name: /Go to the/ })).toBeNull();
+  });
+
   it('waits to reconcile an offline sign-in and focuses invalid email on local validation', async () => {
     const fetch = network((path) => {
       if (path === 'auth.me') return { data: { user: null } };

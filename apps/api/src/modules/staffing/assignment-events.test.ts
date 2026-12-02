@@ -482,9 +482,10 @@ describe('old events', () => {
 });
 
 describe('registration and notifications', () => {
-  it('registers only this one assignment event', () => {
+  it('registers only the assignment and removal events', () => {
     expect([...eventRegistry.keys()].filter((name) => name.startsWith('project_assign'))).toEqual([
       type,
+      'project_assignment.removed',
     ]);
     expect(eventRegistry.get(type)).toBe(assignmentEvents[type]);
   });

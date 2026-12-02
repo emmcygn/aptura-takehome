@@ -1,13 +1,34 @@
 import { z } from 'zod';
+import { REMOVAL_REASONS } from '@aptura/db/enums';
 import { consumeRateLimit } from '../../core/rate-limit.js';
 import { checkRequestDeadline } from '../../core/http/deadline.js';
-import { expertProcedure, router } from '../../trpc.js';
+import { expertProcedure, opsProcedure, router } from '../../trpc.js';
 import { readMyDetails, saveDetails } from './details.js';
 import { detailsInputSchema } from '../../core/expert-details.js';
+import { addExpertNote, readExpertRecord, removeExpertFromPool } from './record.js';
 
 const ATTACH_LIMIT = { name: 'experts.attach_cv', limit: 60, windowSeconds: 15 * 60 };
+const expertInput = z.strictObject({ expertId: z.uuid() });
+const privateText = z.string().trim().min(1).max(5_000);
 
 export const expertsRouter = router({
+  record: opsProcedure
+    .input(expertInput)
+    .query(({ ctx, input }) => readExpertRecord(ctx.db, ctx.user.id, input.expertId)),
+
+  addNote: opsProcedure
+    .input(expertInput.extend({ body: privateText }))
+    .mutation(({ ctx, input }) => addExpertNote(ctx, ctx.user.id, input)),
+
+  removeFromPool: opsProcedure
+    .input(
+      expertInput.extend({
+        reason: z.enum(REMOVAL_REASONS),
+        note: privateText.optional(),
+      }),
+    )
+    .mutation(({ ctx, input }) => removeExpertFromPool(ctx, ctx.user.id, input)),
+
   attachCv: expertProcedure
     .input(z.strictObject({ fileId: z.uuid() }))
     .mutation(async ({ ctx, input }) => {

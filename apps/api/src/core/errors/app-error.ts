@@ -20,11 +20,20 @@ export type AppErrorCode =
 export class AppError extends Error {
   readonly code: AppErrorCode;
   readonly reason: string;
+  /** A link from server config that helps the caller, e.g. the other app's address. */
+  readonly link: string | undefined;
 
-  constructor(spec: { code: AppErrorCode; reason: string; message: string; cause?: unknown }) {
+  constructor(spec: {
+    code: AppErrorCode;
+    reason: string;
+    message: string;
+    link?: string;
+    cause?: unknown;
+  }) {
     super(spec.message, { cause: spec.cause });
     this.name = 'AppError';
     this.code = spec.code;
     this.reason = spec.reason;
+    this.link = spec.link;
   }
 }

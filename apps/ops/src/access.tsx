@@ -28,7 +28,7 @@ interface AccessLosses {
   subscribe: (listener: () => void) => () => void;
 }
 /** Data that is cleared together. Ranking, search and staffing need the same ops access. */
-const SHARED_KEYS = [['talent'], ['pipeline', 'staffing']] as const;
+const SHARED_KEYS = [['talent'], ['pipeline', 'staffing'], ['pipeline', 'expert-record']] as const;
 const isShared = (queryKey: QueryKey) =>
   SHARED_KEYS.some((key) => key.every((part, index) => queryKey[index] === part));
 

@@ -21,7 +21,14 @@ AWS sign-in. It replaces the domain-name HTTPS options below with a private serv
   encrypted.
 - **Site check:** each distribution sets `X-Aptura-Edge: expert` or `ops` on its origin request,
   replacing any viewer copy. nginx accepts only those two values, and refuses anything else with 403.
-  It also removes `Authorization`. There are no shared secrets.
+  The viewer-request function also removes any browser `Authorization` header. There are no shared
+  secrets.
+- **Sign-in:** there is no browser login on this live path. The app's sign-in page is the only gate.
+  Experts use the expert URL; Aptura operations staff use the ops URL. Each banner links to the other
+  site to make that choice visible. An ops account, such as `olivia.park@aptura.test`, typed on the
+  expert site with the **right** password gets "This is an ops account. Sign in at the ops app" and a
+  link, and no session (the reverse on the ops site). A wrong password always gets the generic
+  "email or password is incorrect", so the message never shows which emails exist.
 - **AWS access:** the server uses 7 interface endpoints, each with private DNS in one zone:
   `ssm`, `ssmmessages` and `ec2messages` (for the SSM agent), `ecr.api` and `ecr.dkr`, and `sqs` and
   `sts` (for the app roles). The S3 gateway endpoint is free. It covers uploads, backups, ECR image
@@ -50,6 +57,8 @@ bash infra/demo/scripts/live.sh check --region us-east-1
 bash infra/demo/scripts/live.sh budget --region us-east-1 --confirm "create budget aptura-demo-10usd"
 bash infra/demo/scripts/live.sh access --region us-east-1 --confirm "create demo access"
 bash infra/demo/scripts/live.sh deploy --region us-east-1 --confirm "deploy aptura-demo-app"
+# For an existing stack, synthesize and safely apply this routing/KVS-only update instead:
+bash infra/demo/scripts/live.sh update --region us-east-1 --confirm "update aptura-demo-app"
 bash infra/demo/scripts/live.sh images --region us-east-1 --confirm "push demo images"
 bash infra/demo/scripts/live.sh release --region us-east-1 --confirm "release aptura-demo-app"
 bash infra/demo/scripts/live.sh seed --region us-east-1 --confirm "seed aptura-demo-app"
@@ -60,7 +69,14 @@ bash infra/demo/scripts/live.sh plan-teardown --region us-east-1
 bash infra/demo/scripts/live.sh teardown --region us-east-1 --confirm "delete aptura-demo-app and all its data"
 ```
 
-The budget has no alert, because no email address was given. It can't stop spending. The sign-in
+`update` reuses all four existing CloudFormation parameter values, including the instance type and
+stop time. It prints the change set and refuses it before execution if it could replace or remove any
+resource other than the CloudFront function or reviewer key-value store. A no-change result is safe.
+Set `{ siteLogin: true }` in the `createDemoStack` caller to restore the optional browser login; the
+blocked GitHub template caller does this explicitly. The live caller deliberately uses the default
+`false`.
+
+The budget has no alert, because no email address was given. It can't stop spending. The app sign-in
 details go only to `infra/demo/.demo-access.local.md`, which Git ignores. `deploy` writes the deploy,
 stop and teardown times to `infra/demo/.demo-deploy.local`. Teardown stops the server, turns off its
 termination protection, and empties the four tagged buckets. It then deletes the stack and the
@@ -78,9 +94,10 @@ this Mac.
   both distributions, and runs `live.sh smoke`. One release runs at a time, and none is cancelled.
 - **No stack, no release:** after teardown, or while the stack is mid-change, the job skips with a
   notice and changes nothing.
-- **What it can't do:** it has no sign-in file, so it leaves the reviewer login alone, and its smoke
-  test checks only that both sites refuse people without a login. The server's own release checks
-  still run. Run `live.sh smoke` here for the signed-in check.
+- **What it checks:** `live.sh smoke` uses no credentials. For both sites it requires `/` to return
+  200 with the demo banner, signed-out `/api/trpc/auth.me` to return 200 with `"user":null`, and
+  `/sign-in` to return 200 through the SPA rewrite. Every response must omit `www-authenticate`.
+  The server's own release checks still run.
 - **Its AWS access** is one role from `infra/demo/github-release-role.template.json`. Only that
   workflow file on `main` in this repo can use it. It can read the stack's outputs, push to the three
   `aptura-demo/*` image repos, run `aptura-demo-release` on the tagged demo server, upload to the two
@@ -108,8 +125,8 @@ provider it created is kept; delete it in IAM if nothing else uses it.
 
 ```mermaid
 flowchart LR
-  R[Invited reviewer] -->|HTTPS and reviewer login| E[Expert CloudFront site]
-  R -->|HTTPS and reviewer login| O[Ops CloudFront site]
+  R[Invited reviewer] -->|HTTPS and app sign-in| E[Expert CloudFront site]
+  R -->|HTTPS and app sign-in| O[Ops CloudFront site]
   E --> EP[(Private expert pages)]
   O --> OP[(Private ops pages)]
   E -->|HTTPS and expert secret| N[nginx on one EC2 server]
@@ -137,9 +154,10 @@ flowchart LR
   use those addresses, so nginx needs this demo's secret too. Each site has its own secret. nginx uses
   it to set `X-Aptura-Edge`, and replaces any copied value. It adds CloudFront's address to
   `X-Forwarded-For`, and Docker's private address stands in for the load balancer in `client-ip.ts`.
-- **Reviewer access:** a CloudFront function checks a login for every page, file and API call, then
-  removes it. The browser asks once for each site. It then sends the login automatically to that same
-  site. Browser uploads go straight to S3 without it.
+- **Reviewer access:** the live path has no site-wide browser login. Its CloudFront function removes
+  any viewer `Authorization` header and keeps the SPA rewrite. The optional gated GitHub template
+  still checks a reviewer login when `createDemoStack(app, { siteLogin: true })` is used. Browser
+  uploads go straight to S3 in either mode.
 
 ## What still blocks deployment
 
@@ -295,9 +313,10 @@ parameters straight to AWS, so they're in the change set, not the Actions log.
 depend on the plan, and artifact storage is limited too. Artifacts are kept for 1 day. I haven't
 measured this workflow's minutes or artifact size. Check both, and GitHub's spending limit, first.
 
-## Reviewer access
+## Optional reviewer access for the gated GitHub template
 
-Logins look like `reviewer-ab12cd34:<random password>`. Each password must be random and at least
+This section does not apply to the live path above. When `siteLogin: true`, logins look like
+`reviewer-ab12cd34:<random password>`. Each password must be random and at least
 128 bits. CloudFront stores only the SHA-256 hash of the full login, using the name as its key. **Never
 put the full login in a command, its history, chat, Git or the key-value store.** Emmanuel makes the
 login in a password manager, works out its hash without adding a newline, and adds only the name and
@@ -317,8 +336,10 @@ also need a seeded app account and its strong, hosted-only password. Never use t
 
 The server release checks that the API can read its migrated database (`/readyz`) and the worker's
 heartbeat is recent. It also checks that a copied site header gets 403, both site secrets work, and the
-API container can't reach IMDS. The workflow checks that both sites and `/api` refuse people without a
-login, but work with one. It also checks that its own direct request to the server fails.
+API container can't reach IMDS. `live.sh smoke` uses no credentials. On each site it checks `/` for a
+200 response and the demo banner, checks signed-out `/api/trpc/auth.me` for 200 and `"user":null`, and
+checks `/sign-in` for the SPA rewrite. None of those responses may include `www-authenticate`. The
+workflow also checks that its own direct request to the server fails.
 
 By hand, use only made-up data:
 
@@ -328,7 +349,8 @@ By hand, use only made-up data:
    doesn't prove that SQS works.
 3. Go through each [local demo step](demo-run.md). Use the fake identity and signing pages. **Stop at
    the quiz if its production decision isn't made.**
-4. Check that a removed reviewer login gets a 401.
+4. Check that the expert and ops banner links go to the other site, and that each account works only
+   on its intended site.
 
 **Not covered:** the runner's failed direct request doesn't prove why it failed. The security group,
 another CloudFront account and TLS to the server need separate tests.

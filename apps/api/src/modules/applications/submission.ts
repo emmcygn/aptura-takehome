@@ -61,7 +61,7 @@ const alreadyApplied = () =>
   });
 
 /** Every expert action here runs the same way: counted, retried and stopped if it is too late. */
-async function run<T>(
+export async function run<T>(
   ctx: Deps,
   expertId: string,
   limit: RateLimit,
@@ -80,7 +80,7 @@ async function run<T>(
 }
 
 /** A paused expert can apply. The caller holds the user row. */
-async function checkCanApply(tx: Tx, expertId: string): Promise<void> {
+export async function checkCanApply(tx: Tx, expertId: string): Promise<void> {
   const [account] = await tx
     .select({ status: users.status, pool: expertProfiles.poolStatus })
     .from(users)
@@ -115,7 +115,7 @@ async function checkActiveAccount(tx: Tx, expertId: string): Promise<void> {
 }
 
 /** Locks the job's project, if it has one, then the job. Both stay as read until commit. */
-async function lockListing(tx: Tx, jobId: string) {
+export async function lockListing(tx: Tx, jobId: string) {
   const [link] = await tx
     .select({ projectId: jobs.projectId })
     .from(jobs)
@@ -146,7 +146,7 @@ async function lockListing(tx: Tx, jobId: string) {
 type Listing = Awaited<ReturnType<typeof lockListing>>;
 
 /** A null project status means the job has no project, so nothing can pause it. */
-function checkOpen({ status, projectStatus }: Listing): void {
+export function checkOpen({ status, projectStatus }: Listing): void {
   if (status !== 'published' || projectStatus === 'completed' || projectStatus === 'archived') {
     throw jobClosed();
   }
@@ -206,7 +206,7 @@ export function startApplication(
   });
 }
 
-async function insertDraft(
+export async function insertDraft(
   tx: Tx,
   application: { id: string; expertId: string; jobId: string },
   jobStepIds: readonly string[],

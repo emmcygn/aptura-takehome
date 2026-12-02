@@ -8,7 +8,7 @@ import { Script, createContext } from 'node:vm';
 import { App } from 'aws-cdk-lib';
 import { Template } from 'aws-cdk-lib/assertions';
 import { describe, expect, it } from 'vitest';
-import { EDGE_FUNCTION } from '../lib/demo/edge.js';
+import { EDGE_FUNCTION, edgeFunctionCode } from '../lib/demo/edge.js';
 import { GATES, releaseBlockers } from '../lib/demo/gates.js';
 import { ALLOWED_TYPES } from '../lib/demo/plan-gate.js';
 import { createDemoStack, INTERFACE_ENDPOINTS } from '../lib/demo/stack.js';
@@ -16,7 +16,11 @@ import { createDemoStack, INTERFACE_ENDPOINTS } from '../lib/demo/stack.js';
 type Json = Record<string, unknown>;
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const template = Template.fromStack(createDemoStack(new App()));
-const json = template.toJSON() as { Resources: Record<string, Json>; Parameters: Json };
+const json = template.toJSON() as {
+  Resources: Record<string, Json>;
+  Parameters: Json;
+  Outputs: Json;
+};
 const text = JSON.stringify(json);
 const props = (type: string): Json[] =>
   Object.values(template.findResources(type)).map((item) => item['Properties'] as Json);
@@ -25,7 +29,9 @@ const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : [val
 describe('demo stack', () => {
   it('uses only the approved resource types, with no NAT, load balancer or database service', () => {
     const types = [...new Set(Object.values(json.Resources).map((item) => String(item['Type'])))];
-    expect(types.sort()).toEqual([...ALLOWED_TYPES].sort());
+    expect(types.sort()).toEqual(
+      [...ALLOWED_TYPES].filter((type) => type !== 'AWS::CloudFront::KeyValueStore').sort(),
+    );
     for (const banned of ['NatGateway', 'LoadBalancer', 'RDS', 'ECS', 'EIP', 'Lambda']) {
       expect(types.join()).not.toContain(banned);
     }
@@ -212,6 +218,30 @@ describe('demo stack', () => {
     expect(sites.sort()).toEqual(['expert', 'ops']);
   });
 
+  it('defaults the live stack to routing without a site-wide login', () => {
+    expect(template.findResources('AWS::CloudFront::KeyValueStore')).toEqual({});
+    expect(json.Outputs).not.toHaveProperty('ReviewersArn');
+    const [fn] = props('AWS::CloudFront::Function');
+    const code = JSON.stringify(fn);
+    expect(code).not.toContain('statusCode: 401');
+    expect(code).not.toContain('www-authenticate');
+    expect(code).not.toContain("cloudfront';");
+    expect(code).toContain('delete request.headers.authorization');
+    expect(code).toContain("request.uri = '/index.html'");
+  });
+
+  it('can retain the documented reviewer login for the GitHub path', () => {
+    const gated = Template.fromStack(createDemoStack(new App(), { siteLogin: true }));
+    expect(Object.keys(gated.findResources('AWS::CloudFront::KeyValueStore'))).toHaveLength(1);
+    const gatedJson = gated.toJSON() as { Outputs: Json };
+    expect(gatedJson.Outputs).toHaveProperty('ReviewersArn');
+    const [fn] = Object.values(gated.findResources('AWS::CloudFront::Function'));
+    const code = JSON.stringify(fn);
+    expect(code).toContain('statusCode: 401');
+    expect(code).toContain('www-authenticate');
+    expect(code).toContain('KeyValueStoreAssociations');
+  });
+
   it('gives each role only its own demo access', () => {
     const roles = template.findResources('AWS::IAM::Role');
     expect(Object.keys(roles)).toHaveLength(5);
@@ -341,6 +371,34 @@ describe('edge access check', () => {
       ['/robots.txt', '/robots.txt'],
     ] as const) {
       const request = await run(uri, basic(entry));
+      expect(request['uri']).toBe(expected);
+      expect(request['headers']).toEqual({});
+    }
+  });
+});
+
+describe('edge routing without site login', () => {
+  async function run(uri: string, method = 'GET') {
+    const context = createContext({});
+    new Script(`${edgeFunctionCode(false)}\nglobalThis.run = handler;`).runInContext(context);
+    return (await (context['run'] as (event: unknown) => Promise<unknown>)({
+      request: {
+        method,
+        uri,
+        headers: { authorization: { value: 'Basic cached-browser-value' } },
+      },
+    })) as Json;
+  }
+
+  it('strips authorization and keeps the SPA rewrite without an auth challenge', async () => {
+    expect(edgeFunctionCode(false)).not.toMatch(/401|www-authenticate|cf\.kvs|cloudfront/);
+    for (const [uri, expected] of [
+      ['/sign-in', '/index.html'],
+      ['/assets/app.js', '/assets/app.js'],
+      ['/api/trpc/auth.me', '/api/trpc/auth.me'],
+      ['/favicon.ico', '/favicon.ico'],
+    ] as const) {
+      const request = await run(uri);
       expect(request['uri']).toBe(expected);
       expect(request['headers']).toEqual({});
     }

@@ -5,7 +5,7 @@ import { useState } from 'react';
 import type { PageProps } from '../../pages';
 import { describeProblem } from '../../problems';
 import { usePrivateApi } from '../../router';
-import { AccessGate, jobQuery, useAccess } from './access';
+import { AccessGate, jobQuery, privateQuery, useAccess } from './access';
 import {
   applicationsKey,
   isGone,
@@ -23,6 +23,13 @@ const explanations: Readonly<Partial<Record<Job['apply']['mode'], string>>> = {
   blocked: 'Your account cannot apply right now. Contact the team if you need help.',
 };
 
+const quickApplyKey = (jobId: string) => ['pipeline', 'quick-apply', jobId] as const;
+const quickApplyExplanations: Readonly<Record<string, string>> = {
+  no_cv: 'Add a confirmed CV to use one-click apply.',
+  details_incomplete: 'Complete your personal details to use one-click apply.',
+  identity_required: 'Complete identity verification to use one-click apply.',
+};
+
 function Opportunity({ jobId }: { jobId: string }) {
   const scope = usePrivateApi();
   const cache = useQueryClient();
@@ -30,6 +37,11 @@ function Opportunity({ jobId }: { jobId: string }) {
   const access = useAccess();
   const [problem, setProblem] = useState<string | null>(null);
   const job = useQuery(jobQuery(scope, cache, jobId));
+  const quick = useQuery(
+    privateQuery(scope, cache, quickApplyKey(jobId), (rpc, signal) =>
+      rpc.applications.quickApplyStatus.query({ jobId }, { signal }),
+    ),
+  );
   useRefreshOnFocus(() => void job.refetch());
 
   async function start() {
@@ -52,6 +64,26 @@ function Opportunity({ jobId }: { jobId: string }) {
       if (describeProblem(error).reason === 'already_applied' && saved) {
         await navigate({ to: `/applications/${saved}` });
       }
+    }
+  }
+
+  async function applyWithSavedProfile() {
+    if (job.data === undefined) return;
+    setProblem(null);
+    access.onStart();
+    try {
+      const { applicationId } = await scope
+        .forWrite(() => {})
+        .applications.quickApply.mutate({ jobId, revision: job.data.revision });
+      if (access.isStale()) return;
+      void cache.invalidateQueries({ queryKey: applicationsKey });
+      void cache.invalidateQueries({ queryKey: jobKey(jobId) });
+      void cache.invalidateQueries({ queryKey: quickApplyKey(jobId) });
+      await navigate({ to: `/applications/${applicationId}` });
+    } catch (error) {
+      if (access.readIfLost(error, problemText(error)) || access.isStale()) return;
+      setProblem(problemText(error));
+      await Promise.all([job.refetch(), quick.refetch()]);
     }
   }
 
@@ -96,13 +128,23 @@ function Opportunity({ jobId }: { jobId: string }) {
       {job.data.accountPaused && (mode === 'start' || mode === 'continue') && !gone && (
         <p role="status">{PAUSED_ACCOUNT_TEXT}</p>
       )}
+      {mode === 'start' &&
+        quick.data?.available === false &&
+        quickApplyExplanations[quick.data.reason] && (
+          <p>{quickApplyExplanations[quick.data.reason]}</p>
+        )}
       {problem !== null && (
         <p role="alert" className="font-medium text-danger">
           {problem}
         </p>
       )}
       <div className="flex flex-wrap gap-2">
-        {mode === 'start' && !gone && (
+        {mode === 'start' && !gone && quick.data?.available === true && (
+          <Button variant="primary" loadingLabel="Applying…" onClick={applyWithSavedProfile}>
+            Apply with saved profile
+          </Button>
+        )}
+        {mode === 'start' && !gone && quick.data?.available !== true && (
           <Button variant="primary" loadingLabel="Starting…" onClick={start}>
             Start application
           </Button>

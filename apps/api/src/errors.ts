@@ -159,6 +159,8 @@ export interface ApiErrorData {
   requestId: string;
   /** Only for `invalid_input`: messages by field path. */
   fieldErrors?: Record<string, string[]>;
+  /** Only for `other_app_account`: the other app's address, from server config. */
+  link?: string;
 }
 
 const INTERNAL_MESSAGE = 'Something went wrong. Please try again.';
@@ -180,7 +182,15 @@ export function formatTrpcError(opts: {
   };
   const cause: unknown = error.cause;
   if (cause instanceof AppError) {
-    return { code: shape.code, message: cause.message, data: { ...data, reason: cause.reason } };
+    return {
+      code: shape.code,
+      message: cause.message,
+      data: {
+        ...data,
+        reason: cause.reason,
+        ...(cause.link === undefined ? {} : { link: cause.link }),
+      },
+    };
   }
   if (error.code === 'BAD_REQUEST' && cause instanceof ZodError) {
     const fieldErrors: Record<string, string[]> = Object.create(null) as Record<string, string[]>;

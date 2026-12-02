@@ -442,6 +442,17 @@ describe('demo banner', () => {
     expect(() => addDemoBanner(result)).toThrow();
     expect(() => addDemoBanner('<div>no page</div>')).toThrow();
   });
+
+  it('adds a safe, high-contrast link to the other site', async () => {
+    const { addDemoBanner } = await import('../lib/demo/banner.js');
+    const page = '<html><head></head><body><div id="root"></div></body></html>';
+    const result = addDemoBanner(page, { url: 'https://ops.example/path?a=1&b=2', label: 'ops' });
+    expect(result).toContain('Aptura ops team?');
+    expect(result).toContain('Sign in on the ops site');
+    expect(result).toContain('href="https://ops.example/path?a=1&amp;b=2"');
+    expect(result).toContain('color:#fff;text-decoration:underline');
+    expect(() => addDemoBanner(page, { url: 'http://ops.example', label: 'ops' })).toThrow(/https/);
+  });
 });
 
 describe('live deploy script', () => {
@@ -496,19 +507,100 @@ describe('live deploy script', () => {
     expect(live(['status', '--region', region])).toMatchObject({ status: 2, calls: '' });
   });
 
-  it.each(['budget', 'access', 'deploy', 'images', 'release', 'seed', 'sites', 'teardown'])(
-    '%s changes nothing without its exact phrase',
-    (command) => {
-      const result = live([command, '--region', 'us-east-1', '--confirm', 'yes']);
-      expect(result).toMatchObject({ status: 5, calls: '' });
-    },
-  );
+  it.each([
+    'budget',
+    'access',
+    'deploy',
+    'update',
+    'images',
+    'release',
+    'seed',
+    'sites',
+    'teardown',
+  ])('%s changes nothing without its exact phrase', (command) => {
+    const result = live([command, '--region', 'us-east-1', '--confirm', 'yes']);
+    expect(result).toMatchObject({ status: 5, calls: '' });
+  });
 
   const tagged = `*"describe-stacks --stack-name aptura-demo-app --query Stacks[0].Tags"*) echo '[{"Key":"project","Value":"aptura-demo"}]';;
 *"describe-stacks --stack-name aptura-demo-app --query Stacks[0].StackId"*) echo stack-id;;
 *describe-stacks*) echo '{}';;
 *list-stack-resources*) echo '{"StackResourceSummaries":[{"ResourceType":"AWS::EC2::Instance","PhysicalResourceId":"i-0abc"},{"ResourceType":"AWS::S3::Bucket","PhysicalResourceId":"bucket-one"}]}';;`;
   const confirm = ['--confirm', 'delete aptura-demo-app and all its data'];
+
+  it('update refuses a replacement outside the routing resources and deletes its change set', () => {
+    const result = live(
+      ['update', '--region', 'us-east-1', '--confirm', 'update aptura-demo-app'],
+      `*"--query Stacks[0].Tags"*) echo '[{"Key":"project","Value":"aptura-demo"}]';;
+*"describe-change-set"*"--output json"*) echo '{"Changes":[{"ResourceChange":{"Action":"Modify","Replacement":"True","ResourceType":"AWS::EC2::Instance","LogicalResourceId":"Server"}}]}';;
+*describe-change-set*) echo ready;;`,
+    );
+    expect(result.status).toBe(7);
+    expect(result.output).toContain('AWS::EC2::Instance');
+    expect(result.calls).toContain('cloudformation delete-change-set');
+    expect(result.calls).not.toContain('cloudformation execute-change-set');
+    expect(result.calls).toContain('ParameterKey=InstanceType,UsePreviousValue=true');
+    expect(result.calls).toContain('ParameterKey=StopAt,UsePreviousValue=true');
+  });
+
+  const update = (changes: object[]) =>
+    live(
+      ['update', '--region', 'us-east-1', '--confirm', 'update aptura-demo-app'],
+      `*"--query Stacks[0].Tags"*) echo '[{"Key":"project","Value":"aptura-demo"}]';;
+*"describe-change-set"*"--output json"*) echo '${JSON.stringify({ Changes: changes })}';;
+*describe-change-set*) echo ready;;`,
+    );
+  const change = (
+    LogicalResourceId: string,
+    ResourceType: string,
+    Replacement: string,
+    Details: object[],
+    Action = 'Modify',
+  ) => ({ ResourceChange: { Action, Replacement, ResourceType, LogicalResourceId, Details } });
+
+  it('update refuses a direct change that could recreate another resource', () => {
+    const result = update([
+      change('ReleaseDocument', 'AWS::SSM::Document', 'Conditional', [
+        {
+          Evaluation: 'Static',
+          ChangeSource: 'DirectModification',
+          Target: { Attribute: 'Properties', Name: 'Content', RequiresRecreation: 'Conditionally' },
+        },
+      ]),
+    ]);
+    expect(result.status).toBe(7);
+    expect(result.calls).not.toContain('cloudformation execute-change-set');
+  });
+
+  it('update refuses removing anything but the reviewer store', () => {
+    const result = update([change('Backups', 'AWS::S3::Bucket', '', [], 'Remove')]);
+    expect(result.status).toBe(7);
+    expect(result.calls).not.toContain('cloudformation execute-change-set');
+  });
+
+  it('update applies the site-login removal with its dynamic re-checks', () => {
+    const ripple = {
+      Evaluation: 'Dynamic',
+      ChangeSource: 'ResourceAttribute',
+      Target: { Attribute: 'Properties', Name: 'Content', RequiresRecreation: 'Conditionally' },
+    };
+    const result = update([
+      change('AccessCheck', 'AWS::CloudFront::Function', 'False', [
+        {
+          Evaluation: 'Static',
+          ChangeSource: 'DirectModification',
+          Target: { Attribute: 'Properties', Name: 'FunctionCode', RequiresRecreation: 'Never' },
+        },
+      ]),
+      change('Reviewers', 'AWS::CloudFront::KeyValueStore', '', [], 'Remove'),
+      change('ReleaseDocument', 'AWS::SSM::Document', 'Conditional', [ripple]),
+      change('ExpertDistribution', 'AWS::CloudFront::Distribution', 'False', [
+        { ...ripple, Target: { ...ripple.Target, RequiresRecreation: 'Never' } },
+      ]),
+    ]);
+    expect(result.status).toBe(0);
+    expect(result.calls).toContain('cloudformation execute-change-set');
+  });
 
   it('teardown refuses a stack without the demo tag and changes nothing', () => {
     const result = live(

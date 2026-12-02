@@ -7,6 +7,10 @@ const exactTime = z.iso
   .refine((value) => !value.startsWith('0000'), 'Invalid time');
 
 export const startInput = z.strictObject({ jobId: z.uuid() });
+export const quickApplyInput = z.strictObject({
+  jobId: z.uuid(),
+  revision: z.int().min(1).max(2_147_483_647),
+});
 export const applicationInput = z.strictObject({ applicationId: z.uuid() });
 export const stepLinkInput = z.strictObject({ applicationStepId: z.uuid() });
 

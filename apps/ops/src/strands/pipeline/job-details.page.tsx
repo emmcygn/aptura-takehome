@@ -202,6 +202,9 @@ function ExistingJob({ jobId }: { jobId: string }) {
         <ButtonLink href="/jobs" size="sm" className="ml-auto">
           All jobs
         </ButtonLink>
+        <ButtonLink href={`/jobs/${jobId}/quiz`} size="sm">
+          Build quiz
+        </ButtonLink>
       </div>
 
       {stale && (

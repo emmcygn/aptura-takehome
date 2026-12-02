@@ -1,4 +1,4 @@
-import { PROJECT_STATUSES, RATE_UNITS } from '@aptura/db/enums';
+import { PROJECT_STATUSES, RATE_UNITS, REMOVAL_REASONS } from '@aptura/db/enums';
 import { formatPay } from '@aptura/domain';
 import { z } from 'zod';
 import type {
@@ -183,6 +183,11 @@ export const assignmentsInputSchema = projectInput.extend({ cursor: cursorSchema
 export const previewInputSchema = projectInput.extend({ expertId: idSchema });
 export const assignInputSchema = previewInputSchema.extend({ expected: expectationSchema });
 export const myAssignmentsInputSchema = z.strictObject({ cursor: cursorSchema.optional() });
+export const removeAssignmentInputSchema = z.strictObject({
+  assignmentId: idSchema,
+  reason: z.enum(REMOVAL_REASONS),
+  note: z.string().trim().min(1).max(5_000).optional(),
+});
 
 /**
  * Every field in the replies above. Pages must accept exactly these. A test

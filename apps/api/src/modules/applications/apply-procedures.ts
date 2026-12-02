@@ -21,7 +21,15 @@ import { readApplyProof } from '../../core/pipeline/apply-proof.js';
 import { visibleState } from '../../core/pipeline/phases.js';
 import { isOpenTestPhase, isTestStep, type TestStepState } from '../../core/steps.js';
 import { expertProcedure } from '../../trpc.js';
-import { applicationInput, mineInput, startInput, stepLinkInput, submitInput } from './schemas.js';
+import { quickApply, readQuickApplyStatus } from './quick-apply.js';
+import {
+  applicationInput,
+  mineInput,
+  quickApplyInput,
+  startInput,
+  stepLinkInput,
+  submitInput,
+} from './schemas.js';
 import {
   canWithdraw,
   notFound,
@@ -509,6 +517,14 @@ async function readStepLink(
 
 /** Application procedures for experts. */
 export const applyProcedures = {
+  quickApplyStatus: expertProcedure
+    .input(startInput)
+    .query(({ ctx, input }) => readQuickApplyStatus(ctx, ctx.user.id, input.jobId)),
+
+  quickApply: expertProcedure
+    .input(quickApplyInput)
+    .mutation(({ ctx, input }) => quickApply(ctx, ctx.user.id, input)),
+
   start: expertProcedure
     .input(startInput)
     .mutation(({ ctx, input }) => startApplication(ctx, ctx.user.id, input)),
