@@ -13,7 +13,7 @@ deploy passed its smoke test; it was then torn down with `live.sh teardown` on
 | Ops app         | https://ops.apturademo.emmanuelcuyugan.com (open, sign-in gates)   |
 | API origin      | `api-origin.apturademo.emmanuelcuyugan.com` (ALB, CloudFront only) |
 | Stacks          | `aptura-staging-{network,data,services,web}` in `us-east-1`        |
-| Teardown starts | **2026-12-04T09:34Z**, automatically (see below)                   |
+| Teardown starts | **2026-12-05T09:34Z**, automatically (see below)                   |
 
 ## Architecture
 
@@ -72,8 +72,10 @@ one worker task at 0.5 vCPU / 1 GB (x86_64), two WAF web ACLs.
 | **Total**                              | budget `aptura-demo-10usd` is set to $30                                          | **$20.81** |
 
 That is under the $28 ceiling, so the staging sizing was kept as is: no further
-reduction was needed. The deploy window is shorter than 48 hours (about 13:00Z on
-2 December to 09:34Z on 4 December, about 44.5 hours).
+reduction was needed. The deploy window was first about 44.5 hours (about 13:00Z on
+2 December to 09:34Z on 4 December). On 3 December Emmanuel approved a 24-hour extension:
+teardown now starts 09:34Z on 5 December (about 68.5 hours, roughly +$7, still under the
+$30 budget).
 
 **After teardown** a few retained items keep a small cost until you delete them: the
 final RDS snapshot (20 GB at $0.095/GB-month, about $1.90/month), the KMS key ($1/month
@@ -243,6 +245,14 @@ first active ops user (or `--as <ops email>`). Draft jobs are listed but kept: o
 published job can be closed, and drafts are not shown to experts. Nothing is hard-deleted.
 It refuses production unless it is the approved demo, like `demo:reset`.
 
+Seeded rows are never changed, even when they fall in the window (the demo seed adds the
+evergreen "(ongoing)" jobs and the demo project at seed time). Seeded jobs and projects carry
+no marker column, so they are matched by the exact titles and names the seed modules export
+(`SEED_RECORDS` in `packages/db/src/seed.ts`, `DEMO_EVERGREEN_TITLES`, `DEMO_PROJECT_NAME`,
+`DEMO_QUALITY_PROJECT`), and seeded accounts by `SEED_EMAILS`. The plan prints each one as
+`skip seeded ...` and ends with a count line, e.g.
+`9 experts, 3 jobs, 2 projects; skipped 3 seeded (0 experts, 3 jobs, 0 projects)`.
+
 ## Claude CV parsing and Resend email
 
 Context `cvParsing=claude` and `emailRedirectTo=<address>` (both need `demoDeploymentId`;
@@ -346,12 +356,12 @@ role `aptura-staging-teardown-scheduler`) tear the stacks down without this Mac:
 
 | UTC time         | Action                                                                            |
 | ---------------- | --------------------------------------------------------------------------------- |
-| 2026-12-04 09:34 | delete stack `aptura-staging-services` (tasks, ALB, alarms stop)                  |
-| 2026-12-04 09:34 | delete stack `aptura-staging-web` (CloudFront, WAF)                               |
-| 2026-12-04 09:34 | turn off deletion protection on the RDS instance                                  |
-| 2026-12-04 10:04 | stop the RDS instance (the cheap fallback if a later step fails)                  |
-| 2026-12-04 10:34 | delete stack `aptura-staging-data` (RDS with a final snapshot, SQS, secrets, SES) |
-| 2026-12-04 11:34 | delete stack `aptura-staging-network` (NAT, VPC)                                  |
+| 2026-12-05 09:34 | delete stack `aptura-staging-services` (tasks, ALB, alarms stop)                  |
+| 2026-12-05 09:34 | delete stack `aptura-staging-web` (CloudFront, WAF)                               |
+| 2026-12-05 09:34 | turn off deletion protection on the RDS instance                                  |
+| 2026-12-05 10:04 | stop the RDS instance (the cheap fallback if a later step fails)                  |
+| 2026-12-05 10:34 | delete stack `aptura-staging-data` (RDS with a final snapshot, SQS, secrets, SES) |
+| 2026-12-05 11:34 | delete stack `aptura-staging-network` (NAT, VPC)                                  |
 
 Each schedule deletes itself after it runs. CloudFormation deletes with the CDK
 execution role, so the scheduler role only needs `DeleteStack` and `PassRole`.

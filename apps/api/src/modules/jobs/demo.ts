@@ -36,6 +36,9 @@ const EVERGREEN = [
   },
 ] as const;
 
+/** Titles of the evergreen jobs this seed adds, so cleanup tools can skip them. */
+export const DEMO_EVERGREEN_TITLES: readonly string[] = EVERGREEN.map((item) => item.title);
+
 const MINUTES = { cv: 3, details: 5, identity: 5, contract: 10 };
 
 /** Repeat-safe: a job with the same title and no project is left alone. */

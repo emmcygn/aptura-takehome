@@ -1035,6 +1035,29 @@ export const SEED_EMAILS = {
   experts: EXPERTS.map((expert) => expert.email),
 } as const;
 
+/** Seeded project names, by key. The inserts below read them from here. */
+const PROJECT_NAMES: Record<ProjectKey, string> = {
+  trials: 'Oncology trial protocol review',
+  models: 'Financial model evaluation',
+  contracts: 'Commercial contract annotation',
+};
+
+/** Seeded job titles, by key. The inserts below read them from here. */
+const JOB_TITLES: Record<JobKey, string> = {
+  clinical: 'Clinical trial protocol reviewer',
+  financial: 'Financial model auditor',
+  legal: 'Commercial contract annotator',
+  talentPool: 'Join the Aptura expert pool',
+  clinicalLead: 'Lead protocol reviewer',
+  evidenceReviewer: 'Oncology evidence reviewer',
+};
+
+/** Names of the projects and titles of the jobs the core seed creates, so cleanup tools can skip them. */
+export const SEED_RECORDS = {
+  projects: Object.values(PROJECT_NAMES),
+  jobs: Object.values(JOB_TITLES),
+} as const;
+
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
@@ -1302,7 +1325,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
     await tx.insert(projects).values([
       {
         id: projectIds.trials,
-        name: 'Oncology trial protocol review',
+        name: PROJECT_NAMES.trials,
         clientName: 'Meridian Health',
         description: 'Review and score 400 phase II oncology trial protocols.',
         status: 'active',
@@ -1316,7 +1339,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       },
       {
         id: projectIds.models,
-        name: 'Financial model evaluation',
+        name: PROJECT_NAMES.models,
         clientName: 'Northwind Capital',
         description: 'Audit analyst-built valuation models and write corrections.',
         status: 'active',
@@ -1330,7 +1353,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       },
       {
         id: projectIds.contracts,
-        name: 'Commercial contract annotation',
+        name: PROJECT_NAMES.contracts,
         clientName: 'Hartwell LLP',
         description: 'Label clauses and risks in commercial agreements.',
         status: 'draft',
@@ -1360,7 +1383,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
     > = {
       clinical: {
         project: 'trials',
-        title: 'Clinical trial protocol reviewer',
+        title: JOB_TITLES.clinical,
         description: 'Score oncology trial protocols against a client rubric.',
         status: 'closed',
         skills: ['clinical trials', 'protocol review'],
@@ -1377,7 +1400,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       },
       financial: {
         project: 'models',
-        title: 'Financial model auditor',
+        title: JOB_TITLES.financial,
         description: 'Find and document errors in valuation models.',
         status: 'draft',
         skills: ['financial modelling', 'valuation'],
@@ -1393,7 +1416,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       },
       legal: {
         project: 'contracts',
-        title: 'Commercial contract annotator',
+        title: JOB_TITLES.legal,
         description: 'Annotate clauses in commercial agreements. Opens soon.',
         status: 'draft',
         skills: ['contract review'],
@@ -1407,7 +1430,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       },
       talentPool: {
         project: null,
-        title: 'Join the Aptura expert pool',
+        title: JOB_TITLES.talentPool,
         description: 'Evergreen listing: get vetted once and be matched to future projects.',
         status: 'closed',
         skills: [],
@@ -1423,7 +1446,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       },
       clinicalLead: {
         project: 'trials',
-        title: 'Lead protocol reviewer',
+        title: JOB_TITLES.clinicalLead,
         description: 'Resolve disagreements between reviewers and own final scores.',
         status: 'closed',
         skills: ['clinical trials', 'protocol review', 'oncology'],
@@ -1441,7 +1464,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       // The job to use in the demo. Its steps match the job editor's, and it has one amount.
       evidenceReviewer: {
         project: 'trials',
-        title: 'Oncology evidence reviewer',
+        title: JOB_TITLES.evidenceReviewer,
         description: 'Check the evidence behind oncology trial protocols and explain each score.',
         status: 'published',
         skills: ['clinical trials', 'protocol review'],
