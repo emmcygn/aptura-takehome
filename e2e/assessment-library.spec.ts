@@ -20,8 +20,8 @@ test('ops reuses a library quiz on an evergreen job and an expert takes it', asy
 
   await test.step('ops creates an always-open job with no project', async () => {
     await signIn(ops, 'ops');
-    // Ops lands on Home (Who is stuck), so go to Jobs first.
-    await openMenuItem(ops, 'Jobs', 'Pipeline');
+    // Ops lands on Projects; the broader job editor remains under More.
+    await openMenuItem(ops, 'Jobs', 'More');
     await ops.getByRole('link', { name: 'New job' }).click();
     await ops.getByLabel(/^Title/).fill(JOB);
     await ops.getByLabel(/^Description/).fill('Always open. Get vetted once.');
@@ -37,7 +37,7 @@ test('ops reuses a library quiz on an evergreen job and an expert takes it', asy
   });
 
   await test.step('ops opens the library and reuses the quiz on that job', async () => {
-    await openMenuItem(ops, 'Assessments', 'Pipeline');
+    await openMenuItem(ops, 'Assessments', 'More');
     await expect(ops.getByRole('heading', { name: 'Assessments', level: 1 })).toBeVisible();
     const card = ops
       .getByRole('listitem')
@@ -53,7 +53,7 @@ test('ops reuses a library quiz on an evergreen job and an expert takes it', asy
   });
 
   await test.step('ops publishes the job', async () => {
-    await openMenuItem(ops, 'Jobs', 'Pipeline');
+    await openMenuItem(ops, 'Jobs', 'More');
     await ops.getByRole('link', { name: JOB }).first().click();
     await ops.getByRole('button', { name: 'Publish job' }).click();
     await expect(ops.getByText('The job is published.')).toBeVisible();
@@ -68,6 +68,7 @@ test('ops reuses a library quiz on an evergreen job and an expert takes it', asy
     await expert.getByRole('checkbox', { name: /I agree to the Terms/ }).check();
     await expert.getByRole('button', { name: 'Create account' }).click();
     await finishSetupLater(expert);
+    await openMenuItem(expert, 'Opportunities', 'More');
     await expert.getByRole('link', { name: `View ${JOB}` }).click();
     await expert.getByRole('button', { name: 'Start application' }).click();
     await expect(expert.getByText('Your turn: upload your CV.')).toBeVisible();
@@ -104,7 +105,7 @@ test('ops reuses a library quiz on an evergreen job and an expert takes it', asy
   });
 
   await test.step('the library now counts the attempt', async () => {
-    await openMenuItem(ops, 'Assessments', 'Pipeline');
+    await openMenuItem(ops, 'Assessments', 'More');
     const card = ops
       .getByRole('listitem')
       .filter({ has: ops.getByRole('heading', { name: QUIZ }) });

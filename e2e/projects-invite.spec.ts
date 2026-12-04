@@ -32,7 +32,7 @@ test('ops invites an expert to a new project and the expert accepts and applies'
 
   await test.step('ops creates an active project', async () => {
     await signIn(ops, 'ops');
-    await openMenuItem(ops, 'Projects', 'Projects');
+    await openMenuItem(ops, 'Projects');
     await ops.getByRole('link', { name: 'New project' }).first().click();
     await ops.getByLabel(/^Project name/).fill(NAME);
     await ops.getByLabel(/^Client/).fill('Brightwater Medical');
