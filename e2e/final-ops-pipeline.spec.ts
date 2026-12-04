@@ -57,10 +57,9 @@ test('ops staffs the DCF pipeline and the expert sees the scheduled call', async
 
   const expert = await context.newPage();
   await signIn(expert, 'expert', THEO);
-  // Another journey may already have completed Theo's profile. This one only needs Home.
-  if (new URL(expert.url()).pathname === '/welcome') {
-    await expert.getByRole('button', { name: 'I’ll finish later' }).click();
-  }
+  // Theo is a dedicated, untouched fixture now that the Home story uses a fresh sign-up.
+  await expect(expert).toHaveURL(/\/welcome$/);
+  await expert.getByRole('button', { name: 'I’ll finish later' }).click();
   await expect(expert).toHaveURL(/\/home$/);
   await expert.goto(`${origin('expert')}/home#calls`);
   await expect(expert.getByRole('heading', { name: 'Upcoming calls' })).toBeVisible();

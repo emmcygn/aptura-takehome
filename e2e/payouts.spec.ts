@@ -19,8 +19,10 @@ test('expert sets up payouts while waiting, then gets paid automatically', async
   await test.step('the expert sees the while-you-wait card and adds practice details', async () => {
     await signIn(expert, 'expert', { email: JONAS.email, password: seedPassword });
     await expert.goto(origin('expert') + '/home');
+    const showAll = expert.getByRole('button', { name: /^Show all \(/ });
+    if ((await showAll.count()) > 0) await showAll.click();
     const bank = expert
-      .getByTestId('setup-steps-scroller')
+      .getByTestId('setup-steps-grid')
       .getByRole('article')
       .filter({ has: expert.getByRole('heading', { name: 'Bank details' }) });
     await bank.getByRole('link', { name: 'Add details' }).click();

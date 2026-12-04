@@ -1,5 +1,8 @@
 # Aptura expert sourcing
 
+> **Reviewers: start with [SUBMISSION.md](SUBMISSION.md)** — live links, sign-in, the five-minute
+> walkthrough and what is real or practice.
+
 Aptura is a focused work-trial demo for two connected jobs: helping an expert finish a guided
 profile, and helping operations move that expert through a project pipeline. The expert and ops
 React apps share a Fastify/tRPC API, PostgreSQL database and worker.
@@ -32,10 +35,12 @@ CV_PARSING=demo pnpm dev
 Open the expert app at <http://localhost:5173> and ops at <http://localhost:5174>. Local services
 and seed accounts use the safe defaults in `.env.example`; no API key or AWS account is needed.
 
-| App        | Seed login                 |
-| ---------- | -------------------------- |
-| Expert     | `amara.okafor@example.com` |
-| Operations | `olivia.park@aptura.test`  |
+| App        | Seed login                                                 |
+| ---------- | ---------------------------------------------------------- |
+| Expert     | `amara.okafor@example.com`                                 |
+| Expert     | `theo.marsh@example.com` (final demo, new expert)          |
+| Expert     | `ines.castillo@example.com` (final demo, returning expert) |
+| Operations | `olivia.park@aptura.test`                                  |
 
 Both use `SEED_PASSWORD` from the settings used for `pnpm db:reset`. The full synthetic account
 list is in [packages/db/README.md](packages/db/README.md#seed-logins).
@@ -94,8 +99,9 @@ references are [architecture](docs/architecture.md) and
   privacy/security review before real CVs.
 - `experts@aptura.example` and the company registration/address are placeholders, not real
   support or legal details.
-- Video interviews, written/project tests, automated onboarding chases and contract-template
-  administration are incomplete or absent.
+- Quizzes and the project test run end to end. Video interviews and written answers exist in the
+  data model but are not part of the demo. Chases are one click per column; scheduled automatic
+  chases and contract-template administration are not built.
 - Known ambiguous-request and access-loss risks are recorded in
   [reliability and scale](docs/reliability-and-scale.md).
 

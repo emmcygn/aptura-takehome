@@ -6,6 +6,7 @@ future work, not equal product pillars.
 
 ## Start here
 
+- [Submission cover note](../SUBMISSION.md) — what to open first as a reviewer.
 - [Trade-offs](tradeoffs.md) — what is built, stubbed and cut.
 - [Architecture](architecture.md) — authoritative system boundaries, AWS target and known limits.
 - [Production-shaped deploy](deploy-production.md) — authoritative hosted-demo runbook and

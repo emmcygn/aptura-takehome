@@ -1,5 +1,9 @@
 # Submission audit
 
+> Historical review of the earlier `cleanup` branch. Several items were fixed afterwards (seed
+> realism H1–H2, the practice MSA H4, the tax and licence copy in M1, and the About page now reads
+> the live provider mode for C2). Line numbers below refer to that branch, not the final build.
+
 Audience: a skeptical technical reviewer. Scope: repository state on the `cleanup` branch. This
 is a credibility review, not a claim that every code path was executed.
 

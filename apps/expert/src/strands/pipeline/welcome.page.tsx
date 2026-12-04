@@ -107,12 +107,14 @@ function WelcomeFlow() {
   }
 
   async function later() {
+    // Home can render from the pre-mutation status cache before invalidation refetches it.
+    // Mark this tab immediately as well as persisting the choice on the server.
+    finishLater(accountId);
     try {
       await scope.forWrite(() => {}).experts.dismissWelcome.mutate();
       await cache.invalidateQueries({ queryKey: key });
     } catch {
-      // Session fallback still guarantees an exit when the persistence request is unavailable.
-      finishLater(accountId);
+      // The tab-local choice still guarantees an exit when persistence is unavailable.
     }
     void navigate({ to: HOME });
   }

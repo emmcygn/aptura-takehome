@@ -565,6 +565,23 @@ export async function seedFinalDemo(tx: Tx, { now, reset = false }: FinalDemoSee
     })
     .onConflictDoNothing();
   await tx
+    .insert(payouts)
+    .values({
+      id: seedId('ines:payout:dcf-demo'),
+      invoiceId: seedId('ines:invoice:dcf-demo'),
+      expertUserId: ines,
+      provider: 'fake',
+      providerInvoiceRef: `fake-inv-${seedId('ines:provider-invoice:dcf-demo')}`,
+      providerPaymentRef: `fake-pmt-${seedId('ines:provider-payment:dcf-demo')}`,
+      status: 'paid',
+      amountMinor: 124000,
+      currency: 'GBP',
+      requestedAt: at(now, -42),
+      statusChangedAt: at(now, -40),
+      paidAt: at(now, -40),
+    })
+    .onConflictDoNothing();
+  await tx
     .insert(payoutProfiles)
     .values({
       expertUserId: ines,

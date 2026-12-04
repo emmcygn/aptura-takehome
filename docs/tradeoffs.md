@@ -27,7 +27,8 @@ project pipeline for moving that person into work.
 
 - Real erasure and retention automation. This blocks real personal data.
 - Real payouts, tax forms, sanctions, licence and worker-status checks.
-- Video interviews and complete written/project-test delivery.
+- Video interviews and written answers as live steps (they exist in the data model only).
+- Scheduled automatic chases (chasing is one click per column today).
 - Contract-template administration, automated onboarding chases and a full expert directory.
 - A real sourcing agent, campaign builder and MCP surface.
 - Production SSO/MFA, narrow ops roles and a completed compliance programme.

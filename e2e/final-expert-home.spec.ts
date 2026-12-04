@@ -1,8 +1,8 @@
 import { mkdir } from 'node:fs/promises';
 import type { Page } from '@playwright/test';
-import { expect, signIn, signOut, submitSignIn, test } from './fixtures.js';
+import { expect, signOut, submitSignIn, test } from './fixtures.js';
+import { origin, seedPassword } from './runtime.js';
 
-const THEO = { email: 'theo.marsh@example.com' };
 const INES = { email: 'ines.castillo@example.com' };
 const shots = 'test-results/final-expert-home';
 
@@ -69,10 +69,20 @@ async function finishTheoWelcome(page: Page) {
   await page.getByRole('link', { name: 'Go to Home' }).click();
 }
 
+async function signUpTheo(page: Page) {
+  await page.goto(origin('expert') + '/sign-up');
+  await page.getByLabel(/^Full name/).fill('Theo Marsh');
+  await page.getByLabel(/^Email/).fill(`theo.home.${Date.now()}@example.com`);
+  await page.getByLabel(/^Password/).fill(seedPassword);
+  await page.getByRole('checkbox', { name: /I agree to the Terms/ }).check();
+  await page.getByRole('button', { name: 'Create account' }).click();
+}
+
 test('Theo and Ines see the get-ready home and earnings story', async ({ page }) => {
   test.setTimeout(180_000);
 
-  await signIn(page, 'expert', THEO);
+  // A fresh Theo-shaped account keeps this journey independent of the seeded demo account.
+  await signUpTheo(page);
   await finishTheoWelcome(page);
   await expect(page.getByText('Welcome, Theo')).toBeVisible();
   await expect(page.getByRole('heading', { name: 'ID check' })).toBeVisible();
