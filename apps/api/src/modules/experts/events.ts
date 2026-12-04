@@ -11,6 +11,7 @@ export const events = withEventChecks(
       subjectType: 'expert_profile',
       payload: { firstCompletion: f.boolean() },
     },
+    'expert.welcome_dismissed': { subjectType: 'expert_profile', payload: {} },
     'expert.pool_status_changed': {
       subjectType: 'expert_profile',
       payload: {
@@ -73,6 +74,10 @@ export const events = withEventChecks(
         );
       return earlier === undefined;
     },
+    'expert.welcome_dismissed': async (_tx, event) =>
+      event.actor?.role === 'expert' &&
+      event.actor.id === event.subjectId &&
+      event.expertId === event.subjectId,
     'expert.pool_status_changed': async (tx, event, { to }) => {
       if (event.actor?.role !== 'ops' || event.expertId !== event.subjectId) return false;
       const [profile] = await tx

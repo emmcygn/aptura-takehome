@@ -22,6 +22,12 @@ describe('expert setup step rules', () => {
       'Bank details',
     ]);
     expect(steps.every(({ state }) => state === 'todo')).toBe(true);
+    expect(steps.find(({ id }) => id === 'availability')?.unlock).toBe(
+      'So we only offer work that fits your hours',
+    );
+    expect(steps.find(({ id }) => id === 'identity')?.unlock).toBe(
+      'Needed before you can be paid (up to £0)',
+    );
     expect(setupLead(steps)).toBe("4 steps and you're ready to be paid.");
   });
 
@@ -70,6 +76,34 @@ describe('expert setup step rules', () => {
       'done',
     ]);
     expect(steps.find(({ id }) => id === 'test-s1')?.unlock).toBe('Unlocks £1,350');
+  });
+
+  it('keeps an accepted invitation test in Theo’s five-step count until it passes', () => {
+    const steps = buildSetupSteps({
+      setup: setup({
+        projectTests: [
+          {
+            id: 'project-test',
+            title: 'DCF critique',
+            jobTitle: 'DCF author',
+            state: 'available',
+            startPath: '/assessments/start/project/p/a',
+          },
+        ],
+      }),
+      invitations: [{ id: 'i1', status: 'accepted', open: true, projectName: 'DCF task batch' }],
+      jobs: [{ title: 'DCF author', estimateMinor: 135_000, estimateCurrency: 'GBP' }],
+    });
+
+    expect(steps.map(({ title }) => title)).toEqual([
+      'Availability',
+      'ID check',
+      'Bank details',
+      'Terms',
+      'Test for DCF author',
+    ]);
+    expect(setupProgress(steps)).toEqual({ done: 0, total: 5 });
+    expect(steps.at(-1)?.unlock).toBe('Unlocks £1,350');
   });
 
   it('uses the ready copy only when every visible step is done', () => {

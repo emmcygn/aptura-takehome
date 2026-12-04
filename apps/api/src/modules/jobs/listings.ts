@@ -20,6 +20,7 @@ import { z } from 'zod';
 import { AppError } from '../../core/errors/app-error.js';
 import { jobPay, readListingDetails } from '../../core/pipeline/listing.js';
 import { estimateJobMinor } from './estimate.js';
+import { visibleDefaultJob, visibleDefaultProject } from '../../core/demo-visibility.js';
 
 /** Microseconds, exactly as the database saved them. A `Date` would lose some. */
 const exactTime = z.iso
@@ -138,6 +139,8 @@ export async function listJobs(db: Db, expertId: string, { cursor, limit }: List
         .where(
           and(
             eq(jobs.status, 'published'),
+            visibleDefaultJob,
+            or(isNull(jobs.projectId), visibleDefaultProject),
             or(isNull(jobs.projectId), eq(projects.status, 'active')),
             cursor === undefined
               ? undefined

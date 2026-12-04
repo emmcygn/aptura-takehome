@@ -32,6 +32,12 @@ project pipeline for moving that person into work.
 - A real sourcing agent, campaign builder and MCP surface.
 - Production SSO/MFA, narrow ops roles and a completed compliance programme.
 
+## Known hosted limitation
+
+- CloudFront serves the SPA shell with HTTP 200 for unknown browser paths. Both clients then
+  render their tested **Page not found** screen, but crawlers and HTTP-only monitoring still see a
+  soft 404. Returning an edge-level 404 would require route-aware hosting behavior and is deferred.
+
 ## Why
 
 A take-home benefits more from a coherent vertical slice than a wide platform claim. The extra

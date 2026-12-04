@@ -8,6 +8,7 @@ import {
 } from '@aptura/db';
 import { and, desc, eq, isNull, notExists, or, sql } from 'drizzle-orm';
 import { estimateJobMinor } from './pay-estimate.js';
+import { visibleDefaultJob, visibleDefaultProject } from './demo-visibility.js';
 
 export type EligibleJobTag = 'invited' | 'open' | 'pool';
 
@@ -54,6 +55,8 @@ export async function eligibleJobs(db: Db, expertId: string) {
     .where(
       and(
         eq(jobs.status, 'published'),
+        visibleDefaultJob,
+        or(isNull(jobs.projectId), visibleDefaultProject),
         or(isNull(jobs.projectId), eq(projects.status, 'active')),
         or(
           profile.detailsCompletedAt === null ? undefined : sql`cardinality(${jobs.domains}) = 0`,

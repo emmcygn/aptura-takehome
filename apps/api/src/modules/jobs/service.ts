@@ -18,6 +18,7 @@ import { and, asc, desc, eq, inArray, lt, or, sql } from 'drizzle-orm';
 import type { Context } from '../../context.js';
 import { AppError, type AppErrorCode } from '../../core/errors/app-error.js';
 import { rethrowDatabaseError } from '../../core/errors/database-connection.js';
+import { visibleDefaultJob, visibleDefaultProject } from '../../core/demo-visibility.js';
 import { recordModuleEvent } from '../../core/events/record-event.js';
 import { checkRequestDeadline } from '../../core/http/deadline.js';
 import { jobPay, readListingDetails } from '../../core/pipeline/listing.js';
@@ -699,7 +700,14 @@ export async function listJobs(
     .from(jobs)
     .leftJoin(projects, eq(projects.id, jobs.projectId))
     .leftJoin(jobListingDetails, eq(jobListingDetails.jobId, jobs.id))
-    .where(and(input.status === undefined ? undefined : eq(jobs.status, input.status), after))
+    .where(
+      and(
+        input.status === undefined ? undefined : eq(jobs.status, input.status),
+        after,
+        visibleDefaultJob,
+        or(sql`${jobs.projectId} IS NULL`, visibleDefaultProject),
+      ),
+    )
     .orderBy(desc(jobs.createdAt), desc(jobs.id))
     .limit(input.limit + 1);
   const page = rows.slice(0, input.limit);

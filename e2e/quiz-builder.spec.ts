@@ -10,11 +10,12 @@ test.describe.configure({ retries: 0 });
 
 test('ops publishes a job quiz and an expert passes it', async ({ context, page: ops }) => {
   test.setTimeout(180_000);
+  let jobId = '';
 
   await test.step('ops creates the job', async () => {
     await signIn(ops, 'ops');
-    // Ops lands on Home (Who is stuck), so go to Jobs first.
-    await openMenuItem(ops, 'Jobs', 'Pipeline');
+    // Ops lands on Projects, so open Jobs from More.
+    await openMenuItem(ops, 'Jobs', 'More');
     await ops.getByRole('link', { name: 'New job' }).click();
     await ops.getByLabel(/^Title/).fill(JOB);
     await ops.getByLabel(/^Description/).fill('Review made-up insurance claims.');
@@ -27,6 +28,9 @@ test('ops publishes a job quiz and an expert passes it', async ({ context, page:
     }
     // No library quiz: the job gets the one ops builds next.
     await ops.getByRole('button', { name: 'Create job' }).click();
+    await expect(ops).toHaveURL(/\/jobs\/[0-9a-f-]{36}$/);
+    jobId = /\/jobs\/([0-9a-f-]{36})$/.exec(new URL(ops.url()).pathname)?.[1] ?? '';
+    expect(jobId).toMatch(/^[0-9a-f-]{36}$/);
   });
 
   await test.step('ops builds and publishes the custom quiz', async () => {
@@ -60,7 +64,8 @@ test('ops publishes a job quiz and an expert passes it', async ({ context, page:
     await expert.getByRole('checkbox', { name: /I agree to the Terms/ }).check();
     await expert.getByRole('button', { name: 'Create account' }).click();
     await finishSetupLater(expert);
-    await expert.getByRole('link', { name: `View ${JOB}` }).click();
+    await expert.goto(`${origin('expert')}/opportunities/${jobId}`);
+    await expect(expert.getByRole('heading', { name: JOB })).toBeVisible();
     await expert.getByRole('button', { name: 'Start application' }).click();
     await expect(expert.getByText('Your turn: upload your CV.')).toBeVisible();
     await expert.locator('input[type=file]').setInputFiles({
@@ -101,7 +106,7 @@ test('ops publishes a job quiz and an expert passes it', async ({ context, page:
   });
 
   await test.step('ops sees the named result', async () => {
-    await openMenuItem(ops, 'Experts in review', 'Pipeline');
+    await openMenuItem(ops, 'Experts in review', 'More');
     await ops
       .getByRole('row')
       .filter({ hasText: EXPERT.name })

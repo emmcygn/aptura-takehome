@@ -4,6 +4,7 @@ import {
   expertProfiles,
   jobs,
   offers,
+  payouts,
   projectAssignments,
   projectAssignmentTerms,
   projectInvitations,
@@ -35,8 +36,10 @@ export async function readMyEarnings(db: Db, expertId: string) {
       currency: expertInvoices.currency,
       minor: expertInvoices.totalMinor,
       status: expertInvoices.status,
+      payoutStatus: payouts.status,
     })
     .from(expertInvoices)
+    .leftJoin(payouts, eq(payouts.invoiceId, expertInvoices.id))
     .where(eq(expertInvoices.expertUserId, expertId));
   const primaryCurrency =
     [
@@ -178,12 +181,21 @@ export async function readMyEarnings(db: Db, expertId: string) {
   return {
     earned: groupCurrencyTotals(
       invoiceRows
-        .filter((r) => r.status === 'paid')
+        .filter((r) => r.status === 'paid' && r.payoutStatus === 'paid')
         .map((r) => ({ currency: r.currency, minor: r.minor })),
     ),
     onTheWay: groupCurrencyTotals(
       invoiceRows
-        .filter((r) => r.status === 'issued')
+        .filter(
+          (r) => r.status === 'issued' && ['queued', 'processing'].includes(r.payoutStatus ?? ''),
+        )
+        .map((r) => ({ currency: r.currency, minor: r.minor })),
+    ),
+    needsAttention: groupCurrencyTotals(
+      invoiceRows
+        .filter(
+          (r) => r.status === 'issued' && ['returned', 'failed'].includes(r.payoutStatus ?? ''),
+        )
         .map((r) => ({ currency: r.currency, minor: r.minor })),
     ),
     potential: groupCurrencyTotals(

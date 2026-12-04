@@ -8,13 +8,41 @@ const shots = 'test-results/final-expert-home';
 
 async function capture(page: Page, name: string) {
   await mkdir(shots, { recursive: true });
-  await page.setViewportSize({ width: 1280, height: 900 });
-  await page.screenshot({ path: `${shots}/${name}-desktop-1280.png`, fullPage: true });
-  await page.setViewportSize({ width: 375, height: 812 });
-  await expect
-    .poll(() => page.evaluate(() => document.documentElement.scrollWidth <= 375))
-    .toBe(true);
-  await page.screenshot({ path: `${shots}/${name}-mobile-375.png` });
+  for (const viewport of [
+    { label: 'desktop-1440', width: 1440, height: 900 },
+    { label: 'mobile-375', width: 375, height: 812 },
+  ]) {
+    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+        ),
+      )
+      .toBe(true);
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          [
+            ...(document
+              .getElementById('setup-steps-heading')
+              ?.closest('section')
+              ?.querySelectorAll<HTMLElement>('*') ?? []),
+          ]
+            .filter(
+              (element) =>
+                element.getClientRects().length > 0 &&
+                element.scrollWidth > element.clientWidth + 1,
+            )
+            .map((element) => element.dataset.testid ?? element.tagName.toLowerCase()),
+        ),
+      )
+      .toEqual([]);
+    await expect(page.getByRole('button', { name: /(?:Earlier|Later) setup steps/ })).toHaveCount(
+      0,
+    );
+    await page.screenshot({ path: `${shots}/${name}-${viewport.label}.png`, fullPage: true });
+  }
 }
 
 async function finishTheoWelcome(page: Page) {

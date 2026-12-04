@@ -1,6 +1,6 @@
-import { expertProfiles, type Db, type Tx } from '@aptura/db';
-import { eq } from 'drizzle-orm';
-import { readApplyProof, storedDetailsComplete } from './apply-proof.js';
+import { events, expertProfiles, type Db, type Tx } from '@aptura/db';
+import { and, eq, sql } from 'drizzle-orm';
+import { readApplyProof } from './apply-proof.js';
 
 /**
  * The one rule for "this expert has finished setting up": a checked CV, plus the details the
@@ -10,14 +10,22 @@ import { readApplyProof, storedDetailsComplete } from './apply-proof.js';
  * The details are the apply details (`storedDetailsComplete`: legal name, phone, country, time
  * zone, weekly hours) plus a headline and at least one field (domain).
  */
-export function onboardingDetailsComplete(
-  profile: Parameters<typeof storedDetailsComplete>[0] & {
-    headline: string | null;
-    domains: readonly string[];
-  },
-): boolean {
+export function onboardingDetailsComplete(profile: {
+  legalName: string | null;
+  phone: string | null;
+  countryCode: string | null;
+  timezone: string | null;
+  weeklyHoursAvailable: number | null;
+  detailsCompletedAt: Date | null;
+  headline: string | null;
+  domains: readonly string[];
+}): boolean {
   return (
-    storedDetailsComplete(profile) &&
+    profile.detailsCompletedAt !== null &&
+    (profile.legalName ?? '').trim().length > 0 &&
+    profile.countryCode !== null &&
+    profile.timezone !== null &&
+    profile.weeklyHoursAvailable !== null &&
     (profile.headline ?? '').trim().length > 0 &&
     profile.domains.length > 0
   );
@@ -60,6 +68,8 @@ export interface OnboardingStatus {
   done: number;
   /** Where `/welcome` should resume, or null when finished. */
   nextStep: OnboardingStep | null;
+  /** Home only redirects experts who have never saved details or chosen to leave setup. */
+  shouldRedirect: boolean;
 }
 
 /** What `onboarding.status` returns. One consistent snapshot, no locks. */
@@ -69,12 +79,18 @@ export function readOnboardingStatus(db: Db, expertId: string): Promise<Onboardi
       const proof = await readOnboardingProof(tx, expertId);
       const cv = proof.cvFileId !== null;
       const details = proof.detailsComplete;
+      const [dismissed] = await tx
+        .select({ one: sql<number>`1` })
+        .from(events)
+        .where(and(eq(events.expertId, expertId), eq(events.type, 'expert.welcome_dismissed')))
+        .limit(1);
       return {
         cv,
         details,
         complete: cv && details,
         done: Number(cv) + Number(details),
         nextStep: !cv ? 'cv' : !details ? 'details' : null,
+        shouldRedirect: !details && dismissed === undefined,
       };
     },
     { isolationLevel: 'repeatable read', accessMode: 'read only' },

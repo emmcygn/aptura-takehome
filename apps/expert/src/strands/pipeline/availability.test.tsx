@@ -95,7 +95,7 @@ describe('availability check-in on Home', () => {
       },
       'experts.confirmMyAvailability': freshAvailability,
     });
-    const list = await screen.findByTestId('setup-steps-scroller');
+    const list = await screen.findByTestId('setup-steps-grid');
     expect(within(list).getByRole('heading', { name: 'Availability' })).toBeInTheDocument();
     expect(within(list).getByRole('link', { name: 'Update' })).toHaveAttribute(
       'href',
@@ -104,6 +104,51 @@ describe('availability check-in on Home', () => {
     await userEvent.click(within(list).getByRole('button', { name: 'Confirm' }));
     await waitFor(() =>
       expect(calls.map((call) => call.procedure)).toContain('experts.confirmMyAvailability'),
+    );
+  });
+
+  it('shows four setup cards until the expert asks to see them all', async () => {
+    open('/home', {
+      'experts.mySetup': {
+        ...(quiet['experts.mySetup'] as object),
+        availability: { state: 'missing', confirmedAt: null },
+        identity: { state: 'missing' },
+        bank: { state: 'not_started' },
+      },
+      'assessments.delivery.listMine': {
+        steps: [
+          {
+            applicationStepId: 'one',
+            title: 'Test one',
+            stepState: 'available',
+            startPath: '/one',
+          },
+          {
+            applicationStepId: 'two',
+            title: 'Test two',
+            stepState: 'available',
+            startPath: '/two',
+          },
+          {
+            applicationStepId: 'three',
+            title: 'Test three',
+            stepState: 'available',
+            startPath: '/three',
+          },
+        ],
+        attempts: [],
+        nextCursor: null,
+      },
+    });
+
+    const list = await screen.findByTestId('setup-steps-grid');
+    expect(within(list).getAllByRole('article')).toHaveLength(4);
+    expect(screen.queryByRole('button', { name: /setup steps/i })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Show all (6)' }));
+    expect(within(list).getAllByRole('article')).toHaveLength(6);
+    expect(screen.getByRole('button', { name: 'Show fewer' })).toHaveAttribute(
+      'aria-expanded',
+      'true',
     );
   });
 

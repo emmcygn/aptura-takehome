@@ -23,6 +23,9 @@ const RATE_UNITS = ['hour', 'day', 'task', 'case', 'fixed'] as const;
 const isRateUnit = (value: string | null): value is (typeof RATE_UNITS)[number] =>
   RATE_UNITS.some((unit) => unit === value);
 
+export const listedPotentialRows = <T extends { estimateMinor: number | null }>(rows: T[]) =>
+  rows.filter(({ estimateMinor }) => estimateMinor !== null);
+
 export default function EarningsPage() {
   const scope = usePrivateApi();
   const accountId = usePrivateAccountId();
@@ -44,9 +47,10 @@ export default function EarningsPage() {
       </Loading>
     );
   }
-  const { earned, onTheWay, potential, breakdown, primaryCurrency } = earnings.data;
+  const { earned, onTheWay, needsAttention, potential, breakdown, primaryCurrency } = earnings.data;
   const primary = (rows: typeof earned) =>
     rows.find(({ currency }) => currency === primaryCurrency)?.minor ?? 0;
+  const potentialRows = listedPotentialRows(breakdown);
   return (
     <div className="flex w-full min-w-0 max-w-5xl flex-col gap-7">
       <div className="grid gap-3 sm:grid-cols-3">
@@ -63,6 +67,11 @@ export default function EarningsPage() {
             {formatAmount(primary(onTheWay), primaryCurrency)}
           </p>
           <p className="mt-1 text-sm text-ink-muted">Issued payments</p>
+          {primary(needsAttention) > 0 && (
+            <p className="mt-1 text-sm font-medium text-danger">
+              {formatAmount(primary(needsAttention), primaryCurrency)} needs attention
+            </p>
+          )}
         </Card>
         <Card className="bg-subtle">
           <p className="text-sm font-medium text-ink-muted">Potential</p>
@@ -70,8 +79,7 @@ export default function EarningsPage() {
             up to {formatAmount(primary(potential), primaryCurrency)}
           </p>
           <p className="mt-1 text-sm text-ink-muted">
-            from {breakdown.filter(({ estimateMinor }) => estimateMinor !== null).length} jobs open
-            to you
+            from {potentialRows.length} {potentialRows.length === 1 ? 'job' : 'jobs'} open to you
           </p>
         </Card>
       </div>
@@ -99,7 +107,7 @@ export default function EarningsPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
-              {breakdown.map((row) => (
+              {potentialRows.map((row) => (
                 <tr key={row.jobId}>
                   <td className="px-3 py-3 font-medium wrap-anywhere">{row.title}</td>
                   <td className="px-2 py-3">
@@ -129,7 +137,7 @@ export default function EarningsPage() {
                   </td>
                 </tr>
               ))}
-              {breakdown.length === 0 && (
+              {potentialRows.length === 0 && (
                 <tr>
                   <td colSpan={6} className="px-3 py-5 text-ink-muted">
                     No estimated jobs right now.

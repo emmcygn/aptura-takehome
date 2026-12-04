@@ -14,7 +14,7 @@ export function MatchCard({
   onSelect: (selected: boolean) => void;
 }) {
   return (
-    <Card className="flex flex-col gap-3 p-4">
+    <Card className="flex flex-col gap-2 p-2.5">
       <Checkbox
         checked={selected}
         onChange={(event) => onSelect(event.target.checked)}
@@ -24,7 +24,7 @@ export function MatchCard({
         <h3 className="font-heading text-base wrap-anywhere">{card.name}</h3>
         <p className="text-sm font-medium">{Math.round(card.score * 100) / 100} fit</p>
       </div>
-      <ul className="flex flex-col gap-1 text-xs text-ink-muted">
+      <ul className="flex flex-col gap-1 text-[0.6875rem] text-ink-muted">
         {card.reasons.slice(0, 2).map((reason) => (
           <li key={`${reason.label}:${reason.detail}`}>{reason.label}</li>
         ))}
@@ -46,17 +46,22 @@ export function PipelineCard({
   onCall: () => void;
 }) {
   return (
-    <Card className="flex flex-col gap-3 p-4">
+    <Card className="flex flex-col gap-2 p-2.5">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <h3 className="font-heading text-base wrap-anywhere">{card.name}</h3>
-        <Badge tone={card.source === 'Past expert' ? 'info' : 'neutral'}>{card.source}</Badge>
+        <Badge
+          className="max-w-full text-[0.625rem] wrap-anywhere"
+          tone={card.source === 'Past expert' ? 'info' : 'neutral'}
+        >
+          {card.source}
+        </Badge>
       </div>
       <p className="text-xs text-ink-muted">
         {card.daysInColumn === 0
           ? 'Moved here today'
           : `${card.daysInColumn} ${card.daysInColumn === 1 ? 'day' : 'days'} here`}
       </p>
-      <ul className="flex flex-wrap gap-1" aria-label="Readiness">
+      <ul className="flex flex-wrap gap-0.5" aria-label="Readiness">
         {(Object.keys(CHIP_LABELS) as (keyof typeof CHIP_LABELS)[]).map((key) => (
           <li key={key}>
             <Badge
@@ -89,7 +94,7 @@ export function PipelineCard({
           })}
         </p>
       )}
-      <div className="flex flex-wrap gap-2">
+      <div className="flex flex-wrap gap-1">
         {onChase !== undefined && <Button onClick={onChase}>Chase</Button>}
         <Button onClick={onCall}>1:1</Button>
         {card.column === 'test' && card.heldResult && (

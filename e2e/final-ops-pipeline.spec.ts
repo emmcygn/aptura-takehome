@@ -57,9 +57,10 @@ test('ops staffs the DCF pipeline and the expert sees the scheduled call', async
 
   const expert = await context.newPage();
   await signIn(expert, 'expert', THEO);
-  // Theo is intentionally net-new. Leave the two-step profile setup for later to inspect Home.
-  await expect(expert).toHaveURL(/\/welcome$/);
-  await expert.getByRole('button', { name: 'I’ll finish later' }).click();
+  // Another journey may already have completed Theo's profile. This one only needs Home.
+  if (new URL(expert.url()).pathname === '/welcome') {
+    await expert.getByRole('button', { name: 'I’ll finish later' }).click();
+  }
   await expect(expert).toHaveURL(/\/home$/);
   await expert.goto(`${origin('expert')}/home#calls`);
   await expect(expert.getByRole('heading', { name: 'Upcoming calls' })).toBeVisible();

@@ -34,6 +34,11 @@ const DAY = 24 * 60 * 60 * 1000;
 const PROJECT_NAME = 'DCF task batch – December';
 const JOB_TITLE = 'DCF model task author';
 
+export const FINAL_DEMO_RECORDS = {
+  projects: [PROJECT_NAME],
+  jobs: [JOB_TITLE],
+} as const;
+
 export const FINAL_DEMO_IDS = {
   project: seedId(`project:${PROJECT_NAME}`),
   job: seedId(`job:${JOB_TITLE}`),

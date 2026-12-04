@@ -1,6 +1,8 @@
 import {
   contracts,
   contractTemplates,
+  assessmentAttempts,
+  assessments,
   expertAvailability,
   expertProfiles,
   files,
@@ -8,9 +10,12 @@ import {
   payoutProfiles,
   projectAssignments,
   projects,
+  projectInvitations,
+  projectTestRequirements,
+  jobs,
   type Db,
 } from '@aptura/db';
-import { and, desc, eq, isNotNull, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 
 export async function readMySetup(db: Db, expertId: string) {
   const [[profile], [availability], [identity], [bank], [terms], [lastProject], [history]] =
@@ -83,6 +88,87 @@ export async function readMySetup(db: Db, expertId: string) {
         .where(eq(expertProfiles.userId, expertId)),
     ]);
 
+  const acceptedTests = await db
+    .select({
+      invitationId: projectInvitations.id,
+      projectId: projectInvitations.projectId,
+      assessmentId: projectTestRequirements.assessmentId,
+      title: assessments.title,
+      jobId: jobs.id,
+      jobTitle: jobs.title,
+    })
+    .from(projectInvitations)
+    .innerJoin(
+      projectTestRequirements,
+      eq(projectTestRequirements.projectId, projectInvitations.projectId),
+    )
+    .innerJoin(assessments, eq(assessments.id, projectTestRequirements.assessmentId))
+    .innerJoin(jobs, eq(jobs.projectId, projectInvitations.projectId))
+    .where(
+      and(
+        eq(projectInvitations.expertId, expertId),
+        eq(projectInvitations.status, 'accepted'),
+        eq(jobs.status, 'published'),
+      ),
+    )
+    .orderBy(desc(jobs.publishedAt), desc(jobs.id));
+  const uniqueTests = [
+    ...new Map(
+      acceptedTests.map((row) => [`${row.projectId}:${row.assessmentId}`, row] as const),
+    ).values(),
+  ];
+  const testAttempts =
+    uniqueTests.length === 0
+      ? []
+      : await db
+          .select({
+            assessmentId: assessmentAttempts.assessmentId,
+            projectId: assessmentAttempts.projectId,
+            status: assessmentAttempts.status,
+            awaiting: assessmentAttempts.awaiting,
+            passed: assessmentAttempts.passed,
+            startedAt: assessmentAttempts.startedAt,
+          })
+          .from(assessmentAttempts)
+          .where(
+            and(
+              eq(assessmentAttempts.expertId, expertId),
+              inArray(
+                assessmentAttempts.assessmentId,
+                uniqueTests.map(({ assessmentId }) => assessmentId),
+              ),
+            ),
+          )
+          .orderBy(desc(assessmentAttempts.startedAt), desc(assessmentAttempts.id));
+  const projectTests = uniqueTests.flatMap((test) => {
+    const attempts = testAttempts.filter(
+      (attempt) =>
+        attempt.assessmentId === test.assessmentId && attempt.projectId === test.projectId,
+    );
+    if (attempts.some(({ passed }) => passed === true)) return [];
+    const latest = attempts[0];
+    const state =
+      latest?.status === 'submitted' || latest?.awaiting === 'system' || latest?.awaiting === 'ops'
+        ? 'waiting'
+        : latest?.status === 'in_progress'
+          ? 'in_progress'
+          : 'available';
+    const search = new URLSearchParams({
+      consentKind: 'invitation',
+      consentId: test.invitationId,
+    });
+    return [
+      {
+        id: `project-${test.projectId}-${test.assessmentId}`,
+        title: test.title,
+        jobId: test.jobId,
+        jobTitle: test.jobTitle,
+        state,
+        startPath: `/assessments/start/project/${test.projectId}/${test.assessmentId}?${search}`,
+      },
+    ];
+  });
+
   const now = Date.now();
   const identityState =
     identity === undefined
@@ -107,5 +193,6 @@ export async function readMySetup(db: Db, expertId: string) {
     terms: { state: terms === undefined ? ('missing' as const) : ('signed' as const) },
     details: { done: profile?.detailsDone ?? false },
     cv: { done: profile?.cvDone ?? false },
+    projectTests,
   };
 }

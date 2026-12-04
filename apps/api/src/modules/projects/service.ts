@@ -15,6 +15,7 @@ import type { Context } from '../../context.js';
 import { AppError } from '../../core/errors/app-error.js';
 import { rethrowDatabaseError } from '../../core/errors/database-connection.js';
 import { recordModuleEvent } from '../../core/events/record-event.js';
+import { visibleDefaultProject } from '../../core/demo-visibility.js';
 import { checkRequestDeadline } from '../../core/http/deadline.js';
 import { consumeRateLimit, type RateLimit } from '../../core/rate-limit.js';
 import { retryableTransaction } from '../../core/transaction.js';
@@ -215,6 +216,7 @@ export async function listProjects(db: Db) {
         WHERE pi.project_id = projects.id AND pi.status = 'pending' AND pi.expires_at > now())`,
     })
     .from(projects)
+    .where(visibleDefaultProject)
     .orderBy(desc(projects.createdAt), desc(projects.id))
     .limit(200);
   return { projects: rows };

@@ -14,13 +14,15 @@ type Status = {
   complete: boolean;
   done: number;
   nextStep: 'cv' | 'details' | null;
+  shouldRedirect: boolean;
 };
-const status = (cv: boolean, details: boolean): Status => ({
+const status = (cv: boolean, details: boolean, shouldRedirect = !details): Status => ({
   cv,
   details,
   complete: cv && details,
   done: Number(cv) + Number(details),
   nextStep: !cv ? 'cv' : !details ? 'details' : null,
+  shouldRedirect,
 });
 
 const emptyDetails = {
@@ -68,6 +70,7 @@ const review = {
 };
 const quiet: Record<string, unknown> = {
   'outreach.claimInvite': null,
+  'experts.dismissWelcome': { dismissed: true },
   'experts.myDetails': emptyDetails,
   'experts.myContactPreferences': {
     channels: ['email'],
@@ -221,9 +224,9 @@ describe('the guided setup at /welcome', () => {
     expect(screen.getByText(/We’re still reading your CV/)).toBeInTheDocument();
   });
 
-  it('sends details saved without a CV back to the CV step', async () => {
+  it('finishes after details without a CV or phone', async () => {
     let state = status(false, false);
-    open('/welcome', {
+    const { calls } = open('/welcome', {
       'onboarding.status': () => state,
       'profiles.getMine': {
         profile: {
@@ -248,13 +251,13 @@ describe('the guided setup at /welcome', () => {
     await userEvent.selectOptions(within(form).getByLabelText(/^Country/), 'GB');
     await userEvent.selectOptions(within(form).getByLabelText(/^Time zone/), 'UTC');
     await userEvent.type(within(form).getByLabelText(/^Hours a week/), '5');
-    await userEvent.type(within(form).getByLabelText(/^Phone number/), '+44 20 7946 0958');
     await userEvent.click(within(form).getByRole('button', { name: 'Save details' }));
-    const heading = await screen.findByRole('heading', { name: 'Add your CV' });
+    const heading = await screen.findByRole('heading', { name: 'You’re set up' });
     await waitFor(() => expect(heading).toHaveFocus());
+    expect(screen.getByRole('link', { name: 'Go to Home' })).toHaveAttribute('href', '/home');
     expect(
-      screen.getByText('Your details are saved. Add your CV to finish setting up.'),
-    ).toBeInTheDocument();
+      calls.find((call) => call.procedure === 'experts.saveWelcomeDetails')?.body,
+    ).toMatchObject({ phone: null, weeklyHoursAvailable: 5 });
   });
 
   it('opens the done screen for an expert who has already finished', async () => {
@@ -264,7 +267,14 @@ describe('the guided setup at /welcome', () => {
   });
 
   it('I’ll finish later goes Home, where the banner resumes the setup', async () => {
-    const { history } = open('/welcome', { 'onboarding.status': status(true, false) });
+    let state = status(true, false);
+    const { history } = open('/welcome', {
+      'onboarding.status': () => state,
+      'experts.dismissWelcome': () => {
+        state = status(true, false, false);
+        return { dismissed: true };
+      },
+    });
     await screen.findByRole('heading', { name: 'Your details' });
     await userEvent.click(screen.getByRole('button', { name: 'I’ll finish later' }));
     const banner = await screen.findByTestId('finish-setup');

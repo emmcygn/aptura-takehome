@@ -28,10 +28,11 @@ export default function HomeTopSlot({ params }: PageProps) {
   });
   const data = status.data ?? null;
   const unfinished = data !== null && typeof data === 'object' && data.complete === false;
-  const later = choseFinishLater(accountId);
+  const later = choseFinishLater(accountId) || data?.shouldRedirect === false;
 
   useEffect(() => {
-    if (unfinished && !later) void navigate({ to: WELCOME_PATH, replace: true });
+    if (unfinished && data?.shouldRedirect !== false && !later)
+      void navigate({ to: WELCOME_PATH, replace: true });
   }, [unfinished, later, navigate]);
 
   if (!unfinished || !later) return null;

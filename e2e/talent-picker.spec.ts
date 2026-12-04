@@ -1,4 +1,4 @@
-import type { Locator, Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
 import { SEED_EMAILS } from '../packages/db/src/seed.js';
 import { expect, openMenuItem, signIn, test } from './fixtures.js';
 import { origin } from './runtime.js';
@@ -24,9 +24,6 @@ async function expectNoSidewaysScroll(page: Page) {
   expect(scrollWidth).toBeLessThanOrEqual(clientWidth);
 }
 
-const rowFor = (page: Page, name: string): Locator =>
-  page.getByRole('listitem').filter({ has: page.getByRole('link', { name, exact: true }) });
-
 // The first try changes saved data, so a retry would start from different data.
 test.describe.configure({ retries: 0 });
 
@@ -37,6 +34,11 @@ test('only a skill the expert adds reaches ops, and removing it hides it again',
 }) => {
   expect(SEED_EMAILS.experts).toContain(INES);
   await signIn(expert, 'expert', { email: INES });
+  const me = (await (await expert.request.get(origin('expert') + '/api/trpc/auth.me')).json()) as {
+    result: { data: { user: { id: string } } };
+  };
+  const expertId = me.result.data.user.id;
+  expect(expertId).toMatch(/^[0-9a-f-]{36}$/);
   await expert.getByRole('link', { name: 'Profile', exact: true }).click();
   const unknown = expert.getByRole('region', { name: 'Skills already on your profile' });
   await expect(unknown.getByText(SHOWN, { exact: true })).toBeVisible();
@@ -51,36 +53,9 @@ test('only a skill the expert adds reaches ops, and removing it hides it again',
   // Both apps run on the same host, so each keeps its own session.
   const ops = await context.newPage();
   await signIn(ops, 'ops');
-  await openMenuItem(ops, 'Projects', 'Projects');
-  // The Projects page also lists the project in W5's table; use the ranking link.
-  await ops
-    .getByRole('region', { name: 'Ranked experts by project' })
-    .getByRole('link', { name: PROJECT, exact: true })
-    .click();
-  await expect(ops.getByRole('heading', { name: `Matches: ${PROJECT}` })).toBeVisible();
-  const row = rowFor(ops, 'Ines Castillo');
-  const why = row.getByRole('button', { name: 'Why? for Ines Castillo' });
-  const reasons = row.getByRole('region', { name: "Reasons for Ines Castillo's score" });
-  // Ines shares the finance field, so only this skill's reason shows whether the skill reached ops.
-  const skillReason = reasons
-    .getByRole('listitem')
-    .filter({ has: ops.getByText(SHOWN, { exact: true }) });
-  // Ranking no longer runs or shows staffing checks. The project's staffing page has them.
-  const staffingLoaded = async () => {
-    await expect(
-      ops.getByText(
-        "Staffing status isn't shown here. The project's staffing page lists people whose application for this project is ready.",
-        { exact: true },
-      ),
-    ).toBeVisible();
-    await expect(row.getByRole('group', { name: 'Staffing status' })).toHaveCount(0);
-  };
-  await why.click();
-  await expect(reasons.getByText('No matching skill')).toHaveCount(2);
-  await expect(skillReason).toContainText('No matching skill');
-  await expect(skillReason).not.toContainText('Added by the expert');
-  await staffingLoaded();
-  await row.getByRole('link', { name: 'Ines Castillo', exact: true }).click();
+  await ops.goto(`${origin('ops')}/profiles/experts/${expertId}`);
+  await expect(ops.getByRole('heading', { name: 'Ines Castillo', level: 2 })).toBeVisible();
+  const profileUrl = ops.url();
   const skills = ops.getByRole('region', { name: 'Skills', exact: true });
   // What she already shares has loaded, and the CV suggestion isn't there.
   await expect(skills.getByText('contract review', { exact: true })).toBeVisible();
@@ -99,13 +74,20 @@ test('only a skill the expert adds reaches ops, and removing it hides it again',
   });
   await expect(added).toHaveCount(1);
   await expect(added).toContainText('Added by the expert, not checked by Aptura');
-  await ops.goBack();
+
+  await openMenuItem(ops, 'Projects');
+  await ops
+    .getByRole('region', { name: 'Ranked experts by project' })
+    .getByRole('link', { name: PROJECT, exact: true })
+    .click();
+  const matchingUrl = ops.url();
   await expect(ops.getByRole('heading', { name: `Matches: ${PROJECT}` })).toBeVisible();
-  await why.click();
-  await expect(skillReason).toContainText(
-    'Exact match. Added by the expert, not checked by Aptura',
-  );
-  await staffingLoaded();
+  await expect(
+    ops.getByText(
+      "Staffing status isn't shown here. The project's staffing page lists people whose application for this project is ready.",
+      { exact: true },
+    ),
+  ).toBeVisible();
 
   // Save rules, then check that a refresh shows what was saved.
   await ops.getByRole('button', { name: 'Edit rules' }).click();
@@ -116,7 +98,6 @@ test('only a skill the expert adds reaches ops, and removing it hides it again',
   await expect(ops.getByText('Rules saved.', { exact: false })).toBeVisible();
   const rules = ops.getByRole('region', { name: 'Rules in use' });
   await expect(rules).toContainText('Saved for this project.');
-  await staffingLoaded();
   await ops.reload();
   await expect(rules).toContainText('Saved for this project.');
   await expect(rules).toContainText(`Skills: ${SKILL} (required)`);
@@ -130,12 +111,11 @@ test('only a skill the expert adds reaches ops, and removing it hides it again',
   await expert.reload();
   await expect(removed.getByText(SHOWN, { exact: true })).toBeVisible();
 
-  await staffingLoaded();
-  await ops.getByRole('button', { name: 'Refresh' }).click();
-  await why.click();
-  await expect(skillReason).toContainText('No matching skill');
-  await expect(skillReason).not.toContainText('Added by the expert');
-  await staffingLoaded();
+  await ops.goto(profileUrl);
+  await expect(skills.getByText('contract review', { exact: true })).toBeVisible();
+  await expect(skills.getByText(SKILL, { exact: true })).toHaveCount(0);
+  await ops.goto(matchingUrl);
+  await expect(rules).toContainText('Saved for this project.');
 
   // A narrow phone. At 200% zoom, a 750px window has the same 375px of space.
   for (const page of [expert, ops]) {

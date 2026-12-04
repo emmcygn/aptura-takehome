@@ -19,6 +19,13 @@ export type SetupSummary = {
   identity: { state: string };
   bank: { state: string };
   terms: { state: string };
+  projectTests?: readonly {
+    id: string;
+    title: string;
+    jobTitle: string;
+    state: string;
+    startPath: string;
+  }[];
 };
 
 export type SetupInvitation = {
@@ -59,7 +66,7 @@ const money = (minor: number, currency: string) =>
   }).format(Math.floor(minor / 100));
 
 export function potentialUnlock(totalMinor: number, currency: string): string {
-  return `Unlocks pay on ${money(totalMinor, currency)}`;
+  return `Needed before you can be paid (up to ${money(totalMinor, currency)})`;
 }
 
 function availabilityStep(setup: SetupSummary): SetupStep {
@@ -69,7 +76,7 @@ function availabilityStep(setup: SetupSummary): SetupStep {
     title: 'Availability',
     state: setup.availability.state === 'current' ? 'done' : stale ? 'needs_refresh' : 'todo',
     why: stale ? 'Your availability is over 30 days old.' : 'Tell us when you can take on work.',
-    unlock: 'We match you on it',
+    unlock: 'So we only offer work that fits your hours',
     button: stale ? 'Confirm' : 'Add availability',
     href: '/profile/availability',
     ...(stale ? { confirm: 'availability' as const } : {}),
@@ -191,8 +198,18 @@ export function buildSetupSteps(input: {
     });
   }
 
-  for (const assessment of input.assessments ?? []) {
-    if (!['available', 'in_progress'].includes(assessment.stepState)) continue;
+  const assessments = [
+    ...(input.assessments ?? []),
+    ...(input.setup.projectTests ?? []).map((test) => ({
+      applicationStepId: test.id,
+      title: test.title,
+      jobTitle: test.jobTitle,
+      stepState: test.state,
+      startPath: test.startPath,
+    })),
+  ];
+  for (const assessment of assessments) {
+    if (!['available', 'in_progress', 'waiting'].includes(assessment.stepState)) continue;
     const estimate = (input.jobs ?? []).find(({ title }) => title === assessment.jobTitle);
     const unlock =
       estimate?.estimateMinor != null && estimate.estimateCurrency != null
@@ -201,10 +218,17 @@ export function buildSetupSteps(input: {
     steps.push({
       id: `test-${assessment.applicationStepId}`,
       title: assessment.jobTitle ? `Test for ${assessment.jobTitle}` : assessment.title,
-      state: assessment.stepState === 'in_progress' ? 'in_progress' : 'todo',
+      state:
+        assessment.stepState === 'waiting'
+          ? 'waiting'
+          : assessment.stepState === 'in_progress'
+            ? 'in_progress'
+            : 'todo',
       why: 'Show the team your judgment.',
       unlock,
-      button: assessment.stepState === 'in_progress' ? 'Continue' : 'Start',
+      ...(assessment.stepState === 'waiting'
+        ? {}
+        : { button: assessment.stepState === 'in_progress' ? 'Continue' : 'Start' }),
       href: assessment.startPath,
       time: '25 min',
     });

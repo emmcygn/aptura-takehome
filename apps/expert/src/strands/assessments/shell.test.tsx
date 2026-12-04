@@ -650,7 +650,10 @@ describe('a refused refresh, in the real shell', () => {
     const router = await openAttempt(server);
     server.attemptRefuse = { reason: 'not_found' };
     fireEvent(window, new Event('focus'));
-    await waitFor(() => expect(screen.queryByText('Pick one colour')).toBeNull(), wait);
+    // Wait for the refused refresh itself, rather than letting the absence assertion pass
+    // immediately before the focus-triggered request has reached the server.
+    await screen.findByRole('button', { name: 'Try again' }, wait);
+    expect(screen.queryByText('Pick one colour')).toBeNull();
     server.attemptRefuse = null;
     fireEvent.click(await screen.findByRole('button', { name: 'Try again' }, wait));
     expect(await screen.findByText('Pick one colour', {}, wait)).toBeVisible();

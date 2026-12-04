@@ -1,6 +1,6 @@
 import { Badge, Button, ButtonLink, CardSkeleton, ErrorState, Loading } from '@aptura/ui';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useRef, useState } from 'react';
+import { useState } from 'react';
 import { usePrivateAccountId, usePrivateApi } from '../../router';
 import { problemText } from './application-text';
 import {
@@ -28,7 +28,7 @@ export function SetupStepsBar() {
   const cache = useQueryClient();
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const scroller = useRef<HTMLDivElement>(null);
+  const [showAll, setShowAll] = useState(false);
   const query = <T,>(name: string, run: Parameters<typeof scope.query<T>>[1]) =>
     useQuery(scope.query(['expert-home', accountId, name], run));
   const setup = query('setup', (rpc, signal) => rpc.experts.mySetup.query(undefined, { signal }));
@@ -71,7 +71,7 @@ export function SetupStepsBar() {
     setup: setup.data! as SetupSummary,
     invitations: invitations.data!.invitations as SetupInvitation[],
     assessments: assessments.data!.steps as SetupAssessment[],
-    jobs: jobs.data!.jobs as SetupJob[],
+    jobs: [...jobs.data!.jobs, ...earnings.data!.breakdown] as SetupJob[],
     offers: offers.data!,
     potentialMinor: potential,
     currency: primary,
@@ -79,6 +79,8 @@ export function SetupStepsBar() {
   const progress = setupProgress(steps);
   const open = steps.filter(({ state }) => state !== 'done');
   const done = steps.filter(({ state }) => state === 'done');
+  const visible = showAll ? open : open.slice(0, 4);
+  const progressPercent = progress.total === 0 ? 0 : (progress.done / progress.total) * 100;
 
   async function confirmAvailability() {
     setProblem(null);
@@ -119,30 +121,36 @@ export function SetupStepsBar() {
           {progress.done} of {progress.total} done
         </p>
       </div>
+      <div
+        className="mb-4 h-1 overflow-hidden rounded-full bg-subtle"
+        role="progressbar"
+        aria-label="Setup progress"
+        aria-valuemin={0}
+        aria-valuemax={progress.total}
+        aria-valuenow={progress.done}
+        aria-valuetext={`${progress.done} of ${progress.total} steps done`}
+      >
+        <div
+          className="h-full rounded-full bg-accent transition-[width]"
+          style={{ width: `${progressPercent}%` }}
+        />
+      </div>
       {problem && (
         <p role="alert" className="mb-3 font-medium text-danger">
           {problem}
         </p>
       )}
       {open.length > 0 && (
-        <div className="relative min-w-0">
-          <div className="absolute top-1/2 -left-3 z-10 hidden -translate-y-1/2 lg:block">
-            <Button
-              variant="secondary"
-              aria-label="Earlier setup steps"
-              onClick={() => scroller.current?.scrollBy({ left: -280, behavior: 'smooth' })}
-              icon={<span aria-hidden="true">←</span>}
-            />
-          </div>
+        <div className="min-w-0">
           <div
-            ref={scroller}
-            className="flex max-w-full snap-x snap-mandatory gap-3 overflow-x-auto pb-2 overscroll-x-contain"
-            data-testid="setup-steps-scroller"
+            id="setup-steps-list"
+            className="grid min-w-0 grid-cols-1 items-stretch gap-3 md:grid-cols-2 xl:grid-cols-3"
+            data-testid="setup-steps-grid"
           >
-            {open.map((step) => (
+            {visible.map((step) => (
               <article
                 key={step.id}
-                className="flex min-h-56 min-w-[15rem] max-w-[15rem] snap-start flex-col rounded-xl border border-line bg-canvas p-card"
+                className="flex min-h-56 min-w-0 flex-col rounded-xl border border-line bg-canvas p-card"
               >
                 <div className="mb-3">
                   <Badge
@@ -185,14 +193,18 @@ export function SetupStepsBar() {
               </article>
             ))}
           </div>
-          <div className="absolute top-1/2 -right-3 z-10 hidden -translate-y-1/2 lg:block">
-            <Button
-              variant="secondary"
-              aria-label="Later setup steps"
-              onClick={() => scroller.current?.scrollBy({ left: 280, behavior: 'smooth' })}
-              icon={<span aria-hidden="true">→</span>}
-            />
-          </div>
+          {open.length > 4 && (
+            <div className="mt-3">
+              <Button
+                variant="secondary"
+                onClick={() => setShowAll((current) => !current)}
+                aria-expanded={showAll}
+                aria-controls="setup-steps-list"
+              >
+                {showAll ? 'Show fewer' : `Show all (${open.length})`}
+              </Button>
+            </div>
+          )}
         </div>
       )}
       {done.length > 0 && (

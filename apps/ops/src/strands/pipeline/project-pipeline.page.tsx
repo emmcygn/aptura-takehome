@@ -54,6 +54,7 @@ function ProjectPipeline({ projectId }: { projectId: string }) {
   const [callOpen, setCallOpen] = useState(false);
   const [callExpertIds, setCallExpertIds] = useState<string[]>([]);
   const [outOpen, setOutOpen] = useState(false);
+  const [matchLimit, setMatchLimit] = useState(10);
   const pipeline = useQuery(
     query(['project-pipeline', projectId], (api, signal) =>
       api.projects.pipeline.query({ projectId }, { signal }),
@@ -171,7 +172,13 @@ function ProjectPipeline({ projectId }: { projectId: string }) {
           onRetry={() => matches.refetch()}
         />
       )}
-      <div className="flex min-w-0 gap-3 overflow-x-auto pb-4" data-testid="project-pipeline-board">
+      <p className="text-sm font-medium text-ink-muted min-[1280px]:hidden" aria-hidden="true">
+        Scroll horizontally to see all 8 stages →
+      </p>
+      <div
+        className="flex min-w-0 items-start gap-2 overflow-x-auto pb-4"
+        data-testid="project-pipeline-board"
+      >
         {COLUMNS.map(({ id, label }) => {
           const columnCards = id === 'matched' ? [] : cards.filter((card) => card.column === id);
           const count = id === 'matched' ? matched.length : columnCards.length;
@@ -180,10 +187,11 @@ function ProjectPipeline({ projectId }: { projectId: string }) {
               key={id}
               title={label}
               count={count}
+              scrollable={id === 'matched'}
               onChaseAll={id !== 'matched' && CHASEABLE.has(id) ? () => chaseColumn(id) : undefined}
             >
               {id === 'matched'
-                ? matched.map((card) => (
+                ? matched.slice(0, matchLimit).map((card) => (
                     <MatchCard
                       key={card.expertId}
                       card={card}
@@ -213,6 +221,9 @@ function ProjectPipeline({ projectId }: { projectId: string }) {
                 <Button variant="primary" onClick={() => setInviteOpen(true)}>
                   Invite selected ({selected.size})
                 </Button>
+              )}
+              {id === 'matched' && matchLimit < matched.length && (
+                <Button onClick={() => setMatchLimit((value) => value + 10)}>Show more</Button>
               )}
             </PipelineColumn>
           );

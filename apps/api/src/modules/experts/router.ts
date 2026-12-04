@@ -3,7 +3,7 @@ import { REMOVAL_REASONS } from '@aptura/db/enums';
 import { consumeRateLimit } from '../../core/rate-limit.js';
 import { checkRequestDeadline } from '../../core/http/deadline.js';
 import { expertProcedure, opsProcedure, router } from '../../trpc.js';
-import { readMyDetails, saveDetails, saveWelcomeDetails } from './details.js';
+import { dismissWelcome, readMyDetails, saveDetails, saveWelcomeDetails } from './details.js';
 import {
   countryCodeSchema,
   detailsInputSchema,
@@ -34,7 +34,7 @@ const privateText = z.string().trim().min(1).max(5_000);
 /** The guided setup's details step. The optional LinkedIn link and rate stay as saved. */
 const welcomeDetailsSchema = z.strictObject({
   legalName: legalNameSchema,
-  phone: phoneSchema,
+  phone: z.union([z.null(), phoneSchema]),
   countryCode: countryCodeSchema,
   timezone: timezoneSchema,
   weeklyHoursAvailable: weeklyHoursSchema,
@@ -85,6 +85,9 @@ export const expertsRouter = router({
   saveWelcomeDetails: expertProcedure
     .input(welcomeDetailsSchema)
     .mutation(({ ctx, input }) => saveWelcomeDetails(ctx, ctx.user.id, input)),
+
+  /** Records “I'll finish later” across browsers and future visits. */
+  dismissWelcome: expertProcedure.mutation(({ ctx }) => dismissWelcome(ctx, ctx.user.id)),
 
   /** Hours, time zone, dates and "not available right now". */
   myAvailability: expertProcedure.query(({ ctx }) => readAvailability(ctx.db, ctx.user.id)),
