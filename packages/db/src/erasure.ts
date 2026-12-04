@@ -19,6 +19,7 @@ import {
   notifications,
   offers,
   projectAssignments,
+  projectCallInvitees,
   sessions,
   uploadObjects,
   users,
@@ -99,6 +100,14 @@ export async function eraseExpertPersonalData(
             ),
           );
       },
+      async eraseCallInvitees(tx, expertId) {
+        const [state] = await tx.execute<{ exists: boolean }>(sql`
+          SELECT to_regclass('public.project_call_invitees') IS NOT NULL AS exists
+        `);
+        if (state?.exists) {
+          await tx.delete(projectCallInvitees).where(eq(projectCallInvitees.expertId, expertId));
+        }
+      },
     },
     coordination,
   );
@@ -112,6 +121,7 @@ export async function eraseCoreExpertPersonalData(
   additionalErasure?: {
     eraseProviderStates: typeof eraseFakeProviderStates;
     eraseGrantDetails(tx: Tx, expertId: string): Promise<void>;
+    eraseCallInvitees?(tx: Tx, expertId: string): Promise<void>;
   },
   coordination?: ErasureCoordination,
 ): Promise<EraseExpertResult> {
@@ -313,6 +323,9 @@ export async function eraseCoreExpertPersonalData(
     .update(projectAssignments)
     .set({ removalNote: null, roleTitle: null })
     .where(eq(projectAssignments.expertId, expertId));
+
+  // Call attendance is operational rather than historical; remove the link entirely.
+  await additionalErasure?.eraseCallInvitees?.(tx, expertId);
 
   await tx.delete(sessions).where(eq(sessions.userId, expertId));
 

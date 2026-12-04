@@ -2578,12 +2578,11 @@ Owner DDL can disable or remove those triggers, drop tables, or alter the unique
 key constraint. Run production application and erasure connections without ownership
 or DDL rights. The seed creates:
 
-- 2 ops users and 12 experts, with at least one expert at each of the ten application
+- 2 ops users and 59 experts, with at least one expert at each of the ten application
   statuses;
-- 3 projects, 5 jobs (1 evergreen, 2 draft, 1 with a `project_test` step), covering hourly,
-  per-task and per-case rates. Financial model auditor pays in JPY per task and stays in
-  draft until the written test is available. The other listings use USD. Seed offers use
-  the listing's minimum, currency and unit.
+- 4 projects and 7 jobs (1 evergreen), covering hourly and per-case rates. Financial model
+  auditor pays £80–£120 per hour; the other core listings use realistic USD domain rates.
+  Seed offers use the listing's minimum, currency and unit.
   The offer-sent event and the linked signed contract carry those same terms;
 - 3 assessments, one of each kind, each with a published version 1;
 - the MSA contract template with a published version 1;

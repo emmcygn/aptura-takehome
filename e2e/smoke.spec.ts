@@ -19,12 +19,13 @@ const apps = {
     product: 'Aptura Expert portal',
     pages: [
       ['/home', 'Home', 'Home'],
-      ['/applications', 'My applications', 'Applications', 'My work'],
-      ['/opportunities', 'Opportunities', 'Opportunities'],
-      ['/onboarding', 'Onboarding', 'Onboarding', 'My work'],
-      ['/projects', 'Projects', 'Projects and invites', 'My work'],
+      ['/earnings', 'Earnings', 'Earnings'],
       ['/profile', 'Profile', 'Profile'],
-      ['/assessments', 'My assessments', 'Assessments', 'My work'],
+      ['/opportunities', 'Opportunities', 'Opportunities', 'More'],
+      ['/applications', 'My applications', 'Applications', 'More'],
+      ['/onboarding', 'Onboarding', 'Onboarding', 'More'],
+      ['/projects', 'Projects', 'Projects and invites', 'More'],
+      ['/assessments', 'My assessments', 'Assessments', 'More'],
     ],
     // A page with sibling tabs, and the tab the walk follows.
     tab: {
@@ -37,15 +38,23 @@ const apps = {
     product: 'Aptura Operations',
     pages: [
       // The first page is where ops lands after sign-in.
+      ['/projects', 'Projects', 'Projects'],
       ['/onboarding', 'Who is stuck', 'Who is stuck'],
-      ['/applicants', 'Experts in review', 'Experts in review', 'Pipeline'],
-      ['/jobs', 'Jobs', 'Jobs', 'Pipeline'],
-      ['/assessments', 'Assessments', 'Assessments', 'Pipeline'],
-      ['/projects', 'Projects', 'Projects', 'Projects'],
-      ['/search', 'Search', 'Expert search'],
-      ['/sources', 'Sources', 'Sources and keys', 'Sourcing'],
-      ['/prospects', 'Prospects', 'Prospects', 'Sourcing'],
-      ['/outreach', 'Outreach', 'Outreach', 'Sourcing'],
+      ['/search', 'Search', 'Experts'],
+      ['/payouts', 'Payouts', 'Payouts'],
+      ['/sourcing', 'Sourcing', 'Sourcing overview', 'More'],
+      ['/sourcing?tab=duplicates', 'Sourcing', 'Duplicates', 'More'],
+      ['/applicants', 'Experts in review', 'Experts in review', 'More'],
+      ['/jobs', 'Jobs', 'Jobs', 'More'],
+      ['/assessments', 'Assessments', 'Assessments', 'More'],
+      ['/sources', 'Sources', 'Sources and keys', 'More'],
+      ['/prospects', 'Prospects', 'Prospects', 'More'],
+      ['/outreach', 'Outreach', 'Outreach', 'More'],
+      ['/bring-back', 'Bring back', 'Bring back', 'More'],
+      ['/quality', 'Quality', 'Quality reviews', 'More'],
+      ['/quality/rubrics', 'Assessment rubrics', 'Quality rubrics', 'More'],
+      ['/quality/eval', 'AI assessor eval suite', 'Quality eval', 'More'],
+      ['/about-demo', 'About this demo', 'About this demo', 'More'],
     ],
     tab: {
       from: ['/assessments', 'Assessments'],
@@ -80,6 +89,7 @@ const accountNames = {
     'Jonas Weber',
     'Keiko Tanaka',
     'Farid H. Haddad',
+    'Liora Venn',
   ],
   ops: ['Olivia Park', 'Marcus Reid'],
 } as const;
@@ -136,6 +146,17 @@ async function expectPage(
   await expect(page.getByRole('alert').filter({ hasText: /\S/ })).toHaveCount(0);
 }
 
+async function expectSeedLanding(
+  page: Page,
+  app: App,
+  [path, title]: readonly [string, string, ...unknown[]],
+) {
+  await expect(page).toHaveURL(origin(app) + path);
+  await expect(heading(page, title)).toBeVisible();
+  await expect(page).toHaveTitle(`${title} | ${apps[app].product}`);
+  await expect(page.getByRole('status').filter({ hasText: /^Loading / })).toHaveCount(0);
+}
+
 async function expectNoOverflow(page: Page) {
   await expect
     .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
@@ -180,7 +201,9 @@ for (const app of sites) {
       await expect(page).toHaveURL(origin(other) + '/sign-in');
       await expect(page.getByRole('banner')).toBeHidden();
       await signIn(page, app, { email });
-      await expectPage(
+      // This case proves account routing and identity. Earlier destructive journeys may have
+      // intentionally changed the account's landing-page notices (for example, pool removal).
+      await expectSeedLanding(
         page,
         app,
         setupUnfinished[app].includes(index) ? WELCOME : apps[app].pages[0],

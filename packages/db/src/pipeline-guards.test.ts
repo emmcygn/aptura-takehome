@@ -2171,8 +2171,13 @@ it('upgrades a pre-pipeline database and preserves historical listings, results 
 
     const oldOps = await makeUser(upgraded, 'ops');
     const oldExpert = await makeUser(upgraded, 'expert');
-    const oldProject = await makeProject(upgraded, oldOps.id);
-    const oldJob = await makeJob(upgraded, oldOps.id, oldProject.id);
+    // This database intentionally predates fields in today's Drizzle schema.
+    const oldProject = { id: newId() };
+    const oldJob = { id: newId() };
+    await upgraded.execute(sql`INSERT INTO public.projects (id, name, created_by)
+      VALUES (${oldProject.id}, 'Atlas', ${oldOps.id})`);
+    await upgraded.execute(sql`INSERT INTO public.jobs (id, project_id, title, description, created_by)
+      VALUES (${oldJob.id}, ${oldProject.id}, 'Data engineer', 'Build pipelines.', ${oldOps.id})`);
     const oldApplication = await makeApplication(upgraded, oldExpert.id, oldJob.id);
     const oldOfferId = newId();
     const evergreenOfferId = newId();

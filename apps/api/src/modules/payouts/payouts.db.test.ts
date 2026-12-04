@@ -326,6 +326,21 @@ describe('paying out', () => {
   });
 });
 
+describe('self-serve setup', () => {
+  it('starts bank setup without an offer or assignment', async () => {
+    const expert = await insertAccount(db, 'expert');
+    const browser = new TestBrowser(target);
+    await browser.signIn('expert', expert.email);
+
+    const started = await browser.mutate<{ url: string }>('expert', 'payouts.startSetup', {
+      returnPath: '/payments',
+    });
+
+    expect(started.status, started.raw).toBe(200);
+    expect(started.data?.url).toContain('/fake/payouts/');
+  });
+});
+
 describe('privacy', () => {
   it('keeps bank details out of logs, events and expert-facing routes', async () => {
     const { expert, assignmentId } = await staffedExpert();

@@ -59,16 +59,16 @@ export function listMatches(
   });
 }
 
-/** For other strands: ranked people who have finished onboarding. It never decides who is staffed. */
+/** For other strands. By default only people who finished onboarding are ranked. */
 export function createMatchingService({ db }: SeamDeps): MatchingService {
   return {
-    rank({ projectId: id, limit = DEFAULT_LIMIT }) {
+    rank({ projectId: id, limit = DEFAULT_LIMIT, includePipeline = false }) {
       if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) {
         return Promise.reject(new RangeError('Invalid ranking limit'));
       }
       const projectId = id.toLowerCase();
       return inSnapshot(db, async (tx, asOf) => {
-        const scope = await loadScope(tx, { projectId, includePipeline: false, asOf });
+        const scope = await loadScope(tx, { projectId, includePipeline, asOf });
         const { order } = await rankGroup(tx, scope, 'ranked');
         const rows = await loadRows(tx, scope, order.slice(0, limit), 0);
         return rows.map(({ expertId, score, reasons }) => ({ expertId, score, reasons }));

@@ -101,15 +101,21 @@ function WelcomeFlow() {
       setNotice(problemText(error));
       return;
     }
-    if (fresh.complete) go('done');
-    else if (from === 'details' && !fresh.cv) {
-      go('cv', 'Your details are saved. Add your CV to finish setting up.');
-    } else if (from === 'cv' && fresh.cv) go('details');
+    if (fresh.complete || (from === 'details' && fresh.details)) go('done');
+    else if (from === 'cv' && fresh.cv) go('details');
     else go(fresh.nextStep ?? 'done');
   }
 
-  function later() {
+  async function later() {
+    // Home can render from the pre-mutation status cache before invalidation refetches it.
+    // Mark this tab immediately as well as persisting the choice on the server.
     finishLater(accountId);
+    try {
+      await scope.forWrite(() => {}).experts.dismissWelcome.mutate();
+      await cache.invalidateQueries({ queryKey: key });
+    } catch {
+      // The tab-local choice still guarantees an exit when persistence is unavailable.
+    }
     void navigate({ to: HOME });
   }
 
@@ -171,7 +177,7 @@ function WelcomeFlow() {
       {shown !== 'done' && (
         <div className="flex flex-col gap-1 border-t border-line pt-4">
           <div>
-            <Button variant="ghost" onClick={later}>
+            <Button variant="ghost" onClick={() => void later()}>
               I’ll finish later
             </Button>
           </div>
@@ -227,9 +233,9 @@ function Done({ heading }: { heading: React.RefObject<HTMLHeadingElement | null>
         You’re set up
       </h2>
       <p>
-        Your CV and details are saved. Home shows what’s left before your first project: a short
-        quiz, an identity check, your bank details, then your offer and terms. Pay depends on the
-        project, and you’ll see it before you start.
+        Your details are saved. Home shows anything still to add before your first project,
+        including your CV, identity check and bank details. Pay depends on the project, and you’ll
+        see it before you start.
       </p>
       <div>
         <ButtonLink href={HOME} variant="primary">

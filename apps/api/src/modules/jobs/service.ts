@@ -18,6 +18,7 @@ import { and, asc, desc, eq, inArray, lt, or, sql } from 'drizzle-orm';
 import type { Context } from '../../context.js';
 import { AppError, type AppErrorCode } from '../../core/errors/app-error.js';
 import { rethrowDatabaseError } from '../../core/errors/database-connection.js';
+import { visibleDefaultJob, visibleDefaultProject } from '../../core/demo-visibility.js';
 import { recordModuleEvent } from '../../core/events/record-event.js';
 import { checkRequestDeadline } from '../../core/http/deadline.js';
 import { jobPay, readListingDetails } from '../../core/pipeline/listing.js';
@@ -425,6 +426,7 @@ export async function createJob(
       status: 'draft',
       skills: input.skills,
       domains: input.domains,
+      expectedUnits: input.expectedUnits ?? null,
       ...payColumns(input.pay),
       createdBy: actorId,
     });
@@ -507,6 +509,8 @@ export async function updateJob(
       pay: !samePay(jobPay(job), input.pay),
       steps: plan.structureChanged,
       estimates: plan.estimatesChanged,
+      expected_units:
+        input.expectedUnits !== undefined && job.expectedUnits !== input.expectedUnits,
     };
     // An older job can keep pay that is only a minimum, but no edit can set it.
     if (changes.pay && isMinimumOnly(input.pay)) {
@@ -524,6 +528,7 @@ export async function updateJob(
         description: input.description,
         skills: input.skills,
         domains: input.domains,
+        ...(input.expectedUnits === undefined ? {} : { expectedUnits: input.expectedUnits }),
         ...payColumns(input.pay),
       })
       .where(eq(jobs.id, jobId));
@@ -695,7 +700,14 @@ export async function listJobs(
     .from(jobs)
     .leftJoin(projects, eq(projects.id, jobs.projectId))
     .leftJoin(jobListingDetails, eq(jobListingDetails.jobId, jobs.id))
-    .where(and(input.status === undefined ? undefined : eq(jobs.status, input.status), after))
+    .where(
+      and(
+        input.status === undefined ? undefined : eq(jobs.status, input.status),
+        after,
+        visibleDefaultJob,
+        or(sql`${jobs.projectId} IS NULL`, visibleDefaultProject),
+      ),
+    )
     .orderBy(desc(jobs.createdAt), desc(jobs.id))
     .limit(input.limit + 1);
   const page = rows.slice(0, input.limit);
@@ -808,6 +820,7 @@ export async function readJobForOps(db: Db, jobId: string) {
             requirements: [...details.requirements],
             skills: job.skills,
             domains: job.domains,
+            expectedUnits: job.expectedUnits,
             pay: jobPay(job),
             revision: details.revision,
             publishedAt: job.publishedAt,

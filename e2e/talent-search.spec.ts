@@ -52,7 +52,7 @@ test('ops can only find a skill while the expert shares it, and can open staffin
   const requests: string[] = [];
   ops.on('request', (request) => requests.push(request.url()));
   await signIn(ops, 'ops');
-  await openMenuItem(ops, 'Expert search');
+  await openMenuItem(ops, 'Experts');
   await expect(ops.getByRole('heading', { name: 'Filters' })).toBeVisible();
   const search = ops.getByRole('button', { name: 'Search', exact: true });
   await ops.getByLabel('Add a skill').fill(SKILL);

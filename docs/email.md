@@ -155,7 +155,7 @@ EMAIL_TRANSPORT=resend EMAIL_FROM='Aptura demo <onboarding@resend.dev>' \
 
 ## On the AWS demo
 
-`docs/demo-deploy.md` has the steps. In short: the server reads two SecureStrings,
+[Deploy production](deploy-production.md) is the authoritative runbook. In short: the server reads two SecureStrings,
 `/aptura-demo/resend-api-key` and `/aptura-demo/email-redirect-to`, on each release. With both
 it sets `EMAIL_TRANSPORT=resend`, the key, the redirect and the `onboarding@resend.dev` sender.
 Without either, email stays unsent, as before. Outbound HTTPS leaves through one NAT gateway.

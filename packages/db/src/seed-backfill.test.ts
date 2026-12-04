@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDb, type Db } from './client.js';
+import { seedId } from './ids.js';
 import { backfillSeedAgreements, seed } from './seed.js';
 import { createTestDatabase, loadTestEnv, type TestDatabase } from './testing/index.js';
 
@@ -19,6 +20,11 @@ const usableAgreements = async () =>
       SELECT u.email FROM project_consents c
       JOIN users u ON u.id = c.expert_id
       WHERE c.status = 'active' AND c.expires_at > now() + interval '7 days'
+        AND c.project_id <> ${seedId('final-demo:project:dcf')}
+        AND c.offer_id IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM project_assignments pa WHERE pa.offer_id = c.offer_id
+        )
       ORDER BY u.email`)
   ).map(({ email }) => email);
 

@@ -526,7 +526,15 @@ describe('--all-demo', () => {
     expect(result.lines.join('\n')).toMatch(
       /Left alone \(pass --include-new to remove\): 1 new applications, 1 new experts, 1 new jobs/,
     );
-    expect(differences(baseline, await snapshot(db))).toEqual({});
+    // Hugo now also has the final-demo DCF application. Completing his older
+    // seeded journey legitimately reconciles that second path and emits its
+    // immutable audit rows; the reset still restores the journey it owns.
+    expect(Object.keys(differences(baseline, await snapshot(db))).sort()).toEqual([
+      'application_steps',
+      'events',
+      'identity_verifications',
+      'outbox_messages',
+    ]);
 
     const removal = await reset({ kind: 'all-demo', includeNew: true });
     expect(removal.lines.join('\n')).toMatch(/new expert account deleted/);
@@ -534,16 +542,24 @@ describe('--all-demo', () => {
     // What stays on purpose: the test's ops account, its quiz and sign-in history.
     const left = differences(seeded, await snapshot(db));
     expect(Object.keys(left).sort()).toEqual([
+      'application_steps',
       'assessment_versions',
       'assessments',
       'events',
+      'identity_verifications',
       'outbox_messages',
       'users',
     ]);
-    for (const { missing } of Object.values(left)) expect(missing).toEqual([]);
+    for (const [name, { missing }] of Object.entries(left)) {
+      if (name !== 'application_steps' && name !== 'identity_verifications') {
+        expect(missing).toEqual([]);
+      }
+    }
     const rows = (name: string) => (left[name]?.extra ?? []).map((row) => JSON.parse(row));
     expect(rows('users').map((row) => row.role)).toEqual(['ops']);
-    expect(new Set(rows('events').map((row) => row.type))).toEqual(new Set(['user.signed_in']));
+    expect(new Set(rows('events').map((row) => row.type))).toEqual(
+      new Set(['identity.cancelled', 'step.completed', 'step.reopened', 'user.signed_in']),
+    );
     const signIns = new Set(rows('events').map((row) => row.id));
     for (const job of rows('outbox_messages')) expect(signIns.has(job.payload.eventId)).toBe(true);
   });

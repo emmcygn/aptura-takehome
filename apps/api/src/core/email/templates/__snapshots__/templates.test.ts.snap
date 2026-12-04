@@ -15,7 +15,33 @@ What to do next: Nothing for now. Your application page shows where it is and an
 
 View your application: http://localhost:5173/applications/00000000-0000-4000-8000-000000000001
 
-Questions? Email experts@aptura.example and a person on the Aptura team will reply.
+Support and data requests are unavailable in this demo; experts@aptura.example is a placeholder and is not monitored.
+
+--
+
+Aptura: reliable AI for finance, healthcare and law, shaped by experts.
+
+Aptura Ltd (placeholder), company no. TBC, 1 Example Street, London EC1A 1AA, United Kingdom"
+`;
+
+exports[`email templates > expert.call_invite > renders a plain-text version that matches its snapshot 1`] = `
+"Subject: Project kickoff — Oncology trial protocol review
+
+Hi Lena,
+
+You're invited to Project kickoff.
+
+Project: Oncology trial protocol review
+When: Tuesday 8 December 2026 at 10:00 UTC
+Join: https://meet.example.test/project-kickoff
+
+Add it to Google Calendar: https://calendar.google.com/calendar/render?action=TEMPLATE&text=Project+kickoff
+
+What to do next: Open your Home page at the scheduled time to join.
+
+View call: http://localhost:5173/home#calls
+
+Support and data requests are unavailable in this demo; experts@aptura.example is a placeholder and is not monitored.
 
 --
 
@@ -39,7 +65,7 @@ What to do next: It usually takes a few minutes. Use the button below to pick up
 
 Finish onboarding: http://localhost:5173/onboarding
 
-Questions? Email experts@aptura.example and a person on the Aptura team will reply.
+Support and data requests are unavailable in this demo; experts@aptura.example is a placeholder and is not monitored.
 
 --
 
@@ -68,7 +94,7 @@ What to do next: Have a look and tell us if you are in. You have already been th
 
 See the project: http://localhost:5173/projects
 
-Questions? Email experts@aptura.example and a person on the Aptura team will reply.
+Support and data requests are unavailable in this demo; experts@aptura.example is a placeholder and is not monitored.
 
 --
 
@@ -95,7 +121,7 @@ What to do next: Finish your profile. It takes about ten minutes, and you will s
 
 Finish your profile: http://localhost:5173/profile
 
-Questions? Email experts@aptura.example and a person on the Aptura team will reply.
+Support and data requests are unavailable in this demo; experts@aptura.example is a placeholder and is not monitored.
 
 --
 
@@ -122,7 +148,7 @@ What to do next: Review the offer and sign the contract by 9 December 2026. If s
 
 Review offer and contract: http://localhost:5173/offers/00000000-0000-4000-8000-000000000002
 
-Questions? Email experts@aptura.example and a person on the Aptura team will reply.
+Support and data requests are unavailable in this demo; experts@aptura.example is a placeholder and is not monitored.
 
 --
 
@@ -149,7 +175,7 @@ What to do next: Create your profile with the button below. It is free, and you 
 
 See projects and join: http://localhost:5173/sign-up?invite=SAMPLE-TOKEN
 
-Questions? Email experts@aptura.example and a person on the Aptura team will reply.
+Support and data requests are unavailable in this demo; experts@aptura.example is a placeholder and is not monitored.
 
 --
 
@@ -178,7 +204,7 @@ What to do next: Nothing to do. Keep the invoice for your records; if the money 
 
 View invoice: http://localhost:5173/payments/invoices/APT-SB-2026-0001
 
-Questions? Email experts@aptura.example and a person on the Aptura team will reply.
+Support and data requests are unavailable in this demo; experts@aptura.example is a placeholder and is not monitored.
 
 --
 
@@ -210,7 +236,7 @@ What to do next: Accept or decline by 16 December 2026. Accepting shows you the 
 
 Accept or decline: http://localhost:5173/projects
 
-Questions? Email experts@aptura.example and a person on the Aptura team will reply.
+Support and data requests are unavailable in this demo; experts@aptura.example is a placeholder and is not monitored.
 
 --
 

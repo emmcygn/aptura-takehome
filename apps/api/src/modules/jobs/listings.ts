@@ -19,6 +19,8 @@ import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql } from 'drizzle
 import { z } from 'zod';
 import { AppError } from '../../core/errors/app-error.js';
 import { jobPay, readListingDetails } from '../../core/pipeline/listing.js';
+import { estimateJobMinor } from './estimate.js';
+import { visibleDefaultJob, visibleDefaultProject } from '../../core/demo-visibility.js';
 
 /** Microseconds, exactly as the database saved them. A `Date` would lose some. */
 const exactTime = z.iso
@@ -127,6 +129,8 @@ export async function listJobs(db: Db, expertId: string, { cursor, limit }: List
         .select({
           job: jobs,
           requirements: jobListingDetails.requirements,
+          projectEndsOn: projects.endsOn,
+          targetPassRatePct: projects.targetPassRatePct,
           publishedAt: assessmentTimestampText<string>(jobs.publishedAt),
         })
         .from(jobs)
@@ -135,6 +139,8 @@ export async function listJobs(db: Db, expertId: string, { cursor, limit }: List
         .where(
           and(
             eq(jobs.status, 'published'),
+            visibleDefaultJob,
+            or(isNull(jobs.projectId), visibleDefaultProject),
             or(isNull(jobs.projectId), eq(projects.status, 'active')),
             cursor === undefined
               ? undefined
@@ -143,6 +149,10 @@ export async function listJobs(db: Db, expertId: string, { cursor, limit }: List
         )
         .orderBy(desc(jobs.publishedAt), desc(jobs.id))
         .limit(limit + 1);
+      const [profile] = await tx
+        .select({ weeklyHours: expertProfiles.weeklyHoursAvailable })
+        .from(expertProfiles)
+        .where(eq(expertProfiles.userId, expertId));
       const page = rows.slice(0, limit);
       const steps = await readListingSteps(
         tx,
@@ -151,14 +161,27 @@ export async function listJobs(db: Db, expertId: string, { cursor, limit }: List
       );
       const last = page.at(-1);
       return {
-        jobs: page.map(({ job, requirements }) => ({
-          id: job.id,
-          title: job.title,
-          requirements: requirements ?? [],
-          skills: job.skills,
-          pay: jobPay(job),
-          totalMinutes: totalMinutes(steps.get(job.id) ?? []),
-        })),
+        jobs: page.map(({ job, requirements, projectEndsOn, targetPassRatePct }) => {
+          const estimateMinor = estimateJobMinor({
+            rateMinor: job.rateMaxMinor,
+            rateUnit: job.rateUnit,
+            expectedUnits: job.expectedUnits,
+            weeklyHoursAvailable: profile?.weeklyHours ?? null,
+            projectEndsOn,
+          });
+          return {
+            id: job.id,
+            title: job.title,
+            requirements: requirements ?? [],
+            skills: job.skills,
+            pay: jobPay(job),
+            totalMinutes: totalMinutes(steps.get(job.id) ?? []),
+            targetPassRatePct,
+            expectedUnits: job.expectedUnits,
+            estimateMinor,
+            estimateCurrency: estimateMinor === null ? null : job.rateCurrency,
+          };
+        }),
         nextCursor:
           rows.length > limit && last !== undefined
             ? { publishedAt: last.publishedAt, id: last.job.id }
@@ -183,6 +206,10 @@ export interface JobDetails {
   apply: { mode: ApplyMode; applicationId: string | null };
   /** They can still apply, but can't start a quiz until ops makes them active. */
   accountPaused: boolean;
+  targetPassRatePct: number | null;
+  expectedUnits: number | null;
+  estimateMinor: number | null;
+  estimateCurrency: string | null;
 }
 
 /**
@@ -198,6 +225,8 @@ export async function getJob(db: Db, expertId: string, jobId: string): Promise<J
           projectStatus: projects.status,
           applicationId: applications.id,
           applicationStatus: applications.status,
+          projectEndsOn: projects.endsOn,
+          targetPassRatePct: projects.targetPassRatePct,
         })
         .from(jobs)
         .leftJoin(projects, eq(projects.id, jobs.projectId))
@@ -221,7 +250,11 @@ export async function getJob(db: Db, expertId: string, jobId: string): Promise<J
         });
       }
       const [account] = await tx
-        .select({ status: users.status, pool: expertProfiles.poolStatus })
+        .select({
+          status: users.status,
+          pool: expertProfiles.poolStatus,
+          weeklyHours: expertProfiles.weeklyHoursAvailable,
+        })
         .from(users)
         .innerJoin(expertProfiles, eq(expertProfiles.userId, users.id))
         .where(eq(users.id, expertId));
@@ -239,6 +272,13 @@ export async function getJob(db: Db, expertId: string, jobId: string): Promise<J
 
       const { job } = row;
       const listing = await readListingDetails(tx, job.id);
+      const estimateMinor = estimateJobMinor({
+        rateMinor: job.rateMaxMinor,
+        rateUnit: job.rateUnit,
+        expectedUnits: job.expectedUnits,
+        weeklyHoursAvailable: account?.weeklyHours ?? null,
+        projectEndsOn: row.projectEndsOn,
+      });
       const steps = (await readListingSteps(tx, expertId, [job.id])).get(job.id) ?? [];
       return {
         id: job.id,
@@ -253,6 +293,10 @@ export async function getJob(db: Db, expertId: string, jobId: string): Promise<J
         totalMinutes: totalMinutes(steps),
         apply: { mode, applicationId: row.applicationId },
         accountPaused: account?.pool === 'paused',
+        targetPassRatePct: row.targetPassRatePct,
+        expectedUnits: job.expectedUnits,
+        estimateMinor,
+        estimateCurrency: estimateMinor === null ? null : job.rateCurrency,
       };
     },
     { isolationLevel: 'repeatable read', accessMode: 'read only' },

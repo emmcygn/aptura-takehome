@@ -52,8 +52,9 @@ flowchart LR
 
 **A short-lived copy of these stacks runs on made-up data** at
 https://app.apturademo.emmanuelcuyugan.com (experts) and
-https://ops.apturademo.emmanuelcuyugan.com (ops, IP allow-list) until
-2026-12-04T09:34Z, with staging sizing and demo mode on. See
+https://ops.apturademo.emmanuelcuyugan.com (ops, open to the internet with sign-in
+as the gate for the demo; the CDK default is an IP allow-list). Automatic teardown
+starts 2026-12-05T09:34Z. Staging sizing and demo mode are on. See
 [deploy-production.md](deploy-production.md). The AWS resources below are
 defined in [CDK](../infra/lib) and the repository has API and worker Dockerfiles.
 The opt-in [adapter contract tests](testing-against-aws.md) use separate test
@@ -98,6 +99,21 @@ flowchart LR
 | Container images                     | Local Node processes for development | ECR repositories for API and worker, with immutable tags.                                                                        |
 | Monitoring                           | Structured process logs              | CloudWatch logs, metrics and alarms through SNS.                                                                                 |
 | Identity, signing and model services | Development adapters                 | Provider interfaces and settings. A deployable production provider configuration is still needed.                                |
+
+## Core data model
+
+The staffing path, in table order (full reference: [data-model.md](data-model.md)):
+
+- `users` and `sessions` for both sites; `expert_profiles` with `expert_cv_attachments` and
+  `expert_availability` hold what the expert enters once and reuses.
+- `projects` own `jobs`. A job with no `project_id` is an evergreen talent-pool job.
+  `job_steps` lists the steps a job asks for, pointing at `assessments` and their pinned
+  versions.
+- `applications` join an expert to a job. `application_steps` and `expert_step_results`
+  record each step, so a passed step carries over to the next job.
+- `offers`, then `identity_verifications` and `contracts` (from `contract_template_versions`),
+  then `project_assignments` when ops staffs the expert.
+- Events and outbox rows are written in the same transaction as the change they describe.
 
 ## Data and transaction boundaries
 
@@ -385,13 +401,15 @@ provider exists here, and we never hold bank details. See [payouts](payouts.md).
 ## What's next
 
 1. **Before using real people's data,** finish erasure for every module, along
-   with its cleanup and recovery. Fix the timing bugs listed in the README, and
+   with its cleanup and recovery. Fix the timing risks listed in
+   [reliability and scale](reliability-and-scale.md), and
    get independent reviews of access, signing and CV parsing.
 2. Test the Claude option in CV parsing with made-up CVs. Run PDF reading where
    its memory and processor use can be limited, and decide how long to keep CV
    text and suggestions.
-3. Finish the remaining ops pages, then add jobs with no project, project tests,
-   video interviews and written tests.
+3. Make video interviews and written answers live assessment steps, run chases
+   on a schedule instead of one click per column, and add contract-template
+   administration. Evergreen jobs, quizzes and project tests already exist.
 4. Use real identity and signing providers, verify email addresses and set up
    separate database roles with only the access they need. Finish the remaining
    migration and database guards, then rehearse deployment, recovery and a

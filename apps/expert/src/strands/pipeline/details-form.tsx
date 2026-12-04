@@ -195,7 +195,7 @@ function validate(values: Values, zoneNames: readonly string[]): Errors {
 
 const serverMessages: Readonly<Partial<Record<string, string>>> = {
   account_blocked:
-    'Your account cannot be changed right now. Contact the team at experts@aptura.example if you need help.',
+    'Your account cannot be changed right now. experts@aptura.example is a demo placeholder and is not monitored.',
   invalid_input: 'The server did not accept some of these details. Check each field and try again.',
 };
 
@@ -612,7 +612,7 @@ function DetailsFields({
         <p role="status">
           Your details cannot be changed while a Submit is waiting for its answer. Open that
           application and check it. If its status does not change, contact the team at
-          experts@aptura.example.
+          experts@aptura.example (demo placeholder; not monitored).
         </p>
       )}
       <fieldset disabled={lockedNow} className="contents">

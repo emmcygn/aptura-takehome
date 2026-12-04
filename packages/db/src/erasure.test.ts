@@ -12,6 +12,9 @@ import {
   fakeOperations,
   fakePdfArtifacts,
   files,
+  projectAssignments,
+  projectCallInvitees,
+  projectCalls,
   sessions,
   users,
 } from './schema/index.js';
@@ -97,6 +100,28 @@ describe('database erasure', () => {
       const other = await expertByEmail('hugo.almeida@example.com');
       const orphanKey = 'document/contracts/orphan/signed.pdf';
       const ref = `fake-env-${newId()}`;
+      const [assignment] = await db
+        .select({ projectId: projectAssignments.projectId })
+        .from(projectAssignments)
+        .where(eq(projectAssignments.expertId, expert.id))
+        .limit(1);
+      const [ops] = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.role, 'ops'))
+        .limit(1);
+      if (assignment === undefined || ops === undefined) throw new Error('missing call fixture');
+      const callId = newId();
+      await db.insert(projectCalls).values({
+        id: callId,
+        projectId: assignment.projectId,
+        kind: 'one_to_one',
+        title: 'Erasure check',
+        startsAt: new Date(),
+        durationMinutes: 30,
+        createdBy: ops.id,
+      });
+      await db.insert(projectCallInvitees).values({ callId, expertId: expert.id });
       await db.insert(fakeOperations).values({ ref });
       await makeEnvelope(expert, ref, { signedPdfKey: orphanKey });
       await makeEnvelope(other, 'fake-env-other');
@@ -106,6 +131,12 @@ describe('database erasure', () => {
       );
 
       expect(result.fakePdfKeys).toContain(orphanKey);
+      expect(
+        await db
+          .select()
+          .from(projectCallInvitees)
+          .where(eq(projectCallInvitees.expertId, expert.id)),
+      ).toEqual([]);
       expect(await db.select().from(fakeOperations).where(eq(fakeOperations.ref, ref))).toEqual([
         { ref },
       ]);

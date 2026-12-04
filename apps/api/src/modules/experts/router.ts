@@ -3,7 +3,7 @@ import { REMOVAL_REASONS } from '@aptura/db/enums';
 import { consumeRateLimit } from '../../core/rate-limit.js';
 import { checkRequestDeadline } from '../../core/http/deadline.js';
 import { expertProcedure, opsProcedure, router } from '../../trpc.js';
-import { readMyDetails, saveDetails, saveWelcomeDetails } from './details.js';
+import { dismissWelcome, readMyDetails, saveDetails, saveWelcomeDetails } from './details.js';
 import {
   countryCodeSchema,
   detailsInputSchema,
@@ -24,6 +24,8 @@ import {
   saveContactPreferences,
 } from '../../core/email/contact-preferences.js';
 import { addExpertNote, readExpertRecord, removeExpertFromPool } from './record.js';
+import { readMyEarnings } from './earnings.js';
+import { readMySetup } from './setup.js';
 
 const ATTACH_LIMIT = { name: 'experts.attach_cv', limit: 60, windowSeconds: 15 * 60 };
 const expertInput = z.strictObject({ expertId: z.uuid() });
@@ -32,7 +34,7 @@ const privateText = z.string().trim().min(1).max(5_000);
 /** The guided setup's details step. The optional LinkedIn link and rate stay as saved. */
 const welcomeDetailsSchema = z.strictObject({
   legalName: legalNameSchema,
-  phone: phoneSchema,
+  phone: z.union([z.null(), phoneSchema]),
   countryCode: countryCodeSchema,
   timezone: timezoneSchema,
   weeklyHoursAvailable: weeklyHoursSchema,
@@ -44,6 +46,8 @@ const welcomeDetailsSchema = z.strictObject({
 });
 
 export const expertsRouter = router({
+  myEarnings: expertProcedure.query(({ ctx }) => readMyEarnings(ctx.db, ctx.user.id)),
+  mySetup: expertProcedure.query(({ ctx }) => readMySetup(ctx.db, ctx.user.id)),
   record: opsProcedure
     .input(expertInput)
     .query(({ ctx, input }) => readExpertRecord(ctx.db, ctx.user.id, input.expertId)),
@@ -81,6 +85,9 @@ export const expertsRouter = router({
   saveWelcomeDetails: expertProcedure
     .input(welcomeDetailsSchema)
     .mutation(({ ctx, input }) => saveWelcomeDetails(ctx, ctx.user.id, input)),
+
+  /** Records “I'll finish later” across browsers and future visits. */
+  dismissWelcome: expertProcedure.mutation(({ ctx }) => dismissWelcome(ctx, ctx.user.id)),
 
   /** Hours, time zone, dates and "not available right now". */
   myAvailability: expertProcedure.query(({ ctx }) => readAvailability(ctx.db, ctx.user.id)),

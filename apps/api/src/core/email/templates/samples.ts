@@ -31,6 +31,16 @@ export const SAMPLE_VARS: { [K in TemplateKey]: TemplateVars<K> } = {
     actionLabel: 'Finish onboarding',
     actionUrl: 'http://localhost:5173/onboarding',
   },
+  'expert.call_invite': {
+    firstName: 'Lena',
+    projectName: 'Oncology trial protocol review',
+    title: 'Project kickoff',
+    whenText: 'Tuesday 8 December 2026 at 10:00 UTC',
+    joinUrl: 'https://meet.example.test/project-kickoff',
+    callUrl: 'http://localhost:5173/home#calls',
+    googleCalendarUrl:
+      'https://calendar.google.com/calendar/render?action=TEMPLATE&text=Project+kickoff',
+  },
   'project.invited': {
     firstName: 'Lena',
     projectName: 'Oncology trial protocol review',

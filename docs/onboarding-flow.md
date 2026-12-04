@@ -62,3 +62,10 @@ column already existed.
 - Expert pages: `apps/expert/src/strands/pipeline/welcome.test.tsx` (step order, resume, skip,
   errors, banner, the Home hook).
 - Browser: `e2e/welcome.spec.ts` (sign up to Home; leave half-way and resume at step 2).
+
+## Next steps, not current capability
+
+The stuck board can show identity and signing blockers and send a manual reminder. Automated
+chase sequences, identity-expiry reminders, bank-detail reminders and escalation policies are
+not built. Welcome and assessment-result email templates exist without senders. Add those only
+after the core guided setup and project pipeline are stable.

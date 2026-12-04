@@ -175,8 +175,9 @@ it('shows the score against the pass mark, and how to ask a person to review a f
   expect(screen.getByTestId('marks')).toHaveTextContent('You scored 60%. The pass mark is 70%.');
   expect(screen.getByText(/checked this result before it was shared/)).toBeInTheDocument();
   const ask = screen.getByTestId('ask-for-review');
-  expect(ask).toHaveTextContent(/ask a person to review it/);
-  expect(ask.querySelector('a')?.getAttribute('href')).toMatch(/^mailto:experts@aptura\.example\?/);
+  expect(ask).toHaveTextContent(/human-review requests are not connected in this demo/i);
+  expect(ask.querySelector('a')).not.toBeInTheDocument();
+  expect(ask).toHaveTextContent('demo placeholder; not monitored');
 });
 
 it('shows the score on a pass, with no review prompt', async () => {

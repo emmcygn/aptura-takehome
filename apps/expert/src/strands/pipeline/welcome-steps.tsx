@@ -159,7 +159,10 @@ function validate(values: Values): Errors {
   const errors: Errors = {};
   const name = values.legalName.trim();
   if (name.length === 0 || name.length > 160) errors.legalName = 'Enter your full legal name.';
-  if ((values.phone.match(/[0-9]/g) ?? []).length < 5 || values.phone.trim().length > 40)
+  if (
+    values.phone.trim() !== '' &&
+    ((values.phone.match(/[0-9]/g) ?? []).length < 5 || values.phone.trim().length > 40)
+  )
     errors.phone = 'Enter a phone number with at least 5 digits.';
   if (values.countryCode === '') errors.countryCode = 'Choose your country.';
   if (values.timezone === '') errors.timezone = 'Choose your time zone.';
@@ -320,7 +323,7 @@ export function DetailsStep({
       await access.action(
         write.experts.saveWelcomeDetails.mutate({
           legalName: values.legalName.trim(),
-          phone: values.phone.trim(),
+          phone: values.phone.trim() || null,
           countryCode: values.countryCode,
           timezone: values.timezone,
           weeklyHoursAvailable: Number(values.weeklyHours.trim()),
@@ -464,8 +467,7 @@ export function DetailsStep({
           </Field>
           <Field
             label="Phone number"
-            hint="Only for your project team."
-            required
+            hint="Optional for now. You’ll need it when you apply."
             error={errors.phone}
           >
             <Input

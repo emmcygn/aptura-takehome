@@ -240,7 +240,8 @@ describe('a sent Withdraw that may still run', () => {
     expect(blocked(await submitButton())).toBe(true);
     expect(await submitButton()).toHaveAccessibleDescription(UNSURE_WITHDRAW);
     expect(
-      screen.getAllByText(/contact the team at experts@aptura.example/).length,
+      screen.getAllByText(/experts@aptura.example is a demo placeholder and is not monitored/)
+        .length,
     ).toBeGreaterThan(0);
     expect(screen.queryByText(/reload|sign in again|another tab/i)).toBeNull();
   });
@@ -877,7 +878,7 @@ describe('when Submit, Withdraw or a test link shows that access is lost', () =>
       await act(async () => read.resolve(ok(page)));
       expect(await screen.findByText(job.title, { selector: 'h2' })).toBeVisible();
       expect(screen.getByRole('alert')).toHaveTextContent(
-        /Contact the team at experts@aptura.example if you need help/,
+        /experts@aptura.example is a demo placeholder and is not monitored/,
       );
       // It was a definite refusal, so nothing is left waiting.
       expect(getSubmitMarker(app.cache(), account.id, applicationId)).toBeUndefined();
@@ -1076,11 +1077,11 @@ describe('Submit uses only what this page shows', () => {
 });
 
 describe('only a draft can be withdrawn here', () => {
-  const contact = /To withdraw this application, contact the team at experts@aptura.example/;
+  const contact = /Withdrawal support is unavailable in this demo.*experts@aptura.example/s;
   const at = (status: string) => ({ ...reviewing, status, canWithdraw: false });
 
   it.each(['submitted', 'in_assessment', 'passed', 'offered', 'onboarding', 'ready', 'staffed'])(
-    'says to contact the team at experts@aptura.example when a fresh page, or one after a reload, shows %s',
+    'labels the demo contact placeholder when a fresh page, or one after a reload, shows %s',
     async (status) => {
       const app = open();
       app.answers['applications.get'] = () => ok(at(status));
@@ -1139,7 +1140,7 @@ describe('what the page says and reads after Submit', () => {
     await userEvent.click(button);
     expect(await screen.findByText(/Your application was submitted. Checking/)).toBeVisible();
     expect(
-      screen.queryByText(/could not yet confirm|contact the team at experts@aptura.example/),
+      screen.queryByText(/could not yet confirm|demo placeholder and is not monitored/),
     ).toBeNull();
     expect(screen.getByLabelText(/Legal name/)).toBeDisabled();
     await act(async () => read.resolve(lost('applications.get')));

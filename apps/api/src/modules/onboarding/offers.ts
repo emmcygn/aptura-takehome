@@ -588,7 +588,7 @@ export async function respondToOffer(
       const respondedAt = new Date(clock);
       if (!(await isExpertAvailable(tx, expertId, status === 'declined'))) {
         throw accountBlocked(
-          'Your account cannot be changed right now. Contact the team at experts@aptura.example if you need help.',
+          'Your account cannot be changed right now. experts@aptura.example is a demo placeholder and is not monitored.',
         );
       }
       if (offer.status === status) {

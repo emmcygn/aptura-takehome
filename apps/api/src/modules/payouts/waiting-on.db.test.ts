@@ -18,6 +18,6 @@ it('picks the while-you-wait wording from the state that matters most', async ()
     return (await myPayoutStatus(db, user.id)).waitingOn;
   };
   expect(await waiting('keiko.tanaka@example.com')).toBe('approval');
-  expect(await waiting('hugo.almeida@example.com')).toBe('answer');
+  expect(await waiting('hugo.almeida@example.com')).toBe('onboarding');
   expect(await waiting('liora.venn@example.com')).toBe('project');
 });

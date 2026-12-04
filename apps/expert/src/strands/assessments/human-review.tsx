@@ -1,29 +1,21 @@
-import { Card } from '@aptura/ui';
+import { Card, CONTACT_LABEL } from '@aptura/ui';
 
 /**
  * Where an expert asks a person to look again. The same inbox the emails name
  * (`apps/api/src/core/email/templates/layout.ts`). Draft: solicitor to review.
  */
-export const REVIEW_EMAIL = 'experts@aptura.example';
+export const REVIEW_EMAIL = CONTACT_LABEL;
 
-function ReviewLink({ subject }: { subject: string }) {
-  return (
-    <a
-      className="font-medium underline underline-offset-2"
-      href={`mailto:${REVIEW_EMAIL}?subject=${encodeURIComponent(subject)}`}
-    >
-      {REVIEW_EMAIL}
-    </a>
-  );
+function ReviewContact() {
+  return <span className="font-medium">{REVIEW_EMAIL}</span>;
 }
 
 /** Under a result: a person can look again, and how to ask (compliance C6). */
 export function AskForReview({ title }: { title: string }) {
   return (
     <p data-testid="ask-for-review">
-      If you think something went wrong, ask a person to review it: email{' '}
-      <ReviewLink subject={`Please review my result: ${title}`} />. You don&apos;t need to give a
-      reason, and a person on the Aptura team will reply.
+      If you think something went wrong, human-review requests are not connected in this demo.
+      Contact placeholder: <ReviewContact />. Result: {title}.
     </p>
   );
 }
@@ -46,8 +38,8 @@ export function TierNotice() {
           of your data.
         </p>
         <p>
-          If you think a decision about you is wrong, ask a person to review it: email{' '}
-          <ReviewLink subject="Please review a decision about my work" />.
+          Human-review requests are not connected in this demo. Contact placeholder:{' '}
+          <ReviewContact />.
         </p>
       </div>
     </Card>

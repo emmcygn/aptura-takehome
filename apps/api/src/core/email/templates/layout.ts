@@ -3,6 +3,7 @@
  * text and one black button. Inline styles only, since mail apps drop <style> blocks.
  * Colours come from packages/ui/src/styles.css.
  */
+import { CONTACT_EMAIL as DOMAIN_CONTACT_EMAIL, DEMO_CONTACT_NOTE } from '@aptura/domain';
 
 export interface RenderedEmail {
   subject: string;
@@ -20,8 +21,8 @@ export interface RenderedEmail {
 export const POSTAL_ADDRESS =
   'Aptura Ltd (placeholder), company no. TBC, 1 Example Street, London EC1A 1AA, United Kingdom';
 
-/** Who an expert writes to. Made-up (`.example` never delivers); set the real inbox before launch. */
-export const CONTACT_EMAIL = 'experts@aptura.example';
+/** Kept as a template export for callers; the literal lives in the domain contact config. */
+export const CONTACT_EMAIL = DOMAIN_CONTACT_EMAIL;
 
 const INK = '#111111';
 const MUTED = '#666666';
@@ -116,7 +117,7 @@ function blockText(block: Block): string {
   return [...(block.title === undefined ? [] : [block.title.toUpperCase()]), ...rows].join('\n');
 }
 
-const contactText = `Questions? Email ${CONTACT_EMAIL} and a person on the Aptura team will reply.`;
+const contactText = DEMO_CONTACT_NOTE;
 
 /**
  * The site that serves `/brand/aptura-mark.png` (the expert site). Set only while one email
@@ -197,7 +198,7 @@ export function render(layout: Layout): RenderedEmail {
   const button = `<table role="presentation" cellpadding="0" cellspacing="0" style="margin:4px 0 12px"><tr><td style="background:${INK};border-radius:6px"><a href="${url}" style="display:inline-block;padding:12px 20px;font:600 15px/1 ${FONT};color:#ffffff;text-decoration:none">${escapeHtml(layout.action.label)}</a></td></tr></table>`;
   const fallback = `<p style="margin:0 0 20px;font:12px/1.5 ${FONT};color:${MUTED}">Button not working? Copy this link into your browser:<br><a href="${url}" style="color:${MUTED};word-break:break-all">${url}</a></p>`;
   const nextHtml = `<p style="margin:8px 0 12px;padding-top:16px;border-top:1px solid ${LINE};font:15px/1.55 ${FONT};color:${INK}"><strong>What to do next:</strong> ${escapeHtml(layout.next)}</p>`;
-  const contact = `<p style="margin:0;font:13px/1.5 ${FONT};color:${MUTED}">Questions? Email <a href="mailto:${CONTACT_EMAIL}" style="color:${INK}">${CONTACT_EMAIL}</a> and a person on the Aptura team will reply.</p>`;
+  const contact = `<p style="margin:0;font:13px/1.5 ${FONT};color:${MUTED}">${escapeHtml(DEMO_CONTACT_NOTE)}</p>`;
   const headline = `<h1 style="margin:0 0 16px;font:600 22px/1.3 ${FONT};letter-spacing:-0.01em;color:${INK}">${escapeHtml(layout.headline)}</h1>`;
   const unsubscribe =
     layout.unsubscribeUrl !== undefined

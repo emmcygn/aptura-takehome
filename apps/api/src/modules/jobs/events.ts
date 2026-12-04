@@ -21,6 +21,7 @@ export const JOB_FIELDS = [
   'pay',
   'steps',
   'estimates',
+  'expected_units',
 ] as const;
 export type JobField = (typeof JOB_FIELDS)[number];
 

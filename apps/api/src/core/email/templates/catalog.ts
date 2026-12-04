@@ -236,6 +236,45 @@ export const TEMPLATES = {
       }),
   ),
 
+  /** A real project call record; experts can open it, join it, or add it to their calendar. */
+  'expert.call_invite': define(
+    z.object({
+      firstName: name,
+      projectName: title,
+      title,
+      whenText: z.string().trim().min(1).max(160),
+      joinUrl: link.optional(),
+      callUrl: link,
+      googleCalendarUrl: link,
+    }),
+    (v) =>
+      render({
+        subject: `${v.title} — ${v.projectName}`,
+        preheader: `${v.whenText}. Add the call to your calendar.`,
+        greeting: `Hi ${v.firstName},`,
+        headline: `You're invited to ${v.title}.`,
+        blocks: [
+          {
+            kind: 'facts',
+            rows: [
+              ['Project', v.projectName],
+              ['When', v.whenText],
+              ['Join', v.joinUrl ?? 'Link to follow'],
+            ],
+          },
+          {
+            kind: 'text',
+            text: `Add it to Google Calendar: ${v.googleCalendarUrl}`,
+          },
+        ],
+        next:
+          v.joinUrl === undefined
+            ? 'The joining link will appear on your Home page when it is ready.'
+            : 'Open your Home page at the scheduled time to join.',
+        action: { label: 'View call', url: v.callUrl },
+      }),
+  ),
+
   /**
    * An invitation to a specific project, with its pay and what the work is. With
    * `pastProjectName` it is written for someone who has worked with us before.

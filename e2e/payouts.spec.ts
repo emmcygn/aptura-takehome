@@ -3,10 +3,10 @@ import { expect, signIn, test } from './fixtures.js';
 
 /*
  * The payouts loop: the "while you wait" card, the practice payout page, ops
- * marking work complete, and the expert seeing the invoice paid. Keiko is
+ * marking work complete, and the expert seeing the invoice paid. Jonas is
  * staffed and has no payout details in the seed. No real bank details exist.
  */
-const KEIKO = { name: 'Keiko Tanaka', email: 'keiko.tanaka@example.com' };
+const JONAS = { name: 'Jonas Weber', email: 'jonas.weber@example.com' };
 
 test.describe.configure({ retries: 0 });
 
@@ -17,8 +17,15 @@ test('expert sets up payouts while waiting, then gets paid automatically', async
   test.setTimeout(120_000);
 
   await test.step('the expert sees the while-you-wait card and adds practice details', async () => {
-    await signIn(expert, 'expert', { email: KEIKO.email, password: seedPassword });
-    await expert.goto(origin('expert') + '/projects');
+    await signIn(expert, 'expert', { email: JONAS.email, password: seedPassword });
+    await expert.goto(origin('expert') + '/home');
+    const showAll = expert.getByRole('button', { name: /^Show all \(/ });
+    if ((await showAll.count()) > 0) await showAll.click();
+    const bank = expert
+      .getByTestId('setup-steps-grid')
+      .getByRole('article')
+      .filter({ has: expert.getByRole('heading', { name: 'Bank details' }) });
+    await bank.getByRole('link', { name: 'Add details' }).click();
     const card = expert.getByTestId('payout-card');
     await expect(
       card.getByText('While you wait, add your bank details so nothing holds up your pay.'),
@@ -30,7 +37,7 @@ test('expert sets up payouts while waiting, then gets paid automatically', async
     await expect(expert.getByLabel('Account number')).toHaveValue(/^•••• •••• \d{2}$/);
     await expert.getByRole('button', { name: 'Save practice details' }).click();
 
-    await expect(expert).toHaveURL(/\/projects$/);
+    await expect(expert).toHaveURL(/\/payments$/);
     await expect(expert.getByTestId('payout-card').getByText('Payout ready ✓')).toBeVisible();
   });
 
@@ -42,7 +49,7 @@ test('expert sets up payouts while waiting, then gets paid automatically', async
       await ops.goto(origin('ops') + '/payouts');
       const assignment = ops
         .getByTestId('payout-assignment')
-        .filter({ has: ops.getByRole('heading', { name: KEIKO.name }) })
+        .filter({ has: ops.getByRole('heading', { name: JONAS.name }) })
         .first();
       await expect(assignment.getByText('Payout ready')).toBeVisible();
       await assignment.getByLabel(/^What was delivered/).fill('Made-up deliverable 1, this month');

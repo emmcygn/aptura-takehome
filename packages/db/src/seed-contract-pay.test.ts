@@ -4,6 +4,7 @@ import { seedContractPay } from './seed-contract-pay.js';
 
 const cases = [
   ['hour', 'USD', 105, 'USD 1.05 per hour'],
+  ['hour', 'GBP', 7500, 'GBP 75.00 per hour'],
   ['day', 'USD', 10000, 'USD 100.00 per day'],
   ['task', 'JPY', 32000, 'JPY 32000 per task'],
   ['case', 'USD', 5, 'USD 0.05 per case'],

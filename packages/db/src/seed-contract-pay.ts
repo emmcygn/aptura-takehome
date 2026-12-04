@@ -19,6 +19,7 @@ function formatSeedAmount(rateMinor: number, currency: string): string {
   // These are the currencies used by the demo. The format is independent of locale and ICU.
   switch (currency) {
     case 'USD':
+    case 'GBP':
       return (rateMinor / 100).toFixed(2);
     case 'JPY':
       return String(rateMinor);

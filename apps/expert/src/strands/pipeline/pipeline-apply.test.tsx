@@ -44,6 +44,10 @@ const job = {
   ],
   totalMinutes: 55,
   accountPaused: false,
+  targetPassRatePct: null,
+  expectedUnits: null,
+  estimateMinor: null,
+  estimateCurrency: null,
   apply: { mode: 'start', applicationId: null },
 };
 
@@ -187,19 +191,44 @@ describe('opportunities', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('No open projects right now.')).toBeVisible();
   });
-
-  // Review comment (General): copy aligned with aptura.ai (project-context/notes/aptura-voice.md).
-  it('opens Home with a line in the Aptura voice', async () => {
-    open('/home', { 'jobs.list': () => ({ jobs: [], nextCursor: null }) });
-    const intro = await screen.findByTestId('home-intro');
-    expect(intro).toHaveTextContent('Your judgment is what makes AI better.');
-    expect(intro).toHaveTextContent(/see it before you start/);
-    // Voice guide: no hiring or gig words, no promises of income.
-    expect(intro.textContent).not.toMatch(/hire|candidate|applicant|gig|freelanc|guarantee/i);
-  });
 });
 
 describe('an opportunity', () => {
+  it('shows selectivity, the work estimate and private practice link when available', async () => {
+    open(`/opportunities/${jobId}`, {
+      'jobs.get': {
+        ...job,
+        targetPassRatePct: 15,
+        expectedUnits: 15,
+        estimateMinor: 135_000,
+        estimateCurrency: 'GBP',
+      },
+    });
+    const panel = (await screen.findByRole('heading', { name: 'How selective is this?' })).closest(
+      'section',
+    );
+    if (panel === null) throw new Error('Missing selectivity panel');
+    expect(
+      within(panel).getByText("About 15 in 100 people pass this project's test."),
+    ).toBeVisible();
+    expect(within(panel).getByText('up to £1,350 for ~15 hours')).toBeVisible();
+    expect(within(panel).getByRole('link', { name: 'Practice first' })).toHaveAttribute(
+      'href',
+      `/opportunities/${jobId}/practice`,
+    );
+  });
+
+  it('omits unavailable selectivity and estimate copy but still offers practice', async () => {
+    open(`/opportunities/${jobId}`, { 'jobs.get': job });
+    const panel = (await screen.findByRole('heading', { name: 'How selective is this?' })).closest(
+      'section',
+    );
+    if (panel === null) throw new Error('Missing selectivity panel');
+    expect(within(panel).queryByText(/in 100 people pass/)).toBeNull();
+    expect(within(panel).queryByText(/up to .* for ~/)).toBeNull();
+    expect(within(panel).getByRole('link', { name: 'Practice first' })).toBeVisible();
+  });
+
   it('shows the steps with their times and starts an application', async () => {
     const { router, calls } = open(`/opportunities/${jobId}`, {
       'jobs.get': job,
@@ -246,7 +275,7 @@ describe('an opportunity', () => {
     ['paused', 'This job is paused. You can apply if it opens again.'],
     [
       'blocked',
-      'Your account cannot apply right now. Contact the team at experts@aptura.example if you need help.',
+      'Your account cannot apply right now. experts@aptura.example is a demo placeholder and is not monitored.',
     ],
   ])('explains a %s job and offers no Start button', async (mode, text) => {
     open(`/opportunities/${jobId}`, {
@@ -387,7 +416,7 @@ describe('submitting', () => {
     [
       'account_blocked',
       403,
-      'Your account cannot apply right now. Contact the team at experts@aptura.example if you need help.',
+      'Your account cannot apply right now. experts@aptura.example is a demo placeholder and is not monitored.',
     ],
     ['steps_unfinished', 412, 'Add your CV and complete your details, then submit.'],
   ])('explains %s', async (reason, status, text) => {
@@ -699,7 +728,8 @@ describe('Submit markers and the account-wide lock', () => {
     await user.click(await screen.findByRole('button', { name: 'Submit application' }));
     expect(await screen.findByText(/may have been submitted/)).toBeVisible();
     expect(
-      screen.getAllByText(/contact the team at experts@aptura.example/).length,
+      screen.getAllByText(/experts@aptura.example is a demo placeholder and is not monitored/)
+        .length,
     ).toBeGreaterThan(0);
     expect(screen.queryByText(/reload|sign out/i)).toBeNull();
     for (const change of [
@@ -1334,7 +1364,7 @@ describe('the lists', () => {
 describe('the home page requests', () => {
   // `app.test.tsx` ("discards an old private reply") answers every call except `auth.me` with
   // one shared pending reply slot. This records what writes to such a slot on the home page.
-  it('asks for the job list on its own, before anything else but the session', async () => {
+  it('loads the page jobs and the global earnings pill after the session', async () => {
     const paths: string[] = [];
     network((path) => {
       paths.push(path);
@@ -1343,7 +1373,12 @@ describe('the home page requests', () => {
     const router = createAppRouter(createMemoryHistory({ initialEntries: ['/opportunities'] }));
     render(<App router={router} />, { onCaughtError: () => undefined });
     await screen.findByRole('button', { name: account.fullName });
-    await waitFor(() => expect(paths.filter((path) => path !== 'auth.me')).toEqual(['jobs.list']));
+    await waitFor(() =>
+      expect(paths.filter((path) => path !== 'auth.me').sort()).toEqual([
+        'experts.myEarnings',
+        'jobs.list',
+      ]),
+    );
   });
 });
 

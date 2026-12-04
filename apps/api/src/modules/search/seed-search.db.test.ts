@@ -50,7 +50,7 @@ const names = (rows: { name: string }[]) => rows.map(({ name }) => name).sort();
 
 describe('pool search on the demo data', () => {
   it('finds the demo experts by skill, field, score and project', async () => {
-    expect(await search({})).toHaveLength(55);
+    expect(await search({})).toHaveLength(59);
     const clinical = names(await search({ skills: { terms: ['clinical trials'], match: 'any' } }));
     expect(clinical).toHaveLength(9);
     expect(clinical).toEqual(

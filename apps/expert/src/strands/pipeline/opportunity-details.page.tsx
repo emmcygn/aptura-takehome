@@ -2,8 +2,10 @@ import {
   ActionRow,
   Button,
   ButtonLink,
+  Card,
   CardSkeleton,
   ErrorState,
+  formatMoney,
   Loading,
   TextLink,
 } from '@aptura/ui';
@@ -29,7 +31,7 @@ const explanations: Readonly<Partial<Record<Job['apply']['mode'], string>>> = {
   paused: 'This job is paused. You can apply if it opens again.',
   closed: 'This job is closed to new applications.',
   blocked:
-    'Your account cannot apply right now. Contact the team at experts@aptura.example if you need help.',
+    'Your account cannot apply right now. experts@aptura.example is a demo placeholder and is not monitored.',
 };
 
 const quickApplyKey = (jobId: string) => ['pipeline', 'quick-apply', jobId] as const;
@@ -133,6 +135,26 @@ function Opportunity({ jobId }: { jobId: string }) {
         </p>
       )}
       <ListingTerms job={job.data} />
+      <Card title="How selective is this?">
+        <div className="flex flex-col items-start gap-3">
+          {job.data.targetPassRatePct != null && (
+            <p>About {job.data.targetPassRatePct} in 100 people pass this project&apos;s test.</p>
+          )}
+          {job.data.estimateMinor != null &&
+            job.data.estimateCurrency != null &&
+            job.data.expectedUnits != null && (
+              <p className="font-medium">
+                up to{' '}
+                {formatMoney(job.data.estimateMinor, job.data.estimateCurrency).replace(
+                  /([.,])00(?=\D*$)/,
+                  '',
+                )}{' '}
+                for ~{job.data.expectedUnits} hours
+              </p>
+            )}
+          <ButtonLink href={`/opportunities/${jobId}/practice`}>Practice first</ButtonLink>
+        </div>
+      </Card>
       {explanation !== undefined && !gone && <p role="status">{explanation}</p>}
       {job.data.accountPaused && (mode === 'start' || mode === 'continue') && !gone && (
         <p role="status">{PAUSED_ACCOUNT_TEXT}</p>

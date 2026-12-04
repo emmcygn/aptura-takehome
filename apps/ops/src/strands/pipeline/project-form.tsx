@@ -8,6 +8,7 @@ export type ProjectFormValues = {
   requiredSkills: string[];
   requiredDomains: string[];
   headcountTarget: number | null;
+  targetPassRatePct: number | null;
   startsOn: string | null;
   endsOn: string | null;
 };
@@ -102,6 +103,7 @@ export function ProjectForm({
   const [skills, setSkills] = useState(initial?.requiredSkills ?? []);
   const [domains, setDomains] = useState(initial?.requiredDomains ?? []);
   const [headcount, setHeadcount] = useState(String(initial?.headcountTarget ?? ''));
+  const [targetPassRate, setTargetPassRate] = useState(String(initial?.targetPassRatePct ?? ''));
   const [startsOn, setStartsOn] = useState(initial?.startsOn ?? '');
   const [endsOn, setEndsOn] = useState(initial?.endsOn ?? '');
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -116,6 +118,10 @@ export function ProjectForm({
     if (count !== null && (!Number.isInteger(count) || count < 1)) {
       found.headcount = 'Use a whole number, 1 or more.';
     }
+    const passRate = targetPassRate.trim() === '' ? null : Number(targetPassRate);
+    if (passRate !== null && (!Number.isInteger(passRate) || passRate < 1 || passRate > 100)) {
+      found.targetPassRate = 'Use a whole percentage from 1 to 100.';
+    }
     if (startsOn !== '' && endsOn !== '' && endsOn < startsOn) {
       found.endsOn = 'The end date cannot be before the start date.';
     }
@@ -128,6 +134,7 @@ export function ProjectForm({
       requiredSkills: skills,
       requiredDomains: domains,
       headcountTarget: count,
+      targetPassRatePct: passRate,
       startsOn: startsOn === '' ? null : startsOn,
       endsOn: endsOn === '' ? null : endsOn,
     });
@@ -173,6 +180,18 @@ export function ProjectForm({
               inputMode="numeric"
               value={headcount}
               onChange={(e) => setHeadcount(e.target.value)}
+            />
+          </Field>
+          <Field
+            label="Target test pass rate (%)"
+            hint="Experts see this as “About N in 100 pass”."
+            error={errors.targetPassRate}
+            optional
+          >
+            <Input
+              inputMode="numeric"
+              value={targetPassRate}
+              onChange={(e) => setTargetPassRate(e.target.value)}
             />
           </Field>
           <div className="grid gap-4 sm:grid-cols-2">

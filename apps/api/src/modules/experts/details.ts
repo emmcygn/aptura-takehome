@@ -1,4 +1,11 @@
-import { expertProfiles, files, lockExpertsForPersonalData, users, type Db } from '@aptura/db';
+import {
+  events as eventRows,
+  expertProfiles,
+  files,
+  lockExpertsForPersonalData,
+  users,
+  type Db,
+} from '@aptura/db';
 import { and, eq, isNotNull, isNull, sql } from 'drizzle-orm';
 import type { Context } from '../../context.js';
 import { AppError } from '../../core/errors/app-error.js';
@@ -18,7 +25,7 @@ const accountBlocked = () =>
     code: 'FORBIDDEN',
     reason: 'account_blocked',
     message:
-      'Your account cannot be changed right now. Contact the team at experts@aptura.example if you need help.',
+      'Your account cannot be changed right now. experts@aptura.example is a demo placeholder and is not monitored.',
   });
 
 export interface MyDetails {
@@ -85,11 +92,33 @@ export async function readMyDetails(db: Db, expertId: string): Promise<MyDetails
 /** The guided setup's details: the required apply details plus a headline. */
 export interface WelcomeDetailsInput {
   legalName: string;
-  phone: string;
+  phone: string | null;
   countryCode: string;
   timezone: string;
   weeklyHoursAvailable: number;
   headline: string;
+}
+
+/** Persist that the guided setup was offered, so Home never traps this expert again. */
+export async function dismissWelcome(ctx: Pick<Context, 'db' | 'deadline'>, expertId: string) {
+  checkRequestDeadline(ctx.deadline);
+  await retryableTransaction(ctx.db, async (tx) => {
+    await lockExpertsForPersonalData(tx, [expertId]);
+    const [existing] = await tx
+      .select({ id: eventRows.id })
+      .from(eventRows)
+      .where(and(eq(eventRows.expertId, expertId), eq(eventRows.type, 'expert.welcome_dismissed')))
+      .limit(1);
+    if (existing !== undefined) return;
+    await recordModuleEvent(tx, events, {
+      actor: { id: expertId, role: 'expert' },
+      expertId,
+      type: 'expert.welcome_dismissed',
+      subjectType: 'expert_profile',
+      subjectId: expertId,
+    });
+  }).catch(rethrowDatabaseError);
+  return { dismissed: true as const };
 }
 
 type ProfileRow = typeof expertProfiles.$inferSelect;

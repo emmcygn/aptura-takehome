@@ -68,7 +68,9 @@ async function expectRecent(ops: Page, id: string, text: string) {
         await ops.getByRole('button', { name: 'Refresh' }).click();
         return ops.getByRole('row').filter({ hasText: id }).filter({ hasText: text }).count();
       },
-      { timeout: 45_000, intervals: [1_000, 2_000] },
+      // A previous intake spec can own this minute's dedup job. Its end-of-minute sweep
+      // deliberately picks up later imports, which can take just over a minute.
+      { timeout: 75_000, intervals: [1_000, 2_000] },
     )
     .toBe(1);
 }
@@ -78,7 +80,7 @@ test.describe.configure({ retries: 0 });
 test('a webhook test send is accepted and merged; a bad one is quarantined, fixed and replayed', async ({
   page: ops,
 }) => {
-  test.setTimeout(150_000);
+  test.setTimeout(180_000);
   await signIn(ops, 'ops');
   await ops.goto(origin('ops') + '/sources');
   await expect(ops.getByRole('table', { name: 'Intake sources' })).toBeVisible();

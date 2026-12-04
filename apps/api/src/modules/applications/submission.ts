@@ -91,7 +91,7 @@ export async function checkCanApply(tx: Tx, expertId: string): Promise<void> {
       code: 'FORBIDDEN',
       reason: 'account_blocked',
       message:
-        'Your account cannot apply right now. Contact the team at experts@aptura.example if you need help.',
+        'Your account cannot apply right now. experts@aptura.example is a demo placeholder and is not monitored.',
     });
   }
 }
@@ -111,7 +111,7 @@ async function checkActiveAccount(tx: Tx, expertId: string): Promise<void> {
       code: 'FORBIDDEN',
       reason: 'account_blocked',
       message:
-        'Your account cannot be changed right now. Contact the team at experts@aptura.example if you need help.',
+        'Your account cannot be changed right now. experts@aptura.example is a demo placeholder and is not monitored.',
     });
   }
 }

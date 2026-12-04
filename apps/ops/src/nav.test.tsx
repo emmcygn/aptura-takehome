@@ -49,11 +49,7 @@ describe('the ops menu', () => {
     open('/projects/p1/staffing');
     const link = await within(await findMain()).findByRole('link', { name: 'Projects' });
     expect(link).toHaveAttribute('aria-current', 'page');
-    expect(within(main()).getByRole('button', { name: 'Projects' })).toHaveAttribute(
-      'aria-expanded',
-      'true',
-    );
-    expect(within(main()).getByRole('button', { name: 'Pipeline' })).toHaveAttribute(
+    expect(within(main()).getByRole('button', { name: 'More' })).toHaveAttribute(
       'aria-expanded',
       'false',
     );
@@ -63,7 +59,7 @@ describe('the ops menu', () => {
     open('/sourcing?tab=duplicates');
     const link = await within(await findMain()).findByRole('link', { name: 'Duplicates' });
     expect(link).toHaveAttribute('aria-current', 'page');
-    expect(within(main()).getByRole('link', { name: 'Overview' })).not.toHaveAttribute(
+    expect(within(main()).getByRole('link', { name: 'Sourcing overview' })).not.toHaveAttribute(
       'aria-current',
     );
   });
@@ -92,29 +88,27 @@ describe('the ops menu', () => {
   });
 
   it('has no tab bar on a page without siblings', async () => {
-    open('/jobs');
-    await screen.findByRole('heading', { name: 'Jobs', level: 1 });
+    open('/projects');
+    await screen.findByRole('heading', { name: 'Projects', level: 1 });
     expect(screen.getAllByRole('navigation')).toEqual([main()]);
   });
 
-  it('opens and closes groups with the keyboard, remembers them, and passes axe', async () => {
+  it('opens and closes groups, remembers them, and passes axe', async () => {
     const user = userEvent.setup();
-    open('/jobs');
-    await screen.findByRole('heading', { name: 'Jobs', level: 1 });
-    const quality = within(main()).getByRole('button', { name: 'Quality' });
+    open('/projects');
+    await screen.findByRole('heading', { name: 'Projects', level: 1 });
+    const quality = within(main()).getByRole('button', { name: 'More' });
     expect(quality).toHaveAttribute('aria-controls');
-    quality.focus();
-    await user.keyboard('{Enter}');
+    await user.click(quality);
     expect(quality).toHaveAttribute('aria-expanded', 'true');
-    const list = within(main()).getByRole('list', { name: 'Quality' });
+    const list = within(main()).getByRole('list', { name: 'More' });
     expect(quality.getAttribute('aria-controls')).toBe(list.id);
     await user.tab();
-    expect(within(list).getByRole('link', { name: 'Reviews' })).toHaveFocus();
+    expect(within(list).getByRole('link', { name: 'Sourcing overview' })).toHaveFocus();
     expect(JSON.parse(window.localStorage.getItem('aptura:ops:nav-open') ?? '[]')).toContain(
-      'Quality',
+      'More',
     );
-    quality.focus();
-    await user.keyboard(' ');
+    await user.click(quality);
     expect(quality).toHaveAttribute('aria-expanded', 'false');
     expect(list).not.toBeVisible();
     document.documentElement.lang = 'en';

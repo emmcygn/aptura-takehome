@@ -1,5 +1,5 @@
 import { verify } from '@node-rs/argon2';
-import { count, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, count, desc, eq, isNull, notInArray, sql } from 'drizzle-orm';
 import type { PgTable } from 'drizzle-orm/pg-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { assessmentResults } from './assessment-results.js';
@@ -38,12 +38,13 @@ const PASSWORD = 'seed-test-password';
 let database: TestDatabase;
 let db: Db;
 let summary: SeedSummary;
+const seedNow = new Date();
 
 // The seed is checked in its own database so its counts are exact.
 beforeAll(async () => {
   database = await createTestDatabase(loadTestEnv().DATABASE_URL);
   db = createDb(database.url, { max: 2 });
-  summary = await seed(db, { password: PASSWORD });
+  summary = await seed(db, { password: PASSWORD, now: seedNow });
 });
 
 afterAll(async () => {
@@ -56,7 +57,7 @@ async function countRows(table: PgTable): Promise<number> {
   return row?.value ?? 0;
 }
 
-it('only publishes a job that an expert can finish with just the quiz', async () => {
+it('publishes the demo jobs and keeps the evidence-reviewer quiz flow', async () => {
   const published = await db
     .select({
       id: jobs.id,
@@ -69,14 +70,12 @@ it('only publishes a job that an expert can finish with just the quiz', async ()
     .from(jobs)
     .leftJoin(projects, eq(projects.id, jobs.projectId))
     .where(eq(jobs.status, 'published'));
-  expect(published).toMatchObject([
-    {
-      title: 'Oncology evidence reviewer',
-      project: 'Oncology trial protocol review',
-      projectStatus: 'active',
-    },
+  expect(published.map(({ title }) => title).sort()).toEqual([
+    'DCF model task author',
+    'Financial model auditor',
+    'Oncology evidence reviewer',
   ]);
-  const [job] = published;
+  const job = published.find(({ title }) => title === 'Oncology evidence reviewer');
   if (!job) throw new Error('Missing published job');
   // One amount, so ops can use it in an offer as it is.
   expect(job.minMinor).toBe(job.maxMinor);
@@ -115,7 +114,20 @@ it('only publishes a job that an expert can finish with just the quiz', async ()
 
 it('gives newer expert accounts later IDs, as real sign-ups do', async () => {
   const experts = () =>
-    db.select({ email: users.email }).from(users).where(eq(users.role, 'expert'));
+    db
+      .select({ email: users.email })
+      .from(users)
+      .where(
+        and(
+          eq(users.role, 'expert'),
+          notInArray(users.email, [
+            'theo.marsh@example.com',
+            'dcf.nadia@example.com',
+            'dcf.omar@example.com',
+            'dcf.lila@example.com',
+          ]),
+        ),
+      );
   const byId = await experts().orderBy(desc(users.id));
   const bySignUp = await experts().orderBy(desc(users.createdAt));
 
@@ -171,12 +183,20 @@ const expectedListings = [
     rateUnit: 'hour',
   },
   {
+    title: 'DCF model task author',
+    status: 'published',
+    rateMinMinor: 7500,
+    rateMaxMinor: 9000,
+    currency: 'GBP',
+    rateUnit: 'hour',
+  },
+  {
     title: 'Financial model auditor',
-    status: 'draft',
-    rateMinMinor: 32000,
-    rateMaxMinor: 58000,
-    currency: 'JPY',
-    rateUnit: 'task',
+    status: 'published',
+    rateMinMinor: 7500,
+    rateMaxMinor: 9000,
+    currency: 'GBP',
+    rateUnit: 'hour',
   },
   {
     title: 'Join the Aptura expert pool',
@@ -237,7 +257,7 @@ const expectedOffers = [
     email: 'keiko.tanaka@example.com',
     title: 'Financial model auditor',
     status: 'accepted',
-    contractAmount: 'JPY 32000 per task',
+    contractAmount: 'GBP 80.00 per hour',
     staffed: true,
   },
   {
@@ -265,14 +285,14 @@ const expectedOffers = [
     email: 'priya.noll@example.com',
     title: 'Financial model auditor',
     status: 'accepted',
-    contractAmount: 'JPY 32000 per task',
+    contractAmount: 'GBP 80.00 per hour',
     staffed: false,
   },
   {
     email: 'soren.quill@example.com',
     title: 'Financial model auditor',
     status: 'accepted',
-    contractAmount: 'JPY 32000 per task',
+    contractAmount: 'GBP 80.00 per hour',
     staffed: false,
   },
   {
@@ -369,7 +389,7 @@ async function readSeedPay() {
   expect(offerRows).toHaveLength(await countRows(offers));
   expect(offerEvents).toHaveLength(20);
   expect(contractRows).toHaveLength(9);
-  expect(assignments).toHaveLength(6);
+  expect(assignments).toHaveLength(7);
   expect(contractRows).toHaveLength(await countRows(contracts));
   expect(assignments).toHaveLength(await countRows(projectAssignments));
 
@@ -392,8 +412,10 @@ async function readSeedPay() {
     } else {
       expect(respondedAt).toBeNull();
     }
+    // Finance offers predate the final-build listing change and retain their accepted £80 rate.
+    const expectedRate = expected.title === 'Financial model auditor' ? 8000 : listing.rateMinMinor;
     expect(pay).toEqual({
-      rateMinor: listing.rateMinMinor,
+      rateMinor: expectedRate,
       currency: listing.currency,
       rateUnit: listing.rateUnit,
     });
@@ -451,7 +473,7 @@ async function readSeedPay() {
 
     const linkedAssignments = assignments.filter(
       ({ assignment }) =>
-        assignment.status === 'active' && assignment.expertId === application.expertId,
+        assignment.status === 'active' && assignment.applicationId === application.id,
     );
     expect(linkedAssignments).toHaveLength(expected.staffed ? 1 : 0);
     const assignmentPay = linkedAssignments.map(({ assignment, project }) => {
@@ -641,14 +663,71 @@ describe('seed', () => {
       .groupBy(users.role);
     const evergreen = await db.select({ value: count() }).from(jobs).where(isNull(jobs.projectId));
 
-    expect(summary).toMatchObject({ seeded: true, opsUsers: 2, experts: 55 });
+    expect(summary).toMatchObject({ seeded: true, opsUsers: 2, experts: 59 });
     expect(byRole.find((row) => row.role === 'ops')?.value).toBe(2);
-    expect(byRole.find((row) => row.role === 'expert')?.value).toBe(55);
-    expect(await countRows(projects)).toBe(3);
-    expect(await countRows(jobs)).toBe(6);
+    expect(byRole.find((row) => row.role === 'expert')?.value).toBe(59);
+    expect(await countRows(projects)).toBe(4);
+    expect(await countRows(jobs)).toBe(7);
     expect(evergreen[0]?.value).toBe(1);
     expect(await countRows(assessments)).toBe(3);
     expect(await countRows(contractTemplates)).toBe(1);
+  });
+
+  it('keeps the seeded timeline chronological and inside project dates', async () => {
+    const futureEvents = await db.execute<{ id: string }>(sql`
+      SELECT id FROM events WHERE occurred_at > ${seedNow.toISOString()}::timestamptz
+    `);
+    const eventsBeforeSignup = await db.execute<{
+      id: string;
+      email: string;
+      type: string;
+      occurred_at: string;
+      created_at: string;
+    }>(sql`
+      SELECT e.id, u.email, e.type, e.occurred_at::text, u.created_at::text
+      FROM events e
+      JOIN users u ON u.id = e.expert_id
+      WHERE e.occurred_at < u.created_at
+    `);
+    const unorderedApplications = await db.execute<{ id: string }>(sql`
+      SELECT id FROM applications
+      WHERE submitted_at < created_at
+         OR decided_at < submitted_at
+         OR status_changed_at < created_at
+         OR status_changed_at < submitted_at
+         OR status_changed_at < decided_at
+    `);
+    const unorderedOffers = await db.execute<{ id: string }>(sql`
+      SELECT o.id
+      FROM offers o
+      JOIN applications a ON a.id = o.application_id
+      WHERE o.sent_at < a.created_at OR o.responded_at < o.sent_at
+    `);
+    const assignmentsOutsideProjects = await db.execute<{
+      id: string;
+      email: string;
+      project: string;
+      assignment_date: string;
+      starts_on: string;
+      ends_on: string;
+    }>(sql`
+      SELECT pa.id, u.email, p.name AS project,
+        COALESCE(o.starts_on, pa.assigned_at::date)::text AS assignment_date,
+        p.starts_on::text, p.ends_on::text
+      FROM project_assignments pa
+      JOIN projects p ON p.id = pa.project_id
+      JOIN users u ON u.id = pa.expert_id
+      LEFT JOIN offers o ON o.id = pa.offer_id
+      WHERE COALESCE(o.starts_on, pa.assigned_at::date) < p.starts_on
+         OR COALESCE(o.starts_on, pa.assigned_at::date) > p.ends_on
+         OR pa.ended_at::date > p.ends_on
+    `);
+
+    expect(futureEvents).toEqual([]);
+    expect(eventsBeforeSignup).toEqual([]);
+    expect(unorderedApplications).toEqual([]);
+    expect(unorderedOffers).toEqual([]);
+    expect(assignmentsOutsideProjects).toEqual([]);
   });
 
   it('has one assessment of each kind, each with a published version, and a published MSA', async () => {
@@ -658,7 +737,11 @@ describe('seed', () => {
       .innerJoin(assessments, eq(assessments.id, assessmentVersions.assessmentId))
       .where(sql`${assessmentVersions.publishedAt} IS NOT NULL`);
     const msa = await db
-      .select({ key: contractTemplates.key, publishedAt: contractTemplateVersions.publishedAt })
+      .select({
+        key: contractTemplates.key,
+        body: contractTemplateVersions.body,
+        publishedAt: contractTemplateVersions.publishedAt,
+      })
       .from(contractTemplateVersions)
       .innerJoin(contractTemplates, eq(contractTemplates.id, contractTemplateVersions.templateId));
 
@@ -666,15 +749,17 @@ describe('seed', () => {
     expect(msa).toHaveLength(1);
     expect(msa[0]?.key).toBe('msa');
     expect(msa[0]?.publishedAt).toBeInstanceOf(Date);
+    expect(msa[0]?.body).toContain('PRACTICE ONLY - Demo Master Services Agreement');
+    expect(msa[0]?.body).toContain('This is a non-binding demo document');
+    expect(msa[0]?.body).toContain('Aptura Ltd (placeholder),\ncompany no. TBC');
   });
 
-  it('puts an expert at every application status except onboarding', async () => {
+  it('puts an expert at every application status', async () => {
     const rows = await db.selectDistinct({ status: applications.status }).from(applications);
 
     // Only a real Accept can start onboarding, because it saves the exact text
     // the expert agreed to. The seed must never make that up.
-    const expected = APPLICATION_STATUSES.filter((status) => status !== 'onboarding');
-    expect(expected).toHaveLength(APPLICATION_STATUSES.length - 1);
+    const expected = APPLICATION_STATUSES;
     expect(rows.map((row) => row.status).sort()).toEqual([...expected].sort());
   });
 
@@ -741,7 +826,10 @@ describe('seed', () => {
               AND s.started_at IS NOT NULL
           ))
     `);
-    expect([...started]).toEqual([]);
+    expect([...started]).toEqual([
+      { email: 'grace.nakamura@example.com' },
+      { email: 'hugo.almeida@example.com' },
+    ]);
   });
 
   // Swarm M3: seeded Ready experts showed "must agree to the project terms first".
@@ -875,7 +963,14 @@ describe('seed', () => {
 
   it('lets every seed account sign in with the given password', async () => {
     const accounts = await db.select({ email: users.email, hash: users.passwordHash }).from(users);
-    const seeded = new Set<string>([...SEED_EMAILS.ops, ...SEED_EMAILS.experts]);
+    const seeded = new Set<string>([
+      ...SEED_EMAILS.ops,
+      ...SEED_EMAILS.experts,
+      'theo.marsh@example.com',
+      'dcf.nadia@example.com',
+      'dcf.omar@example.com',
+      'dcf.lila@example.com',
+    ]);
     const [first] = accounts;
 
     expect(accounts.map((account) => account.email).sort()).toEqual([...seeded].sort());
@@ -914,7 +1009,7 @@ describe('seed', () => {
 
       expect(again.seeded).toBe(true);
       expect(await db.$count(files, eq(files.id, id))).toBe(0);
-      expect(await countRows(users)).toBe(57);
+      expect(await countRows(users)).toBe(61);
       resets.push(await readSeedPay());
     }
     expect(resets[1]).toEqual(resets[0]);

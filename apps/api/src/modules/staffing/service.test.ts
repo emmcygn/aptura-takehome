@@ -436,7 +436,7 @@ it('reports ready, staffed and pre-ready demo records without suggesting Invite 
     .from(applications)
     .where(and(eq(applications.expertId, readyId), eq(applications.status, 'ready')));
   expect(assignment).toBeDefined();
-  expect(application).toBeDefined();
+  expect(application).toBeUndefined();
   await expect(
     staffing.check({
       actorId: actor.id,
@@ -444,7 +444,7 @@ it('reports ready, staffed and pre-ready demo records without suggesting Invite 
       expertIds: [readyId, staffedId, passedId],
     }),
   ).resolves.toMatchObject([
-    { expertId: readyId, status: 'needs_consent', applicationId: application?.id },
+    { expertId: readyId, status: 'not_eligible', reason: 'no_ready_application' },
     { expertId: staffedId, status: 'already_assigned', assignmentId: assignment?.id },
     { expertId: passedId, status: 'not_eligible', reason: 'no_ready_application' },
   ]);

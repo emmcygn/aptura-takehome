@@ -17,9 +17,7 @@ import { assessmentAttempts } from './schema/assessment-attempts.js';
 import {
   makeAssessment,
   makeContractTemplate,
-  makeJob,
   makeJobStep,
-  makeProject,
   makeUser,
   rejectionOf,
 } from './testing/fixtures.js';
@@ -58,8 +56,13 @@ it('upgrades real pre-results rows and rolls the entire migration back on failur
     await db.execute(sql`UPDATE public.assessment_versions
       SET retake_cooldown_hours = 24, result_valid_days = 1, published_at = now()
       WHERE id = ${version.id}`);
-    const project = await makeProject(db, ops.id);
-    const job = await makeJob(db, ops.id, project.id);
+    // This database intentionally predates fields in today's Drizzle schema.
+    const project = { id: newId() };
+    const job = { id: newId() };
+    await db.execute(sql`INSERT INTO public.projects (id, name, created_by)
+      VALUES (${project.id}, 'Atlas', ${ops.id})`);
+    await db.execute(sql`INSERT INTO public.jobs (id, project_id, title, description, created_by)
+      VALUES (${job.id}, ${project.id}, 'Data engineer', 'Build pipelines.', ${ops.id})`);
     const applicationId = newId();
     await db.execute(sql`INSERT INTO public.applications (id, expert_id, job_id)
       VALUES (${applicationId}, ${expert.id}, ${job.id})`);

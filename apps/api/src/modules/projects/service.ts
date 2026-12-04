@@ -15,6 +15,7 @@ import type { Context } from '../../context.js';
 import { AppError } from '../../core/errors/app-error.js';
 import { rethrowDatabaseError } from '../../core/errors/database-connection.js';
 import { recordModuleEvent } from '../../core/events/record-event.js';
+import { visibleDefaultProject } from '../../core/demo-visibility.js';
 import { checkRequestDeadline } from '../../core/http/deadline.js';
 import { consumeRateLimit, type RateLimit } from '../../core/rate-limit.js';
 import { retryableTransaction } from '../../core/transaction.js';
@@ -57,6 +58,7 @@ const columns = (input: ProjectInput) => ({
   requiredSkills: input.requiredSkills,
   requiredDomains: input.requiredDomains,
   headcountTarget: input.headcountTarget,
+  ...(input.targetPassRatePct === undefined ? {} : { targetPassRatePct: input.targetPassRatePct }),
   startsOn: input.startsOn,
   endsOn: input.endsOn,
 });
@@ -123,6 +125,11 @@ export async function updateProject(
           return saved.headcountTarget !== next.headcountTarget;
         case 'dates':
           return saved.startsOn !== next.startsOn || saved.endsOn !== next.endsOn;
+        case 'target_pass_rate':
+          return (
+            input.targetPassRatePct !== undefined &&
+            saved.targetPassRatePct !== input.targetPassRatePct
+          );
       }
     });
     if (changed.length === 0) return { projectId };
@@ -195,6 +202,7 @@ export async function listProjects(db: Db) {
       clientName: projects.clientName,
       status: projects.status,
       headcountTarget: projects.headcountTarget,
+      targetPassRatePct: projects.targetPassRatePct,
       startsOn: projects.startsOn,
       endsOn: projects.endsOn,
       createdAt: projects.createdAt,
@@ -208,6 +216,7 @@ export async function listProjects(db: Db) {
         WHERE pi.project_id = projects.id AND pi.status = 'pending' AND pi.expires_at > now())`,
     })
     .from(projects)
+    .where(visibleDefaultProject)
     .orderBy(desc(projects.createdAt), desc(projects.id))
     .limit(200);
   return { projects: rows };
@@ -246,6 +255,7 @@ export async function readProject(db: Db, projectId: string) {
       requiredSkills: project.requiredSkills,
       requiredDomains: project.requiredDomains,
       headcountTarget: project.headcountTarget,
+      targetPassRatePct: project.targetPassRatePct,
       startsOn: project.startsOn,
       endsOn: project.endsOn,
     },

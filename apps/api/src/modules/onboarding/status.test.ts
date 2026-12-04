@@ -18,6 +18,7 @@ type Status = {
   complete: boolean;
   done: number;
   nextStep: 'cv' | 'details' | null;
+  shouldRedirect: boolean;
 };
 
 async function expert() {
@@ -91,6 +92,7 @@ describe('onboarding.status', () => {
       complete: false,
       done: 0,
       nextStep: 'cv',
+      shouldRedirect: true,
     });
   });
 
@@ -105,6 +107,7 @@ describe('onboarding.status', () => {
       complete: false,
       done: 1,
       nextStep: 'details',
+      shouldRedirect: true,
     });
   });
 
@@ -122,6 +125,7 @@ describe('onboarding.status', () => {
       complete: true,
       done: 2,
       nextStep: null,
+      shouldRedirect: false,
     });
     const [event] = await database.db
       .select({ payload: events.payload })
@@ -140,7 +144,16 @@ describe('onboarding.status', () => {
       complete: false,
       done: 1,
       nextStep: 'cv',
+      shouldRedirect: false,
     });
+  });
+
+  it('persists finish later so another visit is not redirected', async () => {
+    const who = await expert();
+    expect((await who.status())?.shouldRedirect).toBe(true);
+    const dismissed = await who.browser.mutate('expert', 'experts.dismissWelcome');
+    expect(dismissed.error).toBeUndefined();
+    expect(await who.status()).toMatchObject({ complete: false, shouldRedirect: false });
   });
 
   it('keeps the LinkedIn link and rate the expert saved before', async () => {

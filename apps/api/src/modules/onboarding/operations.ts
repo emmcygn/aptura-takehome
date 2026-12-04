@@ -113,7 +113,7 @@ const accountBlocked = () =>
     code: 'FORBIDDEN',
     reason: 'account_blocked',
     message:
-      'Your account cannot be changed right now. Contact the team at experts@aptura.example if you need help.',
+      'Your account cannot be changed right now. experts@aptura.example is a demo placeholder and is not monitored.',
   });
 
 /** Links read before locking changed before they were locked. Run everything again. */
@@ -353,6 +353,8 @@ export async function readStartAccess(
   if ((await readProof(tx, expertId, kind)) !== null) return 'done';
   const latest = await readLatestOperation(tx, expertId, kind);
   if (latest?.state === 'rejected' && latest.reopenedAt === null) return 'rejected';
+  // Identity is a self-serve setup step. It does not require an offer or application.
+  if (kind === 'identity') return 'allowed';
   const open = await tx
     .select({ id: applications.id, status: applications.status })
     .from(applications)
@@ -406,7 +408,8 @@ export function startRefusal(access: StartAccess): AppError | null {
       return new AppError({
         code: 'PRECONDITION_FAILED',
         reason: 'step_locked',
-        message: 'You can’t start this again. Contact the team at experts@aptura.example.',
+        message:
+          'You can’t start this again. experts@aptura.example is a demo placeholder and is not monitored.',
       });
     case 'locked':
       return new AppError({

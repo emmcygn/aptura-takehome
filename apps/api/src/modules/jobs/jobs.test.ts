@@ -64,7 +64,7 @@ const savedRows = async (jobId: string) => ({
 interface ReadJob {
   canReopen: boolean;
   missing: string[];
-  job: { projectId: string | null; pay: JobPay | null };
+  job: { projectId: string | null; expectedUnits: number | null; pay: JobPay | null };
 }
 const read = async (ops: Ops, jobId: string) => {
   const result = await ops.browser.query<ReadJob>('ops', 'jobs.opsGet', { jobId });
@@ -238,7 +238,7 @@ describe('pay', () => {
   it.each(cases)('saves %s whole and reads it back', async (_name, pay) => {
     const ops = await signInOps(database.db);
     const projectId = await insertProject(database.db, ops.ops.id);
-    const { jobId } = await create(ops, jobInput(projectId, { pay }));
+    const { jobId } = await create(ops, jobInput(projectId, { pay, expectedUnits: 15 }));
     const [job] = await database.db.select().from(jobs).where(eq(jobs.id, jobId));
     expect(job).toMatchObject({
       rateMinMinor: pay.minMinor,
@@ -246,10 +246,11 @@ describe('pay', () => {
       rateCurrency: pay.currency,
       rateUnit: pay.rateUnit,
     });
-    const read = await ops.browser.query<{ job: { pay: JobPay | null } }>('ops', 'jobs.opsGet', {
-      jobId,
-    });
+    const read = await ops.browser.query<{
+      job: { expectedUnits: number | null; pay: JobPay | null };
+    }>('ops', 'jobs.opsGet', { jobId });
     expect(read.data?.job.pay).toEqual(pay);
+    expect(read.data?.job.expectedUnits).toBe(15);
   });
 
   it.each([

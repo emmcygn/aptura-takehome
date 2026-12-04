@@ -248,7 +248,7 @@ US/UK/EEA/CA/CH). The port is `packages/ports/src/payouts.ts`; the adapter is pi
   (`apps/api/src/core/erasure-hooks.ts`). Signed agreements are kept unless ops approves each one
   (`keepSignedContracts`). Payouts erases `payout_profiles` and keeps invoices
   ([payouts](payouts.md#data-we-keep)).
-- **Gap at scale:** no bulk erasure path (`docs/scaling.md`).
+- **Gap at scale:** no bulk erasure path; see [Reliability and scale](reliability-and-scale.md).
 
 ### Retention
 
@@ -296,6 +296,24 @@ accept. An NPI only proves someone is registered, not that their licence is acti
 state. Treat it as one signal, and keep the ops decision.
 
 ---
+
+## Launch gates
+
+This demo is not cleared for real experts. Before launch, the team needs to:
+
+1. finish expert erasure, retention and access-request export;
+2. replace the practice identity, signing, payout, tax and licence checks with reviewed providers;
+3. add MFA/SSO, narrower ops roles, an IP policy and a complete audit trail;
+4. document lawful bases, processor agreements, international transfers and DPIAs for identity,
+   CV parsing and AI-assisted assessment;
+5. add per-country outreach rules, suppression enforcement and a separate cold-email provider;
+6. add conflicts, MNPI, anti-bribery and worker-status checks before staffing;
+7. have counsel and tax advisers approve the MSA, self-billing and country coverage; and
+8. complete the reliability gates in [Reliability and scale](reliability-and-scale.md).
+
+Provider names and prices in this document are research notes, not procurement decisions. They
+must be rechecked when the product is scheduled to launch. Keep specialist identity, signing,
+payout, tax and sanctions work with providers; build only Aptura-specific workflow and policy.
 
 ## Sources
 

@@ -32,6 +32,7 @@ export { TextLink, type LinkComponent, type LinkProps } from './link.js';
 
 // Status and progress
 export { Badge, BADGE_TONES, type BadgeProps, type BadgeTone } from './badge.js';
+export { CONTACT_LABEL } from '@aptura/domain';
 export {
   StatusBadge,
   applicationStatusMeta,

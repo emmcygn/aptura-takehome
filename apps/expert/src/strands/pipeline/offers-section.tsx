@@ -44,8 +44,10 @@ const STATUS: Record<Offer['status'], string> = {
   sent: 'Waiting for your answer',
   accepted: 'You accepted this offer.',
   declined: 'You declined this offer.',
-  expired: 'This offer has expired. Contact the team at experts@aptura.example.',
-  withdrawn: 'This offer is no longer available. Contact the team at experts@aptura.example.',
+  expired:
+    'This offer has expired. experts@aptura.example is a demo placeholder and is not monitored.',
+  withdrawn:
+    'This offer is no longer available. experts@aptura.example is a demo placeholder and is not monitored.',
 };
 
 const localTime = (value: string | null) =>
@@ -183,7 +185,7 @@ function OfferCard({
             ) : (
               <p role="alert">
                 The agreement is missing, so you cannot accept. Contact the team at
-                experts@aptura.example.
+                experts@aptura.example (demo placeholder; not monitored).
               </p>
             )}
             {offer.projectName !== null && (
@@ -197,7 +199,8 @@ function OfferCard({
             <h3 className="font-medium">What you agreed to</h3>
             {offer.agreedText === null ? (
               <p role="alert">
-                We could not show what you agreed to. Contact the team at experts@aptura.example.
+                We could not show what you agreed to. experts@aptura.example is a demo placeholder
+                and is not monitored.
               </p>
             ) : (
               <p className="rounded-lg border border-line bg-subtle p-4 text-[0.875rem] leading-relaxed whitespace-pre-line wrap-anywhere">
@@ -216,7 +219,7 @@ function OfferCard({
             <p role="status">
               Your answer has been sent, or may have been. We are waiting to confirm it, so you
               cannot answer again here. If this does not change, contact the team at
-              experts@aptura.example.
+              experts@aptura.example (demo placeholder; not monitored).
             </p>
             <Button onClick={refresh}>Check again</Button>
           </div>

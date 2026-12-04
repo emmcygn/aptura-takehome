@@ -59,7 +59,7 @@ function ProjectTable() {
         }}
         getRowId={(row) => row.id}
         getRowLabel={(row) => row.name}
-        getRowHref={(row) => `/projects/${row.id}`}
+        getRowHref={(row) => `/projects/${row.id}/pipeline`}
         columns={[
           { id: 'name', header: 'Project', cell: (row) => row.name },
           { id: 'client', header: 'Client', cell: (row) => row.clientName ?? 'Not set' },

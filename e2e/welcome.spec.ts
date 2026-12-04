@@ -73,44 +73,37 @@ test('a new expert sets up in two steps and lands on Home with a next action', a
     await expect(page.getByRole('heading', { name: 'You’re set up' })).toBeFocused();
   });
 
-  await test.step('Home shows the next action and no setup banner', async () => {
+  await test.step('Home shows the setup checklist and no setup banner', async () => {
     await page.getByRole('link', { name: 'Go to Home' }).click();
     await expect(page).not.toHaveURL(/\/welcome$/);
-    const actions = page.getByTestId('pending-actions');
-    await expect(
-      actions.getByRole('heading', { name: 'Apply to your first project' }),
-    ).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Get ready to be paid' })).toBeVisible();
     await expect(page.getByTestId('finish-setup')).toHaveCount(0);
   });
 
   await test.step('a reload stays on Home', async () => {
     const home = page.url();
     await page.reload();
-    await expect(page.getByTestId('pending-actions')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Get ready to be paid' })).toBeVisible();
     expect(page.url()).toBe(home);
   });
 });
 
-test('an expert who leaves half-way comes back to step 2', async ({ page, context }) => {
+test('an expert who leaves half-way without dismissing comes back to step 2', async ({
+  page,
+  context,
+}) => {
   test.setTimeout(120_000);
   const tag = Date.now().toString(36);
   const name = 'Ash Example';
 
-  await test.step('add a CV, then finish later', async () => {
+  await test.step('add a CV, open step 2, then leave for Profile', async () => {
     await signUp(page, name, `ash.${tag}@example.com`);
     await uploadCv(page, 'ash-example-cv.txt');
-    await page.getByRole('button', { name: 'I’ll finish later' }).click();
-    await expect(page).not.toHaveURL(/\/welcome$/);
-    await expect(
-      page.getByRole('heading', { name: 'Finish setting up (1 of 2 done)' }),
-    ).toBeVisible();
-  });
-
-  await test.step('the banner resumes at the details step', async () => {
-    await page.getByRole('link', { name: /^Finish setting up: add your details/ }).click();
-    await expect(page).toHaveURL(/\/welcome$/);
+    await page.getByRole('button', { name: 'Next: your details' }).click();
     await expect(page.getByRole('heading', { name: 'Your details' })).toBeVisible();
     await expect(page.getByText('Step 2 of 2: Your details (1 of 2 done)')).toBeVisible();
+    await page.goto(origin('expert') + '/profile');
+    await expect(page).toHaveURL(/\/profile$/);
   });
 
   await test.step('a new visit to Home sends the expert back to step 2', async () => {
@@ -119,10 +112,5 @@ test('an expert who leaves half-way comes back to step 2', async ({ page, contex
     await expect(later).toHaveURL(/\/welcome$/);
     await expect(later.getByRole('heading', { name: 'Your details' })).toBeVisible();
     await later.close();
-  });
-
-  await test.step('the profile page stays open while setup is unfinished', async () => {
-    await page.goto(origin('expert') + '/profile');
-    await expect(page).toHaveURL(/\/profile$/);
   });
 });
