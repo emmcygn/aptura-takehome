@@ -172,11 +172,11 @@ function ProjectPipeline({ projectId }: { projectId: string }) {
           onRetry={() => matches.refetch()}
         />
       )}
-      <p className="text-sm font-medium text-ink-muted min-[1280px]:hidden" aria-hidden="true">
-        Scroll horizontally to see all 8 stages →
+      <p className="text-sm font-medium text-ink-muted" aria-hidden="true">
+        Scroll sideways to see all 8 stages →
       </p>
       <div
-        className="flex min-w-0 items-start gap-2 overflow-x-auto pb-4"
+        className="flex min-w-0 items-start gap-3 overflow-x-auto pb-4"
         data-testid="project-pipeline-board"
       >
         {COLUMNS.map(({ id, label }) => {

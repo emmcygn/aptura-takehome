@@ -1,6 +1,8 @@
 import { expect, signIn, test } from './fixtures.js';
 
-test('the pipeline fits at 1440 and caps loaded matches', async ({ page }) => {
+test('the pipeline columns are readable at 1440 and loaded matches are capped', async ({
+  page,
+}) => {
   test.setTimeout(120_000);
   await page.setViewportSize({ width: 1440, height: 900 });
   await signIn(page, 'ops');
@@ -11,10 +13,21 @@ test('the pipeline fits at 1440 and caps loaded matches', async ({ page }) => {
 
   const board = page.getByTestId('project-pipeline-board');
   await expect(board.getByRole('region')).toHaveCount(8);
-  const rightEdges = await board
+  // Columns keep a readable width and the board scrolls sideways instead of squeezing them.
+  const widths = await board
     .getByRole('region')
-    .evaluateAll((columns) => columns.map((column) => column.getBoundingClientRect().right));
-  expect(Math.max(...rightEdges)).toBeLessThanOrEqual(1440);
+    .evaluateAll((columns) => columns.map((column) => column.getBoundingClientRect().width));
+  expect(Math.min(...widths)).toBeGreaterThanOrEqual(230);
+  await expect(page.getByText('Scroll sideways to see all 8 stages →')).toBeVisible();
+  // Nothing inside a card overflows: names, badges and buttons all fit their card.
+  const overflowing = await board
+    .locator('h3, [data-tone], button, a')
+    .evaluateAll((nodes) =>
+      nodes
+        .filter((node) => node.scrollWidth > node.clientWidth + 1)
+        .map((node) => node.textContent),
+    );
+  expect(overflowing).toEqual([]);
 
   await page.getByRole('button', { name: 'Load matches' }).click();
   const matched = page.getByRole('region', { name: /^Matched,/ });
@@ -24,5 +37,5 @@ test('the pipeline fits at 1440 and caps loaded matches', async ({ page }) => {
   expect(matchedHeight).toBeLessThan(950);
 
   await page.setViewportSize({ width: 1024, height: 900 });
-  await expect(page.getByText('Scroll horizontally to see all 8 stages →')).toBeVisible();
+  await expect(page.getByText('Scroll sideways to see all 8 stages →')).toBeVisible();
 });
