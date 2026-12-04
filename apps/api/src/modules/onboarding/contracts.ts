@@ -98,20 +98,23 @@ const refuse = (reason: string, message: string) =>
 const templateMissing = () =>
   refuse(
     'template_missing',
-    'The agreement is not ready yet. Contact the team at experts@aptura.example.',
+    'The agreement is not ready yet. experts@aptura.example is a demo placeholder and is not monitored.',
   );
 
 const detailsMissing = () =>
   refuse('steps_unfinished', 'Add your legal name and country before you sign.');
 
 const needsTeam = () =>
-  refuse('step_locked', 'You can’t start this again. Contact the team at experts@aptura.example.');
+  refuse(
+    'step_locked',
+    'You can’t start this again. experts@aptura.example is a demo placeholder and is not monitored.',
+  );
 
 /** The agreement's text, or the signer's name or email, can't be used. */
 const textRefused = () =>
   refuse(
     'agreement_text_refused',
-    'We can’t prepare your agreement. Contact the team at experts@aptura.example.',
+    'We can’t prepare your agreement. experts@aptura.example is a demo placeholder and is not monitored.',
   );
 
 const termsOutOfDate = () =>

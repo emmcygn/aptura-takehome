@@ -607,6 +607,12 @@ function Staffing({ projectId, ranking }: { projectId: string; ranking: ReactNod
   }
   return (
     <div className="flex min-w-0 flex-col gap-6">
+      <div className="flex flex-wrap gap-3">
+        <ButtonLink href={`/projects/${projectId}`}>Project details</ButtonLink>
+        <ButtonLink href={`/projects/${projectId}/pipeline`} variant="primary">
+          Pipeline board
+        </ButtonLink>
+      </div>
       <Card title="Ready people" description="Review someone to check if they can be assigned now.">
         <ReadyTable
           projectId={projectId}

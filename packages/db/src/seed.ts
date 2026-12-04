@@ -42,6 +42,8 @@ import {
 } from './schema/index.js';
 import { seedContractPay, type SeedOffer } from './seed-contract-pay.js';
 import { fillSeedContract, renderSeedContractPdf } from './seed-contract-pdf.js';
+import { seedFinalDemo } from './seed-final-demo.js';
+export { seedFinalDemo };
 
 export interface SeedOptions {
   /** Password every seed account signs in with (`SEED_PASSWORD`). */
@@ -1035,38 +1037,15 @@ export const SEED_EMAILS = {
   experts: EXPERTS.map((expert) => expert.email),
 } as const;
 
-/** Seeded project names, by key. The inserts below read them from here. */
-const PROJECT_NAMES: Record<ProjectKey, string> = {
-  trials: 'Oncology trial protocol review',
-  models: 'Financial model evaluation',
-  contracts: 'Commercial contract annotation',
-};
-
-/** Seeded job titles, by key. The inserts below read them from here. */
-const JOB_TITLES: Record<JobKey, string> = {
-  clinical: 'Clinical trial protocol reviewer',
-  financial: 'Financial model auditor',
-  legal: 'Commercial contract annotator',
-  talentPool: 'Join the Aptura expert pool',
-  clinicalLead: 'Lead protocol reviewer',
-  evidenceReviewer: 'Oncology evidence reviewer',
-};
-
-/** Names of the projects and titles of the jobs the core seed creates, so cleanup tools can skip them. */
-export const SEED_RECORDS = {
-  projects: Object.values(PROJECT_NAMES),
-  jobs: Object.values(JOB_TITLES),
-} as const;
-
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
-/** A clock that moves forward a few hours each time it is read. */
-function makeClock(start: Date, stepHours = 5) {
+/** A clock that keeps one expert's signup and application milestones in order. */
+function makeClock(start: Date, stepMinutes = 30) {
   let current = start.getTime();
   return {
     tick(): Date {
-      current += stepHours * HOUR_MS;
+      current += stepMinutes * 60 * 1000;
       return new Date(current);
     },
   };
@@ -1109,9 +1088,9 @@ const isAssessmentKind = (kind: StepKind): boolean =>
 const isOnboardingKind = (kind: StepKind): boolean => kind === 'identity' || kind === 'contract';
 
 /**
- * Fill an empty database with a small, coherent story: two ops users, fifty-five
- * experts with one at (at least) every application status, three projects,
- * five jobs (one evergreen), three assessments and the MSA template.
+ * Fill an empty database with a coherent demo story. Together with `seedFinalDemo`,
+ * a reset creates two ops users, 59 experts, four projects, seven jobs (one evergreen),
+ * three assessments and the MSA template.
  *
  * Does nothing when the seed accounts already exist, so running it twice is safe.
  */
@@ -1128,6 +1107,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       .from(users)
       .where(eq(users.email, OPS[0].email));
     if (existing.length > 0) {
+      await seedFinalDemo(tx, { now, reset: false });
       return {
         seeded: false,
         opsUsers: 0,
@@ -1299,9 +1279,12 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       templateId: msaTemplateId,
       version: 1,
       body: [
-        '# Master Services Agreement',
+        '# PRACTICE ONLY - Demo Master Services Agreement',
         '',
-        'This agreement is made on {{effective_date}} between Aptura Ltd ("Aptura") and',
+        'This is a non-binding demo document. It is not a real services agreement.',
+        '',
+        'This practice agreement is made on {{effective_date}} between Aptura Ltd (placeholder),',
+        'company no. TBC ("Aptura"), and',
         '{{legal_name}} of {{country}} (the "Expert").',
         '',
         '1. The Expert provides services on projects accepted through the Aptura platform.',
@@ -1325,7 +1308,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
     await tx.insert(projects).values([
       {
         id: projectIds.trials,
-        name: PROJECT_NAMES.trials,
+        name: 'Oncology trial protocol review',
         clientName: 'Meridian Health',
         description: 'Review and score 400 phase II oncology trial protocols.',
         status: 'active',
@@ -1339,7 +1322,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       },
       {
         id: projectIds.models,
-        name: PROJECT_NAMES.models,
+        name: 'Financial model evaluation',
         clientName: 'Northwind Capital',
         description: 'Audit analyst-built valuation models and write corrections.',
         status: 'active',
@@ -1353,7 +1336,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       },
       {
         id: projectIds.contracts,
-        name: PROJECT_NAMES.contracts,
+        name: 'Commercial contract annotation',
         clientName: 'Hartwell LLP',
         description: 'Label clauses and risks in commercial agreements.',
         status: 'draft',
@@ -1383,7 +1366,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
     > = {
       clinical: {
         project: 'trials',
-        title: JOB_TITLES.clinical,
+        title: 'Clinical trial protocol reviewer',
         description: 'Score oncology trial protocols against a client rubric.',
         status: 'closed',
         skills: ['clinical trials', 'protocol review'],
@@ -1400,12 +1383,12 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       },
       financial: {
         project: 'models',
-        title: JOB_TITLES.financial,
+        title: 'Financial model auditor',
         description: 'Find and document errors in valuation models.',
         status: 'draft',
         skills: ['financial modelling', 'valuation'],
         domains: ['finance'],
-        rate: { minMinor: 32000, maxMinor: 58000, currency: 'JPY', unit: 'task' },
+        rate: { minMinor: 8000, maxMinor: 12000, currency: 'GBP', unit: 'hour' },
         steps: [
           { kind: 'cv' },
           { kind: 'details' },
@@ -1416,7 +1399,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       },
       legal: {
         project: 'contracts',
-        title: JOB_TITLES.legal,
+        title: 'Commercial contract annotator',
         description: 'Annotate clauses in commercial agreements. Opens soon.',
         status: 'draft',
         skills: ['contract review'],
@@ -1430,7 +1413,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       },
       talentPool: {
         project: null,
-        title: JOB_TITLES.talentPool,
+        title: 'Join the Aptura expert pool',
         description: 'Evergreen listing: get vetted once and be matched to future projects.',
         status: 'closed',
         skills: [],
@@ -1446,7 +1429,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       },
       clinicalLead: {
         project: 'trials',
-        title: JOB_TITLES.clinicalLead,
+        title: 'Lead protocol reviewer',
         description: 'Resolve disagreements between reviewers and own final scores.',
         status: 'closed',
         skills: ['clinical trials', 'protocol review', 'oncology'],
@@ -1464,7 +1447,7 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       // The job to use in the demo. Its steps match the job editor's, and it has one amount.
       evidenceReviewer: {
         project: 'trials',
-        title: JOB_TITLES.evidenceReviewer,
+        title: 'Oncology evidence reviewer',
         description: 'Check the evidence behind oncology trial protocols and explain each score.',
         status: 'published',
         skills: ['clinical trials', 'protocol review'],
@@ -2239,13 +2222,13 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
           kind === 'duplicate_email'
             ? { match: 'email_normalized' }
             : { match: 'phone_normalized' },
-        detectedAt: daysAgo(4),
-        createdAt: daysAgo(4),
+        detectedAt: daysAgo(3),
+        createdAt: daysAgo(3),
       });
       await recordEvent(tx, {
         actorUserId: null,
         expertId: alias,
-        occurredAt: daysAgo(4),
+        occurredAt: daysAgo(3),
         type: 'integrity_signal.raised',
         subjectType: 'integrity_signal',
         subjectId: id,
@@ -2253,15 +2236,42 @@ export async function seed(db: Db, options: SeedOptions): Promise<SeedSummary> {
       });
     }
 
+    await seedFinalDemo(tx, { now, reset: false });
+    // The final-build listing uses the current demo rate. Historical offers and contracts keep
+    // the terms that were accepted at the time.
+    await tx
+      .update(jobs)
+      .set({
+        rateMinMinor: 7500,
+        rateMaxMinor: 9000,
+        rateCurrency: 'GBP',
+        rateUnit: 'hour',
+        expectedUnits: 14,
+      })
+      .where(eq(jobs.id, jobIds.financial));
+    // A project cannot begin after its seeded work began. Some assignments are booked
+    // before work starts, so prefer the offer's start date where one exists.
+    await tx.execute(sql`
+      UPDATE projects p
+      SET starts_on = seeded.first_work_date
+      FROM (
+        SELECT pa.project_id,
+          min(COALESCE(o.starts_on, pa.assigned_at::date)) AS first_work_date
+        FROM project_assignments pa
+        LEFT JOIN offers o ON o.id = pa.offer_id
+        GROUP BY pa.project_id
+      ) seeded
+      WHERE p.id = seeded.project_id AND p.starts_on > seeded.first_work_date
+    `);
     return {
       seeded: true,
       opsUsers: OPS.length,
-      experts: EXPERTS.length,
-      projects: Object.keys(projectIds).length,
-      jobs: Object.keys(jobIds).length,
+      experts: EXPERTS.length + 4,
+      projects: Object.keys(projectIds).length + 1,
+      jobs: Object.keys(jobIds).length + 1,
       assessments: assessmentSeeds.length,
       contractTemplates: 1,
-      applications: applicationCount,
+      applications: applicationCount + 8,
     };
   });
 }

@@ -26,8 +26,9 @@ it('says tiers exist, that a person checks them, and how to ask for a review', a
   const notice = await screen.findByTestId('tier-notice');
   expect(notice).toHaveTextContent(/group experts, which decides who we offer new work to first/);
   expect(notice).toHaveTextContent(/a person on the team can check and change it/);
-  expect(notice).toHaveTextContent(/ask a person to review it/);
-  expect(notice.querySelector('a')?.getAttribute('href')).toMatch(/^mailto:experts@aptura\./);
+  expect(notice).toHaveTextContent(/human-review requests are not connected in this demo/i);
+  expect(notice.querySelector('a')).not.toBeInTheDocument();
+  expect(notice).toHaveTextContent('demo placeholder; not monitored');
 });
 
 it('never shows a tier name on the assessments list', async () => {

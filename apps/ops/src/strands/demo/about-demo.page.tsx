@@ -1,84 +1,102 @@
 import { Badge, Card, type BadgeTone } from '@aptura/ui';
 import type { PageProps } from '../../pages';
+import { useProviderModes, type ProviderKind } from '../../provider-modes';
 
-type Kind = 'Real' | 'Sandbox' | 'Stubbed';
+type Kind = 'Real' | 'Sandbox' | 'Stubbed' | 'Not collected (demo)' | 'Unknown';
 
 type Row = {
   name: string;
-  kind: Kind;
+  kind?: Kind;
+  provider?: ProviderKind;
   why: string;
   production: string;
 };
 
-const TONE: Record<Kind, BadgeTone> = { Real: 'success', Sandbox: 'info', Stubbed: 'warning' };
+const TONE: Record<Kind, BadgeTone> = {
+  Real: 'success',
+  Sandbox: 'info',
+  Stubbed: 'warning',
+  'Not collected (demo)': 'warning',
+  Unknown: 'neutral',
+};
+
+const providerKind = (mode: 'practice' | 'test' | 'live' | undefined): Kind =>
+  mode === 'live'
+    ? 'Real'
+    : mode === 'test'
+      ? 'Sandbox'
+      : mode === 'practice'
+        ? 'Stubbed'
+        : 'Unknown';
 
 /** Every outside service the demo touches, and what each one is in production. */
 const INTEGRATIONS: readonly Row[] = [
   {
     name: 'CV parsing (Claude)',
-    kind: 'Real',
-    why: 'Claude reads each CV you upload, so the profile it fills in is real.',
+    provider: 'cv',
+    why: 'The server reports whether model parsing is enabled. Otherwise uploads use labelled demo suggestions or no parser.',
     production: 'Same. We keep Claude and add a human check on low-confidence fields.',
   },
   {
     name: 'Quality assessor (Claude)',
-    kind: 'Real',
-    why: 'Claude scores each answer against the rubric. Ops can read the rationale.',
+    provider: 'quality',
+    why: 'The server reports Claude only when the assessor and key are configured. Otherwise the demo heuristic is used.',
     production:
       'Same. Claude suggests, ops decides: a person checks its scores against human labels and makes every call.',
   },
   {
     name: 'Email (Resend)',
-    kind: 'Real',
-    why: 'Real emails go out through Resend, but the demo redirects every one to a single inbox.',
+    provider: 'email',
+    why: 'The server reports live delivery, redirected delivery, or a local practice transport from its active email port.',
     production: 'Same provider. Turn the redirect off and send from our own domain.',
   },
   {
     name: 'E-signature (DocuSign)',
-    kind: 'Sandbox',
+    provider: 'esign',
     why: 'Uses the DocuSign sandbox once keys are set. Until then it falls back to the on-site fake.',
     production: 'Buy: DocuSign production, same flow, with our legal templates.',
   },
   {
     name: 'Identity check (Stripe Identity)',
-    kind: 'Sandbox',
+    provider: 'identity',
     why: 'Uses Stripe Identity test mode once keys are set. Until then it falls back to the on-site fake.',
     production: 'Buy: Stripe Identity live mode. We store the result, never the documents.',
   },
   {
     name: 'Payouts (Trolley-shaped)',
-    kind: 'Stubbed',
+    provider: 'payouts',
     why: 'A practice provider pays a made-up account. No real money moves.',
     production:
       'Buy: Trolley or Stripe Connect sends the money and holds the bank details. See docs/payouts.md.',
   },
   {
     name: 'Sourcing agent',
-    kind: 'Stubbed',
+    provider: 'sourcing',
     why: 'The button adds made-up rows. It does not search the web.',
     production: 'Build: an agent that searches public sources and pushes leads through intake.',
   },
   {
     name: 'Tax forms',
-    kind: 'Stubbed',
-    why: 'Nothing is collected or filed. The step is marked done.',
+    kind: 'Not collected (demo)',
+    why: 'Nothing is submitted, collected or filed, so this demo never presents the form as complete.',
     production: 'Buy: a tax-form service such as Trolley, which collects and validates the forms.',
   },
   {
-    name: 'NPI lookup',
+    name: 'Licence number (not verified in demo)',
     kind: 'Stubbed',
-    why: 'Numbers are checked against a small made-up list, not the real registry.',
+    why: 'Numbers receive format and checksum checks only. No registry lookup runs in this demo.',
     production: 'Build: a thin client on the public NPPES registry, cached.',
   },
   {
     name: 'Outreach sequence sends',
-    kind: 'Stubbed',
+    provider: 'sequences',
     why: 'Steps run on the demo clock and land in the redirect inbox, not with real prospects.',
     production: 'Build on Resend with suppressions, send caps per domain and review before send.',
   },
 ];
 
 export default function AboutDemoPage(_props: PageProps) {
+  const modes = useProviderModes();
   return (
     <div className="flex min-w-0 flex-col gap-5">
       <p className="max-w-3xl">
@@ -112,7 +130,13 @@ export default function AboutDemoPage(_props: PageProps) {
                     {row.name}
                   </th>
                   <td className="py-3 pr-4">
-                    <Badge tone={TONE[row.kind]}>{row.kind}</Badge>
+                    {(() => {
+                      const kind =
+                        row.provider === undefined
+                          ? (row.kind ?? 'Unknown')
+                          : providerKind(modes?.[row.provider]);
+                      return <Badge tone={TONE[kind]}>{kind}</Badge>;
+                    })()}
                   </td>
                   <td className="py-3 pr-4">{row.why}</td>
                   <td className="py-3">{row.production}</td>

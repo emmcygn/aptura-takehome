@@ -425,6 +425,7 @@ export async function createJob(
       status: 'draft',
       skills: input.skills,
       domains: input.domains,
+      expectedUnits: input.expectedUnits ?? null,
       ...payColumns(input.pay),
       createdBy: actorId,
     });
@@ -507,6 +508,8 @@ export async function updateJob(
       pay: !samePay(jobPay(job), input.pay),
       steps: plan.structureChanged,
       estimates: plan.estimatesChanged,
+      expected_units:
+        input.expectedUnits !== undefined && job.expectedUnits !== input.expectedUnits,
     };
     // An older job can keep pay that is only a minimum, but no edit can set it.
     if (changes.pay && isMinimumOnly(input.pay)) {
@@ -524,6 +527,7 @@ export async function updateJob(
         description: input.description,
         skills: input.skills,
         domains: input.domains,
+        ...(input.expectedUnits === undefined ? {} : { expectedUnits: input.expectedUnits }),
         ...payColumns(input.pay),
       })
       .where(eq(jobs.id, jobId));
@@ -808,6 +812,7 @@ export async function readJobForOps(db: Db, jobId: string) {
             requirements: [...details.requirements],
             skills: job.skills,
             domains: job.domains,
+            expectedUnits: job.expectedUnits,
             pay: jobPay(job),
             revision: details.revision,
             publishedAt: job.publishedAt,

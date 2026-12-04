@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { check, date, index, integer, pgTable, text, uuid } from 'drizzle-orm/pg-core';
+import { check, date, index, integer, pgTable, smallint, text, uuid } from 'drizzle-orm/pg-core';
 import { PROJECT_STATUSES } from '../enums.js';
 import { createdAt, id, inList, normalizedTags, updatedAt } from './columns.js';
 import { users } from './identity.js';
@@ -22,6 +22,7 @@ export const projects = pgTable(
       .notNull()
       .default(sql`'{}'::text[]`),
     headcountTarget: integer('headcount_target'),
+    targetPassRatePct: smallint('target_pass_rate_pct'),
     startsOn: date('starts_on', { mode: 'string' }),
     endsOn: date('ends_on', { mode: 'string' }),
     createdBy: uuid('created_by')
@@ -34,6 +35,10 @@ export const projects = pgTable(
     check('projects_status_check', inList('status', PROJECT_STATUSES)),
     check('projects_name_not_blank_check', sql`length(btrim(name)) > 0`),
     check('projects_headcount_target_check', sql`headcount_target IS NULL OR headcount_target > 0`),
+    check(
+      'projects_target_pass_rate_pct_check',
+      sql`target_pass_rate_pct IS NULL OR target_pass_rate_pct BETWEEN 1 AND 100`,
+    ),
     check(
       'projects_dates_check',
       sql`ends_on IS NULL OR starts_on IS NULL OR ends_on >= starts_on`,

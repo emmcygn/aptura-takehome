@@ -55,7 +55,7 @@ function refuseConsentChange(): void {
     code: 'PRECONDITION_FAILED',
     reason: 'consent_changes_off',
     message:
-      'Agreements cannot be changed here. Contact the team at experts@aptura.example if you need help.',
+      'Agreements cannot be changed here. experts@aptura.example is a demo placeholder and is not monitored.',
   });
 }
 const consentChangesOff = expertProcedure.use(({ next }) => {

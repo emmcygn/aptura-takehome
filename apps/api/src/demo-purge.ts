@@ -1,17 +1,13 @@
 import { loadEnv, type Env } from '@aptura/config';
 import { createDb, jobs, projects, users, type Db } from '@aptura/db';
-import { SEED_EMAILS, SEED_RECORDS } from '@aptura/db/seed';
 import { and, asc, eq, gte, isNull, lte, sql, type Column } from 'drizzle-orm';
 import { pathToFileURL } from 'node:url';
 import { createErasure } from './core/erasure-hooks.js';
 import { erasureHooks, validateModuleHooks } from './core/module-hooks.js';
 import { assertResetAllowed } from './demo-reset.js';
 import { ResetRefused } from './core/demo-reset/reset.js';
-import { DEMO_EVERGREEN_TITLES } from './modules/jobs/demo.js';
 import { closeJob } from './modules/jobs/service.js';
-import { DEMO_PROJECT_NAME } from './modules/projects/demo.js';
 import { setProjectStatus } from './modules/projects/service.js';
-import { DEMO_QUALITY_PROJECT } from './modules/quality/demo.js';
 
 /*
  * `pnpm demo:purge`: removes made-up test records (swarm runs) that demo:reset
@@ -20,24 +16,7 @@ import { DEMO_QUALITY_PROJECT } from './modules/quality/demo.js';
  * services, as ops would. Nothing is hard-deleted. Prints a dry run unless
  * --yes is given. Local databases and the approved AWS demo only, like
  * demo:reset.
- *
- * Seeded rows are never touched, even inside the window: the demo seed adds
- * its evergreen jobs and demo project at seed time, so they can share a
- * window with a swarm run. They carry no marker column, so they are known by
- * the exact names the seed modules export (the same names the seeds use to
- * stay repeat-safe), and seeded accounts by SEED_EMAILS.
  */
-
-/** Exact job titles, project names and emails written by the core seed and the demo seed hooks. */
-export const SEEDED = {
-  jobTitles: new Set<string>([...SEED_RECORDS.jobs, ...DEMO_EVERGREEN_TITLES]),
-  projectNames: new Set<string>([
-    ...SEED_RECORDS.projects,
-    DEMO_PROJECT_NAME,
-    DEMO_QUALITY_PROJECT,
-  ]),
-  emails: new Set<string>([...SEED_EMAILS.ops, ...SEED_EMAILS.experts].map((e) => e.toLowerCase())),
-};
 
 export const USAGE = `Usage:
   pnpm demo:purge --email-like <pattern> --created-between <from> <to> [--as <ops email>] [--yes]
@@ -47,7 +26,6 @@ export const USAGE = `Usage:
                      match a real address by accident.
   --created-between  ISO timestamps. Experts, jobs and projects created in this window
                      are listed. Jobs are closed and projects archived; experts erased.
-                     Seeded rows (core seed and demo seed hooks) are always skipped.
   --as               The ops user recorded as the actor (default: the first active ops user).
 Without --yes it only prints the plan.`;
 
@@ -99,20 +77,10 @@ export function parseArgs(argv: readonly string[]): { request: PurgeRequest; app
   };
 }
 
-type ExpertRow = { id: string; email: string; createdAt: Date };
-type JobRow = { id: string; title: string; status: string; createdAt: Date };
-type ProjectRow = { id: string; name: string; status: string; createdAt: Date };
-
 export interface PurgePlan {
-  experts: ExpertRow[];
-  jobs: JobRow[];
-  projects: ProjectRow[];
-  /** Seeded rows in the window. Listed so ops can see them, never changed. */
-  skipped: { experts: ExpertRow[]; jobs: JobRow[]; projects: ProjectRow[] };
-}
-
-function split<T>(rows: T[], seeded: (row: T) => boolean): [T[], T[]] {
-  return [rows.filter((row) => !seeded(row)), rows.filter(seeded)];
+  experts: { id: string; email: string; createdAt: Date }[];
+  jobs: { id: string; title: string; status: string; createdAt: Date }[];
+  projects: { id: string; name: string; status: string; createdAt: Date }[];
 }
 
 export async function planPurge(db: Db, request: PurgeRequest): Promise<PurgePlan> {
@@ -144,19 +112,7 @@ export async function planPurge(db: Db, request: PurgeRequest): Promise<PurgePla
     .from(projects)
     .where(and(window(projects.createdAt), sql`${projects.status} <> 'archived'`))
     .orderBy(asc(projects.createdAt));
-  const [purgeExperts, seededExperts] = split(experts, (e) =>
-    SEEDED.emails.has(e.email.toLowerCase()),
-  );
-  const [purgeJobs, seededJobs] = split(jobRows, (j) => SEEDED.jobTitles.has(j.title));
-  const [purgeProjects, seededProjects] = split(projectRows, (p) =>
-    SEEDED.projectNames.has(p.name),
-  );
-  return {
-    experts: purgeExperts,
-    jobs: purgeJobs,
-    projects: purgeProjects,
-    skipped: { experts: seededExperts, jobs: seededJobs, projects: seededProjects },
-  };
+  return { experts, jobs: jobRows, projects: projectRows };
 }
 
 /** The steps that take a project to archived through `setProjectStatus`. */
@@ -211,15 +167,6 @@ export async function runPurgeCommand(
     }
     for (const p of plan.projects) print(`  archive project ${p.name}  ${p.id} (${p.status})`);
     if (plan.experts.length + plan.jobs.length + plan.projects.length === 0) print('  nothing');
-    const { skipped } = plan;
-    for (const e of skipped.experts) print(`  skip seeded expert  ${e.email}  ${e.id}`);
-    for (const j of skipped.jobs) print(`  skip seeded job     ${j.title}  ${j.id}`);
-    for (const p of skipped.projects) print(`  skip seeded project ${p.name}  ${p.id}`);
-    print(
-      `demo:purge: ${plan.experts.length} experts, ${plan.jobs.length} jobs, ${plan.projects.length} projects; ` +
-        `skipped ${skipped.experts.length + skipped.jobs.length + skipped.projects.length} seeded ` +
-        `(${skipped.experts.length} experts, ${skipped.jobs.length} jobs, ${skipped.projects.length} projects).`,
-    );
     if (!apply) return 0;
 
     const [actor] = await db

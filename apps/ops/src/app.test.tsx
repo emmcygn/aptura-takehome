@@ -41,8 +41,8 @@ function deferred<T = Reply>() {
   return { promise, resolve };
 }
 
-const home = '/onboarding';
-const homeTitle = 'Who is stuck';
+const home = '/projects';
+const homeTitle = 'Projects';
 
 describe('session and navigation', () => {
   it.each([null, { ...account, role: 'expert' }])(
@@ -118,7 +118,7 @@ describe('session and navigation', () => {
     expect(screen.getByRole('link', { name: 'Skip to main content' })).toBeInTheDocument();
     for (const [path, title, label] of [
       ['/applicants', 'Experts in review', 'Experts in review'],
-      ['/search', 'Search', 'Expert search'],
+      ['/search', 'Search', 'Experts'],
       ['/jobs', 'Jobs', 'Jobs'],
       ['/projects', 'Projects', 'Projects'],
     ] as const) {
@@ -129,10 +129,8 @@ describe('session and navigation', () => {
       expect(screen.getByRole('link', { name: label })).toHaveAttribute('aria-current', 'page');
       expect(heading).toHaveFocus();
     }
-    // These aren't finished, so they aren't in the menu.
-    for (const name of ['Onboarding', 'Experts']) {
-      expect(screen.queryByRole('link', { name })).toBeNull();
-    }
+    // The old internal onboarding label is not exposed in the menu.
+    expect(screen.queryByRole('link', { name: 'Onboarding' })).toBeNull();
     screen.getByRole('link', { name: 'Skip to main content' }).focus();
     await act(() => router.navigate({ to: '/projects?view=current#details' }));
     expect(screen.getByRole('link', { name: 'Skip to main content' })).toHaveFocus();
@@ -146,49 +144,32 @@ describe('session and navigation', () => {
     await screen.findByRole('heading', { name: homeTitle, level: 1 });
     const nav = screen.getByRole('navigation', { name: 'Main' });
     const top = within(nav).getAllByRole('list')[0]!;
-    // One-page sections are plain links; the rest are headings that open a list.
+    // The four daily destinations are plain links; everything else is under More.
     expect(
       within(top)
         .getAllByRole('listitem')
         .filter((item) => item.parentElement === top)
         .map((item) => item.firstElementChild?.textContent),
-    ).toEqual([
-      'Who is stuck',
-      'Sourcing',
-      'Pipeline',
-      'Projects',
-      'Expert search',
-      'Quality',
-      'Payouts',
-      'About this demo',
-    ]);
-    for (const name of ['Sourcing', 'Pipeline', 'Projects', 'Quality']) {
-      await userEvent.click(within(nav).getByRole('button', { name }));
-    }
+    ).toEqual(['Projects', 'Who is stuck', 'Experts', 'Payouts', 'More']);
+    await userEvent.click(within(nav).getByRole('button', { name: 'More' }));
     const group = (name: string) =>
       within(within(nav).getByRole('list', { name }))
         .getAllByRole('link')
         .map((link) => [link.textContent, link.getAttribute('href')]);
-    expect(group('Sourcing')).toEqual([
-      ['Overview', '/sourcing'],
+    expect(group('More')).toEqual([
+      ['Sourcing overview', '/sourcing'],
       ['Prospects', '/prospects'],
       ['Duplicates', '/sourcing?tab=duplicates'],
       ['Sources and keys', '/sources'],
       ['Outreach', '/outreach'],
-    ]);
-    expect(group('Pipeline')).toEqual([
       ['Jobs', '/jobs'],
       ['Experts in review', '/applicants'],
       ['Assessments', '/assessments'],
-    ]);
-    expect(group('Projects')).toEqual([
-      ['Projects', '/projects'],
       ['Bring back', '/bring-back'],
-    ]);
-    expect(group('Quality')).toEqual([
-      ['Reviews', '/quality'],
-      ['Rubrics', '/quality/rubrics'],
-      ['Eval', '/quality/eval'],
+      ['Quality reviews', '/quality'],
+      ['Quality rubrics', '/quality/rubrics'],
+      ['Quality eval', '/quality/eval'],
+      ['About this demo', '/about-demo'],
     ]);
   });
 
@@ -424,9 +405,7 @@ it('adds a protected detail page, retries a render failure', async () => {
   render(<App router={router} />, { onCaughtError: () => undefined });
   expect(await screen.findByRole('alert')).toHaveTextContent('We could not load this page.');
   expect(screen.queryByText('private failure')).toBeNull();
-  // Projects is a closed group here, so its heading carries the count.
-  expect(await screen.findByRole('button', { name: 'Projects 3' })).toBeVisible();
-  fireEvent.click(screen.getByRole('button', { name: 'Projects 3' }));
+  // Projects is a daily destination, so its direct link carries the count.
   expect(await screen.findByRole('link', { name: 'Projects 3' })).toBeVisible();
   attempts++;
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
@@ -462,16 +441,13 @@ it('opens the mobile menu and follows a link by keyboard', async () => {
   trigger.focus();
   await user.keyboard('{Enter}');
   const dialog = await screen.findByRole('dialog');
-  // Projects is a closed group on Home, so open it from the keyboard first.
-  within(dialog).getByRole('button', { name: 'Projects' }).focus();
-  await user.keyboard('{Enter}');
   const link = Array.from(dialog.querySelectorAll('a')).find(
-    (node) => node.pathname === '/projects',
+    (node) => node.pathname === '/onboarding',
   );
   expect(link).toBeDefined();
   link?.focus();
   await user.keyboard('{Enter}');
-  const heading = await screen.findByRole('heading', { name: 'Projects', level: 1 });
+  const heading = await screen.findByRole('heading', { name: 'Who is stuck', level: 1 });
   await waitFor(() => expect(heading).toHaveFocus());
   expect(screen.queryByRole('dialog')).toBeNull();
 });

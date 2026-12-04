@@ -1,6 +1,12 @@
-import { projectInvitations, projects, type Tx } from '@aptura/db';
+import {
+  projectCallInvitees,
+  projectCalls,
+  projectInvitations,
+  projects,
+  type Tx,
+} from '@aptura/db';
 import { PROJECT_STATUSES } from '@aptura/db/enums';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import {
   defineEvents,
   withEventChecks,
@@ -16,6 +22,7 @@ export const PROJECT_FIELDS = [
   'domains',
   'headcount',
   'dates',
+  'target_pass_rate',
 ] as const;
 
 const definitions = defineEvents({
@@ -44,6 +51,14 @@ const definitions = defineEvents({
   'project_invitation.declined': {
     subjectType: 'project_invitation',
     payload: { projectId: f.id() },
+  },
+  'project_call.scheduled': {
+    subjectType: 'project_call',
+    payload: {
+      projectId: f.id(),
+      kind: f.enum(['group', 'one_to_one']),
+      inviteeCount: f.number(),
+    },
   },
 });
 
@@ -98,4 +113,25 @@ export const events = withEventChecks(definitions, {
     event.actor?.role === 'expert' &&
     event.actor.id === event.expertId &&
     (await savedInvitation(tx, event, projectId, 'declined')),
+  'project_call.scheduled': async (tx, event, { projectId, kind, inviteeCount }) => {
+    const [saved] = await tx
+      .select({
+        projectId: projectCalls.projectId,
+        kind: projectCalls.kind,
+        createdBy: projectCalls.createdBy,
+      })
+      .from(projectCalls)
+      .where(eq(projectCalls.id, event.subjectId));
+    const [invitees] = await tx
+      .select({ count: sql<number>`count(*)::int` })
+      .from(projectCallInvitees)
+      .where(eq(projectCallInvitees.callId, event.subjectId));
+    return (
+      byOps(event) &&
+      saved?.projectId === projectId &&
+      saved.kind === kind &&
+      saved.createdBy === event.actor?.id &&
+      invitees?.count === inviteeCount
+    );
+  },
 });

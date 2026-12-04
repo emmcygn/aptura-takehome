@@ -30,6 +30,7 @@ export const jobInputSchema = z.strictObject({
   requirements: z.array(requirement).max(20),
   skills: tags,
   domains: tags,
+  expectedUnits: z.number().int().min(1).max(2000).nullable().optional(),
   pay: jobPaySchema.nullable(),
   assessmentIds: z
     .array(z.uuid())

@@ -211,7 +211,7 @@ describe('an uncertain CV attach', () => {
     expect(app.attaches()).toEqual(['file-1']);
     expect(app.count('files.requestUpload')).toBe(1);
     expect(
-      screen.getAllByText(/contact the team at experts@aptura.example/).length,
+      screen.getAllByText(/experts@aptura.example.*demo placeholder; not monitored/).length,
     ).toBeGreaterThan(0);
     expect(screen.queryByText(/reload|sign out|another tab/i)).toBeNull();
   });

@@ -42,6 +42,7 @@ export const TEMPLATE_TOPICS: Readonly<Record<string, ContactTopic>> = {
   'outreach.first_touch': 'new_projects',
   'expert.reactivation': 'bring_back',
   'expert.nudge': 'reminders',
+  'expert.call_invite': 'reminders',
 };
 
 export function topicForTemplate(template: string): ContactTopic | undefined {

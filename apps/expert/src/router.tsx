@@ -55,6 +55,7 @@ import { Unsubscribe } from './unsubscribe';
 import { BadgeSource, NotificationsSlot } from './slots';
 import type { ApiScope } from './trpc';
 import { hasUnsavedWork } from './unsaved-work';
+import { EarningsPill } from './strands/payouts/earnings-pill';
 
 function parseSearch(search: string) {
   const params = new URLSearchParams(search);
@@ -99,7 +100,9 @@ const AppLink: LinkComponent = ({ href, ...props }) => {
     />
   );
 };
-const PrivateApi = createContext<{ scope: ApiScope; accountId: string } | undefined>(undefined);
+const PrivateApi = createContext<
+  { scope: ApiScope; accountId: string; accountName: string } | undefined
+>(undefined);
 
 function usePrivateSession() {
   const session = useContext(PrivateApi);
@@ -113,6 +116,10 @@ export function usePrivateApi() {
 
 export function usePrivateAccountId() {
   return usePrivateSession().accountId;
+}
+
+export function usePrivateAccountName() {
+  return usePrivateSession().accountName;
 }
 
 type RouterContext = { session: Session; pages: readonly Page[] };
@@ -392,7 +399,9 @@ function SignedInLayout() {
           inert={covered}
         >
           <Activity key={revision} mode={covered ? 'hidden' : 'visible'}>
-            <PrivateApi.Provider value={{ scope, accountId: account.user.id }}>
+            <PrivateApi.Provider
+              value={{ scope, accountId: account.user.id, accountName: account.user.fullName }}
+            >
               <QueryClientProvider client={scope.queryClient}>
                 <UiProvider density={DENSITY} linkComponent={AppLink}>
                   <PrivateShell
@@ -489,7 +498,12 @@ function PrivateShell({
           { label: 'Sign out', onSelect: onSignOut },
         ],
       }}
-      notifications={<NotificationsSlot />}
+      notifications={
+        <>
+          <EarningsPill />
+          <NotificationsSlot />
+        </>
+      }
       footer={<LegalFooter />}
     >
       {badges.map(

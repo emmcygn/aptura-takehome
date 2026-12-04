@@ -42,6 +42,27 @@ const quiet: Record<string, unknown> = {
   'payouts.myStatus': { status: 'ready', waitingOn: null, method: null },
   'experts.myAvailability': freshAvailability,
   'experts.myContactPreferences': preferences,
+  'experts.mySetup': {
+    returning: false,
+    lastProject: null,
+    availability: { state: 'current', confirmedAt: freshAvailability.confirmedAt },
+    identity: { state: 'current' },
+    bank: { state: 'ready' },
+    terms: { state: 'missing' },
+    details: { done: true },
+    cv: { done: true },
+  },
+  'experts.myEarnings': {
+    earned: [],
+    onTheWay: [],
+    potential: [],
+    breakdown: [],
+    primaryCurrency: 'GBP',
+  },
+  'jobs.eligible': { jobs: [] },
+  'assessments.delivery.listMine': { steps: [], attempts: [], nextCursor: null },
+  'payouts.myPayments': { items: [], nextCursor: null },
+  'onboarding.status': { complete: true },
 };
 
 /** Opens the app at `path`; every call after sign-in is answered from `routes` and recorded. */
@@ -68,22 +89,22 @@ function open(path: string, routes: Record<string, unknown>) {
 describe('availability check-in on Home', () => {
   it('asks "Is your availability still right?" when it is stale, and confirms in place', async () => {
     const calls = open('/home', {
-      'experts.myAvailability': { ...freshAvailability, stale: true },
+      'experts.mySetup': {
+        ...(quiet['experts.mySetup'] as object),
+        availability: { state: 'stale', confirmedAt: '2026-09-25T00:00:00.000Z' },
+      },
       'experts.confirmMyAvailability': freshAvailability,
     });
-    const list = await screen.findByTestId('pending-actions');
-    expect(
-      within(list).getByRole('heading', { name: 'Is your availability still right?' }),
-    ).toBeInTheDocument();
-    expect(within(list).getByRole('link', { name: 'Update your availability' })).toHaveAttribute(
+    const list = await screen.findByTestId('setup-steps-scroller');
+    expect(within(list).getByRole('heading', { name: 'Availability' })).toBeInTheDocument();
+    expect(within(list).getByRole('link', { name: 'Update' })).toHaveAttribute(
       'href',
       '/profile/availability',
     );
-    await userEvent.click(within(list).getByRole('button', { name: 'Yes, still right' }));
+    await userEvent.click(within(list).getByRole('button', { name: 'Confirm' }));
     await waitFor(() =>
       expect(calls.map((call) => call.procedure)).toContain('experts.confirmMyAvailability'),
     );
-    await waitFor(() => expect(screen.queryByTestId('pending-actions')).toBeNull());
   });
 
   it('says nothing when availability was confirmed recently', () => {

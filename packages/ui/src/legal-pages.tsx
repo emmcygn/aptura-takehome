@@ -1,11 +1,10 @@
 import {
   COMPANY,
   COMPANY_LINE,
-  CONTACT_EMAIL,
+  CONTACT_LABEL,
   CURRENT_PRIVACY_VERSION,
   CURRENT_TERMS_VERSION,
-  DATA_REQUEST_HREF,
-  PRIVACY_EMAIL,
+  DEMO_CONTACT_NOTE,
 } from '@aptura/domain';
 import { useEffect, type ReactNode } from 'react';
 import { LegalFooter } from './legal-footer.js';
@@ -21,13 +20,7 @@ export const LEGAL_PAGE_NAMES = [
 ] as const;
 export type LegalPageName = (typeof LEGAL_PAGE_NAMES)[number];
 
-const mailClass = 'rounded-sm text-info underline underline-offset-2 hover:decoration-2';
-// A plain anchor: a router link must not handle a `mailto:` address.
-const mail = (address: string) => (
-  <a href={`mailto:${address}`} className={mailClass}>
-    {address}
-  </a>
-);
+const demoContact = <span>{CONTACT_LABEL}</span>;
 
 function Section({ title, id, children }: { title: string; id?: string; children: ReactNode }) {
   return (
@@ -56,7 +49,7 @@ const privacy = (
     </p>
     <Section title="Who we are">
       <p>
-        {COMPANY_LINE}. Questions about your data: {mail(PRIVACY_EMAIL)}.
+        {COMPANY_LINE}. {DEMO_CONTACT_NOTE}
       </p>
     </Section>
     <Section title="What we collect and why">
@@ -85,8 +78,8 @@ const privacy = (
     <Section title="Decisions about you">
       <p>
         Quizzes are marked automatically against fixed answers. We rank experts for projects using
-        your profile and results. A person can review any result or ranking on request: write to{' '}
-        {mail(CONTACT_EMAIL)}.
+        your profile and results. Human review requests are not connected in this demo. Contact
+        placeholder: {demoContact}.
       </p>
     </Section>
     <Section title="How long we keep it">
@@ -141,10 +134,7 @@ const terms = (
       </p>
     </Section>
     <Section title="Changes and contact">
-      <p>
-        If we change these terms we will ask you to read and agree again. Contact:{' '}
-        {mail(CONTACT_EMAIL)}.
-      </p>
+      <p>If we change these terms we will ask you to read and agree again. {DEMO_CONTACT_NOTE}</p>
     </Section>
   </>
 );
@@ -186,10 +176,7 @@ const accessibility = (
       />
     </Section>
     <Section title="Tell us about a problem">
-      <p>
-        Email {mail(CONTACT_EMAIL)}. Tell us the page and what went wrong. If you cannot use a page,
-        ask for the content another way.
-      </p>
+      <p>Feedback intake is not connected in this demo. Contact placeholder: {demoContact}.</p>
     </Section>
   </>
 );
@@ -209,8 +196,8 @@ const company = (
     <Section title="Contact">
       <List
         items={[
-          <>Experts and general questions: {mail(CONTACT_EMAIL)}</>,
-          <>Data requests and privacy: {mail(PRIVACY_EMAIL)}</>,
+          <>Experts and general questions: {demoContact}</>,
+          <>Data requests and privacy: {demoContact}</>,
         ]}
       />
     </Section>
@@ -233,11 +220,8 @@ const yourData = (
     </Section>
     <Section title="How to ask">
       <p>
-        Email {mail(PRIVACY_EMAIL)} from the address on your account, or{' '}
-        <a href={DATA_REQUEST_HREF} className={mailClass}>
-          start an email to us
-        </a>
-        . Say which of the above you want. We may ask you to confirm who you are first.
+        Data-request intake is not connected in this demo. Contact placeholder: {demoContact}. In a
+        live service, requests would require identity confirmation before fulfilment.
       </p>
       <p>
         More detail is in the <TextLink href="/legal/privacy#your-rights">privacy notice</TextLink>.

@@ -371,9 +371,9 @@ it('adds a protected detail page, retries a render failure', async () => {
   render(<App router={router} />, { onCaughtError: () => undefined });
   expect(await screen.findByRole('alert')).toHaveTextContent('We could not load this page.');
   expect(screen.queryByText('private failure')).toBeNull();
-  // My work is a closed group here, so its heading carries the count.
-  expect(await screen.findByRole('button', { name: 'My work 3' })).toBeVisible();
-  fireEvent.click(screen.getByRole('button', { name: 'My work 3' }));
+  // More is a closed group here, so its heading carries the count.
+  expect(await screen.findByRole('button', { name: 'More 3' })).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'More 3' }));
   expect(await screen.findByRole('link', { name: 'Projects and invites 3' })).toBeVisible();
   attempts++;
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
@@ -685,8 +685,8 @@ it('opens the mobile menu and follows a link by keyboard', async () => {
   trigger.focus();
   await user.keyboard('{Enter}');
   const dialog = await screen.findByRole('dialog');
-  // Projects sits in My work, a closed group while Home is open, so open it from the keyboard.
-  within(dialog).getByRole('button', { name: 'My work' }).focus();
+  // Projects sits in More, a closed group while Home is open, so open it from the keyboard.
+  within(dialog).getByRole('button', { name: 'More' }).focus();
   await user.keyboard('{Enter}');
   const link = Array.from(dialog.querySelectorAll('a')).find(
     (node) => node.pathname === '/projects',
@@ -2119,7 +2119,9 @@ it.each(['changed marker', 'unsettled marker', 'unreadable marker', 'Back cache'
     open(home);
     const navigation = await screen.findByRole('navigation');
     fireEvent(window, new Event('focus'));
-    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    const meCalls = () =>
+      fetch.mock.calls.filter(([request]) => String(request).includes('auth.me'));
+    await waitFor(() => expect(meCalls()).toHaveLength(2));
     const key = `aptura:${SITE}:session-change`;
     if (cause === 'changed marker') localStorage.setItem(key, `${crypto.randomUUID()}:settled`);
     if (cause === 'unsettled marker') localStorage.setItem(`${key}:pending`, 'pending');
@@ -2642,15 +2644,18 @@ it.each(['healthy', '503', 'timeout', 'lock error', 'changed marker'] as const)(
 
 it('covers and clears the current page when the marker changes before auth.me replies', async () => {
   const pending = deferred();
-  const fetch = network(() =>
-    fetch.mock.calls.length === 1 ? { data: { user: account } } : pending.promise,
-  );
+  const authReads = vi.fn();
+  network((path) => {
+    if (path !== 'auth.me') return pending.promise;
+    authReads();
+    return authReads.mock.calls.length === 1 ? { data: { user: account } } : pending.promise;
+  });
   const session = open(home).options.context.session;
   const navigation = await screen.findByRole('navigation');
   const cache = session.getSnapshot().scope.queryClient;
   cache.setQueryData(['private-draft'], 'Only the previous session can see this');
   fireEvent(window, new Event('focus'));
-  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(authReads).toHaveBeenCalledTimes(2));
   expect(navigation).toBeVisible();
   // Simulate a storage notification that has yet to be delivered.
   localStorage.setItem(`aptura:${SITE}:session-change`, `${crypto.randomUUID()}:settled`);

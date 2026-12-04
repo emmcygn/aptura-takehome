@@ -13,9 +13,6 @@ const DEMO_PROJECT = {
   headcountTarget: 4,
 };
 
-/** Name of the project this seed adds, so cleanup tools can skip it. */
-export const DEMO_PROJECT_NAME = DEMO_PROJECT.name;
-
 /** Repeat-safe: a second run finds the project by name and writes nothing. */
 export async function addDemoProject(db: Db): Promise<void> {
   const [owner] = await db

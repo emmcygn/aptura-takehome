@@ -49,7 +49,7 @@ const reasonMessages: Readonly<Partial<Record<string, string>>> = {
   file_not_found: 'We could not find that upload. Try again to upload the file afresh.',
   upload_unavailable: 'File checking is temporarily unavailable. Try again.',
   account_blocked:
-    'Your account cannot change its CV right now. Contact the team at experts@aptura.example if you need help.',
+    'Your account cannot change its CV right now. experts@aptura.example is a demo placeholder and is not monitored.',
 };
 
 /** Reasons `experts.attachCv` returns when it refuses. */
@@ -484,7 +484,8 @@ function CvFields({ onAttached, onDirtyChange, locked, lockRef, pasted }: CvUplo
       {submitting && locked !== true && (
         <p role="status">
           Your CV cannot be changed while a Submit is waiting for its answer. Open that application
-          and check it. If its status does not change, contact the team at experts@aptura.example.
+          and check it. If its status does not change, note that experts@aptura.example is a demo
+          placeholder and is not monitored.
         </p>
       )}
       <CvNotice />
@@ -503,7 +504,7 @@ function CvFields({ onAttached, onDirtyChange, locked, lockRef, pasted }: CvUplo
             We could not confirm that your CV was saved. It may still be saved, so you cannot choose
             another CV or submit an application yet. Try saving that same CV again, or check which
             CV is saved. If this message stays, you cannot continue, so contact the team at
-            experts@aptura.example.
+            experts@aptura.example (demo placeholder; not monitored).
           </p>
           <ActionRow>
             <Button

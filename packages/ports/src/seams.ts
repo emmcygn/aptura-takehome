@@ -7,6 +7,8 @@ export interface MatchingService {
   rank(a: {
     projectId: string;
     limit?: number;
+    /** Include people still moving through a project pipeline; callers must apply their own link rules. */
+    includePipeline?: boolean;
   }): Promise<{ expertId: string; score: number; reasons: RankReason[] }[]>;
 }
 

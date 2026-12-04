@@ -73,20 +73,17 @@ test('a new expert sets up in two steps and lands on Home with a next action', a
     await expect(page.getByRole('heading', { name: 'You’re set up' })).toBeFocused();
   });
 
-  await test.step('Home shows the next action and no setup banner', async () => {
+  await test.step('Home shows the setup checklist and no setup banner', async () => {
     await page.getByRole('link', { name: 'Go to Home' }).click();
     await expect(page).not.toHaveURL(/\/welcome$/);
-    const actions = page.getByTestId('pending-actions');
-    await expect(
-      actions.getByRole('heading', { name: 'Apply to your first project' }),
-    ).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Get ready to be paid' })).toBeVisible();
     await expect(page.getByTestId('finish-setup')).toHaveCount(0);
   });
 
   await test.step('a reload stays on Home', async () => {
     const home = page.url();
     await page.reload();
-    await expect(page.getByTestId('pending-actions')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Get ready to be paid' })).toBeVisible();
     expect(page.url()).toBe(home);
   });
 });

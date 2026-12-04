@@ -18,7 +18,7 @@ const accountBlocked = () =>
     code: 'FORBIDDEN',
     reason: 'account_blocked',
     message:
-      'Your account cannot be changed right now. Contact the team at experts@aptura.example if you need help.',
+      'Your account cannot be changed right now. experts@aptura.example is a demo placeholder and is not monitored.',
   });
 
 export interface MyDetails {

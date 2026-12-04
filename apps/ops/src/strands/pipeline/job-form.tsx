@@ -26,6 +26,7 @@ export type JobFormValues = {
   requirements: string[];
   skills: string[];
   domains: string[];
+  expectedUnits: number | null;
   pay: JobPay | null;
   assessmentIds: string[];
   estimates: Minutes;
@@ -49,6 +50,7 @@ type State = {
   requirements: string;
   skills: string;
   domains: string;
+  expectedUnits: string;
   payMode: PayMode;
   unit: Unit | '';
   currency: string;
@@ -110,6 +112,7 @@ function stateOf(values: JobFormValues | null): State {
     requirements: values?.requirements.join('\n') ?? '',
     skills: values?.skills.join(', ') ?? '',
     domains: values?.domains.join(', ') ?? '',
+    expectedUnits: String(values?.expectedUnits ?? ''),
     payMode: mode,
     unit: pay?.rateUnit ?? '',
     currency: pay?.currency ?? '',
@@ -184,6 +187,16 @@ function build(
   }
   if (tags(state.skills).length > 30) errors.skills = 'Use at most 30 skills.';
   if (tags(state.domains).length > 30) errors.domains = 'Use at most 30 domains.';
+  const expectedUnits = state.expectedUnits === '' ? null : Number(state.expectedUnits);
+  if (
+    state.expectedUnits !== '' &&
+    (expectedUnits === null ||
+      !/^\d{1,4}$/.test(state.expectedUnits) ||
+      expectedUnits < 1 ||
+      expectedUnits > 2000)
+  ) {
+    errors.expectedUnits = 'Enter 1 to 2,000 hours.';
+  }
   const pay = payOf(state);
   if ('error' in pay) errors.pay = pay.error;
   const minutes = {} as Minutes;
@@ -203,6 +216,7 @@ function build(
       requirements: lines(state.requirements),
       skills: tags(state.skills),
       domains: tags(state.domains),
+      expectedUnits,
       pay: pay.pay,
       assessmentIds: fixedQuizIds === null ? state.quizIds : [...fixedQuizIds],
       estimates: minutes,
@@ -460,6 +474,18 @@ export function JobForm(props: JobFormProps) {
               )}
             </>
           )}
+          <Field
+            label="Expected hours"
+            hint="Used to estimate potential earnings. This is not a promise of work."
+            error={errors.expectedUnits}
+            optional
+          >
+            <Input
+              inputMode="numeric"
+              value={state.expectedUnits}
+              onChange={(e) => set('expectedUnits', e.target.value.trim())}
+            />
+          </Field>
           <p aria-live="polite">
             <span className="text-ink-muted">Experts will see: </span>
             <strong>{state.payMode === 'none' ? formatPay(null) : preview(state)}</strong>

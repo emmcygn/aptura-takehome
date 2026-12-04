@@ -10,9 +10,10 @@ import { CONTACT_EMAIL, POSTAL_ADDRESS } from './layout.js';
 import { SAMPLE_VARS } from './samples.js';
 
 describe('email templates', () => {
-  it('has the eight templates', () => {
+  it('has the nine templates', () => {
     expect([...TEMPLATE_KEYS].sort()).toEqual([
       'assessment.result',
+      'expert.call_invite',
       'expert.nudge',
       'expert.reactivation',
       'expert.welcome',
@@ -37,7 +38,7 @@ describe('email templates', () => {
         /<img src="https?:\/\/[^"]+\/brand\/aptura-mark\.png"[^>]* alt="Aptura"/,
       );
       expect(email.html).toContain(POSTAL_ADDRESS);
-      const action = /: (https?:\/\/\S+)\n\nQuestions\?/.exec(email.text)?.[1];
+      const action = /: (https?:\/\/\S+)\n\nSupport and data requests/.exec(email.text)?.[1];
       expect(action).toBeDefined();
       expect(email.html).toContain(`href="${action}"`);
       expect(email.subject.length).toBeLessThanOrEqual(120);
@@ -51,12 +52,12 @@ describe('email templates', () => {
       expect(email.html).toContain('<h1 ');
       expect(email.text).toMatch(/\n\nWhat to do next: \S/);
       expect(email.html).toContain('What to do next:</strong>');
-      const action = /: (https?:\/\/\S+)\n\nQuestions\?/.exec(email.text)?.[1] ?? '';
+      const action = /: (https?:\/\/\S+)\n\nSupport and data requests/.exec(email.text)?.[1] ?? '';
       // The button and the copy-this-link fallback both carry the same link.
       expect(email.html.split(`href="${action}"`)).toHaveLength(3);
       expect(email.html).toContain('Button not working? Copy this link');
-      expect(email.text).toContain(`Questions? Email ${CONTACT_EMAIL}`);
-      expect(email.html).toContain(`mailto:${CONTACT_EMAIL}`);
+      expect(email.text).toContain(`${CONTACT_EMAIL} is a placeholder and is not monitored`);
+      expect(email.html).not.toContain(`mailto:${CONTACT_EMAIL}`);
     });
 
     it('hosts the logo on the expert site when given its origin', () => {

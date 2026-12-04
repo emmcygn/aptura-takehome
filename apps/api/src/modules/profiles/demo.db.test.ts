@@ -146,7 +146,7 @@ it('adds each term as the expert, like the picker, and a rerun changes nothing',
   });
 });
 
-it('ranks the demo experts for a demo project, and leaves Ines a useful skill to add', async () => {
+it('keeps an invited returning expert out of fresh-project ranking', async () => {
   await withSeed(async (db) => {
     await addDemoTerms(db);
     const [project] = await db
@@ -156,27 +156,13 @@ it('ranks the demo experts for a demo project, and leaves Ines a useful skill to
     if (project === undefined) throw new Error('no demo project');
     const app = createTestApp(db);
     try {
-      const ines = await idOf(db, INES);
+      const expertId = await idOf(db, INES);
       const rank = async () =>
         (await app.deps.seams.matching.rank({ projectId: project.id, limit: 50 })).find(
-          ({ expertId }) => expertId === ines,
+          (row) => row.expertId === expertId,
         );
       const first = await rank();
-      expect(first?.reasons).toContainEqual({
-        label: 'Financial modelling',
-        detail: 'No matching skill',
-        weight: 0,
-      });
-      const { profile } = await readMyTerms({ db }, ines);
-      await changeTerm({ db }, ines, {
-        field: 'skills',
-        tag: 'financial modelling',
-        decision: 'add',
-        shown: 'unknown',
-        expectedRevision: profile.revision,
-      });
-      const second = await rank();
-      expect(second?.score).toBeGreaterThan(first?.score ?? 100);
+      expect(first).toBeUndefined();
     } finally {
       await app.app.close();
     }

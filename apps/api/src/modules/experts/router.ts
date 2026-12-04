@@ -24,6 +24,8 @@ import {
   saveContactPreferences,
 } from '../../core/email/contact-preferences.js';
 import { addExpertNote, readExpertRecord, removeExpertFromPool } from './record.js';
+import { readMyEarnings } from './earnings.js';
+import { readMySetup } from './setup.js';
 
 const ATTACH_LIMIT = { name: 'experts.attach_cv', limit: 60, windowSeconds: 15 * 60 };
 const expertInput = z.strictObject({ expertId: z.uuid() });
@@ -44,6 +46,8 @@ const welcomeDetailsSchema = z.strictObject({
 });
 
 export const expertsRouter = router({
+  myEarnings: expertProcedure.query(({ ctx }) => readMyEarnings(ctx.db, ctx.user.id)),
+  mySetup: expertProcedure.query(({ ctx }) => readMySetup(ctx.db, ctx.user.id)),
   record: opsProcedure
     .input(expertInput)
     .query(({ ctx, input }) => readExpertRecord(ctx.db, ctx.user.id, input.expertId)),

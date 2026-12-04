@@ -37,47 +37,26 @@ How the two apps' menus are shaped, and why. The menus are data: `apps/ops/src/n
 ```mermaid
 graph LR
   ops[Aptura Operations]
-  ops --> home[Home: Who is stuck<br/>/onboarding]
-  ops --> sourcing[Sourcing]
-  sourcing --> s1[Overview<br/>/sourcing]
-  sourcing --> s2[Prospects<br/>/prospects, /prospects/:id]
-  sourcing --> s3[Duplicates<br/>/sourcing?tab=duplicates]
-  sourcing --> s4[Sources and keys<br/>/sources]
-  sourcing --> s5[Outreach]
-  s5 -.tab.-> s5a[Campaigns<br/>/outreach]
-  s5 -.tab.-> s5b[Sequences<br/>/outreach/sequences, /outreach/sequences/:id]
-  s5 -.tab.-> s5c[Templates<br/>/outreach/templates]
-  ops --> pipeline[Pipeline]
-  pipeline --> p1[Jobs<br/>/jobs, /jobs/:id, /jobs/:id/quiz]
-  pipeline --> p2[Experts in review<br/>/applicants, /applicants/:id,<br/>/applications/:id/offer]
-  pipeline --> p3[Assessments]
-  p3 -.tab.-> p3a[Library<br/>/assessments]
-  p3 -.tab.-> p3b[Held results<br/>/assessments/held]
-  ops --> projects[Projects]
-  projects --> j1[Projects<br/>/projects, /projects/:id,<br/>/projects/:id/staffing, /matching/:id]
-  projects --> j2[Bring back<br/>/bring-back]
-  ops --> experts[Experts: Expert search<br/>/search, /experts, /experts/:id,<br/>/profiles/experts/:id]
-  ops --> quality[Quality]
-  quality --> q1[Reviews<br/>/quality, /quality/reviews/:id,<br/>/quality/restaff]
-  quality --> q2[Rubrics<br/>/quality/rubrics, /quality/rubrics/:id]
-  quality --> q3[Eval<br/>/quality/eval]
+  ops --> projects[Projects<br/>/projects and project detail routes]
+  ops --> stuck[Who is stuck<br/>/onboarding]
+  ops --> experts[Experts<br/>/search and expert detail routes]
   ops --> payouts[Payouts<br/>/payouts]
-  ops --> internal[Internal tools: About this demo<br/>/about-demo]
+  ops --> more[More]
+  more --> sourcing[Sourcing, prospects, duplicates,<br/>sources and outreach]
+  more --> pipeline[Jobs, experts in review,<br/>assessments and bring back]
+  more --> quality[Quality reviews, rubrics and eval]
+  more --> internal[About this demo]
 ```
 
 Choices worth knowing:
 
-- **Home is the stuck board.** There's no ops dashboard yet, and the stuck board is the ops
-  to-do list. Ops lands there (`HOME` in `site.ts`): `/` and sign-in go to `/onboarding`,
-  unless sign-in has a return path, which wins.
-- **Duplicates sits in Sourcing.** It's a tab of the Sourcing overview (`?tab=duplicates`), not a
-  route, so its menu link carries the query and is current only when the query matches.
-- **Offers live with Experts in review.** There's no list of offers and contracts yet; an offer
-  is sent from an application, so `/applications/:id/offer` belongs there.
-- **Rubrics, Eval and Held results moved out of Internal tools.** They are part of the quality
-  and assessment work, so they sit with it. Internal tools now holds only the demo notes.
-- **Unfinished `/experts`** has no link yet but still sits under Experts, so the test stays
-  strict.
+- **Projects is the landing page.** `/`, sign-in without a return path, and the first visible menu
+  item all lead to `/projects`. Project detail, pipeline, staffing and matching routes live there.
+- **Four daily destinations stay visible.** Projects, Who is stuck, Experts and Payouts are the
+  final-build operational flow. Broader sourcing, review and quality tools remain reachable under
+  **More**.
+- **Existing route ownership is unchanged under More.** Outreach and assessment tabs still use
+  their real routes, and offer detail stays with Experts in review.
 
 ## Expert portal
 
@@ -85,29 +64,29 @@ Choices worth knowing:
 graph LR
   expert[Aptura Expert portal]
   expert --> home[Home<br/>/home, /welcome]
-  home -.section.-> h1[Next actions]
-  home -.section.-> h2[Opportunities: first 3]
-  expert --> opps[Opportunities<br/>/opportunities, /opportunities/:id]
-  expert --> work[My work]
-  work --> w1[Applications<br/>/applications, /applications/:id]
-  work --> w2[Onboarding<br/>/onboarding]
-  work --> w3[Projects and invites<br/>/projects]
-  work --> w4[Assessments<br/>/assessments and every attempt,<br/>result, review and start page]
-  expert --> pay[Payments<br/>/payments, /payments/:id]
+  home -.section.-> h1[Setup steps and current work]
+  home -.section.-> h2[Eligible jobs and upcoming calls]
+  expert --> earnings[Earnings<br/>/earnings and /payments routes]
   expert --> profile[Profile]
   profile -.tab.-> f1[Details: CV, details, terms<br/>/profile]
   profile -.tab.-> f2[Availability<br/>/profile/availability]
   profile -.tab.-> f3[Contact<br/>/profile/contact]
   profile -.tab.-> f4[ID check<br/>/profile/id-check]
+  expert --> more[More]
+  more --> opps[Opportunities and practice]
+  more --> apps[Applications and onboarding]
+  more --> projects[Projects and invites]
+  more --> assessments[Assessments]
 ```
 
 Choices worth knowing:
 
-- **Home is new; Opportunities is now only for browsing.** The old `/opportunities` page held the
-  to-do list and the job list. Home (`/home`) now has **Next actions** (the same to-do cards,
-  with a line when there's nothing to do) and **Opportunities** (the first three open projects
-  and a link to all of them). Experts land on Home after sign-in. `/opportunities` keeps every
-  open project, a page at a time, so old links to it still work.
+- **Home is the readiness view.** It combines setup steps, eligible jobs, current work and upcoming
+  calls. Experts land there after sign-in; `/welcome` is also owned by Home.
+- **Earnings replaces Payments in the top level.** `/earnings` is the summary, while existing
+  payment and invoice routes remain working and highlight the same menu item.
+- **Everything else is under More.** Opportunities (including private practice), applications,
+  onboarding, projects and assessments keep their old routes.
 - **Profile is one menu item with four tabs.** Availability and contact preferences were cards at
   the bottom of `/profile`; each is now its own tab page.
 - **The identity check lives only in Profile → ID check.** Onboarding keeps the offer and the
@@ -125,6 +104,4 @@ Choices worth knowing:
 | `/profile#availability`        | `/profile/availability` | `REDIRECTS` in `apps/expert/src/nav.ts` |
 | `/profile#contact-preferences` | `/profile/contact`      | `REDIRECTS` in `apps/expert/src/nav.ts` |
 
-No ops route moved. Menu labels changed only: Sources is now "Sources and keys", Search is
-"Expert search", Quality eval is "Eval", and the Assessments tabs are "Library" and
-"Held results".
+No ops route moved. The final build changes which destinations are top-level, not their URLs.

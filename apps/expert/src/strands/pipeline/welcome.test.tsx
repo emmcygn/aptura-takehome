@@ -298,7 +298,7 @@ describe('the Home hook', () => {
 
   it('does nothing once the setup is finished', async () => {
     const { history } = open('/home', { 'onboarding.status': status(true, true) });
-    await screen.findByText(/^No open projects right now./);
+    await screen.findByRole('heading', { name: 'Home', level: 1 });
     expect(screen.queryByTestId('finish-setup')).toBeNull();
     expect(history.location.pathname).toBe('/home');
   });

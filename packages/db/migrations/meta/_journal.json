@@ -225,6 +225,13 @@
       "when": 1796236412274,
       "tag": "20261202183332_table_scale_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1796403824529,
+      "tag": "20261204170344_final_build",
+      "breakpoints": true
     }
   ]
 }

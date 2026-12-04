@@ -1,22 +1,46 @@
 import type { NavSection } from '@aptura/ui';
 
-/**
- * The ops menu. Every route in `strands/` sits in exactly one item here, so opening any page marks
- * its place in the menu (`nav.test.ts` checks this). See docs/navigation.md for why it is shaped
- * this way.
- */
+/** The demo's four daily destinations stay visible; the broader product remains under More. */
 export const NAV: readonly NavSection[] = [
   {
-    // The stuck board is the ops to-do list: experts who need a nudge.
-    label: 'Home',
+    label: 'Projects',
+    pages: [
+      {
+        label: 'Projects',
+        href: '/projects',
+        routes: [
+          '/projects',
+          '/projects/$projectId',
+          '/projects/$projectId/pipeline',
+          '/projects/$projectId/staffing',
+          '/matching/$projectId',
+        ],
+      },
+    ],
+  },
+  {
+    label: 'Who is stuck',
     pages: [{ label: 'Who is stuck', href: '/onboarding', routes: ['/onboarding'] }],
   },
   {
-    label: 'Sourcing',
+    label: 'Experts',
     pages: [
-      { label: 'Overview', href: '/sourcing', routes: ['/sourcing'] },
+      {
+        label: 'Experts',
+        href: '/search',
+        routes: ['/search', '/experts', '/experts/$expertId', '/profiles/experts/$expertId'],
+      },
+    ],
+  },
+  {
+    label: 'Payouts',
+    pages: [{ label: 'Payouts', href: '/payouts', routes: ['/payouts'] }],
+  },
+  {
+    label: 'More',
+    pages: [
+      { label: 'Sourcing overview', href: '/sourcing', routes: ['/sourcing'] },
       { label: 'Prospects', href: '/prospects', routes: ['/prospects', '/prospects/$prospectId'] },
-      // A tab on /sourcing, not its own route.
       { label: 'Duplicates', href: '/sourcing?tab=duplicates', routes: [] },
       { label: 'Sources and keys', href: '/sources', routes: ['/sources'] },
       {
@@ -34,16 +58,10 @@ export const NAV: readonly NavSection[] = [
           { label: 'Templates', href: '/outreach/templates' },
         ],
       },
-    ],
-  },
-  {
-    label: 'Pipeline',
-    pages: [
       { label: 'Jobs', href: '/jobs', routes: ['/jobs', '/jobs/$jobId', '/jobs/$jobId/quiz'] },
       {
         label: 'Experts in review',
         href: '/applicants',
-        // Offers are sent from an application, so they live with the review.
         routes: ['/applicants', '/applicants/$applicationId', '/applications/$applicationId/offer'],
       },
       {
@@ -55,57 +73,21 @@ export const NAV: readonly NavSection[] = [
           { label: 'Held results', href: '/assessments/held' },
         ],
       },
-    ],
-  },
-  {
-    label: 'Projects',
-    pages: [
-      {
-        label: 'Projects',
-        href: '/projects',
-        routes: [
-          '/projects',
-          '/projects/$projectId',
-          '/projects/$projectId/staffing',
-          '/matching/$projectId',
-        ],
-      },
       { label: 'Bring back', href: '/bring-back', routes: ['/bring-back'] },
-    ],
-  },
-  {
-    label: 'Experts',
-    pages: [
       {
-        label: 'Expert search',
-        href: '/search',
-        // /experts is not finished, so nothing links to it, but it still has a home.
-        routes: ['/search', '/experts', '/experts/$expertId', '/profiles/experts/$expertId'],
-      },
-    ],
-  },
-  {
-    label: 'Quality',
-    pages: [
-      {
-        label: 'Reviews',
+        label: 'Quality reviews',
         href: '/quality',
         routes: ['/quality', '/quality/reviews/$assignmentId', '/quality/restaff'],
       },
       {
-        label: 'Rubrics',
+        label: 'Quality rubrics',
         href: '/quality/rubrics',
         routes: ['/quality/rubrics', '/quality/rubrics/$rubricId'],
       },
-      { label: 'Eval', href: '/quality/eval', routes: ['/quality/eval'] },
+      { label: 'Quality eval', href: '/quality/eval', routes: ['/quality/eval'] },
+      { label: 'About this demo', href: '/about-demo', routes: ['/about-demo'] },
     ],
-  },
-  { label: 'Payouts', pages: [{ label: 'Payouts', href: '/payouts', routes: ['/payouts'] }] },
-  {
-    label: 'Internal tools',
-    pages: [{ label: 'About this demo', href: '/about-demo', routes: ['/about-demo'] }],
   },
 ];
 
-/** Old links that moved. Each key is a path, with a `#hash` if the old link used one. */
 export const REDIRECTS: Readonly<Record<string, string>> = {};

@@ -245,6 +245,11 @@ quiet 21:00–08:00, from three builder templates.
 
 ## Next steps
 
+Outbound is a secondary prototype, not part of the submission's core thesis. Before it is used
+for real outreach it needs per-country contact rules, consent and suppression enforcement,
+campaign ownership, quotas, complaint monitoring, and a provider intended for cold email.
+Automated sources must continue to stop at intake/review; they must not send directly.
+
 - Embedding similarity on job history and publications, as another score signal.
 - Enrichment APIs and real scraping, behind the same import path, as new source
   kinds.

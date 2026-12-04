@@ -48,6 +48,7 @@ export const jobs = pgTable(
     rateMaxMinor: integer('rate_max_minor'),
     rateCurrency: char('rate_currency', { length: 3 }),
     rateUnit: text('rate_unit', { enum: JOB_RATE_UNITS }),
+    expectedUnits: smallint('expected_units'),
     publishedAt: timestamptz('published_at'),
     closedAt: timestamptz('closed_at'),
     createdBy: uuid('created_by')
@@ -71,6 +72,10 @@ export const jobs = pgTable(
     ),
     check('jobs_rate_currency_check', currencyCode('rate_currency')),
     check('jobs_rate_unit_check', inList('rate_unit', JOB_RATE_UNITS)),
+    check(
+      'jobs_expected_units_check',
+      sql`expected_units IS NULL OR expected_units BETWEEN 1 AND 2000`,
+    ),
     check(
       'jobs_rate_unit_pair_check',
       sql`(rate_min_minor IS NOT NULL OR rate_max_minor IS NOT NULL) = (rate_unit IS NOT NULL)`,

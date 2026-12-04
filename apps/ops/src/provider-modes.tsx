@@ -2,14 +2,15 @@ import { PracticeNotice, type ProviderMode } from '@aptura/ui';
 import { useEffect, useState, type ReactNode } from 'react';
 import { usePrivateApi } from './router';
 
-export type ProviderKind = 'payouts' | 'identity' | 'esign' | 'sourcing' | 'sequences';
+export type ProviderKind =
+  'cv' | 'quality' | 'email' | 'payouts' | 'identity' | 'esign' | 'sourcing' | 'sequences';
 type Modes = Record<ProviderKind, ProviderMode>;
 
 /**
  * The mode of one provider (`system.providerModes`), for its `PracticeNotice`. Undefined
  * while loading or if the read fails, and the notice shows then, which is the safe side.
  */
-export function useProviderMode(kind: ProviderKind): ProviderMode | undefined {
+export function useProviderModes(): Modes | undefined {
   const scope = usePrivateApi();
   const [modes, setModes] = useState<Modes | undefined>(undefined);
   useEffect(() => {
@@ -25,7 +26,11 @@ export function useProviderMode(kind: ProviderKind): ProviderMode | undefined {
       live = false;
     };
   }, [scope]);
-  return modes?.[kind];
+  return modes;
+}
+
+export function useProviderMode(kind: ProviderKind): ProviderMode | undefined {
+  return useProviderModes()?.[kind];
 }
 
 /** A `PracticeNotice` that shows only while `kind` is a stand-in or a sandbox. */

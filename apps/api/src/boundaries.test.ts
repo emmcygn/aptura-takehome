@@ -334,6 +334,7 @@ it('restricts event, outbox and attempt void writes to their approved entry poin
     '/core/demo-reset/writes.ts',
     '/packages/db/src/append-event.ts',
     '/packages/db/src/seed.ts',
+    '/packages/db/src/seed-final-demo.ts',
   ];
   const offenders = filenames.flatMap((filename) => {
     const source = program.getSourceFile(filename);

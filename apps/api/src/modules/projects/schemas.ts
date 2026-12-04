@@ -29,6 +29,7 @@ export const projectInputSchema = z
     requiredSkills: terms('skill'),
     requiredDomains: terms('domain'),
     headcountTarget: z.number().int().min(1).max(1000).nullable(),
+    targetPassRatePct: z.number().int().min(1).max(100).nullable().optional(),
     startsOn: day.nullable(),
     endsOn: day.nullable(),
   })

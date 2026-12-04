@@ -88,7 +88,7 @@ it('names the assessment behind each past score', async () => {
 });
 
 it('says plainly where and how earlier work on a project ended', async () => {
-  const row = await rowFor('Financial model evaluation', 'ines.castillo@example.com');
+  const row = await rowFor('Financial model evaluation', 'ewan.cress@example.com');
   const earlier = row.reasons.filter(({ detail }) => detail.startsWith('This project.'));
   expect(earlier).toEqual([
     {

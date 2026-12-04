@@ -1,9 +1,11 @@
 import { z } from 'zod';
 import { expertProcedure } from '../../trpc.js';
 import { getJob, listJobs, listJobsInput } from './listings.js';
+import { eligibleJobs } from './eligible.js';
 
 /** Job procedures for experts. */
 export const listingProcedures = {
+  eligible: expertProcedure.query(({ ctx }) => eligibleJobs(ctx.db, ctx.user.id)),
   list: expertProcedure
     .input(listJobsInput)
     .query(({ ctx, input }) => listJobs(ctx.db, ctx.user.id, input)),

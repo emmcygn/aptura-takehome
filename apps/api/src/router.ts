@@ -14,6 +14,7 @@ import { outreachRouter } from './modules/outreach/index.js';
 import { payoutsRouter } from './modules/payouts/index.js';
 import { profilesRouter } from './modules/profiles/index.js';
 import { projectsRouter } from './modules/projects/index.js';
+import { callsRouter } from './modules/projects/calls.js';
 import { qualityRouter } from './modules/quality/index.js';
 import { searchRouter } from './modules/search/index.js';
 import { staffingRouter } from './modules/staffing/index.js';
@@ -33,6 +34,7 @@ const routes = {
   applications: applicationsRouter,
   onboarding: onboardingRouter,
   projects: projectsRouter,
+  calls: callsRouter,
   staffing: staffingRouter,
   experts: expertsRouter,
 

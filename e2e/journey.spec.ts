@@ -16,8 +16,8 @@ test('an expert goes from a new job to an assigned project', async ({ context, p
 
   await test.step('ops creates and publishes a job', async () => {
     await signIn(ops, 'ops');
-    // Ops lands on Home (Who is stuck), so go to Jobs first.
-    await openMenuItem(ops, 'Jobs', 'Pipeline');
+    // Ops lands on Projects; the broader job editor remains under More.
+    await openMenuItem(ops, 'Jobs', 'More');
     await ops.getByRole('link', { name: 'New job' }).click();
     await ops.getByLabel(/^Title/).fill(JOB);
     await ops.getByLabel(/^Description/).fill('Review made-up oncology trial protocols.');
@@ -45,6 +45,7 @@ test('an expert goes from a new job to an assigned project', async ({ context, p
     await expert.getByRole('checkbox', { name: /I agree to the Terms/ }).check();
     await expert.getByRole('button', { name: 'Create account' }).click();
     await finishSetupLater(expert);
+    await expert.goto(origin('expert') + '/opportunities');
     await expert.getByRole('link', { name: `View ${JOB}` }).click();
     await expert.getByRole('button', { name: 'Start application' }).click();
     await expect(expert.getByText('Your turn: upload your CV.')).toBeVisible();
@@ -83,7 +84,7 @@ test('an expert goes from a new job to an assigned project', async ({ context, p
   });
 
   await test.step('ops passes the application', async () => {
-    await openMenuItem(ops, 'Experts in review', 'Pipeline');
+    await openMenuItem(ops, 'Experts in review', 'More');
     await ops
       .getByRole('row')
       .filter({ hasText: EXPERT.name })

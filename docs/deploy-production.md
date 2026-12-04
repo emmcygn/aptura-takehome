@@ -2,10 +2,8 @@
 
 This runs the four CDK stacks in `infra/lib/{network,data,services,web}-stack.ts` on real
 AWS for about 48 hours, on `apturademo.emmanuelcuyugan.com`. It uses the **staging**
-sizing from `infra/lib/config.ts` and made-up data only. The single-server demo stack
-(`aptura-demo-app`, see [demo-deploy.md](demo-deploy.md)) was the fallback until this
-deploy passed its smoke test; it was then torn down with `live.sh teardown` on
-2026-12-02.
+sizing from `infra/lib/config.ts` and made-up data only. An earlier single-server fallback
+was torn down after this deployment passed its smoke test on 2026-12-02.
 
 | What            | Where                                                              |
 | --------------- | ------------------------------------------------------------------ |
@@ -13,7 +11,7 @@ deploy passed its smoke test; it was then torn down with `live.sh teardown` on
 | Ops app         | https://ops.apturademo.emmanuelcuyugan.com (open, sign-in gates)   |
 | API origin      | `api-origin.apturademo.emmanuelcuyugan.com` (ALB, CloudFront only) |
 | Stacks          | `aptura-staging-{network,data,services,web}` in `us-east-1`        |
-| Teardown starts | **2026-12-05T09:34Z**, automatically (see below)                   |
+| Teardown starts | **2026-12-04T09:34Z**, automatically (see below)                   |
 
 ## Architecture
 
@@ -48,34 +46,32 @@ DKIM CNAMEs. Cloudflare only delegates `apturademo` to it with four NS records.
 Staging sizing: 1 NAT gateway, single-AZ `db.t4g.medium` with 20 GB gp3, one api task and
 one worker task at 0.5 vCPU / 1 GB (x86_64), two WAF web ACLs.
 
-| Item                                   | Basis                                                                             | 48 h       |
-| -------------------------------------- | --------------------------------------------------------------------------------- | ---------- |
-| NAT gateway                            | $0.045/h + ~2 GB processed at $0.045/GB                                           | $2.25      |
-| Public IPv4 addresses                  | NAT EIP + 2 ALB addresses, $0.005/h each                                          | $0.72      |
-| Application Load Balancer              | $0.0225/h + at most 1 LCU at $0.008/h                                             | $1.46      |
-| RDS Postgres `db.t4g.medium` single-AZ | $0.065/h + 20 GB gp3 at $0.115/GB-month                                           | $3.27      |
-| Fargate api + worker                   | 2 × (0.5 vCPU × $0.04048 + 1 GB × $0.004445) /h                                   | $2.37      |
-| WAF                                    | 2 web ACLs × $5/month + 3 rules × $1/month, prorated                              | $0.86      |
-| Secrets Manager                        | 9 secrets × $0.40/month, prorated                                                 | $0.23      |
-| KMS                                    | 1 key (alert topic) × $1/month, prorated                                          | $0.07      |
-| CloudFront                             | price class 100, a few thousand requests                                          | $0.05      |
-| Route 53                               | 1 hosted zone ($0.50, not prorated); alias queries free                           | $0.50      |
-| SES                                    | sandbox, nothing sent                                                             | $0.00      |
-| ACM, EventBridge Scheduler             | free                                                                              | $0.00      |
-| CloudWatch                             | Container Insights, ~22 alarms, ~10 log metrics, ~0.5 GB logs                     | $0.90      |
-| ECR, S3, SQS, CDK bootstrap            | small images and objects, long polling                                            | $0.05      |
-| Ops WAF rules, Claude, Resend          | ops rate limit + common rule set prorated; ~55 Haiku CV reads; Resend free tier   | $0.15      |
-| **Subtotal**                           |                                                                                   | **$12.88** |
-| Buffer (15%)                           |                                                                                   | $1.93      |
-| **This deploy**                        |                                                                                   | **$14.81** |
-| Existing `aptura-demo-app` (48 h)      | from [demo-deploy.md](demo-deploy.md); torn down early, so this is an upper bound | $6.00      |
-| **Total**                              | budget `aptura-demo-10usd` is set to $30                                          | **$20.81** |
+| Item                                   | Basis                                                                           | 48 h       |
+| -------------------------------------- | ------------------------------------------------------------------------------- | ---------- |
+| NAT gateway                            | $0.045/h + ~2 GB processed at $0.045/GB                                         | $2.25      |
+| Public IPv4 addresses                  | NAT EIP + 2 ALB addresses, $0.005/h each                                        | $0.72      |
+| Application Load Balancer              | $0.0225/h + at most 1 LCU at $0.008/h                                           | $1.46      |
+| RDS Postgres `db.t4g.medium` single-AZ | $0.065/h + 20 GB gp3 at $0.115/GB-month                                         | $3.27      |
+| Fargate api + worker                   | 2 × (0.5 vCPU × $0.04048 + 1 GB × $0.004445) /h                                 | $2.37      |
+| WAF                                    | 2 web ACLs × $5/month + 3 rules × $1/month, prorated                            | $0.86      |
+| Secrets Manager                        | 9 secrets × $0.40/month, prorated                                               | $0.23      |
+| KMS                                    | 1 key (alert topic) × $1/month, prorated                                        | $0.07      |
+| CloudFront                             | price class 100, a few thousand requests                                        | $0.05      |
+| Route 53                               | 1 hosted zone ($0.50, not prorated); alias queries free                         | $0.50      |
+| SES                                    | sandbox, nothing sent                                                           | $0.00      |
+| ACM, EventBridge Scheduler             | free                                                                            | $0.00      |
+| CloudWatch                             | Container Insights, ~22 alarms, ~10 log metrics, ~0.5 GB logs                   | $0.90      |
+| ECR, S3, SQS, CDK bootstrap            | small images and objects, long polling                                          | $0.05      |
+| Ops WAF rules, Claude, Resend          | ops rate limit + common rule set prorated; ~55 Haiku CV reads; Resend free tier | $0.15      |
+| **Subtotal**                           |                                                                                 | **$12.88** |
+| Buffer (15%)                           |                                                                                 | $1.93      |
+| **This deploy**                        |                                                                                 | **$14.81** |
+| Retired single-server fallback (48 h)  | torn down early; retained here only as a historical cost upper bound            | $6.00      |
+| **Total**                              | budget `aptura-demo-10usd` is set to $30                                        | **$20.81** |
 
 That is under the $28 ceiling, so the staging sizing was kept as is: no further
-reduction was needed. The deploy window was first about 44.5 hours (about 13:00Z on
-2 December to 09:34Z on 4 December). On 3 December Emmanuel approved a 24-hour extension:
-teardown now starts 09:34Z on 5 December (about 68.5 hours, roughly +$7, still under the
-$30 budget).
+reduction was needed. The deploy window is shorter than 48 hours (about 13:00Z on
+2 December to 09:34Z on 4 December, about 44.5 hours).
 
 **After teardown** a few retained items keep a small cost until you delete them: the
 final RDS snapshot (20 GB at $0.095/GB-month, about $1.90/month), the KMS key ($1/month
@@ -245,14 +241,6 @@ first active ops user (or `--as <ops email>`). Draft jobs are listed but kept: o
 published job can be closed, and drafts are not shown to experts. Nothing is hard-deleted.
 It refuses production unless it is the approved demo, like `demo:reset`.
 
-Seeded rows are never changed, even when they fall in the window (the demo seed adds the
-evergreen "(ongoing)" jobs and the demo project at seed time). Seeded jobs and projects carry
-no marker column, so they are matched by the exact titles and names the seed modules export
-(`SEED_RECORDS` in `packages/db/src/seed.ts`, `DEMO_EVERGREEN_TITLES`, `DEMO_PROJECT_NAME`,
-`DEMO_QUALITY_PROJECT`), and seeded accounts by `SEED_EMAILS`. The plan prints each one as
-`skip seeded ...` and ends with a count line, e.g.
-`9 experts, 3 jobs, 2 projects; skipped 3 seeded (0 experts, 3 jobs, 0 projects)`.
-
 ## Claude CV parsing and Resend email
 
 Context `cvParsing=claude` and `emailRedirectTo=<address>` (both need `demoDeploymentId`;
@@ -356,12 +344,12 @@ role `aptura-staging-teardown-scheduler`) tear the stacks down without this Mac:
 
 | UTC time         | Action                                                                            |
 | ---------------- | --------------------------------------------------------------------------------- |
-| 2026-12-05 09:34 | delete stack `aptura-staging-services` (tasks, ALB, alarms stop)                  |
-| 2026-12-05 09:34 | delete stack `aptura-staging-web` (CloudFront, WAF)                               |
-| 2026-12-05 09:34 | turn off deletion protection on the RDS instance                                  |
-| 2026-12-05 10:04 | stop the RDS instance (the cheap fallback if a later step fails)                  |
-| 2026-12-05 10:34 | delete stack `aptura-staging-data` (RDS with a final snapshot, SQS, secrets, SES) |
-| 2026-12-05 11:34 | delete stack `aptura-staging-network` (NAT, VPC)                                  |
+| 2026-12-04 09:34 | delete stack `aptura-staging-services` (tasks, ALB, alarms stop)                  |
+| 2026-12-04 09:34 | delete stack `aptura-staging-web` (CloudFront, WAF)                               |
+| 2026-12-04 09:34 | turn off deletion protection on the RDS instance                                  |
+| 2026-12-04 10:04 | stop the RDS instance (the cheap fallback if a later step fails)                  |
+| 2026-12-04 10:34 | delete stack `aptura-staging-data` (RDS with a final snapshot, SQS, secrets, SES) |
+| 2026-12-04 11:34 | delete stack `aptura-staging-network` (NAT, VPC)                                  |
 
 Each schedule deletes itself after it runs. CloudFormation deletes with the CDK
 execution role, so the scheduler role only needs `DeleteStack` and `PassRole`.

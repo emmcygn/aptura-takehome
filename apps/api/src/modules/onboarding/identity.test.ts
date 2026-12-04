@@ -355,16 +355,16 @@ describe('starting an identity check', () => {
     ]);
   });
 
-  it('refuses when there is nothing to do, or the step is not open', async () => {
+  it('allows self-serve identity before an offer, while still refusing done or blocked accounts', async () => {
     const none = await signedIn('expert');
     await addApplication(none.id, ['identity'], 'offered');
     const early = await none.browser.mutate('expert', 'onboarding.startIdentity');
-    expect(early).toMatchObject({ status: 412, error: { data: { reason: 'step_locked' } } });
+    expect(early.status, early.raw).toBe(200);
 
     const ordered = await signedIn('expert');
     await addApplication(ordered.id, ['contract', 'identity']);
     const locked = await ordered.browser.mutate('expert', 'onboarding.startIdentity');
-    expect(locked).toMatchObject({ status: 412, error: { data: { reason: 'step_locked' } } });
+    expect(locked.status, locked.raw).toBe(200);
 
     const done = await signedIn('expert');
     await addApplication(done.id);
@@ -388,7 +388,8 @@ describe('starting an identity check', () => {
     const refused = await blocked.browser.mutate('expert', 'onboarding.startIdentity');
     expect(refused).toMatchObject({ status: 403, error: { data: { reason: 'account_blocked' } } });
 
-    for (const { id } of [none, ordered, done, blocked]) expect(await operations(id)).toEqual([]);
+    for (const { id } of [none, ordered]) expect(await operations(id)).toHaveLength(1);
+    for (const { id } of [done, blocked]) expect(await operations(id)).toEqual([]);
   });
 
   it.each(['ready', 'staffed'] as const)(
@@ -602,7 +603,8 @@ describe('refreshing an identity check', () => {
       status: 412,
       // It can't promise another try, because reopening is off.
       error: {
-        message: 'You can’t start this again. Contact the team at experts@aptura.example.',
+        message:
+          'You can’t start this again. experts@aptura.example is a demo placeholder and is not monitored.',
         data: { reason: 'step_locked' },
       },
     });
@@ -815,11 +817,15 @@ describe('what the expert is offered', () => {
             .set({ status: 'declined', decidedAt: new Date() })
             .where(eq(applications.id, applicationId));
         }
-        expect(await viewOf(expert.id), reason).toMatchObject({
-          state,
-          nextAction: 'check_again',
-          canContinue: false,
-        });
+        expect(await viewOf(expert.id), reason).toMatchObject(
+          reason === 'blocked'
+            ? { state, nextAction: 'check_again', canContinue: false }
+            : {
+                state,
+                nextAction: state === 'open' ? 'continue' : 'check_again',
+                canContinue: true,
+              },
+        );
       }
     },
   );

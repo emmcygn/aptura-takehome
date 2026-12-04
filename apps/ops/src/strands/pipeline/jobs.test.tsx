@@ -31,6 +31,7 @@ function jobData(overrides: Record<string, unknown> = {}) {
       requirements: ['Five years'],
       skills: ['research'],
       domains: [],
+      expectedUnits: 15,
       pay,
       revision: 3,
       publishedAt: null,
@@ -237,7 +238,30 @@ describe('the job editor', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     expect(await screen.findByText('Saved.')).toBeVisible();
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ jobId, revision: 3, input: { title: 'Lead analyst', pay } });
+    expect(sent[0]).toMatchObject({
+      jobId,
+      revision: 3,
+      input: { title: 'Lead analyst', expectedUnits: 15, pay },
+    });
+  });
+
+  it('shows and saves expected hours', async () => {
+    network(() => ({ data: { user: account } }));
+    let sent: unknown;
+    serve({
+      'jobs.opsGet': () => ({ data: jobData() }),
+      'jobs.update': (input) => {
+        sent = input;
+        return { data: { jobId, revision: 4, changed: true } };
+      },
+    });
+    open(`/jobs/${jobId}`);
+    const hours = await screen.findByLabelText(/^Expected hours/);
+    expect(hours).toHaveValue('15');
+    fireEvent.change(hours, { target: { value: '18' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await screen.findByText('Saved.');
+    expect(sent).toMatchObject({ input: { expectedUnits: 18 } });
   });
 
   it('on a stale revision, shows the alert, keeps what was typed, and never shows success', async () => {

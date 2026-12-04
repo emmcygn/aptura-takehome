@@ -57,6 +57,7 @@ const columns = (input: ProjectInput) => ({
   requiredSkills: input.requiredSkills,
   requiredDomains: input.requiredDomains,
   headcountTarget: input.headcountTarget,
+  ...(input.targetPassRatePct === undefined ? {} : { targetPassRatePct: input.targetPassRatePct }),
   startsOn: input.startsOn,
   endsOn: input.endsOn,
 });
@@ -123,6 +124,11 @@ export async function updateProject(
           return saved.headcountTarget !== next.headcountTarget;
         case 'dates':
           return saved.startsOn !== next.startsOn || saved.endsOn !== next.endsOn;
+        case 'target_pass_rate':
+          return (
+            input.targetPassRatePct !== undefined &&
+            saved.targetPassRatePct !== input.targetPassRatePct
+          );
       }
     });
     if (changed.length === 0) return { projectId };
@@ -195,6 +201,7 @@ export async function listProjects(db: Db) {
       clientName: projects.clientName,
       status: projects.status,
       headcountTarget: projects.headcountTarget,
+      targetPassRatePct: projects.targetPassRatePct,
       startsOn: projects.startsOn,
       endsOn: projects.endsOn,
       createdAt: projects.createdAt,
@@ -246,6 +253,7 @@ export async function readProject(db: Db, projectId: string) {
       requiredSkills: project.requiredSkills,
       requiredDomains: project.requiredDomains,
       headcountTarget: project.headcountTarget,
+      targetPassRatePct: project.targetPassRatePct,
       startsOn: project.startsOn,
       endsOn: project.endsOn,
     },

@@ -14,6 +14,7 @@ export function buildApi({ write = true, includeLocalChecker = false } = {}) {
       migrate: 'src/migrate.ts',
       // Refuses to run anywhere except the approved AWS demo.
       'demo-seed': 'src/demo-seed.ts',
+      'final-demo-seed': 'src/final-demo-seed.ts',
       // Made-up volume (`--count 500`). Local databases and the approved AWS demo only.
       'scale-seed': 'src/scale-seed.ts',
       // M3 one-off: missing seed agreements. Local and the approved AWS demo only.

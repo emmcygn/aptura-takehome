@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { checkNav } from '@aptura/ui';
 import { createMemoryHistory } from '@tanstack/react-router';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it } from 'vitest';
 import { NAV, REDIRECTS } from './nav';
@@ -48,7 +48,7 @@ describe('the expert menu', () => {
     ).toEqual([]);
   });
 
-  it('lands on Home, and keeps Opportunities as its own browse page', async () => {
+  it('lands on Home, and keeps Opportunities under More', async () => {
     expect(HOME).toBe('/home');
     const router = open('/');
     await screen.findByRole('heading', { name: 'Home', level: 1 });
@@ -57,6 +57,8 @@ describe('the expert menu', () => {
       'aria-current',
       'page',
     );
+    const more = within(main()).getByRole('button', { name: 'More' });
+    fireEvent.click(more);
     expect(within(main()).getByRole('link', { name: 'Opportunities' })).toHaveAttribute(
       'href',
       '/opportunities',
@@ -89,12 +91,12 @@ describe('the expert menu', () => {
     );
   });
 
-  it('opens My work on an assessment page, works from the keyboard and passes axe', async () => {
+  it('opens More on an assessment page, works from the keyboard and passes axe', async () => {
     const user = userEvent.setup();
     open('/assessments/a1/result');
-    const work = await within(await findMain()).findByRole('button', { name: 'My work' });
+    const work = await within(await findMain()).findByRole('button', { name: 'More' });
     expect(work).toHaveAttribute('aria-expanded', 'true');
-    const list = within(main()).getByRole('list', { name: 'My work' });
+    const list = within(main()).getByRole('list', { name: 'More' });
     expect(work.getAttribute('aria-controls')).toBe(list.id);
     expect(within(list).getByRole('link', { name: 'Assessments' })).toHaveAttribute(
       'aria-current',
@@ -107,7 +109,7 @@ describe('the expert menu', () => {
     await user.keyboard(' ');
     expect(work).toHaveAttribute('aria-expanded', 'true');
     await user.tab();
-    expect(within(list).getByRole('link', { name: 'Applications' })).toHaveFocus();
+    expect(within(list).getByRole('link', { name: 'Opportunities' })).toHaveFocus();
     document.documentElement.lang = 'en';
     expect(await axeViolations(main())).toEqual([]);
   });

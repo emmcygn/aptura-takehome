@@ -153,7 +153,7 @@ export function buildActions(sources: Sources): PendingAction[] {
       title: returned ? 'Check your bank details' : 'Add your bank details',
       text: returned
         ? 'Your bank sent a payment back. Update your details and we’ll send it again.'
-        : 'Add them once and you’re paid every week.',
+        : 'Add them once. We pay once, when the work is complete.',
       button: returned ? 'Check details' : 'Add bank details',
       label: returned ? 'Check your bank details' : 'Add your bank details',
       href: '/payments',

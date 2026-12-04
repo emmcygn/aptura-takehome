@@ -234,6 +234,7 @@ function ExistingProject({
     requiredSkills: saved.requiredSkills,
     requiredDomains: saved.requiredDomains,
     headcountTarget: saved.headcountTarget,
+    targetPassRatePct: saved.targetPassRatePct,
     startsOn: saved.startsOn,
     endsOn: saved.endsOn,
   };
@@ -298,6 +299,10 @@ function ExistingProject({
                   : `${activeCount} of ${saved.headcountTarget} staffed`,
               ],
               [
+                'Target pass rate',
+                saved.targetPassRatePct === null ? 'Not set' : `${saved.targetPassRatePct}%`,
+              ],
+              [
                 'Dates',
                 saved.startsOn === null
                   ? 'Not set'
@@ -322,6 +327,7 @@ function ExistingProject({
             {saved.status === 'active' && (
               <ButtonLink href={`/projects/${projectId}/staffing`}>Staffing</ButtonLink>
             )}
+            <ButtonLink href={`/projects/${projectId}/pipeline`}>Pipeline</ButtonLink>
           </ActionRow>
         </Card>
       )}
