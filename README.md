@@ -16,14 +16,26 @@ See [trade-offs](docs/tradeoffs.md) before treating any secondary feature as pro
 - Expert: <https://app.apturademo.emmanuelcuyugan.com>
 - Operations: <https://ops.apturademo.emmanuelcuyugan.com>
 
-Screenshot walkthroughs, one page per flow with every key screen described:
+| Account                                        | Site   | Shows                                                                                                               |
+| ---------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------- |
+| `theo.marsh@example.com` (new expert)          | expert | Guided setup, then Home: £0 earned · up to £1,350, 0 of 4 steps to get paid, jobs open to him, Practice first       |
+| `ines.castillo@example.com` (returning expert) | expert | Welcome back: only stale steps (availability, ID check), £1,240 paid · up to £2,610 on Earnings                     |
+| `olivia.park@aptura.test` (ops lead)           | ops    | DCF task batch – December: 11 experts across 8 stages, Chase / Chase all, Load matches, Schedule call, Who is stuck |
 
-- [Expert flow walkthrough](https://claude.ai/artifact/VU2HwZF5pjgryu9zou7GTf): Theo's guided setup and Home, Practice first, Ines's welcome back and Earnings
-- [Ops flow walkthrough](https://claude.ai/artifact/AwQ2KgCb9cYq9HpuDubszs): Projects, the pipeline board, Load matches, Schedule call, Who is stuck
+The shared demo password is sent separately.
 
 The ops site is internet-accessible, with sign-in as its gate. Both sites contain synthetic data.
 Deployment shape, access limits and historical smoke evidence are in
 [deploy-production](docs/deploy-production.md).
+
+## Screenshot walkthroughs
+
+One page per flow. Each key screen has a full-width screenshot and a short note on what to look at.
+
+| Flow                                                             | Screens                                                                                                                                          |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [Expert flow](https://claude.ai/artifact/VU2HwZF5pjgryu9zou7GTf) | 1. Welcome: two-step guided setup (Theo) · 2. Home: get ready to be paid (Theo) · 3. Practice first · 4. Home: welcome back (Ines) · 5. Earnings |
+| [Ops flow](https://claude.ai/artifact/AwQ2KgCb9cYq9HpuDubszs)    | 1. Projects · 2. Project pipeline board · 3. Load matches and invite · 4. Schedule call · 5. Who is stuck                                        |
 
 ## Run locally
 
