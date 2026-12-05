@@ -22,7 +22,7 @@ Everything else (sourcing, quality, payouts at scale) sits under **More** as sec
 | Operations | <https://ops.apturademo.emmanuelcuyugan.com> | `olivia.park@aptura.test`                                               |
 
 The password is sent separately. All data is made up. The hosted stacks are deleted
-automatically from **2026-12-05 09:34 UTC**. After that, run it locally (below).
+automatically from **2026-12-06 09:30 UTC**. After that, run it locally (below).
 
 ## Five-minute walkthrough
 

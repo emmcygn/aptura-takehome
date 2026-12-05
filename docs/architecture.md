@@ -54,7 +54,7 @@ flowchart LR
 https://app.apturademo.emmanuelcuyugan.com (experts) and
 https://ops.apturademo.emmanuelcuyugan.com (ops, open to the internet with sign-in
 as the gate for the demo; the CDK default is an IP allow-list). Automatic teardown
-starts 2026-12-05T09:34Z. Staging sizing and demo mode are on. See
+starts 2026-12-06T09:30Z. Staging sizing and demo mode are on. See
 [deploy-production.md](deploy-production.md). The AWS resources below are
 defined in [CDK](../infra/lib) and the repository has API and worker Dockerfiles.
 The opt-in [adapter contract tests](testing-against-aws.md) use separate test
