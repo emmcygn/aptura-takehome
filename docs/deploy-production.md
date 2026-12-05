@@ -74,7 +74,8 @@ reduction was needed. The deploy window was first about 44.5 hours (about 13:00Z
 2 December to 09:34Z on 4 December). On 3 December Emmanuel approved a 24-hour extension:
 teardown moved to 09:34Z on 5 December (about 68.5 hours, roughly +$7). On 5 December Emmanuel
 approved a second extension: teardown now starts 09:30Z on 6 December (about 92.5 hours,
-roughly +$7 more, about $28 in total, still under the $30 budget).
+roughly +$7 more, so about $35 gross by the estimate above, over the $30 budget line.
+Cost Explorer showed $0.00 billed for 1–5 December when this was approved).
 
 **After teardown** a few retained items keep a small cost until you delete them: the
 final RDS snapshot (20 GB at $0.095/GB-month, about $1.90/month), the KMS key ($1/month
