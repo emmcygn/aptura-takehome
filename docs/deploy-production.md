@@ -11,7 +11,7 @@ was torn down after this deployment passed its smoke test on 2026-12-02.
 | Ops app         | https://ops.apturademo.emmanuelcuyugan.com (open, sign-in gates)   |
 | API origin      | `api-origin.apturademo.emmanuelcuyugan.com` (ALB, CloudFront only) |
 | Stacks          | `aptura-staging-{network,data,services,web}` in `us-east-1`        |
-| Teardown starts | **2026-12-05T09:34Z**, automatically (see below)                   |
+| Teardown starts | **2026-12-06T09:30Z**, automatically (see below)                   |
 
 ## Architecture
 
@@ -72,8 +72,10 @@ one worker task at 0.5 vCPU / 1 GB (x86_64), two WAF web ACLs.
 That is under the $28 ceiling, so the staging sizing was kept as is: no further
 reduction was needed. The deploy window was first about 44.5 hours (about 13:00Z on
 2 December to 09:34Z on 4 December). On 3 December Emmanuel approved a 24-hour extension:
-teardown now starts 09:34Z on 5 December (about 68.5 hours, roughly +$7, still under the
-$30 budget).
+teardown moved to 09:34Z on 5 December (about 68.5 hours, roughly +$7). On 5 December Emmanuel
+approved a second extension: teardown now starts 09:30Z on 6 December (about 92.5 hours,
+roughly +$7 more, so about $35 gross by the estimate above, over the $30 budget line.
+Cost Explorer showed $0.00 billed for 1–5 December when this was approved).
 
 **After teardown** a few retained items keep a small cost until you delete them: the
 final RDS snapshot (20 GB at $0.095/GB-month, about $1.90/month), the KMS key ($1/month
@@ -363,12 +365,12 @@ role `aptura-staging-teardown-scheduler`) tear the stacks down without this Mac:
 
 | UTC time         | Action                                                                            |
 | ---------------- | --------------------------------------------------------------------------------- |
-| 2026-12-05 09:34 | delete stack `aptura-staging-services` (tasks, ALB, alarms stop)                  |
-| 2026-12-05 09:34 | delete stack `aptura-staging-web` (CloudFront, WAF)                               |
-| 2026-12-05 09:34 | turn off deletion protection on the RDS instance                                  |
-| 2026-12-05 10:04 | stop the RDS instance (the cheap fallback if a later step fails)                  |
-| 2026-12-05 10:34 | delete stack `aptura-staging-data` (RDS with a final snapshot, SQS, secrets, SES) |
-| 2026-12-05 11:34 | delete stack `aptura-staging-network` (NAT, VPC)                                  |
+| 2026-12-06 09:30 | delete stack `aptura-staging-services` (tasks, ALB, alarms stop)                  |
+| 2026-12-06 09:30 | delete stack `aptura-staging-web` (CloudFront, WAF)                               |
+| 2026-12-06 09:30 | turn off deletion protection on the RDS instance                                  |
+| 2026-12-06 10:00 | stop the RDS instance (the cheap fallback if a later step fails)                  |
+| 2026-12-06 10:30 | delete stack `aptura-staging-data` (RDS with a final snapshot, SQS, secrets, SES) |
+| 2026-12-06 11:30 | delete stack `aptura-staging-network` (NAT, VPC)                                  |
 
 Each schedule deletes itself after it runs. CloudFormation deletes with the CDK
 execution role, so the scheduler role only needs `DeleteStack` and `PassRole`.
