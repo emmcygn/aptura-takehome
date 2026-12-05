@@ -26,6 +26,8 @@ automatically from **2026-12-05 09:34 UTC**. After that, run it locally (below).
 
 ## Five-minute walkthrough
 
+Screenshots with a description of each key screen: [expert flow](https://claude.ai/artifact/VU2HwZF5pjgryu9zou7GTf) and [ops flow](https://claude.ai/artifact/AwQ2KgCb9cYq9HpuDubszs).
+
 Use three tabs: ops as Olivia, expert as Theo, expert as Ines. Full script with timings:
 [docs/demo-story.md](docs/demo-story.md).
 

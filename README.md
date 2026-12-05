@@ -16,6 +16,11 @@ See [trade-offs](docs/tradeoffs.md) before treating any secondary feature as pro
 - Expert: <https://app.apturademo.emmanuelcuyugan.com>
 - Operations: <https://ops.apturademo.emmanuelcuyugan.com>
 
+Screenshot walkthroughs, one page per flow with every key screen described:
+
+- [Expert flow walkthrough](https://claude.ai/artifact/VU2HwZF5pjgryu9zou7GTf): Theo's guided setup and Home, Practice first, Ines's welcome back and Earnings
+- [Ops flow walkthrough](https://claude.ai/artifact/AwQ2KgCb9cYq9HpuDubszs): Projects, the pipeline board, Load matches, Schedule call, Who is stuck
+
 The ops site is internet-accessible, with sign-in as its gate. Both sites contain synthetic data.
 Deployment shape, access limits and historical smoke evidence are in
 [deploy-production](docs/deploy-production.md).
