@@ -1,8 +1,15 @@
 import { Badge, Button, ButtonLink, Card, Checkbox, formatDateTime } from '@aptura/ui';
+
+function chasedLabel(at: Date | string, now = Date.now()): string {
+  const days = Math.floor((now - new Date(at).getTime()) / 86_400_000);
+  if (days <= 0) return 'Chased today';
+  if (days === 1) return 'Chased yesterday';
+  return `Chased ${days}d ago`;
+}
 import type { MatchCardData, PipelineCardData } from './project-pipeline.types';
 
 const CHIP_LABELS = { identity: 'ID', bank: 'Bank', test: 'Test', terms: 'Terms' } as const;
-const CHIP_MARK = { done: '●', missing: '○', stale: '◐' } as const;
+const CHIP_STATE = { done: 'done', missing: 'to do', stale: 'needs refreshing' } as const;
 
 export function MatchCard({
   card,
@@ -14,14 +21,16 @@ export function MatchCard({
   onSelect: (selected: boolean) => void;
 }) {
   return (
-    <Card className="flex flex-col gap-2 p-2.5">
+    <Card className="flex flex-col gap-3 p-3">
       <Checkbox
         checked={selected}
         onChange={(event) => onSelect(event.target.checked)}
         label={`Select ${card.name}`}
       />
       <div>
-        <h3 className="font-heading text-base wrap-anywhere">{card.name}</h3>
+        <h3 className="truncate font-heading text-base" title={card.name}>
+          {card.name}
+        </h3>
         <p className="text-sm font-medium">{Math.round(card.score * 100) / 100} fit</p>
       </div>
       <ul className="flex flex-col gap-1 text-[0.6875rem] text-ink-muted">
@@ -46,25 +55,25 @@ export function PipelineCard({
   onCall: () => void;
 }) {
   return (
-    <Card className="flex flex-col gap-2 p-2.5">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <h3 className="font-heading text-base wrap-anywhere">{card.name}</h3>
-        <Badge
-          className="max-w-full text-[0.625rem] wrap-anywhere"
-          tone={card.source === 'Past expert' ? 'info' : 'neutral'}
-        >
-          {card.source}
-        </Badge>
+    <Card className="flex flex-col gap-3 p-3">
+      <div className="flex flex-col gap-1.5">
+        <h3 className="truncate font-heading text-base" title={card.name}>
+          {card.name}
+        </h3>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <Badge tone={card.source === 'Past expert' ? 'info' : 'neutral'}>{card.source}</Badge>
+          <span className="whitespace-nowrap text-xs text-ink-muted">
+            {card.daysInColumn === 0
+              ? 'Moved here today'
+              : `${card.daysInColumn} ${card.daysInColumn === 1 ? 'day' : 'days'} here`}
+          </span>
+        </div>
       </div>
-      <p className="text-xs text-ink-muted">
-        {card.daysInColumn === 0
-          ? 'Moved here today'
-          : `${card.daysInColumn} ${card.daysInColumn === 1 ? 'day' : 'days'} here`}
-      </p>
-      <ul className="flex flex-wrap gap-0.5" aria-label="Readiness">
+      <ul className="grid grid-cols-2 gap-1" aria-label="Readiness">
         {(Object.keys(CHIP_LABELS) as (keyof typeof CHIP_LABELS)[]).map((key) => (
           <li key={key}>
             <Badge
+              className="w-full"
               tone={
                 card.chips[key] === 'done'
                   ? 'success'
@@ -73,17 +82,20 @@ export function PipelineCard({
                     : 'neutral'
               }
             >
-              {CHIP_LABELS[key]} {CHIP_MARK[card.chips[key]]}
+              {CHIP_LABELS[key]}
+              <span className="sr-only">: {CHIP_STATE[card.chips[key]]}</span>
             </Badge>
           </li>
         ))}
       </ul>
       {card.lastChasedAt !== null && (
-        <p className="text-xs text-ink-muted">
-          Chased{' '}
-          {formatDateTime(card.lastChasedAt, {
+        <p
+          className="text-xs text-ink-muted"
+          title={formatDateTime(card.lastChasedAt, {
             timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
           })}
+        >
+          {chasedLabel(card.lastChasedAt)}
         </p>
       )}
       {card.nextCall !== null && (
@@ -94,19 +106,33 @@ export function PipelineCard({
           })}
         </p>
       )}
-      <div className="flex flex-wrap gap-1">
-        {onChase !== undefined && <Button onClick={onChase}>Chase</Button>}
-        <Button onClick={onCall}>1:1</Button>
+      <div className="flex flex-wrap gap-1.5 border-t border-line pt-3">
+        {onChase !== undefined && (
+          <Button size="sm" onClick={onChase}>
+            Chase
+          </Button>
+        )}
+        <Button size="sm" onClick={onCall}>
+          1:1
+        </Button>
         {card.column === 'test' && card.heldResult && (
-          <ButtonLink href="/assessments/held">Review</ButtonLink>
+          <ButtonLink size="sm" href="/assessments/held">
+            Review
+          </ButtonLink>
         )}
         {card.column === 'terms' && card.applicationId !== null && (
-          <ButtonLink href={`/applications/${card.applicationId}/offer`}>Send offer</ButtonLink>
+          <ButtonLink size="sm" href={`/applications/${card.applicationId}/offer`}>
+            Send offer
+          </ButtonLink>
         )}
         {card.column === 'ready' && (
-          <ButtonLink href={`/projects/${projectId}/staffing`}>Assign</ButtonLink>
+          <ButtonLink size="sm" href={`/projects/${projectId}/staffing`}>
+            Assign
+          </ButtonLink>
         )}
-        <ButtonLink href={`/experts/${card.expertId}`}>Open</ButtonLink>
+        <ButtonLink size="sm" href={`/experts/${card.expertId}`}>
+          Open
+        </ButtonLink>
       </div>
     </Card>
   );

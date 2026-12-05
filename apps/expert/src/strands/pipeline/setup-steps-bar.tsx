@@ -168,16 +168,26 @@ export function SetupStepsBar() {
                 <h3 className="font-heading text-xl leading-tight">{step.title}</h3>
                 <p className="mt-2 text-sm text-ink-muted">{step.why}</p>
                 <p className="mt-3 text-sm font-medium">{step.unlock}</p>
-                <div className="mt-auto flex items-end justify-between gap-2 pt-4">
-                  {step.time && <span className="text-xs text-ink-muted">{step.time}</span>}
+                <div className="mt-auto flex flex-wrap items-center justify-between gap-x-3 gap-y-2 pt-4">
+                  {step.time && (
+                    <span className="whitespace-nowrap text-xs text-ink-muted">{step.time}</span>
+                  )}
                   {step.confirm === 'availability' ? (
-                    <div className="flex flex-wrap justify-end gap-2">
-                      <ButtonLink variant="secondary" href={step.href ?? '/profile/availability'}>
-                        Update
-                      </ButtonLink>
-                      <Button loading={busy === step.id} onClick={() => void confirmAvailability()}>
+                    <div className="flex flex-wrap gap-1.5">
+                      <Button
+                        size="sm"
+                        loading={busy === step.id}
+                        onClick={() => void confirmAvailability()}
+                      >
                         {step.button}
                       </Button>
+                      <ButtonLink
+                        size="sm"
+                        variant="secondary"
+                        href={step.href ?? '/profile/availability'}
+                      >
+                        Update
+                      </ButtonLink>
                     </div>
                   ) : step.id.startsWith('invite-') ? (
                     <Button

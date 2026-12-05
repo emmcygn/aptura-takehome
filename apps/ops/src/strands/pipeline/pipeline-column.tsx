@@ -17,20 +17,20 @@ export function PipelineColumn({
   return (
     <section
       aria-label={`${title}, ${count}`}
-      className="flex w-[10.5rem] shrink-0 flex-col gap-2 rounded-xl border border-line bg-subtle/50 p-2 min-[1280px]:min-w-0 min-[1280px]:flex-1 min-[1280px]:basis-0"
+      className="flex w-[15rem] shrink-0 flex-col gap-3 rounded-xl border border-line bg-subtle/50 p-3"
     >
-      <div className="flex min-h-8 flex-wrap items-center justify-between gap-1">
-        <h2 className="font-heading text-base">
+      <div className="flex min-h-8 items-center justify-between gap-2">
+        <h2 className="whitespace-nowrap font-heading text-base">
           {title} <span className="text-ink-muted">{count}</span>
         </h2>
         {onChaseAll !== undefined && count > 0 && (
-          <Button className="px-2 text-xs" onClick={onChaseAll}>
+          <Button size="sm" className="whitespace-nowrap" onClick={onChaseAll}>
             Chase all ({count})
           </Button>
         )}
       </div>
       <div
-        className={`flex flex-col gap-2 ${scrollable ? 'max-h-[52rem] overflow-y-auto pr-1' : ''}`}
+        className={`flex flex-col gap-3 ${scrollable ? 'max-h-[52rem] overflow-y-auto pr-1' : ''}`}
       >
         {children}
       </div>
